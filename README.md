@@ -19,10 +19,15 @@ curl -fsSL https://ekg-blood.vercel.app/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 ekg version
 ekg init --json
-ekg start
+ekg up --json
+ekg doctor --json
 ```
 
 For manual installation, choose the matching archive on [GitHub Releases](https://github.com/britg/ekg/releases), download `SHA256SUMS`, and verify the archive using `sha256sum` or `shasum -a 256`. Extract `ekg` into a directory on your PATH. To upgrade, back up the data directory and any separate database, stop ekg, install the new binary and restart.
+
+Use `ekg up` to start a local background collector. Repeated calls reuse it. Before sending telemetry, check that `running` and `listener.same_database` are true in `ekg doctor --json`. Keep `EKG_HOME`, `EKG_DB` and `EKG_PORT` consistent between the collector, CLI and agent. Only one collector can run per database path.
+
+Use `ekg down` to stop a background collector. Start it again after a reboot or to pick up new environment settings. Use `ekg start` for foreground diagnostics or under a [service manager](deploy/README.md). Stop a foreground process from its terminal or service manager.
 
 ### Build from source
 
@@ -33,18 +38,19 @@ git clone https://github.com/britg/ekg
 cd ekg
 make check test build
 export PATH="$PWD:$PATH"
-ekg start
+ekg up --json
+ekg doctor --json
 ```
 
 The remaining examples assume `ekg` is on your PATH. Open [127.0.0.1:7331](http://127.0.0.1:7331/) and sign in with the owner key. The default data directory is `~/.ekg`. Use `ekg key owner` in a private terminal. The separate `reader` key grants read-only tool access. The `ingest` key can submit events and telemetry. Keys cover the entire instance. Projects are filters within it.
 
 ## Try the demo
 
-Run `ekg demo` in place of `ekg start`, or use `EKG_PORT=7332 ekg demo` to run it alongside your collector. The demo binds to loopback and starts fresh in memory. Follow a launch from its release marker to an error group and trace, open a funnel for a campaign, compare return cohorts, or preview a post and save a draft. All deliveries are simulated.
+Run `ekg demo` before starting a collector, or use `EKG_PORT=7332 ekg demo` to run it alongside your collector. The demo binds to loopback and starts fresh in memory. Follow a launch from its release marker to an error group and trace, open a funnel for a campaign, compare return cohorts, or preview a post and save a draft. All deliveries are simulated.
 
 ## Connect an agent
 
-Run `ekg mcp` for local stdio or `ekg mcp --read-only` for diagnosis. Point your agent host at the absolute path of the binary. Stdio shares the database with the running collector. Keep `ekg start` running for background jobs and ingestion.
+Run `ekg mcp` for local stdio or `ekg mcp --read-only` for diagnosis. Point your agent host at the absolute path of the binary. Stdio shares the database with the running collector. Run `ekg up --json` for background jobs and ingestion. Check `ekg_setup_status.http_running` from the agent.
 
 ```sh
 codex mcp add ekg -- "$(command -v ekg)" mcp
@@ -52,7 +58,7 @@ codex mcp add ekg -- "$(command -v ekg)" mcp
 claude mcp add --transport stdio ekg -- "$(command -v ekg)" mcp
 ```
 
-For Streamable HTTP, connect to `/mcp` with a reader or owner Bearer token using your client's secret store. The collector serves [agent instructions](http://127.0.0.1:7331/llms.txt), a [skill](http://127.0.0.1:7331/SKILL.md) and an [OpenAPI document](http://127.0.0.1:7331/openapi.json). Try the MCP prompts `setup`, `life`, `incident`, `release`, `launch`, `inbox` and `dashboard`. Read `ekg://setup`, `ekg://profiles`, `ekg://integrations` and `ekg://dashboards` for the bundled guides.
+For Streamable HTTP, connect to `/mcp` with a reader or owner Bearer token using your client's secret store. The collector serves [agent instructions](http://127.0.0.1:7331/llms.txt), a [skill](http://127.0.0.1:7331/SKILL.md) and an [OpenAPI document](http://127.0.0.1:7331/openapi.json). Try the MCP prompts `setup`, `life`, `incident`, `release`, `launch`, `announce`, `thread`, `inbox` and `dashboard`. Read `ekg://setup`, `ekg://profiles`, `ekg://integrations` and `ekg://dashboards` for the bundled guides.
 
 Use `ekg tools --profiles` to see the available sets. Choose `ekg mcp --profile setup` or connect to `/mcp/setup` for a first install. Each profile filters both discovery and execution on that connection.
 

@@ -1,0 +1,177 @@
+namespace ekg
+
+@derive(sql.Row)
+priv struct CollectorRun {
+    instance:str,port:i64,pid:i64,mode:str,url:str,paused:i64,version:str,started_ms:i64,stop_requested:i64,
+}
+
+@derive(std.Json)
+priv struct CollectorStatus {
+    running:bool=false,same_database:bool=false,http_status:i64=0,mode:str="",pid:i64=0,port:i64=0,
+    version:str="",started_ms:i64=0,stopping:bool=false,action:str="",url:str="",note:str="",jobs_paused:bool=false,
+}
+
+priv fn register_collector(cfg:Settings) needs {sql.Db,std.sys.Process,std.sys.Clock} fails {sql.Error} {
+    let mode=if cfg.background {"background"} else {"foreground"}
+    let paused:i64=if cfg.jobs_paused {1} else {0}
+    let _=sql"""
+        INSERT OR REPLACE INTO collector_runs(slot,instance,port,pid,mode,url,paused,version,started_ms,stop_requested)
+        VALUES(1,${cfg.instance},${cfg.port.to_i64()},${std.sys.Process.pid().to_i64()},$mode,${base_url(cfg)},$paused,$VERSION,${now()},0)
+        """.exec()?
+}
+
+priv fn serve_tick(cfg:Settings) -> http.TickAction needs {sql.Db} {
+    if !cfg.background {return .Continue}
+    let stop=sql"SELECT stop_requested FROM collector_runs WHERE slot=1 AND instance=${cfg.instance}".scalar<i64>() ?? 0
+    if stop==1 {.Stop} else {.Continue}
+}
+
+priv fn note_listener(mut setup:Readiness,status:CollectorStatus) {
+    setup.http_running=status.running && status.same_database && !status.stopping
+    setup.listener_mode=status.mode.clone()
+    setup.listener_note=status.note.clone()
+    setup.collector_version=status.version.clone()
+    if !setup.http_running {setup.next_steps.push("Check ekg doctor --json on the host. For a local collector use ekg up --json. Stdio alone has no OTLP listener or worker.")}
+}
+
+priv fn setup_readiness(cfg:Settings,project:str,t:i64) -> Readiness
+    needs {sql.Db,std.sys.Fs,Transport,std.sys.Random} fails {sql.Error,Invalid} {
+    let state=if cfg.demo || !cfg.instance.is_empty() {
+        let mode=if cfg.demo {"demo"} else if cfg.background {"background"} else {"foreground"}
+        CollectorStatus {running:true,same_database:true,mode,version:VERSION.clone(),url:base_url(cfg),jobs_paused:cfg.jobs_paused}
+    } else if collector_run()?.is_none() {
+        CollectorStatus {note:"No collector has registered for this database."}
+    } else {collector_status(cfg)?}
+    let info=readiness(listener_settings(connected(cfg,project)?,state),project,t)?
+    note_listener(mut info,state)
+    info
+}
+
+priv fn listener_settings(cfg:Settings,status:CollectorStatus) -> Settings {
+    let active=cfg.clone()
+    if status.same_database && status.running {
+        active.jobs_paused=status.jobs_paused
+        if status.url!=base_url(cfg) { active.origin=status.url.clone() }
+    }
+    active
+}
+
+// Bind local readiness to this database without sending credentials to an unknown listener.
+priv fn listener_proof(instance:str,nonce:str) -> str {
+    content_digest("ekg-ready-$instance-$nonce")
+}
+
+priv fn collector_run() -> Option<CollectorRun> needs {sql.Db} fails {sql.Error} {
+    sql"SELECT * FROM collector_runs WHERE slot=1".query_opt<CollectorRun>()?
+}
+
+priv fn collector_status(cfg:Settings) -> CollectorStatus needs {sql.Db,Transport,std.sys.Random} fails {sql.Error,Invalid} {
+    let row=collector_run()?
+    let secret=token() ?? fail Invalid {reason:"Cannot verify listener identity without system randomness"}
+    let nonce=secret[0..32]
+    let reply=Transport.send(Outgoing {address:"http://127.0.0.1:${cfg.port}/healthz",timeout_ms:600,headers:["X-Ekg-Check: $nonce"]})
+    let status=CollectorStatus {port:cfg.port.to_i64(),http_status:reply.status,url:base_url(cfg)}
+    if row is .Some(r) {
+        if r.port==status.port && reply.status==200 && reply.body.trim()=="ok ${listener_proof(r.instance,nonce)}" {
+            status.running=true
+            status.same_database=true
+            status.mode=r.mode.clone()
+            status.version=r.version.clone()
+            status.pid=r.pid
+            status.url=r.url.clone()
+            status.jobs_paused=r.paused==1
+            status.started_ms=r.started_ms
+            status.stopping=r.stop_requested==1
+            if status.stopping {status.note="The collector is draining requests."}
+            else if r.version!=VERSION {status.note="The collector and CLI versions differ. Restart the collector after an upgrade."}
+            else if cfg.jobs_paused!=status.jobs_paused || status.url!=base_url(cfg) {
+                status.note="The collector started with a different origin or pause setting. Review its settings before a restart."
+            }
+            return status
+        }
+    }
+    if reply.status>0 {
+        status.note="Another listener answered. Check EKG_HOME, EKG_DB and EKG_PORT. No credentials were sent."
+    } else {status.note="No matching collector answered on loopback."}
+    status
+}
+
+priv fn collector_locked(cfg:Settings) -> bool needs {std.sys.Fs} fails {std.sys.IoError} {
+    let lock=std.sys.Fs.try_lock_path("${cfg.db}.server")?
+    if move lock is .Some(lease) {lease.release();return false}
+    true
+}
+
+priv fn start_detached(cfg:Settings) needs {std.sys.Process} fails {std.sys.IoError,Invalid} {
+    let args=std.sys.command(cfg.binary)
+    args.args=["start","--background-child","--project",cfg.project.clone()]
+    let child=std.sys.spawn_io(args,std.sys.SpawnOptions {
+        stdin:.Null,stdout:.Null,stderr:.Null,own_group:false,reset_sigpipe:true,detached:true,
+    })?
+    let result=std.sys.IoChild.detach(move child)
+    match move result {
+        .Ok {value:_} => {}
+        .Err {error} => {
+            let std.sys.IoDetachError {child:remaining,error:_}=move error
+            std.sys.IoChild.abort(move remaining)
+            fail Invalid {reason:"Could not detach the collector. Start ekg in the foreground instead."}
+        }
+    }
+}
+
+priv fn collector_action(cfg:Settings,action:str) -> CollectorStatus
+    needs {std.sys.Process,std.sys.Clock,std.sys.Fs,sql.Db,std.sys.Random,Transport} fails {sql.Error,Invalid,std.sys.IoError} {
+    let guard=std.sys.Fs.lock_path_within("${cfg.db}.control",std.time.millis(12000))?
+    defer guard.release()
+    let previous=collector_status(cfg)?
+    if action=="up" {
+        if previous.running && !previous.stopping {
+            previous.action="already_running"
+            return previous
+        }
+        if previous.http_status>0 {fail Invalid {reason:previous.note.clone()}}
+        if collector_locked(cfg)? {fail Invalid {reason:"A collector is already using this database. Check the listener and port with ekg doctor --json."}}
+        start_detached(cfg)?
+        for i in 0..100 {
+            std.sys.Clock.sleep(std.time.millis(if i<8 {30} else {100}))
+            let state=collector_status(cfg)?
+            if state.running && !state.stopping {
+                state.action="started"
+                return state
+            }
+            if i>=8 && !collector_locked(cfg)? {break}
+        }
+        fail Invalid {reason:"The background collector did not become ready. Check ekg doctor --json and run ekg start for startup diagnostics."}
+    }
+    if !previous.running {
+        if collector_locked(cfg)? {fail Invalid {reason:"The listener for this database could not be verified. Check EKG_PORT before stopping."}}
+        return CollectorStatus {port:cfg.port.to_i64(),action:"already_stopped"}
+    }
+    if previous.mode!="background" {fail Invalid {reason:"This collector is managed outside ekg up. Stop it from its terminal or service manager."}}
+    let count=sql"""
+        UPDATE collector_runs SET stop_requested=1 WHERE slot=1 AND pid=${previous.pid} AND mode='background'
+        AND started_ms=${previous.started_ms} AND port=${previous.port}
+        """.exec()?
+    if count!=1 {fail Invalid {reason:"The collector changed. Run ekg doctor --json before stopping."}}
+    for _ in 0..160 {
+        std.sys.Clock.sleep(std.time.millis(75))
+        if !collector_locked(cfg)? {return CollectorStatus {port:cfg.port.to_i64(),action:"stopped"}}
+    }
+    fail Invalid {reason:"Shutdown requested. Allow outstanding deliveries to finish and check ekg doctor --json."}
+}
+
+priv fn control_command(cfg:Settings,action:str,args:Vec<str>) -> u8
+    needs {std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio,sql.Db,std.sys.Random,Transport} {
+    let i:u64=1
+    while i<args.len() {
+        if args[i]=="--json" {i+=1;continue}
+        if args[i]=="--project" && slug(args.get(i+1) ?? "") {i+=2;continue}
+        return cli_print(command_error("invalid_arguments","Use ekg $action [--project NAME] [--json]","Use ekg help $action"))
+    }
+    let status=collector_action(cfg,action) catch {
+        Invalid {reason} => return cli_print(command_error("collector",reason,"Use ekg doctor --json"))
+        std.sys.IoError {..} => return cli_print(command_error("collector","Unable to control the collector","Check data directory and executable permissions"))
+        err => return cli_print(command_error("storage","Storage unavailable ($err)","Check EKG_DB"))
+    }
+    cli_print(Answer {ok:true,json:std.json.encode(status)})
+}
