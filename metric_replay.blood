@@ -1,0 +1,108 @@
+namespace ekg
+
+// Parse each export once for a run of overlapping preview windows. An
+// unusual or malformed series goes through the regular validating reducer
+// for each window, so a bad point cannot contaminate unrelated checks.
+priv struct ReplayMetric {
+    unit:str, points:Vec<MrPoint> = [], prior:Option<MrPoint> = .None,
+    raw:Option<MetricSeries> = .None,
+}
+
+priv fn replay_compatible(a:MrPoint,b:MrPoint) -> bool {
+    a.kind==b.kind && a.temporality==b.temporality && a.is_monotonic==b.is_monotonic &&
+        a.name==b.name && a.unit==b.unit && a.at_ms<=b.at_ms
+}
+
+priv fn prepare_replay(s:MetricSeries) -> Option<ReplayMetric> {
+    let doc=std.json.Doc.new()
+    let stream=ReplayMetric {unit:s.rows[0].unit.clone()}
+    for i in 0..s.rows.len() {
+        match mr_parse_point(s.rows[i],mut doc) {
+            .Malformed(_) => return .None
+            .Ok(value) => {
+                if i>0 && !replay_compatible(stream.points[i-1],value) {return .None}
+                stream.points.push(move value)
+            }
+        }
+    }
+    if s.prior is .Some(before) {
+        let .Ok(value)=mr_parse_point(before,mut doc) else {return .None}
+        if value.at_ms<=0 || !replay_compatible(value,stream.points[0]) {return .None}
+        stream.prior=.Some(move value)
+    }
+    .Some(move stream)
+}
+
+priv fn replay_boundary(data:ReplayMetric,at:i64) -> u64 {
+    let lo:u64=0
+    let hi=if data.raw is .Some(r) {r.rows.len()} else {data.points.len()}
+    while lo<hi {
+        let mid=lo+(hi-lo)/2
+        let time=if data.raw is .Some(r) {r.rows[mid].at_ms} else {data.points[mid].at_ms}
+        if time<at {lo=mid+1} else {hi=mid}
+    }
+    lo
+}
+
+priv fn replay_slice(s:ReplayMetric,w:Window,lo:u64,hi:u64) -> (MetricReduction,Option<MetricDistribution>) {
+    if s.raw is .Some(raw) {
+        return reduce_metric_slice(raw.rows,lo,hi,w.start,w.end,raw.prior,true)
+    }
+    let prior:Option<MrPoint> = if lo==0 {s.prior.clone()} else {.Some(s.points[lo-1].clone())}
+    let slice=s.points.view_of()[lo..hi]
+    let coverage=MetricCoverage {window_start_ms:w.start,window_end_ms:w.end,window_ms:w.end-w.start,
+        input_points:hi-lo,in_window_points:hi-lo}
+    for p in slice {
+        if p.no_recorded_value {coverage.no_value_points+=1} else {coverage.valid_points+=1}
+    }
+    let first=slice[0]
+    mr_reduce_series(slice,prior,first.kind,first.temporality,first.is_monotonic,
+        first.name.clone(),first.unit.clone(),move coverage,[],true)
+}
+
+priv fn replay_window(data:Vec<ReplayMetric>,stat:str,w:Window) -> RuleMeasurement {
+    let pool=RankPool {}
+    let unit=""
+    let kind=MetricKind.Unknown
+    if w.start<0 || w.end>MAX_TIME || w.start>=w.end {return RuleMeasurement {blocked:"metric_incompatible"}}
+    for stream in data {
+        let lo=replay_boundary(stream,w.start)
+        let hi=replay_boundary(stream,w.end)
+        if lo==hi {continue}
+        let (r,part)=replay_slice(stream,w,lo,hi)
+        if (try check_rank_kind(stat,r)).is_err() || pool.seen>0 && (kind!=r.kind || unit!=stream.unit) {
+            return RuleMeasurement {blocked:"metric_incompatible"}
+        }
+        if pool.seen==0 {unit=stream.unit.clone();kind=r.kind}
+        pool_series(mut pool,stat,r,move part)
+    }
+    let n=pool.seen
+    if n==0 {return RuleMeasurement {}}
+    metric_measurement(finish_rank(.Null,move pool,stat,n),unit)
+}
+
+priv fn replay_windows(mut out:Vec<RuleMeasurement>,r:Rule,stat:str,first_at:i64,step:i64,count:i64)
+    needs {sql.Db} fails {sql.Error} {
+    let edge:i64=if comparison_minutes(r)==0 {0} else {1}
+    let first_start=first_at-r.minutes*MINUTE+edge
+    let all=Window {start:first_start,end:first_at+step*(count-1)+1}
+    let snapshot=metric_snapshot(r.project,all,metric_rule_query(r))?
+    let .Some(data)=snapshot else {
+        // Split wide selections without relaxing the per-query bounds or
+        // sampling the checks. Even one oversized check must stay skipped.
+        if count==1 {out.push(RuleMeasurement {blocked:"metric_incompatible"});return}
+        let half=count/2
+        replay_windows(mut out,r,stat,first_at,step,half)?
+        replay_windows(mut out,r,stat,first_at+half*step,step,count-half)?
+        return
+    }
+    let streams:Vec<ReplayMetric> = []
+    for item in move data {
+        let stream=prepare_replay(item) ?? ReplayMetric {unit:item.rows[0].unit.clone(),raw:.Some(move item)}
+        streams.push(move stream)
+    }
+    for i in 0..count.to_u64() {
+        let shift=i.to_i64()*step
+        out.push(replay_window(streams,stat,Window {start:first_start+shift,end:first_at+shift+1}))
+    }
+}
