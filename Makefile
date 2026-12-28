@@ -19,26 +19,8 @@ test: build
 
 test-built:
 	@set -eu; home=$$(mktemp -d); trap 'rm -rf "$$home"' EXIT; trap 'exit 1' HUP INT TERM; \
-	port=$${EKG_TEST_PORT:-}; \
-	if [ -z "$$port" ]; then \
-		port=$$(printf '%s\n' \
-			'import random, socket' \
-			'rng = random.SystemRandom()' \
-			'for _ in range(256):' \
-			'    p = rng.randrange(20000, 49000)' \
-			'    try:' \
-			'        with socket.socket() as a, socket.socket() as b, socket.socket() as c:' \
-			'            a.bind(("127.0.0.1", p))' \
-			'            b.bind(("127.0.0.1", p + 1))' \
-			'            c.bind(("127.0.0.1", p + 10))' \
-			'        print(p)' \
-			'        break' \
-			'    except OSError:' \
-			'        pass' \
-			'else:' \
-			'    raise SystemExit("no available loopback port")' \
-		| env -i PATH="$$PATH" HOME="$$home" TMPDIR="$$home" python3 -); \
-	fi; \
+	port=$${EKG_TEST_PORT:-$$(env -i PATH="$$PATH" HOME="$$home" TMPDIR="$$home" python3 -c \
+		'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')}; \
 	for journey in lifecycle status heartbeats reports; do \
 		env -i PATH="$$PATH" HOME="$$home" TMPDIR="$$home" EKG_TEST_PORT="$$port" sh tests/$$journey.sh; \
 	done; \
