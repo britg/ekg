@@ -165,6 +165,20 @@ ekg retention --project sandbox --anchor '{"name":"signup"}' --key-by user --int
 - Retention groups first matches **within the selected range**, by UTC day or Monday week. Period zero counts entries. Later periods count each returning ID once. Unfinished periods have a null rate and stay out of combined percentages. The dashboard starts with user IDs for retention. CLI and MCP default to sessions.
 - Reports reject ranges with over 100,000 relevant signals to avoid partial journeys. Narrow the range if needed.
 
+## Follow a visit to the failing trace
+
+Use **Users** to find affected accounts or **Sessions** to follow a single visit. With the sandbox events above, try the following commands.
+
+```sh
+ekg users --project sandbox --rank-by errors --range 7d
+ekg users inspect --project sandbox --user-id opaque1 --range 7d
+ekg sessions timeline --project sandbox --session-id visit1 --range 7d
+```
+
+A timeline shows the entry point, first campaign tags, elapsed time and trace links. Add `--only-errors` to inspect error and fatal signals with the full summary intact. The agent can pass `next_arguments` to the same tool to page through a fixed time window and ingestion cutoff. Retention still applies.
+
+Use an opaque `user.id` or `user_id` in `attrs` on authenticated signals. User history includes only directly tagged rows. A shared session can contain anonymous activity or several people. The directory skips email addresses, redaction markers and composite values. This filter does not erase the original telemetry. Redact sensitive fields at the source or with an ingest rule.
+
 ## Watch an audience
 
 No credentials are needed to read a public GitHub repository, Bluesky handle or Hacker News search. Measurements are snapshots. The first sample establishes a baseline.

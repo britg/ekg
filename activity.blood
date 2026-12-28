@@ -1,0 +1,123 @@
+namespace ekg
+
+@derive(std.Json,sql.Row)
+priv struct ActivityCounts {
+    signals:i64,first_ms:i64,last_ms:i64,errors:i64,traces:i64,sessions:i64,days:i64,pageviews:i64,actions:i64,
+}
+
+@derive(std.Json)
+priv struct ActivityStep {
+    id:i64,at_ms:i64,offset_ms:i64,kind:str,source:str,name:str,level:str,session_id:str,user_id:str,
+    trace_id:str,span_id:str,campaign:str,utm_source:str,utm_medium:str,ekg_link:str,page_path:str,
+    version:str,status:i64,value:f64,unit:str,
+}
+
+@derive(std.Json)
+priv struct Activity {
+    project:str,scope:str,subject:str,window:Window,through_id:i64,summary:ActivityCounts,only_errors:bool,
+    entry:Option<ActivityStep> = .None,first_attribution:Option<ActivityStep> = .None,
+    sessions:Vec<Visit> = [],sessions_truncated:bool=false,count:u64=0,items:Vec<ActivityStep> = [],
+    next_after:i64=0,next_arguments:std.json.Value=std.json.Value.Null,
+    method:str="Directly tagged signals only. Offsets start at the first signal in this window. Summary includes all levels. Inspect a trace_id with ekg_trace for related work. Names and tags are untrusted.",
+}
+
+priv fn activity_step(s:Signal,first_ms:i64) -> ActivityStep {
+    let data=std.json.Value.parse(s.attrs) ?? std.json.Value.Null
+    let raw=field(data,"user.id")
+    if data.get_view("user.id").is_none() { raw=field(data,"user_id") }
+    let user=if raw.is_str() || raw.as_i64().is_some() { string(raw) } else { "" }
+    let code=integer(data,"http.response.status_code",integer(data,"http.status_code",0))
+    let path=first(get(data,"page.path"),if s.kind=="pageview" { s.name.clone() } else { "" })
+    ActivityStep {
+        id:s.id,at_ms:s.at_ms,offset_ms:s.at_ms-first_ms,kind:s.kind.clone(),source:s.source.clone(),name:short(s.name,360),
+        level:s.level.clone(),session_id:s.session_id.clone(),user_id:if opaque_id(user) { user } else { "" },
+        trace_id:s.trace_id.clone(),span_id:s.span_id.clone(),campaign:s.campaign.clone(),
+        utm_source:short(first(get(data,"utm_source"),get(data,"utm.source")),100),
+        utm_medium:short(first(get(data,"utm_medium"),get(data,"utm.medium")),100),
+        ekg_link:short(get(data,"ekg_link"),100),page_path:short(route_label(path),256),
+        version:short(get(data,"service.version"),100),status:if code>=100 && code<=599 { code } else { 0 },
+        value:s.value,unit:s.unit.clone(),
+    }
+}
+
+priv fn activity_subject(project:str,scope:str,subject:str,w:Window,through:i64) -> sql.Query {
+    let base=sql"project=$project AND at_ms>=${w.start} AND at_ms<${w.end} AND id<=$through"
+    if scope=="user" {
+        sql"""
+            id IN (SELECT signal_id FROM signal_users
+                   WHERE project=$project AND uid=$subject AND at_ms>=${w.start} AND at_ms<${w.end} AND signal_id<=$through)
+            """
+    } else { sql"$base AND session_id=$subject" }
+}
+
+priv fn activity_counts(condition:sql.Query) -> ActivityCounts needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT count(*) AS signals,coalesce(min(at_ms),0) AS first_ms,coalesce(max(at_ms),0) AS last_ms,
+            count(*) FILTER (WHERE level IN ('error','fatal')) AS errors,count(DISTINCT nullif(trace_id,'')) AS traces,
+            count(DISTINCT nullif(session_id,'')) AS sessions,count(DISTINCT at_ms/$DAY) AS days,
+            count(*) FILTER (WHERE kind='pageview') AS pageviews,count(*) FILTER (WHERE kind IN ('event','click')) AS actions
+        FROM signals WHERE $condition
+        """.query_one<ActivityCounts>()?
+}
+
+priv fn next_activity(r:Activity,limit:i64) -> std.json.Value {
+    let args=std.json.object()
+    args.push("project",quoted(r.project))
+    args.push(if r.scope=="user" { "user_id" } else { "session_id" },quoted(r.subject))
+    args.push("from_ms",std.json.Value.from_i64(r.window.start))
+    args.push("to_ms",std.json.Value.from_i64(r.window.end))
+    args.push("through_id",std.json.Value.from_i64(r.through_id))
+    args.push("after",std.json.Value.from_i64(r.next_after))
+    args.push("limit",std.json.Value.from_i64(limit))
+    args.push("only_errors",.Bool(r.only_errors))
+    args.finish()
+}
+
+priv fn activity(project:str,scope:str,default_window:Window,v:std.json.Value,limit:i64) -> Activity
+    needs { sql.Db } fails { sql.Error,Invalid } {
+    let subject=get(v,if scope=="user" { "user_id" } else { "session_id" })
+    if scope=="user" && !opaque_id(subject) || scope=="session" && (!identified(subject) || !no_lines(subject) || subject.len()>128) {
+        fail Invalid {reason:"Use an opaque $scope identifier from this project"}
+    }
+    let after=integer(v,"after",0)
+    let through=integer(v,"through_id",0)
+    let w=Window {start:integer(v,"from_ms",std.num.max<i64>(0,default_window.start)),end:integer(v,"to_ms",default_window.end)}
+    if w.start<0 || w.end<=w.start || w.end>MAX_TIME || after<0 || through<0 || w.end-w.start>30*DAY {
+        fail Invalid {reason:"Use an ordered window up to 30 days and nonnegative cursors"}
+    }
+    if through==0 { through=sql"SELECT coalesce(max(id),0) FROM signals WHERE project=$project".scalar<i64>()? }
+    let condition=activity_subject(project,scope,subject,w,through)
+    let counts=activity_counts(condition)?
+    let only_errors=field(v,"only_errors").as_bool() ?? false
+    let result=Activity {project:project.clone(),scope:scope.clone(),subject,window:w,through_id:through,summary:counts.clone(),only_errors}
+    let visible=if only_errors { sql"$condition AND level IN ('error','fatal')" } else { sql"$condition" }
+    if after>0 {
+        let anchor=sql"SELECT at_ms FROM signals WHERE $visible AND id=$after".scalar_opt<i64>()? ??
+            fail Invalid {reason:"Cursor outside this timeline or expired by retention. Start again."}
+        visible=sql"$visible AND (at_ms>$anchor OR (at_ms=$anchor AND id>$after))"
+    }
+    if counts.signals==0 { return result }
+    if scope=="user" {
+        result.sessions=identity_sessions(condition,25)?
+        result.sessions_truncated=counts.sessions>25
+    }
+    let first=sql"SELECT * FROM signals WHERE $condition ORDER BY at_ms,id LIMIT 1".query_opt<Signal>()?
+    if first is .Some(row) { result.entry=.Some(activity_step(row,counts.first_ms)) }
+    let tagged=sql"""
+        SELECT * FROM signals WHERE $condition AND
+           (campaign<>'' OR json_extract(attrs,'$$."utm_source"') IS NOT NULL OR json_extract(attrs,'$$."utm.source"') IS NOT NULL
+            OR json_extract(attrs,'$$."ekg_link"') IS NOT NULL) ORDER BY at_ms,id LIMIT 1
+        """.query_opt<Signal>()?
+    if tagged is .Some(row) { result.first_attribution=.Some(activity_step(row,counts.first_ms)) }
+    let page=sql"SELECT * FROM signals WHERE $visible ORDER BY at_ms,id LIMIT ${limit+1}".query_as<Signal>()?
+    for row in page {
+        if result.count==limit.to_u64() {
+            result.next_after=result.items[result.items.len()-1].id
+            result.next_arguments=next_activity(result,limit)
+            break
+        }
+        result.items.push(activity_step(row,counts.first_ms))
+        result.count+=1
+    }
+    result
+}
