@@ -17,7 +17,7 @@ COPY package.blood package.lock ./
 RUN blood --version && blood pkg fetch
 
 FROM toolchain AS build
-COPY *.blood Makefile ./
+COPY src/ ./src/
 RUN blood --frozen check && blood --frozen lint && blood --frozen build -o /out-ekg && /out-ekg version
 
 FROM ubuntu:24.04 AS runtime
