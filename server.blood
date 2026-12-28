@@ -53,26 +53,121 @@ priv fn write_batch(kind: str, project: str, body: [u8], binary: bool, t: i64) -
     http.Response.text(200,otel_json(kind,batch)).with_content_type("application/json")
 }
 
-priv fn decoded_body(encoding:str,input:[u8],max_out:u64) -> Vec<u8> fails {Invalid} {
+priv fn otlp_route_kind(route: u32) -> str {
+    match route {
+        11 | 62 => "traces"
+        12 | 63 => "logs"
+        13 | 64 => "metrics"
+        _ => ""
+    }
+}
+
+priv fn is_otlp_route(route: u32) -> bool { !otlp_route_kind(route).is_empty() }
+
+priv enum DecodedBody {
+    Ready(Vec<u8>),
+    TooLarge,
+    Malformed(str),
+}
+
+priv fn http_content_encoding(req: http.Request) -> Option<str> {
+    let raw = req.rx.view_of()
+    let start = req.head.headers.off.to_u64()
+    let end = start + req.head.headers.len.to_u64()
+    if start > end || end > raw.len() { return .Some("identity") }
+    let chosen = ""
+    let at = start
+    while at < end {
+        let line_end = at
+        while line_end < end && raw[line_end] != 10u8 { line_end += 1 }
+        let stop = if line_end > at && raw[line_end - 1] == 13u8 { line_end - 1 } else { line_end }
+        let colon = at
+        while colon < stop && raw[colon] != 58u8 { colon += 1 }
+        if colon > at && colon < stop && std.bytes.eq_ignore_ascii_case(raw, at, colon, "content-encoding") {
+            let value = std.text.from_utf8_slice(raw[colon + 1..stop]) ?? return .None
+            let trimmed = value.trim()
+            if !trimmed.is_empty() {
+                if trimmed.contains(",") || !chosen.is_empty() { return .None }
+                chosen = lower(trimmed)
+            }
+        }
+        at = if line_end < end { line_end + 1 } else { end }
+    }
+    .Some(if chosen.is_empty() { "identity" } else { chosen })
+}
+
+priv fn decoded_body(encoding:str,input:[u8],max_out:u64) -> DecodedBody {
     if encoding=="deflate" {
         // HTTP deflate uses a zlib wrapper, including its checksum (RFC 9110 §8.4.1.2).
-        return std.compress.deflate.inflate_zlib(input,std.compress.deflate.Options {max_out})
-            ?? fail Invalid {reason:"Invalid deflate stream or decoded body over 4 MiB"}
+        return try {
+            .Ready(std.compress.deflate.inflate_zlib(input,std.compress.deflate.Options {max_out})?)
+        } catch {
+            std.compress.deflate.Error.OutputTooLarge => .TooLarge
+            std.compress.deflate.Error.UnsupportedDictionary => .Malformed("Unsupported deflate dictionary. Send a standard zlib-wrapped deflate stream.")
+            std.compress.deflate.Error.Malformed
+                | std.compress.deflate.Error.Truncated
+                | std.compress.deflate.Error.ChecksumMismatch
+                | std.compress.deflate.Error.BlockLimit => .Malformed("Malformed deflate payload. HTTP deflate requires a zlib-wrapped stream (RFC 1950).")
+        }
     }
-    std.compress.gzip.decompress(input,max_out) ?? fail Invalid {reason:"Invalid gzip or decoded body over 4 MiB"}
+    if encoding=="zstd" {
+        return try {
+            .Ready(std.compress.zstd.decompress(input,max_out)?)
+        } catch {
+            std.compress.zstd.Error.OutputTooLarge | std.compress.zstd.Error.WindowTooLarge => .TooLarge
+            std.compress.zstd.Error.UnsupportedDict | std.compress.zstd.Error.DictMismatch => .Malformed("Unsupported zstd dictionary. Send standard zstd without a preset dictionary.")
+            std.compress.zstd.Error.BadMagic
+                | std.compress.zstd.Error.Corrupt
+                | std.compress.zstd.Error.ChecksumMismatch
+                | std.compress.zstd.Error.Truncated => .Malformed("Malformed zstd payload")
+        }
+    }
+    try {
+        .Ready(std.compress.gzip.decompress(input,max_out)?)
+    } catch {
+        std.compress.gzip.Error.OutputTooLarge => .TooLarge
+        std.compress.gzip.Error.BadMagic
+            | std.compress.gzip.Error.Corrupt
+            | std.compress.gzip.Error.Truncated
+            | std.compress.gzip.Error.ChecksumMismatch => .Malformed("Malformed gzip payload")
+    }
+}
+
+priv fn ingest_error(req: http.Request, otlp: bool, status: u16, code: str, message: str) -> http.Response {
+    if otlp { return otel_failure(req, status, message) }
+    http.Response.error_json(status, code, message)
 }
 
 priv fn ingest(req: http.Request, kind: str, project: str, t: i64) -> http.Response
     needs { sql.Db } fails { sql.Error, Invalid } {
-    let encoding = lower(req.header("content-encoding") ?? "identity")
+    let otlp = kind != "events"
     let mime = lower(req.header("content-type") ?? "application/json").split(";")[0].trim()
-    let binary = kind != "events" && (mime == "application/x-protobuf" || mime == "application/protobuf")
-    if !binary && mime != "application/json" { return http.Response.status(415) }
-    if encoding=="gzip" || encoding=="deflate" {
-        let data=decoded_body(encoding,req.body_bytes(),MAX_BODY)?
-        return write_batch(kind, project, data, binary, t)?
+    let binary = otlp && (mime == "application/x-protobuf" || mime == "application/protobuf")
+    if !binary && mime != "application/json" {
+        let msg = if otlp {
+            "Unsupported Content-Type. OTLP/HTTP accepts application/x-protobuf or application/json."
+        } else {
+            "Unsupported Content-Type. Send application/json."
+        }
+        return ingest_error(req, otlp, 415, "unsupported_media_type", msg)
     }
-    if encoding != "identity" { return http.Response.status(415) }
+    let encoding = http_content_encoding(req) ?? ""
+    if encoding != "identity" && encoding != "gzip" && encoding != "deflate" && encoding != "zstd" {
+        let msg = if otlp {
+            "Unsupported Content-Encoding. OTLP/HTTP accepts a single identity, gzip, deflate or zstd encoding."
+        } else {
+            "Unsupported Content-Encoding. Send a single identity, gzip, deflate or zstd encoding."
+        }
+        return ingest_error(req, otlp, 415, "unsupported_media_type", msg)
+            .with_header("Accept-Encoding", "identity, gzip, deflate, zstd")
+    }
+    if encoding != "identity" {
+        return match decoded_body(encoding, req.body_bytes(), MAX_BODY) {
+            .Ready(data) => write_batch(kind, project, data, binary, t)?
+            .TooLarge => ingest_error(req, otlp, 413, "payload_too_large", "Decoded request body exceeds 4 MiB limit")
+            .Malformed(reason) => fail Invalid { reason }
+        }
+    }
     write_batch(kind, project, req.body_bytes(), binary, t)?
 }
 
@@ -159,7 +254,7 @@ priv fn answer(cfg: Settings, req: http.Request) -> http.Response
     let pairs = http.Form.parse(std.text.from_utf8_slice(req.query()) ?? "")
     if route==57 { return login_route(cfg,req,pairs,"","","",t)? }
     let project = first(req.header("x-ekg-project") ?? "", first(param(pairs, "project"), cfg.project))
-    let otlp=route>=11 && route<=13
+    let otlp=is_otlp_route(route)
     if !slug(project) { return if otlp {otel_failure(req,400,"Invalid project name")} else {bad("Invalid project name")} }
     let auth = req.bearer() ?? ""
     let admin = key_matches(auth, cfg.owner_key)
@@ -179,7 +274,7 @@ priv fn answer(cfg: Settings, req: http.Request) -> http.Response
     let csrf = if sid.len() == 64 {
         sql"SELECT csrf FROM sessions WHERE id=$sid AND expires_ms>$t".scalar_opt<str>()? ?? ""
     } else { "" }
-    let incoming = route >= 10 && route <= 13
+    let incoming = route == 10 || otlp
     let writer = incoming && key_matches(auth, cfg.ingest_key)
     if !admin && !writer && !cfg.demo && csrf.is_empty() {
         if route==103 { return login_page(false,project,param(pairs,"account")) }
@@ -208,7 +303,7 @@ priv fn answer(cfg: Settings, req: http.Request) -> http.Response
     }
     if route>=103 && route<=105 { return login_route(cfg,req,pairs,project,sid,csrf,t)? }
     if incoming {
-        let kind = match route { 11 => "traces", 12 => "logs", 13 => "metrics", _ => "events" }
+        let kind = first(otlp_route_kind(route), "events")
         return ingest(req, kind, project, t)?
     }
     if route >= 50 && route <= 54 { return media_api(cfg,req,project,t)? }
@@ -293,8 +388,11 @@ priv layer App(cfg: Settings): http.App needs { sql.Db, Transport, std.sys.Fs, s
         b.add(.Post, "/hb", 59,work)?
         b.add(.Post, "/hb/{outcome}", 60,work)?
         b.add(.Post, "/v1/traces", 11)?
+        b.add(.Post, "/v1/traces/", 62)?
         b.add(.Post, "/v1/logs", 12)?
+        b.add(.Post, "/v1/logs/", 63)?
         b.add(.Post, "/v1/metrics", 13)?
+        b.add(.Post, "/v1/metrics/", 64)?
         b.add(.Get, "/api/events", 20,work)?
         b.add(.Get, "/api/accounts", 21,work)?
         b.add(.Get, "/api/posts", 22,work)?
@@ -339,7 +437,7 @@ priv layer App(cfg: Settings): http.App needs { sql.Db, Transport, std.sys.Fs, s
 
     fn handle(mut req: http.Request) -> http.Response {
         let auth=req.route_id==57 || req.route_id>=103 && req.route_id<=105
-        let otlp=req.route_id>=11 && req.route_id<=13
+        let otlp=is_otlp_route(req.route_id)
         let result = answer(cfg, req) catch {
             Invalid { reason } => if auth { login_problem(reason) } else if otlp {otel_failure(req,400,reason)} else { bad(reason) }
             e => {
@@ -347,7 +445,6 @@ priv layer App(cfg: Settings): http.App needs { sql.Db, Transport, std.sys.Fs, s
                 if otlp {otel_failure(req,503,"Storage unavailable")} else {http.Response.error_json(503, "storage", "Storage unavailable")}
             }
         }
-        if otlp && result.status==415 {return secure(otel_failure(req,415,"Use JSON or protobuf with identity, gzip or deflate encoding"))}
         if otlp && result.status==403 {return secure(otel_failure(req,403,"Permission denied"))}
         secure(result,auth)
     }

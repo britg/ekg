@@ -87,7 +87,7 @@ ekg call ekg_diagnose '{"project":"shop","range":"24h"}'
 
 ## Send the first signals
 
-Start an instrumented server with these variables in the same private shell. The collector accepts OTLP/HTTP protobuf or JSON with optional gzip or deflate compression at `/v1/traces`, `/v1/logs` and `/v1/metrics`. Run one real request, allow time for the SDK to flush and look for the trace. Keep shell tracing disabled when handling keys.
+Start an instrumented server with these variables in the same private shell. The collector accepts OTLP/HTTP `application/x-protobuf` (`application/protobuf`) or `application/json` at `/v1/traces`, `/v1/logs` and `/v1/metrics` (with optional trailing `/`), with a single `Content-Encoding` of `identity`, `gzip`, `deflate` (RFC 1950 zlib) or `zstd`, up to 4 MiB on the wire and decoded. Unsupported types or encodings return non-retryable `415`, oversized wire or decoded bodies return `413` and malformed compressed payloads return `400`. Run one real request, allow time for the SDK to flush and look for the trace. Keep shell tracing disabled when handling keys.
 
 ```sh
 otel_env=$(ekg env --otel --project shop --source storefront --version v2 --environment development --reveal) &&
@@ -124,7 +124,7 @@ ekg doctor --json
 ekg otel --protocol grpc --project shop --stack python --source storefront
 ```
 
-Use the returned `local_setup` in a private shell. The gRPC endpoint accepts unary Export calls for traces, logs and metrics, including gzip payloads. Omit `/v1` paths and use lowercase metadata keys. Direct HTTP/2 on the host is cleartext. For remote apps set `EKG_GRPC_ORIGIN` to your trusted HTTPS endpoint and keep the direct port on a private network. The [Compose overlay](deploy/README.md#optional-otlp-over-grpc) handles TLS and routes HTTP and gRPC on one hostname.
+Use the returned `local_setup` in a private shell. The gRPC endpoint accepts unary Export calls for traces, logs and metrics with `identity` or `gzip` compression (`grpc-accept-encoding: identity,gzip`) up to 4 MiB decoded. `deflate` and `zstd` are supported on OTLP/HTTP only; unsupported `grpc-encoding` values return non-retryable `UNIMPLEMENTED` with `grpc-accept-encoding: identity,gzip`. Omit `/v1` paths and use lowercase metadata keys. Direct HTTP/2 on the host is cleartext. For remote apps set `EKG_GRPC_ORIGIN` to your trusted HTTPS endpoint and keep the direct port on a private network. The [Compose overlay](deploy/README.md#optional-otlp-over-grpc) handles TLS and routes HTTP and gRPC on one hostname.
 
 **How requests are counted** — a server span whose upstream parent is outside this project's stored trace counts once. Internal framework startup and Node DNS or socket client spans stay in the trace explorer. In the span explorer, use `span_scope=project` for request entries or `root` to inspect strict roots. The setup probe counts as traffic. It does not create a human session.
 

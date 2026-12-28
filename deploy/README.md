@@ -40,7 +40,7 @@ docker compose -f compose.yaml -f compose.grpc.yaml exec -T ekg ekg otel --stack
 
 Use the two `-f` arguments together for subsequent Compose operations. Caddy routes the trace, log and metric Export methods over HTTP/2 to an internal listener. Only Caddy publishes host ports. Export to `https://ekg.example.org` without a path, set `OTEL_EXPORTER_OTLP_PROTOCOL=grpc` and supply the ingest key through a secret manager. Use lowercase metadata names, for example `authorization=Bearer%20<ingest-key>,x-ekg-project=orbit`. The normal HTTP collector and browser endpoint remain available. Use the HTTP health check for readiness.
 
-For standalone deployments, `EKG_GRPC_PORT=4317` enables cleartext HTTP/2 on the same bind address as HTTP. The default is loopback. For remote clients keep this port private behind a trusted TLS proxy with gRPC support and set `EKG_GRPC_ORIGIN=https://ekg.example.org` before starting ekg. Never expose the cleartext port to the public internet. The listener accepts unary OTLP exports with identity or gzip compression. Leave `EKG_GRPC_PORT` unset to disable gRPC.
+For standalone deployments, `EKG_GRPC_PORT=4317` enables cleartext HTTP/2 on the same bind address as HTTP. The default is loopback. For remote clients keep this port private behind a trusted TLS proxy with gRPC support and set `EKG_GRPC_ORIGIN=https://ekg.example.org` before starting ekg. Never expose the cleartext port to the public internet. The listener accepts unary OTLP exports with `identity` or `gzip` compression up to 4 MiB decoded (`deflate` and `zstd` are supported on OTLP/HTTP only). Leave `EKG_GRPC_PORT` unset to disable gRPC.
 
 ### Sign in and connect an agent
 
