@@ -7,10 +7,101 @@ priv struct SignalUsage { kind:str,source:str,rows:i64,first_ms:i64,last_ms:i64 
 priv struct StoredAssets { files:i64,bytes:i64,incomplete:i64 }
 
 @derive(std.Json)
+priv struct DatabaseUsage {
+    ephemeral:bool,
+    main_bytes:Option<i64>,
+    journal_bytes:i64,
+    wal_bytes:i64,
+    shm_bytes:i64,
+    rollback_journal_bytes:i64,
+    total_bytes:Option<i64>,
+    page_size:i64,
+    page_count:i64,
+    freelist_pages:i64,
+    reusable_bytes:i64,
+    active_bytes:i64,
+    journal_mode:str,
+    instance_signals:i64,
+    instance_signal_payload_bytes:i64,
+    project_signal_payload_bytes:i64,
+}
+
+@derive(sql.Row,std.Json)
+priv struct MediaBreakdown {
+    files:i64,
+    bytes:i64,
+    video_files:i64,
+    video_bytes:i64,
+    image_files:i64,
+    image_bytes:i64,
+    other_files:i64,
+    other_bytes:i64,
+    referenced_files:i64,
+    referenced_bytes:i64,
+    unreferenced_files:i64,
+    unreferenced_bytes:i64,
+    incomplete_files:i64,
+    incomplete_bytes:i64,
+    retired_files:i64,
+    retired_bytes:i64,
+}
+
+@derive(std.Json)
+priv struct MediaUsage {
+    instance:MediaBreakdown,
+    project:MediaBreakdown,
+    instance_disk_bytes:Option<i64>,
+}
+
+@derive(std.Json)
+priv struct StorageQueueCounts {
+    draft_posts:i64,
+    queued_posts:i64,
+    failed_posts:i64,
+    completed_posts:i64,
+    pending_live_changes:i64,
+    pending_notices:i64,
+    pending_youtube_deliveries:i64,
+    active_threads:i64,
+    delivery_receipts:i64,
+    total_queued_work:i64,
+    posts_payload_bytes:i64,
+}
+
+@derive(std.Json)
+priv struct QueueUsage {
+    project:StorageQueueCounts,
+    instance:StorageQueueCounts,
+    jobs_paused:bool,
+    restore_hold:bool,
+}
+
+@derive(std.Json)
 priv struct StorageStats {
     project:str, window:Window, retention_days:i64, database_bytes:Option<i64>, sidecar_bytes:i64,
     instance_media:StoredAssets, project_media:StoredAssets, retained_signals:i64,
-    oldest_ms:Option<i64>, signals_in_window:i64, busiest:Vec<SignalUsage>,truncated:bool,
+    oldest_ms:Option<i64>, signals_in_window:i64, busiest:Vec<SignalUsage>, truncated:bool,
+    database:DatabaseUsage,
+    media:MediaUsage,
+    queue:QueueUsage,
+    forecast:StorageForecast,
+    retention_preview:RetentionPreview,
+}
+
+@derive(sql.Row,Copy)
+priv struct SignalTotals { rows:i64, bytes:i64 }
+
+@derive(sql.Row,Copy)
+priv struct PostQueueRow {
+    drafts:i64,
+    queued:i64,
+    failed:i64,
+    completed:i64,
+    payload_bytes:i64,
+}
+
+priv fn storage_ephemeral(cfg:Settings) -> bool {
+    cfg.demo || cfg.db.is_empty() || cfg.db==":memory:"
 }
 
 priv fn storage_file(path:str) -> Option<i64> needs { std.sys.Fs } {
@@ -19,30 +110,203 @@ priv fn storage_file(path:str) -> Option<i64> needs { std.sys.Fs } {
     .Some(meta.len.to_i64())
 }
 
-priv fn stored_assets(project:str) -> StoredAssets needs { sql.Db } fails { sql.Error } {
-    sql"""
-        SELECT count(*) AS files,coalesce(sum(stored_bytes),0) AS bytes,
-            count(*) FILTER (WHERE stored_bytes<total_bytes) AS incomplete
-        FROM assets WHERE $project='' OR project=$project
-        """.query_one<StoredAssets>()?
+// Aggregate regular file bytes in the private media directory without exposing
+// paths, filenames or individual asset details.
+priv fn media_disk_bytes(cfg:Settings) -> Option<i64> needs { std.sys.Fs } {
+    if storage_ephemeral(cfg) || cfg.home.is_empty() { return .None }
+    let dir=media_dir(cfg)
+    let meta=std.sys.Fs.lstat(dir) ?? return .Some(0)
+    if meta.kind!=.Dir { return .None }
+    let entries=std.sys.Fs.list(dir) ?? return .None
+    let total:i64=0
+    for entry in entries {
+        if entry.name.len()!=64 || !std.enc.is_lower_hex(entry.name) { continue }
+        let p=std.path.join(dir,entry.name)
+        if (try std.sys.Fs.lstat(p)) is .Ok(st) && st.kind==.File {
+            total+=st.len.to_i64()
+        }
+    }
+    .Some(total)
 }
 
-priv fn storage_stats(cfg:Settings,project:str,w:Window,limit:i64) -> StorageStats needs { sql.Db,std.sys.Fs } fails { sql.Error } {
-    let db:Option<i64> = if cfg.demo { .None } else { storage_file(cfg.db) }
-    let sidecar_bytes:i64=0
-    if db.is_some() {
-        for suffix in ["-wal","-shm","-journal"] { sidecar_bytes+=storage_file("${cfg.db}$suffix") ?? 0 }
+priv fn signal_totals(tx:sql.Tx,project:str) -> SignalTotals needs { sql.Db } fails { sql.Error } {
+    tx.query_one<SignalTotals>(sql"""
+        SELECT count(*) AS rows,
+            coalesce(sum(
+                length(CAST(name AS BLOB)) + length(CAST(source AS BLOB)) + length(CAST(attrs AS BLOB)) +
+                length(CAST(kind AS BLOB)) + length(CAST(level AS BLOB)) + length(CAST(unit AS BLOB)) +
+                length(CAST(trace_id AS BLOB)) + length(CAST(span_id AS BLOB)) + length(CAST(parent_id AS BLOB)) +
+                length(CAST(session_id AS BLOB)) + length(CAST(campaign AS BLOB)) + 64
+            ),0) AS bytes
+        FROM signals WHERE $project='' OR project=$project
+        """)?
+}
+
+priv fn database_usage(tx:sql.Tx,cfg:Settings,project:str) -> DatabaseUsage needs { sql.Db,std.sys.Fs } fails { sql.Error } {
+    let ephemeral=storage_ephemeral(cfg)
+    let main_bytes:Option<i64> = if ephemeral { .None } else { storage_file(cfg.db) }
+    let wal_bytes:i64=if main_bytes.is_some() { storage_file("${cfg.db}-wal") ?? 0 } else { 0 }
+    let shm_bytes:i64=if main_bytes.is_some() { storage_file("${cfg.db}-shm") ?? 0 } else { 0 }
+    let rollback_journal_bytes:i64=if main_bytes.is_some() { storage_file("${cfg.db}-journal") ?? 0 } else { 0 }
+    let journal_bytes=wal_bytes+shm_bytes+rollback_journal_bytes
+    let total_bytes:Option<i64> = if main_bytes is .Some(m) { .Some(m+journal_bytes) } else { .None }
+    let page_size=tx.scalar<i64>(sql"PRAGMA page_size") ?? 0
+    let page_count=tx.scalar<i64>(sql"PRAGMA page_count") ?? 0
+    let freelist_pages=tx.scalar<i64>(sql"PRAGMA freelist_count") ?? 0
+    let mode_opt:Option<str> = tx.scalar_opt<str>(sql"PRAGMA journal_mode") ?? .None
+    let journal_mode=mode_opt ?? ""
+    let active_pages=std.num.max<i64>(0,page_count-freelist_pages)
+    let reusable_bytes=freelist_pages*page_size
+    let active_bytes=active_pages*page_size
+    let inst=signal_totals(tx,"")?
+    let proj=signal_totals(tx,project)?
+    DatabaseUsage {
+        ephemeral, main_bytes, journal_bytes, wal_bytes, shm_bytes, rollback_journal_bytes,
+        total_bytes, page_size, page_count, freelist_pages, reusable_bytes, active_bytes,
+        journal_mode, instance_signals:inst.rows, instance_signal_payload_bytes:inst.bytes,
+        project_signal_payload_bytes:proj.bytes,
     }
-    let retained=sql"SELECT count(*) FROM signals WHERE project=$project".scalar<i64>()?
-    let oldest=sql"SELECT min(at_ms) FROM signals WHERE project=$project".scalar_opt<i64>()?
-    let period=sql"project=$project AND at_ms>=${w.start} AND at_ms<${w.end}"
-    let in_window=sql"SELECT count(*) FROM signals WHERE $period".scalar<i64>()?
-    let rows=sql"""
-        SELECT kind,source,count(*) AS rows,min(at_ms) AS first_ms,max(at_ms) AS last_ms
-        FROM signals WHERE $period GROUP BY kind,source ORDER BY 3 DESC,source,kind LIMIT ${limit+1}
-        """.query_as<SignalUsage>()?
-    let max=limit.to_u64()
-    StorageStats {project:project.clone(),window:w,retention_days:cfg.retention,database_bytes:db,sidecar_bytes,
-        instance_media:stored_assets("")?,project_media:stored_assets(project)?,retained_signals:retained,oldest_ms:oldest,
-        signals_in_window:in_window,busiest:rows.slice(0,std.num.min<u64>(rows.len(),max)),truncated:rows.len()>max}
+}
+
+priv fn media_breakdown(tx:sql.Tx,project:str) -> MediaBreakdown needs { sql.Db } fails { sql.Error } {
+    tx.query_one<MediaBreakdown>(sql"""
+        WITH scoped AS (
+            SELECT a.id,a.reference,a.project,a.mime,a.total_bytes,a.stored_bytes,a.retired,
+                CASE WHEN EXISTS (
+                    SELECT 1 FROM posts p
+                    WHERE p.project=a.project
+                        AND p.state IN ('draft','waiting_parent','queued','retry','sending','processing','awaiting_creator','uncertain','failed')
+                        AND instr(p.media,a.reference)>0
+                ) OR EXISTS (
+                    SELECT 1 FROM live_changes l
+                    WHERE l.project=a.project AND l.action='thumbnail'
+                        AND l.state IN ('pending','sending','uncertain')
+                        AND instr(l.after_json,a.reference)>0
+                ) OR EXISTS (
+                    SELECT 1 FROM youtube_deliveries y
+                    WHERE y.project=a.project AND y.state IN ('pending','sending','uncertain')
+                        AND (y.asset=a.reference OR y.asset=a.id)
+                ) THEN 1 ELSE 0 END AS is_referenced
+            FROM assets a
+            WHERE $project='' OR a.project=$project
+        )
+        SELECT
+            count(*) FILTER (WHERE retired=0) AS files,
+            coalesce(sum(stored_bytes) FILTER (WHERE retired=0),0) AS bytes,
+            count(*) FILTER (WHERE retired=0 AND mime LIKE 'video/%') AS video_files,
+            coalesce(sum(stored_bytes) FILTER (WHERE retired=0 AND mime LIKE 'video/%'),0) AS video_bytes,
+            count(*) FILTER (WHERE retired=0 AND mime LIKE 'image/%') AS image_files,
+            coalesce(sum(stored_bytes) FILTER (WHERE retired=0 AND mime LIKE 'image/%'),0) AS image_bytes,
+            count(*) FILTER (WHERE retired=0 AND mime NOT LIKE 'video/%' AND mime NOT LIKE 'image/%') AS other_files,
+            coalesce(sum(stored_bytes) FILTER (WHERE retired=0 AND mime NOT LIKE 'video/%' AND mime NOT LIKE 'image/%'),0) AS other_bytes,
+            count(*) FILTER (WHERE retired=0 AND is_referenced=1) AS referenced_files,
+            coalesce(sum(stored_bytes) FILTER (WHERE retired=0 AND is_referenced=1),0) AS referenced_bytes,
+            count(*) FILTER (WHERE retired=0 AND stored_bytes=total_bytes AND is_referenced=0) AS unreferenced_files,
+            coalesce(sum(stored_bytes) FILTER (WHERE retired=0 AND stored_bytes=total_bytes AND is_referenced=0),0) AS unreferenced_bytes,
+            count(*) FILTER (WHERE retired=0 AND stored_bytes<total_bytes) AS incomplete_files,
+            coalesce(sum(stored_bytes) FILTER (WHERE retired=0 AND stored_bytes<total_bytes),0) AS incomplete_bytes,
+            count(*) FILTER (WHERE retired=1) AS retired_files,
+            coalesce(sum(stored_bytes) FILTER (WHERE retired=1),0) AS retired_bytes
+        FROM scoped
+        """)?
+}
+
+priv fn stored_assets_from(m:MediaBreakdown) -> StoredAssets {
+    StoredAssets { files:m.files+m.retired_files, bytes:m.bytes+m.retired_bytes, incomplete:m.incomplete_files }
+}
+
+priv fn queue_counts(tx:sql.Tx,project:str) -> StorageQueueCounts needs { sql.Db } fails { sql.Error } {
+    let posts=tx.query_one<PostQueueRow>(sql"""
+        SELECT
+            count(*) FILTER (WHERE state='draft') AS drafts,
+            count(*) FILTER (WHERE state IN ('queued','retry','waiting_parent','sending','processing','awaiting_creator','uncertain')) AS queued,
+            count(*) FILTER (WHERE state='failed') AS failed,
+            count(*) FILTER (WHERE state IN ('sent','simulated','cancelled','unpublished')) AS completed,
+            coalesce(sum(length(CAST(body AS BLOB))+length(CAST(media AS BLOB))+length(CAST(note AS BLOB))+length(CAST(target AS BLOB))+64),0) AS payload_bytes
+        FROM posts WHERE $project='' OR project=$project
+        """)?
+    let pending_live_changes=tx.scalar<i64>(sql"""
+        SELECT count(*) FROM live_changes
+        WHERE ($project='' OR project=$project) AND state IN ('pending','sending','uncertain')
+        """)?
+    let pending_incident_notices=tx.scalar<i64>(sql"""
+        SELECT count(*) FROM notices n JOIN incidents i ON i.id=n.incident_id
+        WHERE ($project='' OR i.project=$project) AND n.state IN ('pending','sending','uncertain')
+        """)?
+    let pending_routed=tx.scalar<i64>(sql"""
+        SELECT count(*) FROM routed_notices
+        WHERE ($project='' OR project=$project) AND state IN ('pending','sending','uncertain')
+        """)?
+    let pending_social=tx.scalar<i64>(sql"""
+        SELECT count(*) FROM social_notices
+        WHERE ($project='' OR project=$project) AND state IN ('pending','sending','uncertain')
+        """)?
+    let pending_digests=tx.scalar<i64>(sql"""
+        SELECT count(*) FROM digest_notices
+        WHERE ($project='' OR project=$project) AND state IN ('pending','sending','uncertain')
+        """)?
+    let pending_errors=tx.scalar<i64>(sql"""
+        SELECT count(*) FROM error_notices
+        WHERE ($project='' OR project=$project) AND state IN ('pending','sending','uncertain')
+        """)?
+    let pending_notices=pending_incident_notices+pending_routed+pending_social+pending_digests+pending_errors
+    let pending_youtube_deliveries=tx.scalar<i64>(sql"""
+        SELECT count(*) FROM youtube_deliveries
+        WHERE ($project='' OR project=$project) AND state IN ('pending','sending','uncertain')
+        """)?
+    let active_threads=tx.scalar<i64>(sql"""
+        SELECT count(*) FROM post_threads
+        WHERE ($project='' OR project=$project) AND state IN ('draft','queued','sending','paused')
+        """)?
+    let delivery_receipts=tx.scalar<i64>(sql"""
+        SELECT count(*) FROM delivery_receipts
+        WHERE $project='' OR project=$project
+        """)?
+    let total_queued_work=posts.queued+pending_live_changes+pending_notices+pending_youtube_deliveries
+    StorageQueueCounts {
+        draft_posts:posts.drafts, queued_posts:posts.queued, failed_posts:posts.failed,
+        completed_posts:posts.completed, pending_live_changes, pending_notices,
+        pending_youtube_deliveries, active_threads, delivery_receipts, total_queued_work,
+        posts_payload_bytes:posts.payload_bytes,
+    }
+}
+
+priv fn storage_stats(cfg:Settings,project:str,w:Window,limit:i64,preview_days:i64=0,at_ms:i64=0) -> StorageStats
+    needs { sql.Db,std.sys.Fs } fails { sql.Error } {
+    let target_days=if preview_days>0 { preview_days } else { cfg.retention }
+    let eval_ms=if at_ms>0 { at_ms } else { std.num.max<i64>(0,w.end-1) }
+    let disk_media=media_disk_bytes(cfg)
+    sql.tx_with(.ReadOnly,{ mut tx =>
+        let database=database_usage(tx,cfg,project)?
+        let inst_media=media_breakdown(tx,"")?
+        let proj_media=media_breakdown(tx,project)?
+        let instance_media=stored_assets_from(inst_media)
+        let project_media=stored_assets_from(proj_media)
+        let media=MediaUsage { instance:inst_media, project:proj_media, instance_disk_bytes:disk_media }
+        let queue=QueueUsage {
+            project:queue_counts(tx,project)?,
+            instance:queue_counts(tx,"")?,
+            jobs_paused:cfg.jobs_paused,
+            restore_hold:cfg.restore_hold,
+        }
+        let retained=tx.scalar<i64>(sql"SELECT count(*) FROM signals WHERE project=$project")?
+        let oldest=tx.scalar_opt<i64>(sql"SELECT min(at_ms) FROM signals WHERE project=$project")?
+        let period=sql"project=$project AND at_ms>=${w.start} AND at_ms<${w.end}"
+        let in_window=tx.scalar<i64>(sql"SELECT count(*) FROM signals WHERE $period")?
+        let rows=tx.query_as<SignalUsage>(sql"""
+            SELECT kind,source,count(*) AS rows,min(at_ms) AS first_ms,max(at_ms) AS last_ms
+            FROM signals WHERE $period GROUP BY kind,source ORDER BY 3 DESC,source,kind LIMIT ${limit+1}
+            """)?
+        let forecast=storage_forecast(tx,database,media,queue,project,w,target_days)?
+        let retention_preview=storage_retention_preview(tx,cfg,project,target_days,eval_ms,media,queue,forecast.observed_window.db_overhead_multiplier,forecast.uncertainty_pct)?
+        let max=limit.to_u64()
+        StorageStats {
+            project:project.clone(), window:w, retention_days:cfg.retention,
+            database_bytes:database.main_bytes, sidecar_bytes:database.journal_bytes,
+            instance_media, project_media,
+            retained_signals:retained, oldest_ms:oldest, signals_in_window:in_window,
+            busiest:rows.slice(0,std.num.min<u64>(rows.len(),max)), truncated:rows.len()>max,
+            database, media, queue, forecast, retention_preview,
+        }
+    })?
 }
