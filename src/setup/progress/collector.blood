@@ -1,0 +1,200 @@
+namespace ekg
+
+priv fn setup_collector_step(cfg: Settings, state: CollectorStatus) -> SetupCollectorStep {
+    let demo_active = cfg.demo || state.state == "demo" || state.state == "demo_collision"
+    let step = SetupCollectorStep {
+        demo: demo_active,
+        http_running: !demo_active && state.running && state.same_database && !state.stopping,
+        same_database: !demo_active && state.same_database,
+        listener_state: first(state.state, if cfg.demo { "demo" } else { "absent" }),
+        mode: state.mode.clone(),
+        version: state.version.clone(),
+        collector: base_url(cfg),
+        grpc_endpoint: state.grpc_endpoint.clone(),
+        jobs_paused: state.jobs_paused,
+        note: state.note.clone(),
+    }
+    if cfg.demo || state.state == "demo" {
+        step.status = "failed"
+        step.summary = "Connected to the in-memory demo (ekg demo). Demo data does not count as real project setup. Initialize and start a private collector outside the demo."
+        return step
+    }
+    if state.state == "demo_collision" {
+        step.status = "failed"
+        step.summary = first(state.note, "The in-memory demo (ekg demo) is listening on port ${cfg.port}. Stop ekg demo or set another EKG_PORT before starting a private collector. No credentials were sent.")
+        return step
+    }
+    if step.http_running {
+        step.status = "verified"
+        step.verified = true
+        let mode_label = first(step.mode, "local")
+        step.summary = if step.jobs_paused {
+            "Collector is running ($mode_label) for this database with background jobs paused."
+        } else if !step.note.is_empty() {
+            "Collector is running ($mode_label) for this database. ${step.note}"
+        } else {
+            "Collector is running ($mode_label) and verified for this database."
+        }
+        return step
+    }
+    if state.stopping || state.state == "stopping" {
+        step.status = "waiting"
+        step.summary = "Collector is draining requests before stopping. Wait for shutdown to complete before starting or rechecking."
+        return step
+    }
+    if state.state == "port_occupied" || state.state == "different_port" || state.state == "stale" || state.state == "unresponsive" || state.http_status > 0 {
+        step.status = "failed"
+        step.summary = first(state.note, "Collector on port ${cfg.port} could not be verified for this database.")
+        return step
+    }
+    step.status = "absent"
+    step.summary = "No collector is running for this database yet. Start or reuse one local collector before exporting OTLP telemetry."
+    step
+}
+
+priv fn setup_profile_step(cfg: Settings, scope: ToolScope, ops: Vec<Operation>) -> SetupProfileStep {
+    let read_only = setup_read_only(scope)
+    let access = if read_only { "read_only" } else { "owner" }
+    let transport = setup_transport(scope)
+    let can_verify_trace = setup_tool_available(scope, ops, "otel_snippet") && setup_tool_available(scope, ops, "verify_trace")
+    let can_write_setup = !read_only && setup_tool_available(scope, ops, "browser_add") &&
+        setup_tool_available(scope, ops, "account_add") && setup_tool_available(scope, ops, "account_sync")
+    let step = SetupProfileStep {
+        profile: scope.profile.clone(),
+        access: access.clone(),
+        read_only,
+        transport: transport.clone(),
+        can_verify_trace,
+        can_write_setup,
+    }
+    if scope.agent {
+        if scope.profile == "setup" || scope.profile == "all" {
+            step.status = "verified"
+            step.verified = true
+            step.summary = if read_only {
+                "MCP ${scope.profile} profile ($transport) verified with read-only access. Trace verification and setup inspection are available; owner access is needed only to add websites, register accounts or sync."
+            } else if scope.profile == "setup" {
+                "MCP setup profile ($transport) verified with owner access for least-privileged onboarding."
+            } else {
+                "MCP all profile ($transport) verified with owner access. Prefer the setup profile (${if scope.local { "ekg mcp --profile setup" } else { "${base_url(cfg)}/mcp/setup" }}) for least-privileged onboarding."
+            }
+        } else {
+            let reconnect = if scope.local { "ekg mcp --profile setup --read-only" } else { "${base_url(cfg)}/mcp/setup with EKG_READ_TOKEN" }
+            step.status = "waiting"
+            step.summary = "MCP ${scope.profile} profile ($transport, $access) omits setup tools needed for onboarding. Reconnect with $reconnect (use owner access only for approved setup writes)."
+        }
+    } else {
+        step.status = "waiting"
+        step.summary = "Direct $transport session ($access) is active. An MCP client profile is verified only when ekg_setup_status is called over MCP (ekg mcp --profile setup or ${base_url(cfg)}/mcp/setup)."
+    }
+    step
+}
+
+priv fn setup_trace_step(cfg: Settings, project: str, t: i64, streams: Vec<StreamHealth>) -> SetupTraceStep needs { sql.Db } fails { sql.Error } {
+    if cfg.demo {
+        return SetupTraceStep {
+            status: "absent",
+            verified: false,
+            freshness: "none",
+            summary: "Demo spans do not count as a verified project trace. Connect to a private collector outside ekg demo.",
+        }
+    }
+    let freshness = "none"
+    for s in streams {
+        if s.kind == "span" { freshness = s.status.clone(); break }
+    }
+    let rows = sql"""
+        SELECT s.trace_id,s.span_id,s.source,substr(s.name,1,300) AS name,${release_version()} AS version,
+            ${release_environment()} AS environment,o.transport,s.at_ms
+        FROM otlp_trace_spans o JOIN signals s ON s.id=o.signal_id
+        WHERE o.project=$project AND s.project=$project AND s.kind='span' AND length(s.trace_id)=32 AND length(s.span_id)=16
+        ORDER BY o.signal_id DESC LIMIT 32
+        """.query_as<LatestOtlpSpan>()?
+    let latest: Option<LatestOtlpSpan> = .None
+    for r in rows {
+        if valid_id(r.trace_id, 32) && valid_id(r.span_id, 16) {
+            latest = .Some(r.clone())
+            break
+        }
+    }
+    let rejected: i64 = 0
+    let filtered: i64 = 0
+    for item in otel_totals(project, t)? {
+        if item.kind == "traces" {
+            rejected += item.rejected
+            filtered += item.filtered
+        }
+    }
+    if latest is .Some(span) {
+        let count = sql"""
+            SELECT count(*) FROM otlp_trace_spans o JOIN signals s ON s.id=o.signal_id
+            WHERE o.project=$project AND s.project=$project AND s.kind='span'
+              AND length(s.trace_id)=32 AND length(s.span_id)=16
+              AND s.trace_id<>'00000000000000000000000000000000' AND s.span_id<>'0000000000000000'
+            """.scalar<i64>()?
+        let label = route_label(span.name)
+        let summary = "OTLP trace ${span.trace_id} received via ${span.transport} from service ${span.source} ($label)."
+        if rejected > 0 {
+            summary.push(" ${counted(rejected, "OTLP trace record")} rejected in the past 24h; inspect ekg_ingest_freshness.")
+        } else if freshness != "receiving" && freshness != "none" {
+            summary.push(" Latest span stream freshness is $freshness.")
+        }
+        return SetupTraceStep {
+            status: "verified",
+            verified: true,
+            span_count: std.num.max<i64>(1, count),
+            trace_id: span.trace_id,
+            span_id: span.span_id,
+            source: short(span.source, 128),
+            name: label,
+            version: short(span.version, 128),
+            environment: short(span.environment, 128),
+            transport: span.transport,
+            at_ms: .Some(span.at_ms),
+            freshness,
+            rejected_24h: rejected,
+            filtered_24h: filtered,
+            summary,
+        }
+    }
+    let generic_spans = sql"""
+        SELECT count(*) FROM signals s LEFT JOIN otlp_trace_spans o ON o.signal_id=s.id
+        WHERE s.project=$project AND s.kind='span' AND o.signal_id IS NULL
+        """.scalar<i64>()?
+    let non_trace = sql"SELECT count(*) FROM signals WHERE project=$project".scalar<i64>()?
+    if rejected > 0 {
+        return SetupTraceStep {
+            status: "failed",
+            verified: false,
+            freshness,
+            rejected_24h: rejected,
+            filtered_24h: filtered,
+            non_trace_signals: non_trace,
+            summary: "No valid OTLP trace span stored for $project, and OTLP rejected ${counted(rejected, "trace record")} in the past 24h. Inspect ekg_ingest_freshness and exporter configuration.",
+        }
+    }
+    if filtered > 0 {
+        return SetupTraceStep {
+            status: "waiting",
+            verified: false,
+            freshness,
+            filtered_24h: filtered,
+            non_trace_signals: non_trace,
+            summary: "No valid OTLP trace span stored for $project; ${counted(filtered, "OTLP trace record")} filtered by project ingest rules in the past 24h. Review ekg_ingest_freshness and ekg_ingest_rules.",
+        }
+    }
+    let summary = if generic_spans > 0 {
+        "No OTLP trace has been received for $project yet. ${counted(generic_spans, "non-OTLP span")} recorded via generic events or local telemetry, which does not verify an OpenTelemetry OTLP exporter. Call ekg_otel_snippet, export over /v1/traces or OTLP/gRPC, and confirm with ekg_verify_trace."
+    } else if non_trace > 0 {
+        "No OTLP trace has been received for $project yet. ${counted(non_trace, "non-trace signal")} recorded, which does not verify OpenTelemetry tracing."
+    } else {
+        "No OTLP trace has been received for $project yet. Call ekg_otel_snippet, send one safe app request with its traceparent, and confirm with ekg_verify_trace."
+    }
+    SetupTraceStep {
+        status: "absent",
+        verified: false,
+        freshness,
+        non_trace_signals: non_trace,
+        summary,
+    }
+}
