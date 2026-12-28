@@ -10,65 +10,123 @@ priv fn tiktok_data(r: Reply) -> std.json.Value {
     field(v,"data")
 }
 
-priv fn tiktok_status(a: Account, p: Post) -> Delivery needs { Transport } {
-    let id = p.remote_id[7..p.remote_id.len()].clone()
-    let res = tiktok_api(a,"status/fetch","{\"publish_id\":${j(id)}}")
-    if !accepted(res) { return poll_problem(res,p) }
-    let data = tiktok_data(res)
-    let status = get(data,"status")
-    if status == "PUBLISH_COMPLETE" {
-        let ids = items(field(data,"publicaly_available_post_id"))
-        if ids.is_empty() { return sent(p.remote_id,"") }
-        return sent(string(ids[0]),"")
+priv fn tiktok_status(a:Account,p:Post) -> Delivery needs {Transport} {
+    let id=p.remote_id[7..p.remote_id.len()].clone()
+    if !tiktok_job(id) {return uncertain("Invalid TikTok job reference. Inspect the profile.")}
+    let res=tiktok_api(a,"status/fetch","{\"publish_id\":${j(id)}}")
+    if !accepted(res) {return poll_problem(res,p)}
+    let data=tiktok_data(res)
+    let status=get(data,"status")
+    if status=="PUBLISH_COMPLETE" {
+        for key in ["publicaly_available_post_id","publicly_available_post_id"] {
+            for value in items(field(data,key)) {
+                let post=string(value)
+                if can_address(post) {return sent(post,"")}
+            }
+        }
+        // Private posts and posts awaiting moderation have no public video ID.
+        return Delivery {state:"sent",note:"TikTok confirmed posting. No public video ID was available.",remote_id:p.remote_id.clone()}
     }
-    if status == "FAILED" { return failed("TikTok could not publish this post. Inspect the creator account.") }
-    if status == "SEND_TO_USER_INBOX" { return uncertain("Finish this post from the TikTok inbox.",id) }
-    if data.is_null() { return uncertain("Unable to confirm TikTok status.",p.remote_id) }
-    processing(p.remote_id,"TikTok is processing the upload",30)
+    if status=="FAILED" {return failed("TikTok could not complete this upload. Check the creator account and media.")}
+    if status=="SEND_TO_USER_INBOX" {
+        return Delivery {state:"awaiting_creator",remote_id:p.remote_id.clone(),
+            note:"Open the TikTok inbox and finish this video. Copy any caption from ekg.",backoff_s:300}
+    }
+    if status=="PROCESSING_DOWNLOAD" || status=="PROCESSING_UPLOAD" {
+        return processing(p.remote_id,"TikTok is processing the upload",30)
+    }
+    uncertain("Unable to confirm TikTok status. Verify the destination.",p.remote_id)
 }
 
-priv fn publish_tiktok(a: Account, p: Post, m: Attachments) -> Delivery needs { Transport } {
-    if p.remote_id.starts_with("tiktok:") { return tiktok_status(a,p) }
-    let creator = tiktok_api(a,"creator_info/query","{}")
-    if !accepted(creator) { return rejection(creator,true) }
-    let settings = tiktok_data(creator)
-    let allowed = false
-    for opt in items(field(settings,"privacy_level_options")) {
-        if opt.as_str() is .Some(s) && s == m.visibility { allowed = true }
+priv fn publish_tiktok(cfg:Settings,a:Account,p:Post,batch:MediaBatch) -> Delivery needs {Transport,sql.Db,std.sys.Fs} {
+    let m=batch.media
+    let inbox=tiktok_inbox(a)
+    let local=batch.files.len()==1
+    let video=local || m.urls.len()==1 && is_video(m,m.urls[0])
+    if !p.remote_id.is_empty() {return uncertain("Unknown TikTok job. Check the account before retrying.",p.remote_id)}
+    if batch.files.len()>1 || local && !m.urls.is_empty() || inbox && !video {
+        return failed("Select one video for the TikTok inbox or a single video or set of photos for Direct Post.")
     }
-    if !allowed { return failed("TikTok creator does not support this privacy level") }
-    let info = std.json.object()
-    let src = std.json.object()
-    let body = std.json.object()
-    info.push("privacy_level",quoted(m.visibility))
-    info.push("disable_comment",.Bool(true))
-    src.push("source",quoted("PULL_FROM_URL"))
-    let endpoint = if m.urls.len() == 1 && is_video(m,m.urls[0]) {
-        info.push("title",quoted(post_caption(p,m)))
-        info.push("disable_duet",.Bool(true))
-        info.push("disable_stitch",.Bool(true))
-        src.push("video_url",quoted(m.urls[0]))
-        "video/init"
-    } else {
-        let images: Vec<std.json.Value> = []
-        for address in m.urls {
-            if is_video(m,address) { return failed("Choose one video or a set of photos") }
-            images.push(quoted(address))
+    let body=std.json.object()
+    if !inbox {
+        let creator=tiktok_api(a,"creator_info/query","{}")
+        if !accepted(creator) {return rejection(creator,true)}
+        let settings=tiktok_data(creator)
+        let allowed=false
+        for opt in items(field(settings,"privacy_level_options")) {
+            if opt.as_str() is .Some(s) && s==m.visibility {allowed=true}
         }
-        info.push("title",quoted(m.title))
-        info.push("description",quoted(post_caption(p,m)))
-        src.push("photo_images",.List(images.items))
-        body.push("post_mode",quoted("DIRECT_POST"))
-        body.push("media_type",quoted("PHOTO"))
-        "content/init"
+        if !allowed {return failed("TikTok creator does not support this privacy level")}
+        if local {
+            let limit=integer(settings,"max_video_post_duration_sec",0)
+            let duration=batch.files[0].duration_ms ?? 0
+            if limit<=0 || duration<=0 || duration>std.num.min<i64>(limit,600)*1000 {
+                return failed("Check the video duration against the current TikTok creator limit.")
+            }
+        }
+        let info=std.json.object()
+        info.push("privacy_level",quoted(m.visibility))
+        info.push("disable_comment",.Bool(true))
+        info.push("brand_organic_toggle",.Bool(false))
+        info.push("brand_content_toggle",.Bool(false))
+        if video {
+            info.push("title",quoted(post_caption(p,m)))
+            info.push("disable_duet",.Bool(true))
+            info.push("disable_stitch",.Bool(true))
+        } else {
+            info.push("title",quoted(m.title))
+            info.push("description",quoted(post_caption(p,m)))
+            body.push("post_mode",quoted("DIRECT_POST"))
+            body.push("media_type",quoted("PHOTO"))
+        }
+        body.push("post_info",info.finish())
     }
-    body.push("source_info",src.finish())
-    body.push("post_info",info.finish())
-    let res = tiktok_api(a,endpoint,body.finish().encode())
-    if !accepted(res) { return rejection(res,false) }
-    let id = get(tiktok_data(res),"publish_id")
-    if id.is_empty() { return uncertain("TikTok returned no publish id. Verify account permissions and the media domain.") }
-    processing("tiktok:$id","Waiting for TikTok",20)
+    if local {
+        body.push("source_info",tiktok_source(batch.files[0]))
+    } else {
+        let src=std.json.object()
+        src.push("source",quoted("PULL_FROM_URL"))
+        if video {
+            src.push("video_url",quoted(m.urls[0]))
+        } else {
+            let images:Vec<std.json.Value> = []
+            for address in m.urls {
+                if is_video(m,address) {return failed("Choose one video or a set of photos")}
+                images.push(quoted(address))
+            }
+            src.push("photo_images",.List(images.items))
+        }
+        body.push("source_info",src.finish())
+    }
+    let endpoint=if inbox {"inbox/video/init"} else if video {"video/init"} else {"content/init"}
+    let res=tiktok_api(a,endpoint,body.finish().encode())
+    if !accepted(res) {return rejection(res,false)}
+    let data=tiktok_data(res)
+    let id=get(data,"publish_id")
+    if !tiktok_job(id) {return uncertain("TikTok returned no usable publish ID. Verify the account before retrying.")}
+    let job="tiktok:$id"
+    if !reserve_upload(p,job) {return uncertain("Unable to record the TikTok upload. Verify the account before retrying.",job)}
+    if local {return tiktok_transfer(cfg,batch.files[0],get(data,"upload_url"),job)}
+    processing(job,"Waiting for TikTok",20)
+}
+
+// Claim the existing job before a manual status check, so a poll and a
+// creator's action can never both log, track or complete a delivery.
+priv fn check_tiktok(cfg:Settings,project:str,id:i64,t:i64) -> Post needs {Transport,std.sys.Fs,sql.Db,std.sys.Random} fails {Invalid,sql.Error} {
+    if cfg.demo {fail Invalid {reason:"Live status checks are disabled in the demo."}}
+    let p=sql.tx_write({mut tx =>
+        let job=tx.returning_opt<Post>(sql"""
+            UPDATE posts SET state='sending',attempts=attempts+1,next_ms=$t
+            WHERE project=$project AND id=$id AND state IN ('processing','awaiting_creator','uncertain')
+                AND substr(remote_id,1,7)='tiktok:' RETURNING *
+            """)? ?? fail Invalid {reason:"Select a waiting or unconfirmed TikTok upload with a publish ID."}
+        let a=account(cfg,project,job.target) ?? fail Invalid {reason:"Reconnect the original TikTok profile."}
+        if a.network!="tiktok" || !publish_capable(a) {fail Invalid {reason:"Reconnect the original TikTok profile."}}
+        job
+    })?
+    let result=publish(cfg,p,t)?
+    complete(cfg,p,result,t)?
+    sql"SELECT * FROM posts WHERE project=$project AND id=$id".query_one<Post>()?
 }
 
 priv fn creator_options(cfg: Settings, project: str, id: str,t:i64) -> str needs { Transport,std.sys.Fs,sql.Db } fails { Invalid,sql.Error } {
@@ -80,6 +138,9 @@ priv fn creator_options(cfg: Settings, project: str, id: str,t:i64) -> str needs
         let auth=bsky_session(a)
         if !accepted(auth) {fail Invalid {reason:"Check the Bluesky handle and app password."}}
         return std.json.encode(bsky_video_access(a,response_data(auth))?.limits)
+    }
+    if tiktok_inbox(a) {
+        return r#"{"mode":"inbox","requires_creator":true,"visibility":"Choose in TikTok","scope":"video.upload","caption":"Copy from ekg and finish in TikTok"}"#
     }
     let reply=read_authorized(cfg,project,a,t) { authorized => tiktok_api(authorized,"creator_info/query","{}") }?
     let data = tiktok_data(reply)
