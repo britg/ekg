@@ -177,6 +177,7 @@ Open **Reliability → Ingest rules** or preview a change with your agent. Dropp
 ekg ingest preview --project shop --action drop --kind span --source api --signal-name 'GET /healthz'
 ekg ingest preview --project shop --action redact --attr-key user.email
 ekg ingest preview --project shop --action redact --kind log --source payments --redact-field name
+ekg ingest preview --project shop --action parse --kind log --source api --parse-format auto --on-conflict keep
 ekg ingest rules --project shop
 ```
 
@@ -184,6 +185,7 @@ After approval, use `ekg ingest add` with the same filters and `--confirm`. Leav
 
 - Rules affect future OTLP signals, website capture, `/api/events` and `ekg_record_signal`. The preview inspects up to 10,000 recent stored candidates. Previously dropped data is unavailable. Internal measurements such as link counters can appear in history but are outside the incoming filter.
 - Drop uses an exact kind and signal name, optionally scoped to one source. Failures marked by severity, OTLP error status or an HTTP response status of at least 400 are kept.
+- Parse extracts up to 32 searchable fields from a JSON or logfmt message (8 KiB maximum). Choose `auto`, `json` or `logfmt`. On a name collision, `keep` preserves the original attribute, `prefix` places the new value under `parsed.` and `overwrite` replaces ordinary attributes. A source-specific parser takes priority over the project default. Masking an entire message also prevents extraction.
 - Redaction masks literal attribute keys, ignoring case, including nested objects, OTLP key and value pairs, and complete JSON log bodies. To scrub unstructured log text, choose `--kind log --redact-field name`. Use `--redact-field session_id` or `--redact-field campaign` for those indexed fields. Filters and counters are visible to readers. Keep secrets and personal values out of the rule definition itself.
 - `/api/events` returns counts for stored (`accepted`), `dropped`, `redacted` and `protected` rows. Rule drops alone do not count as OTLP rejections. Browser rate limits still cover discarded events.
 - Pausing or deleting a rule can admit previously masked data. A new rule leaves history unchanged. Remove sensitive data before export wherever possible.
