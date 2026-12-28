@@ -43,6 +43,7 @@ priv struct Trend {
 
 @derive(std.Json)
 priv struct Diagnosis {
+    activity:str, social_trend:str, delivery_24h:DeliveryCoverage, clicks_without_views:i64, stalled_services:i64,
     project: str, technical: str, audience: str, summary: str, telemetry_freshness:str,coverage:LifeCoverage,
     last_signal_ms: i64, requests: i64, request_delta: i64, error_pct: f64, previous_error_pct: f64,
     p95_ms: Option<f64>, previous_p95_ms: Option<f64>, uptime_pct: Option<f64>,
@@ -61,11 +62,33 @@ priv fn summarize(cfg: Settings, project: str, p: Pulse) -> Diagnosis needs { sq
     let prev = p.previous.clone()
     let alerts: Vec<str> = []
     let next: Vec<str> = []
-    if cfg.jobs_paused { alerts.push("Automatic delivery, sync, monitoring and cleanup paused by EKG_PAUSE_JOBS"); next.push("ekg_posts_list") }
-    let (telemetry_freshness,why)=telemetry_state(stream_summary(project,"",w.end-1,0)?)
-    if names("stalled backlog clock_skew").contains(telemetry_freshness) {
-        alerts.push(why)
+    let freshness=ingest_freshness(project,"",w.end-1,0,1)?
+    let delivery_24h=delivery_coverage(freshness.otlp_24h)
+    if delivery_24h.rejected_records+delivery_24h.rejected_fields>0 {
+        let parts:Vec<str> = []
+        if delivery_24h.rejected_records>0 {parts.push(counted(delivery_24h.rejected_records,"record"))}
+        if delivery_24h.rejected_fields>0 {parts.push(counted(delivery_24h.rejected_fields,"field"))}
+        alerts.push("OTLP rejected ${std.text.join(parts," and ")} in the past 24 hours. Some telemetry is missing.")
         next.push("ekg_ingest_freshness")
+    }
+    if delivery_24h.filtered_records>0 {
+        alerts.push("Ingest rules filtered ${counted(delivery_24h.filtered_records,"record")} from OTLP in the past 24 hours.")
+        if !next.contains("ekg_ingest_freshness") {next.push("ekg_ingest_freshness")}
+    }
+    if p.coverage.mixed_environments && p.coverage.production_failed>0 {
+        alerts.push(production_summary(p.coverage))
+        next.push("ekg_releases")
+    }
+    let orphaned=if c.clicks>0 {clicks_without_views(project,w)?} else {0i64}
+    if orphaned>0 {
+        alerts.push("${counted(orphaned,"click")} with no matching page view. Check link tags, consent and browser capture.")
+        next.push("ekg_campaigns")
+    }
+    if cfg.jobs_paused { alerts.push("Automatic delivery, sync, monitoring and cleanup paused by EKG_PAUSE_JOBS"); next.push("ekg_posts_list") }
+    let telemetry_freshness=freshness.telemetry.clone()
+    if names("stalled mixed backlog clock_skew").contains(telemetry_freshness) {
+        alerts.push(freshness.hint.clone())
+        if !next.contains("ekg_ingest_freshness") {next.push("ekg_ingest_freshness")}
     }
     if p.open_incidents > 0 {
         alerts.push(counted(p.open_incidents,"open incident"))
@@ -155,26 +178,38 @@ priv fn summarize(cfg: Settings, project: str, p: Pulse) -> Diagnosis needs { sq
     let trends: Vec<Trend> = []
     let rising: i64 = 0
     let falling: i64 = 0
+    let up=""
+    let down=""
+    let steady=""
+    let initial=""
     for s in series(project, w, "social")? {
         if !audience_counter(s.name,s.unit).is_empty() && s.delta is .Some(d) {
             if d > 0.0 { rising += 1 }
             if d < 0.0 { falling += 1 }
         }
-        if trends.len() < 12 {
-            trends.push(Trend { account: s.source.clone(), metric: s.name.clone(), latest: s.latest,
+        let row=Trend { account: s.source.clone(), metric: s.name.clone(), latest: s.latest,
                                 unit:s.unit.clone(),samples:s.samples,previous_samples:s.previous_samples,
                                 baseline_window:s.baseline_window.clone(),baseline:s.baseline,baseline_ms:s.baseline_ms,
-                                delta:s.delta,last_ms:s.at_ms })
+                                delta:s.delta,last_ms:s.at_ms }
+        if !audience_counter(s.name,s.unit).is_empty() {
+            if (row.delta ?? 0.0)>0.0 && up.is_empty() {up=counter_change(row)}
+            else if (row.delta ?? 0.0)<0.0 && down.is_empty() {down=counter_change(row)}
+            else if row.delta==.Some(0.0) && steady.is_empty() {steady=counter_change(row)}
+            else if row.delta.is_none() && initial.is_empty() {initial=counter_change(row)}
         }
+        if trends.len() < 12 {trends.push(row)}
     }
     if trends.is_empty() && !cfg.accounts.any({a => a.network!="search-console" && (a.project.is_empty() || a.project==project)}) {
         alerts.push("Social reach is unmeasured. No profiles are connected")
         next.push("ekg_integration_guide")
     }
-    let audience = if rising > 0 && falling == 0 { "growing" }
+    let social_trend = if rising > 0 && falling == 0 { "growing" }
                    else if rising > 0 && falling > 0 { "mixed" }
                    else if falling > 0 { "declining" }
-                   else { p.audience.clone() }
+                   else if !steady.is_empty() {"steady"}
+                   else if !initial.is_empty() {"baseline"}
+                   else {"unmeasured"}
+    let audience=if !p.coverage.local_activity_only && rising+falling>0 {social_trend.clone()} else {p.audience.clone()}
     let recent_post_stats: Vec<PostReport> = []
     let measurements = sql"""
         SELECT * FROM tracked_posts WHERE project=$project AND success_ms>0 AND success_ms>=${w.start} AND success_ms<${w.end}
@@ -199,16 +234,10 @@ priv fn summarize(cfg: Settings, project: str, p: Pulse) -> Diagnosis needs { sq
     } else {
         "$project · ${p.state} service status, $audience audience. ${counted(c.requests,"request")}, ${counted(c.visitors,"session")}, ${counted(c.events,"product event")}, ${counted(c.clicks,"tracked click")}."
     }
-    for trend in trends {
-        let metric=audience_counter(trend.metric,trend.unit)
-        if metric.is_empty() {continue}
-        if trend.delta is .Some(change) {
-            let basis=if trend.baseline_window=="previous" {"versus the previous period"} else {"since the first reading in this period"}
-            summary.push(" ${trend.account} · ${number(trend.latest)} $metric, ${sign(change)} $basis.")
-        } else {
-            summary.push(" ${trend.account} · ${number(trend.latest)} $metric. No earlier reading for comparison.")
-        }
-        break
+    if !up.is_empty() || !down.is_empty() {summary.push("$up$down")}
+    else {summary.push(first(steady,initial))}
+    if p.coverage.production_requests>0 && (p.coverage.mixed_environments || p.coverage.production_failed>0) {
+        summary.push(" ${production_summary(p.coverage)}")
     }
     if !organic_search.is_empty() {
         let top=organic_search[0]
@@ -222,6 +251,7 @@ priv fn summarize(cfg: Settings, project: str, p: Pulse) -> Diagnosis needs { sq
     let prior = Window { start: w.start - (w.end - w.start), end: w.start }
     let campaigns_here = campaigns(project, w)?
     Diagnosis {
+        activity:p.audience.clone(),social_trend,delivery_24h,clicks_without_views:orphaned,stalled_services:freshness.stalled_services,
         organic_search,project: project.clone(), technical: p.state.clone(), audience, summary,telemetry_freshness, coverage:p.coverage.clone(),last_signal_ms: c.last_ms,
         requests: c.requests, request_delta: c.requests - prev.requests, error_pct: p.error_pct,
         previous_error_pct: percentage(prev.failed, prev.requests),

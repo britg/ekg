@@ -148,6 +148,10 @@ Ask “Does my project have life?” or call `ekg_diagnose` for the project and 
 
 A failing request, check or open incident takes priority over a positive service label. Some signals only confirm instrumentation. Without errors, a period with fewer than 20 requests and fewer than two checks is early evidence. A period with logs or metrics alone is observed. A small sample can put one slow request at p95. Missing uptime and empty prior windows remain explicit. These labels summarize the selected data and provide no guarantee of availability.
 
+In a mixed deployment, read `coverage.production_failed` and `coverage.production_requests` together. A production failure rate of 5% or higher marks the service degraded even if frequent development requests lower the combined rate. Untagged traffic stays separate. Check `stalled_services`, `delivery_24h` and `clicks_without_views` before drawing conclusions from a quiet chart. Filtered OTLP data and rejected records are reported separately.
+
+`activity` describes observed project use. `social_trend` describes changes to audience counters. A growing account can coexist with a website that has only observed local traffic.
+
 Social counters compare each account, metric and unit separately. `ekg_social_series` and `ekg_diagnose` return `samples`, `previous_samples`, `baseline`, `baseline_ms`, `baseline_window` and `delta`. For a daily sync that moves from 35 followers yesterday to 42 today, the change is +7 even with only one reading each day. A value of `previous` compares the last reading in each period. A value of `current` compares the first and last in this period when no prior reading exists. A value of `none` means the delta is unknown.
 
 ## Audit the setup
