@@ -98,18 +98,18 @@ ekg backup create --to "$HOME/ekg-backups/pre-upgrade" \
 ekg backup preflight --from "$HOME/ekg-backups/pre-upgrade" --json
 ```
 
-`ekg backup create` refuses to run while a collector holds the database lock, checkpoints the SQLite WAL, verifies database integrity and records per-file SHA-256 digests in a private `backup.json` manifest. Pass `--accounts-file FILE` (or keep `EKG_ACCOUNTS_FILE` set) to include host-configured accounts.
+`ekg backup create` refuses to run while a collector holds the database lock, checks database integrity and checkpoints SQLite WAL before and after copying, guards against concurrent writes, requires stored credentials for enabled managed accounts, stages privately before publishing, and records per-file SHA-256 digests in a private `backup.json` manifest. Pass `--accounts-file FILE` (or keep `EKG_ACCOUNTS_FILE` set) to include host-configured accounts.
 
-`ekg backup preflight` checks the database, referenced media, configuration and credentials (instance keys, managed secrets, OAuth clients and heartbeat headers) against the backup directory without mutating the backup, touching `~/.ekg` or printing secret contents. It rejects symlinks, path escapes, group- or world-accessible permissions, checksum mismatches and missing components.
+`ekg backup preflight` validates the database (including integrity and schema migration rehearsal on a private disposable copy without mutating the backup), referenced media, configuration and credentials (instance keys, managed secrets, OAuth clients and heartbeat headers) without touching `~/.ekg` or printing secret contents. It rejects non-empty `-wal`/`-journal` sidecars, symlinks, path escapes, group- or world-accessible permissions, checksum mismatches and missing components.
 
-Rehearse the restore into a **new, empty private directory** before an upgrade. `ekg backup restore` runs preflight first, refuses non-empty targets, symlinks, `~/.ekg` and overlapping paths, clears stale collector runtime records, re-keys heartbeat header filenames for the target database path and writes a `.restore-paused` hold marker.
+Rehearse the restore into a **new, empty private directory** before an upgrade. `ekg backup restore` runs preflight first, guards against overwrites, symlinks, mount points and paths overlapping or nested under `HOME`, `~/.ekg`, `EKG_HOME` or `EKG_DB`, stages a private migrated copy with stale collector runtime records cleared and a database-persisted restore hold set, re-keys heartbeat header filenames for the target database path, and publishes atomically so interrupted restores leave no partial live target.
 
 ```sh
 ekg backup restore --from "$HOME/ekg-backups/pre-upgrade" \
   --to /path/to/fresh-rehearsal --port 17331 --json
 ```
 
-Start the restored copy on a separate loopback port using the `rehearsal` commands returned by `ekg backup restore` (which set `EKG_PAUSE_JOBS=1`). Even if `EKG_PAUSE_JOBS` is unset, the `.restore-paused` hold keeps background delivery, sync, monitoring, alerts and cleanup paused, and refuses `EKG_PAUSE_JOBS=0` until explicit cutover.
+Start the restored copy on a separate loopback port using the `rehearsal` commands returned by `ekg backup restore` (which set `EKG_PAUSE_JOBS=1`). Because the restore hold is stored in the restored database itself, background delivery, sync, monitoring, alerts and cleanup stay paused on `up`, `start` and `serve`—even when `EKG_PAUSE_JOBS` is unset or the database is launched with a separate `EKG_HOME`—and `EKG_PAUSE_JOBS=0` is refused until explicit cutover.
 
 ```sh
 export EKG_HOME=/path/to/fresh-rehearsal
