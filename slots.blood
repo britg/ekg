@@ -1,0 +1,124 @@
+namespace ekg
+
+@derive(sql.Row, std.Json)
+priv struct Slot {
+    id: i64, project: str, account: str, days: str, local_time: str, timezone: str,
+}
+
+@derive(std.Json)
+priv struct Opening {
+    account: str, slot_id: i64, due_ms: i64, scheduled_at: str, local: str, timezone: str,
+}
+
+@derive(sql.Row, Copy)
+priv struct TakenMinute { minute: i64, }
+
+priv fn clock_minute(raw: str) -> i64 fails { Invalid } {
+    let r = Invalid { reason: "Use a 24-hour local time such as 09:30" }
+    if raw.len() != 5 || raw.byte(2) != ':' { fail r }
+    for i in 0..5 { if i != 2 && (raw.byte(i) < '0' || raw.byte(i) > '9') { fail r } }
+    let h = std.num.parse_i64(raw[0..2]) ?? 24
+    let m = std.num.parse_i64(raw[3..5]) ?? 60
+    if h > 23 || m > 59 { fail r }
+    h * 60 + m
+}
+
+priv fn day_names() -> Vec<str> { names("sun mon tue wed thu fri sat") }
+
+priv fn standard_days(raw: str) -> str fails { Invalid } {
+    let text = lower(raw.trim())
+    if text == "daily" { return "sun,mon,tue,wed,thu,fri,sat" }
+    if text == "weekdays" { return "mon,tue,wed,thu,fri" }
+    if text == "weekends" { return "sun,sat" }
+    let names = day_names()
+    let seen: Vec<str> = []
+    for s in text.split(",") {
+        let day = s.trim()
+        if !names.contains(day) { fail Invalid { reason: "Use daily, weekdays, weekends or a list such as mon,wed,fri" } }
+        if !seen.contains(day) { seen.push(day) }
+    }
+    let selected: Vec<str> = []
+    for day in names { if seen.contains(day) { selected.push(day.clone()) } }
+    std.text.join(selected,",")
+}
+
+priv fn slots(project: str) -> Vec<Slot> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM slots WHERE project=$project ORDER BY account,local_time,id".query_as<Slot>()?
+}
+
+priv fn add_slot(cfg: Settings, project: str, v: std.json.Value) -> Slot
+    needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    let id = get(v,"account")
+    let destination = account(cfg,project,id) ?? fail Invalid { reason: "Unknown slot destination" }
+    if !publish_capable(destination) { fail Invalid { reason: "Choose a profile with publishing access" } }
+    let time = get(v,"local_time")
+    let _ = clock_minute(time)?
+    let days = standard_days(get(v,"days"))?
+    let timezone = first(get(v,"timezone"),"UTC")
+    let _ = load_zone(timezone)?
+    sql.tx_write({ mut tx =>
+        let duplicate = tx.query_opt<Slot>(sql"""
+            SELECT * FROM slots WHERE project=$project AND account=$id AND days=$days AND local_time=$time AND timezone=$timezone
+            """)?
+        if duplicate is .Some(existing) { existing } else {
+            let count = tx.scalar<i64>(sql"SELECT count(*) FROM slots WHERE project=$project AND account=$id")?
+            if count >= 64 { fail Invalid { reason: "A destination can have up to 64 slots" } }
+            tx.returning_one<Slot>(sql"""
+                INSERT INTO slots(project,account,days,local_time,timezone)
+                VALUES($project,$id,$days,$time,$timezone) RETURNING *
+                """)?
+        }
+    })?
+}
+
+priv fn remove_slot(project: str, id: i64) needs { sql.Db } fails { sql.Error, Invalid } {
+    if sql"DELETE FROM slots WHERE id=$id AND project=$project".exec()? == 0 {
+        fail Invalid { reason: "Unknown slot" }
+    }
+}
+
+priv fn slot_candidate(s: Slot, taken: std.Set<i64>, t: i64) -> i64 needs { std.sys.Fs } fails { Invalid } {
+    let zone = load_zone(s.timezone)?
+    let start = (t + offset_at(zone,t / 1000) * 1000) / DAY
+    let minute = clock_minute(s.local_time)?
+    let days = day_names()
+    for offset in 0..370 {
+        let day = start + offset.to_i64()
+        if !s.days.contains(days[weekday_number(day).to_u64()]) { continue }
+        let options = local_matches(zone,day * DAY + minute * MINUTE)
+        if options.is_empty() { continue }
+        // One opportunity per wall-clock slot, including the repeated hour in autumn.
+        let at = options[0]
+        for other in options { if other < at { at = other } }
+        if at > t && !taken.contains(at / MINUTE) { return at }
+    }
+    0
+}
+
+priv fn next_opening(tx: sql.Tx, project: str, id: str, t: i64) -> Opening
+    needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    let windows = tx.query_as<Slot>(sql"SELECT * FROM slots WHERE project=$project AND account=$id ORDER BY id")?
+    if windows.is_empty() { fail Invalid { reason: "Add a publishing slot for $id first" } }
+    let busy = tx.query_as<TakenMinute>(sql"""
+        SELECT DISTINCT CAST(due_ms / 60000 AS INTEGER) AS minute FROM posts
+        WHERE project=$project AND target=$id AND state IN ('queued','retry','processing','sending','sent','simulated')
+        AND due_ms>=${t-MINUTE} AND due_ms<${t+371*DAY}
+        """)?
+    let taken = std.Set.new<i64>()
+    for item in busy { let _ = taken.insert(item.minute) }
+    let next: i64 = 0
+    let best = windows[0].clone()
+    for s in windows {
+        let at = slot_candidate(s,taken,t)?
+        if at > 0 && (next == 0 || at < next) { next = at; best = s.clone() }
+    }
+    if next == 0 { fail Invalid { reason: "No free slot for $id in the next year" } }
+    let offset = offset_at(load_zone(best.timezone)?,next / 1000)
+    Opening { account: id.clone(), slot_id: best.id, due_ms: next, scheduled_at: stamp(next),
+              local: short(stamp(next + offset * 1000),16), timezone: best.timezone }
+}
+
+priv fn available_slot(project: str, id: str, t: i64) -> Opening
+    needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    sql.tx({ mut tx => next_opening(tx,project,id,t)? })?
+}

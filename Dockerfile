@@ -1,6 +1,6 @@
 FROM ubuntu:24.04 AS toolchain
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    ca-certificates clang curl git libcurl4-openssl-dev make && rm -rf /var/lib/apt/lists/*
+    ca-certificates tzdata clang curl git libcurl4-openssl-dev make && rm -rf /var/lib/apt/lists/*
 ARG TARGETARCH
 RUN set -eu; \
     case "$TARGETARCH" in \
@@ -22,7 +22,7 @@ RUN blood --frozen check && blood --frozen test && blood --frozen build -o /out-
 
 FROM ubuntu:24.04 AS runtime
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    ca-certificates libcurl4t64 && rm -rf /var/lib/apt/lists/* && mkdir /data && chown 10001:10001 /data
+    ca-certificates tzdata libcurl4t64 && rm -rf /var/lib/apt/lists/* && mkdir /data && chown 10001:10001 /data
 COPY --from=build /out-ekg /usr/local/bin/ekg
 COPY LICENSE /usr/share/doc/ekg/LICENSE
 COPY licenses /usr/share/doc/ekg/licenses

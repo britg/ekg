@@ -1,0 +1,214 @@
+namespace ekg
+
+// Read the host's IANA TZif files without mutating TZ, which is process-wide.
+// Recorded transitions take precedence over the recurring rules in the footer.
+priv struct Zone {
+    times: Vec<i64> = [],
+    offsets: Vec<i64> = [0],
+    choices: Vec<i64> = [0],
+    tail: Option<Season> = .None,
+}
+
+@derive(Copy)
+priv struct TransitionRule {
+    month: u8, week: u8, day: u8, seconds: i64,
+}
+
+@derive(Copy)
+priv struct Season {
+    winter: i64, summer: i64, start: TransitionRule, end: TransitionRule,
+}
+
+priv fn timezone_error() -> Invalid {
+    Invalid { reason: "Use UTC or an installed IANA time zone such as America/Chicago" }
+}
+
+priv fn two_digits(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn weekday_number(day: i64) -> i64 { (day + 4) % 7 }
+
+priv fn transition_at(rule: TransitionRule, year: i32, previous: i64) -> i64 {
+    let d = std.time.parse_date("$year-${two_digits(rule.month.to_i64())}-01") ?? return 0
+    let first = std.time.days_from_civil(d)
+    let nth = (rule.day.to_i64() + 7 - weekday_number(first)) % 7 + (rule.week.to_i64() - 1) * 7
+    if nth >= std.time.days_in_month(d.year,d.month).to_i64() { nth -= 7 }
+    (first + nth) * 86400 + rule.seconds - previous
+}
+
+priv fn offset_at(zone: Zone, seconds: i64) -> i64 {
+    let n = zone.times.len()
+    if zone.tail is .Some(rule) && (n == 0 || seconds > zone.times[n - 1]) && seconds >= 0 && seconds <= MAX_TIME / 1000 {
+        let year = std.time.utc(std.time.Timestamp { ns: seconds * 1_000_000_000 }).date.year
+        let start = transition_at(rule.start,year,rule.winter)
+        let end = transition_at(rule.end,year,rule.summer)
+        let inside = if start < end { seconds >= start && seconds < end } else { seconds >= start || seconds < end }
+        return if inside { rule.summer } else { rule.winter }
+    }
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if zone.times[mid] <= seconds { lo = mid + 1 } else { hi = mid }
+    }
+    zone.offsets[lo]
+}
+
+priv fn zone_hms(input: str) -> i64 fails { Invalid } {
+    let negative = input.starts_with("-")
+    let raw = if negative || input.starts_with("+") { input[1..input.len()].clone() } else { input.clone() }
+    let parts = raw.split(":")
+    if parts.len() > 3 { fail timezone_error() }
+    let seconds: i64 = 0
+    for i in 0..parts.len() {
+        let v = std.num.parse_i64(parts[i]) ?? fail timezone_error()
+        if v < 0 || v > 167 || (i > 0 && v >= 60) { fail timezone_error() }
+        seconds += if i == 0 { v * 3600 } else if i == 1 { v * 60 } else { v }
+    }
+    if negative { -seconds } else { seconds }
+}
+
+priv fn month_rule(text: str) -> TransitionRule fails { Invalid } {
+    if !text.starts_with("M") { fail timezone_error() }
+    let parts = text[1..text.len()].clone().split("/")
+    let date = parts[0].split(".")
+    if date.len() != 3 || parts.len() > 2 { fail timezone_error() }
+    let month = std.num.parse_i64(date[0]) ?? 0
+    let week = std.num.parse_i64(date[1]) ?? 0
+    let day = std.num.parse_i64(date[2]) ?? -1
+    if month < 1 || month > 12 || week < 1 || week > 5 || day < 0 || day > 6 { fail timezone_error() }
+    TransitionRule { month: month.to_u8(), week: week.to_u8(), day: day.to_u8(), seconds: zone_hms(parts.get(1) ?? "2")? }
+}
+
+priv fn skip_abbreviation(s: str, start: u64) -> u64 fails { Invalid } {
+    if start >= s.len() { fail timezone_error() }
+    let cursor = start
+    if s.byte(cursor) == '<' {
+        while cursor < s.len() && s.byte(cursor) != '>' { cursor += 1 }
+        if cursor == s.len() { fail timezone_error() }
+        return cursor + 1
+    }
+    while cursor < s.len() {
+        let c = s.byte(cursor)
+        if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z') { break }
+        cursor += 1
+    }
+    if cursor == start { fail timezone_error() }
+    cursor
+}
+
+priv fn parse_season(footer: str) -> Season fails { Invalid } {
+    let trimmed = footer.trim()
+    let parts = trimmed.split(",")
+    if parts.len() != 3 { fail timezone_error() }
+    let names = parts[0]
+    let start = skip_abbreviation(names,0)?
+    let cursor = start
+    while cursor < names.len() {
+        let c = names.byte(cursor)
+        if !(c >= '0' && c <= '9' || c == '-' || c == '+' || c == ':') { break }
+        cursor += 1
+    }
+    let winter = -zone_hms(names[start..cursor])?
+    let rest = skip_abbreviation(names,cursor)?
+    let summer = if rest == names.len() { winter + 3600 } else { -zone_hms(names[rest..names.len()])? }
+    Season { winter, summer, start: month_rule(parts[1])?, end: month_rule(parts[2])? }
+}
+
+@derive(Copy)
+priv struct ZoneHeader {
+    data: u64, count: u64, types: u64, end: u64,
+}
+
+priv fn zone_header(b: [u8], start: u64, width: u64) -> ZoneHeader fails { Invalid } {
+    if start + 44 > b.len() || b[start] != 'T' || b[start+1] != 'Z' || b[start+2] != 'i' || b[start+3] != 'f' { fail timezone_error() }
+    let ut = std.bytes.load_u32_be(b,start+20).to_u64()
+    let standard = std.bytes.load_u32_be(b,start+24).to_u64()
+    let leaps = std.bytes.load_u32_be(b,start+28).to_u64()
+    let count = std.bytes.load_u32_be(b,start+32).to_u64()
+    let types = std.bytes.load_u32_be(b,start+36).to_u64()
+    let chars = std.bytes.load_u32_be(b,start+40).to_u64()
+    let data = start + 44
+    let end = data + count * (width + 1) + types * 6 + chars + leaps * (width + 4) + standard + ut
+    if types == 0 || types > 256 || count > 20000 || end > b.len() || leaps != 0 { fail timezone_error() }
+    ZoneHeader { data, count, types, end }
+}
+
+priv fn decode_zone(b: [u8]) -> Zone fails { Invalid } {
+    let h = zone_header(b,0,4)?
+    let version = b[4]
+    let width: u64 = 4
+    if version == '2' || version == '3' || version == '4' {
+        width = 8
+        h = zone_header(b,h.end,width)?
+    } else if version != 0 { fail timezone_error() }
+    let index = h.data + h.count * width
+    let kinds = index + h.count
+    let choices: Vec<i64> = []
+    for i in 0..h.types {
+        let offset = std.bytes.load_i32_be(b,kinds + 6*i).to_i64()
+        if offset < -90000 || offset > 93600 { fail timezone_error() }
+        choices.push(offset)
+    }
+    let zone = Zone { choices: choices.clone(), offsets: [choices[0]] }
+    for i in 0..h.count {
+        let at = h.data + width * i
+        let time = if width == 8 { std.bytes.load_i64_be(b,at) } else { std.bytes.load_i32_be(b,at).to_i64() }
+        let kind = b[index + i].to_u64()
+        if kind >= h.types || i > 0 && time <= zone.times[i-1] { fail timezone_error() }
+        zone.times.push(time)
+        zone.offsets.push(choices[kind])
+    }
+    if width == 8 && h.end < b.len() {
+        let footer = std.text.from_utf8_slice(b[h.end..b.len()]) ?? fail timezone_error()
+        if footer.contains(",") {
+            let rule = parse_season(footer)?
+            zone.choices.push(rule.winter)
+            zone.choices.push(rule.summer)
+            zone.tail = .Some(rule)
+        }
+    }
+    zone
+}
+
+priv fn load_zone(name: str) -> Zone needs { std.sys.Fs } fails { Invalid } {
+    if name.is_empty() || name == "UTC" || name == "Etc/UTC" { return Zone {} }
+    if name.len() > 128 || name.starts_with("right/") { fail timezone_error() }
+    for part in name.split("/") {
+        if !slug(part.replace("+","_")) || part.starts_with(".") { fail timezone_error() }
+    }
+    let b = std.sys.Fs.read_regular_bounded("/usr/share/zoneinfo/$name",262144) ?? fail timezone_error()
+    decode_zone(b.view_of())?
+}
+
+priv fn local_matches(zone: Zone, wall_ms: i64) -> Vec<i64> {
+    let values: Vec<i64> = []
+    for offset in zone.choices {
+        let at = wall_ms - 1000 * offset
+        if at > 0 && at <= MAX_TIME && offset_at(zone,at / 1000) == offset && !values.contains(at) { values.push(at) }
+    }
+    values
+}
+
+priv fn local_schedule(text: str, timezone: str) -> i64 needs { std.sys.Fs } fails { Invalid } {
+    if timezone.is_empty() || text.is_empty() { return scheduled_at(text)? }
+    if text.len() != 16 && text.len() != 19 { fail Invalid { reason: "Use YYYY-MM-DDTHH:MM with timezone or an RFC 3339 timestamp with an offset" } }
+    let wall = if text.len() == 16 { scheduled_at(text)? } else { scheduled_at("${text}Z")? }
+    let choices = local_matches(load_zone(timezone)?,wall)
+    if choices.is_empty() { fail Invalid { reason: "That local time does not exist. Choose another time." } }
+    if choices.len() > 1 { fail Invalid { reason: "That hour occurs twice. Supply an explicit UTC offset without timezone." } }
+    choices[0]
+}
+
+test "IANA zones handle daylight changes, fractional hours and POSIX recurrence" {
+    provide { std.sys.Host } {
+        assert local_schedule("2026-07-09T10:40","America/Chicago")? == scheduled_at("2026-07-09T15:40:00Z")?
+        assert local_schedule("2026-12-09T10:40","America/Chicago")? == scheduled_at("2026-12-09T16:40:00Z")?
+        assert local_schedule("2026-12-09T10:40","Asia/Kathmandu")? == scheduled_at("2026-12-09T04:55:00Z")?
+        assert local_schedule("2040-12-02T10:00","Australia/Sydney")? == scheduled_at("2040-12-01T23:00:00Z")?
+        assert local_schedule("2040-07-02T10:00","Europe/London")? == scheduled_at("2040-07-02T09:00:00Z")?
+        assert (try local_schedule("2026-03-08T02:30","America/Chicago")).is_err()
+        assert (try local_schedule("2026-11-01T01:30","America/Chicago")).is_err()
+        assert (try load_zone("../etc/passwd")).is_err()
+        assert (try decode_zone([0,1,2])).is_err()
+    }
+}
