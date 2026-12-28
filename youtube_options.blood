@@ -1,0 +1,444 @@
+namespace ekg
+
+// Pure YouTube Data API v3 upload metadata builder and validator.
+//
+// Official references:
+// - https://developers.google.com/youtube/v3/docs/videos
+// - https://developers.google.com/youtube/v3/docs/videos/insert
+// - https://developers.google.com/youtube/v3/docs/videoCategories
+// - https://developers.google.com/youtube/v3/docs/i18nLanguages
+// - https://support.google.com/youtube/answer/14328491
+priv const YOUTUBE_UPLOAD_ENDPOINT: str = "https://www.googleapis.com/upload/youtube/v3/videos"
+priv const YOUTUBE_TAG_MAX_CHARS: u64 = 100
+priv const YOUTUBE_TAGS_TOTAL_MAX: u64 = 500
+priv const YOUTUBE_CATEGORY_ID_MAX: u64 = 999
+priv const YOUTUBE_LANGUAGE_MAX_BYTES: u64 = 35
+
+@derive(std.Json, std.Eq)
+priv struct YouTubeOptions {
+    tags: Vec<str> = [],
+    category_id: str = "",
+    default_language: str = "",
+    contains_synthetic_media: Option<bool> = .None,
+    self_declared_made_for_kids: Option<bool> = .None,
+    notify_subscribers: Option<bool> = .None,
+}
+
+priv struct YouTubeInsertPlan {
+    endpoint: str,
+    body: str,
+    notify_subscribers: bool,
+}
+
+priv fn youtube_options_empty(opts: YouTubeOptions) -> bool {
+    opts.tags.is_empty() && opts.category_id.is_empty() && opts.default_language.is_empty() &&
+        opts.contains_synthetic_media.is_none() && opts.self_declared_made_for_kids.is_none() &&
+        opts.notify_subscribers.is_none()
+}
+
+priv fn youtube_options_some(opts: YouTubeOptions) -> Option<YouTubeOptions> {
+    if youtube_options_empty(opts) { return .None }
+    .Some(opts.clone())
+}
+
+// notifySubscribers defaults to false in ekg so uploads never alert channel
+// subscribers unless explicitly opted in with true.
+priv fn youtube_notify_subscribers(opts: Option<YouTubeOptions>) -> bool {
+    if opts is .Some(o) { return o.notify_subscribers == .Some(true) }
+    false
+}
+
+priv fn youtube_char_count(s: str) -> u64 {
+    let count: u64 = 0
+    for _ in s.chars() { count += 1 }
+    count
+}
+
+priv fn youtube_has_control_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f { return true }
+    }
+    false
+}
+
+priv fn youtube_is_single_latin1(s: str) -> bool {
+    if s.is_empty() { return false }
+    let d = std.text.decode_char(s, 0)
+    d.len == s.len() && d.c <= 0xFF
+}
+
+// YouTube counts the combined tag string up to 500 characters before filtering:
+// each separator between tags adds 1 character, and any tag containing spaces
+// counts as wrapped in double quotation marks (+2 characters).
+priv fn youtube_tags_length(tags: Vec<str>) -> u64 {
+    let total: u64 = 0
+    for i in 0..tags.len() {
+        let tag = tags[i]
+        if i > 0 { total += 1 }
+        total += youtube_char_count(tag)
+        if tag.contains(" ") { total += 2 }
+    }
+    total
+}
+
+priv fn youtube_valid_category_id(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 3 || !digits(raw) || raw.byte(0) == '0' { return false }
+    let id = std.num.parse_u64(raw) ?? 0
+    id >= 1 && id <= YOUTUBE_CATEGORY_ID_MAX
+}
+
+priv fn youtube_ascii_alpha(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_alpha(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn youtube_ascii_alnum(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_alnum(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn youtube_valid_variant_subtag(s: str) -> bool {
+    let n = s.len()
+    if n >= 5 && n <= 8 { return youtube_ascii_alnum(s) }
+    if n == 4 { return std.text.is_ascii_digit(s.byte(0)) && youtube_ascii_alnum(s) }
+    false
+}
+
+// Strict RFC 5646 BCP-47 language tag validation for snippet.defaultLanguage.
+priv fn youtube_valid_bcp47(raw: str) -> bool {
+    if raw.len() < 2 || raw.len() > YOUTUBE_LANGUAGE_MAX_BYTES { return false }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '-') { return false }
+    }
+    let parts = raw.split("-")
+    if parts.is_empty() { return false }
+    let primary = parts[0]
+    if primary.len() < 2 || primary.len() > 3 || !youtube_ascii_alpha(primary) { return false }
+    // Stages: 0 = after primary/extlang, 2 = after script, 3 = after region,
+    // 4 = variants, 5 = extension, 6 = privateuse.
+    let stage: u64 = 0
+    let extlang_count: u64 = 0
+    let ext_parts: u64 = 0
+    let priv_parts: u64 = 0
+    let seen_variants: Vec<str> = []
+    let seen_singletons: Vec<str> = []
+    for i in 1..parts.len() {
+        let sub = parts[i]
+        let n = sub.len()
+        if n == 0 || n > 8 { return false }
+        if stage == 6 {
+            if !youtube_ascii_alnum(sub) { return false }
+            priv_parts += 1
+            continue
+        }
+        if stage == 5 {
+            if n == 1 && ext_parts > 0 {
+                let s = lower(sub)
+                if s == "x" {
+                    stage = 6
+                    priv_parts = 0
+                    continue
+                }
+                if !std.text.is_ascii_alnum(sub.byte(0)) || seen_singletons.contains(s) { return false }
+                seen_singletons.push(s)
+                ext_parts = 0
+                continue
+            }
+            if n >= 2 && youtube_ascii_alnum(sub) {
+                ext_parts += 1
+                continue
+            }
+            return false
+        }
+        if stage == 0 && n == 3 && youtube_ascii_alpha(sub) && extlang_count < 3 {
+            extlang_count += 1
+            continue
+        }
+        if stage < 2 && n == 4 && youtube_ascii_alpha(sub) {
+            stage = 2
+            continue
+        }
+        if stage < 3 && ((n == 2 && youtube_ascii_alpha(sub)) || (n == 3 && digits(sub))) {
+            stage = 3
+            continue
+        }
+        if stage <= 4 && youtube_valid_variant_subtag(sub) {
+            let v = lower(sub)
+            if seen_variants.contains(v) { return false }
+            seen_variants.push(v)
+            stage = 4
+            continue
+        }
+        if n == 1 && std.text.is_ascii_alnum(sub.byte(0)) {
+            let s = lower(sub)
+            if s == "x" {
+                stage = 6
+                priv_parts = 0
+                continue
+            }
+            if seen_singletons.contains(s) { return false }
+            seen_singletons.push(s)
+            stage = 5
+            ext_parts = 0
+            continue
+        }
+        return false
+    }
+    if stage == 5 && ext_parts == 0 { return false }
+    if stage == 6 && priv_parts == 0 { return false }
+    true
+}
+
+priv fn youtube_options_validate(opts: YouTubeOptions) -> YouTubeOptions fails { Invalid } {
+    let normalized_tags: Vec<str> = []
+    for raw in opts.tags {
+        if youtube_has_control_byte(raw) {
+            fail Invalid { reason: "YouTube tags cannot contain control characters or line breaks." }
+        }
+        let tag = raw.trim()
+        if tag.is_empty() {
+            fail Invalid { reason: "YouTube tags cannot be empty." }
+        }
+        if tag.contains("<") || tag.contains(">") {
+            fail Invalid { reason: "YouTube tags cannot contain angle brackets (< or >)." }
+        }
+        if youtube_char_count(tag) > YOUTUBE_TAG_MAX_CHARS {
+            fail Invalid { reason: "Each YouTube tag must be 1–$YOUTUBE_TAG_MAX_CHARS characters." }
+        }
+        normalized_tags.push(tag)
+    }
+    let total_tags_len = youtube_tags_length(normalized_tags)
+    if total_tags_len > YOUTUBE_TAGS_TOTAL_MAX {
+        fail Invalid { reason: "YouTube tags exceed the $YOUTUBE_TAGS_TOTAL_MAX-character total limit (counted $total_tags_len including separators and quotes around spaces)." }
+    }
+    if !opts.category_id.is_empty() && !youtube_valid_category_id(opts.category_id) {
+        fail Invalid { reason: "Use a positive numeric YouTube category_id string from 1 to $YOUTUBE_CATEGORY_ID_MAX without leading zeros." }
+    }
+    if !opts.default_language.is_empty() && !youtube_valid_bcp47(opts.default_language) {
+        fail Invalid { reason: "Use a valid BCP-47 language tag for YouTube default_language (for example en, en-US or zh-Hant-TW)." }
+    }
+    YouTubeOptions {
+        tags: normalized_tags,
+        category_id: opts.category_id.clone(),
+        default_language: opts.default_language.clone(),
+        contains_synthetic_media: opts.contains_synthetic_media,
+        self_declared_made_for_kids: opts.self_declared_made_for_kids,
+        notify_subscribers: opts.notify_subscribers,
+    }
+}
+
+priv fn youtube_parse_tags_value(v: std.json.Value) -> Vec<str> fails { Invalid } {
+    if !v.is_array() {
+        fail Invalid { reason: "Set YouTube tags to an array of strings." }
+    }
+    let out: Vec<str> = []
+    for item in items(v) {
+        let s = item.as_str() ?? fail Invalid { reason: "Each YouTube tag must be a string." }
+        out.push(s)
+    }
+    out
+}
+
+priv fn youtube_parse_bool_value(field_name: str, v: std.json.Value) -> bool fails { Invalid } {
+    v.as_bool() ?? fail Invalid { reason: "YouTube $field_name must be a JSON boolean (true or false)." }
+}
+
+priv fn youtube_apply_object_fields(base: YouTubeOptions, v: std.json.Value) -> YouTubeOptions fails { Invalid } {
+    let .Object { keys, values } = v else {
+        fail Invalid { reason: "Set YouTube options to a JSON object." }
+    }
+    let allowed = names("tags category_id default_language contains_synthetic_media self_declared_made_for_kids notify_subscribers")
+    let seen: Vec<str> = []
+    let out = base.clone()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if !allowed.contains(key) || seen.contains(key) {
+            fail Invalid { reason: "Unknown or duplicate YouTube option: $key" }
+        }
+        seen.push(key.clone())
+        let val = values[i]
+        match key {
+            "tags" => out.tags = youtube_parse_tags_value(val)?
+            "category_id" => {
+                out.category_id = val.as_str() ?? fail Invalid { reason: "YouTube category_id must be a numeric string." }
+            }
+            "default_language" => {
+                out.default_language = val.as_str() ?? fail Invalid { reason: "YouTube default_language must be a BCP-47 string." }
+            }
+            "contains_synthetic_media" => {
+                out.contains_synthetic_media = .Some(youtube_parse_bool_value("contains_synthetic_media", val)?)
+            }
+            "self_declared_made_for_kids" => {
+                out.self_declared_made_for_kids = .Some(youtube_parse_bool_value("self_declared_made_for_kids", val)?)
+            }
+            "notify_subscribers" => {
+                out.notify_subscribers = .Some(youtube_parse_bool_value("notify_subscribers", val)?)
+            }
+            _ => fail Invalid { reason: "Unknown YouTube option: $key" }
+        }
+    }
+    youtube_options_validate(out)?
+}
+
+priv fn youtube_options_parse(v: std.json.Value) -> Option<YouTubeOptions> fails { Invalid } {
+    if v.is_null() { return .None }
+    let parsed = youtube_apply_object_fields(YouTubeOptions {}, v)?
+    youtube_options_some(parsed)
+}
+
+priv fn youtube_options_read(v: std.json.Value) -> Option<YouTubeOptions> fails { Invalid } {
+    let .Some(raw) = v.get_view("youtube") else { return .None }
+    youtube_options_parse(raw)?
+}
+
+// Applies an override object's "youtube" entry onto base options:
+// - omitted "youtube": keeps base unchanged
+// - "youtube": null: clears all YouTube options for this target
+// - "youtube": { ... }: patches only the specified keys onto base
+priv fn youtube_options_override(base: Option<YouTubeOptions>, override_v: std.json.Value) -> Option<YouTubeOptions> fails { Invalid } {
+    let .Some(raw) = override_v.get_view("youtube") else { return base.clone() }
+    if raw.is_null() { return .None }
+    let start = base ?? YouTubeOptions {}
+    let merged = youtube_apply_object_fields(start, raw)?
+    youtube_options_some(merged)
+}
+
+priv fn youtube_options_validate_target(network: str, is_reply: bool, inbox_id: i64, opts: Option<YouTubeOptions>) fails { Invalid } {
+    let .Some(raw) = opts else { return }
+    let validated = youtube_options_validate(raw)?
+    if youtube_options_empty(validated) { return }
+    if network != "youtube" {
+        fail Invalid { reason: "YouTube metadata options apply only to native YouTube video uploads. Use an override when posting to other networks." }
+    }
+    if is_reply || inbox_id != 0 {
+        fail Invalid { reason: "YouTube metadata options apply only to video uploads, not comments or replies." }
+    }
+}
+
+priv fn youtube_options_validate_first_comment(is_draft: bool, has_first_comment: bool, opts: Option<YouTubeOptions>) fails { Invalid } {
+    if !is_draft && has_first_comment && opts is .Some(o) && o.self_declared_made_for_kids == .Some(true) {
+        fail Invalid { reason: "YouTube disables comments on videos marked made for kids. Remove the first comment or verify self_declared_made_for_kids." }
+    }
+}
+
+priv fn youtube_upload_init_url(opts: Option<YouTubeOptions>) -> str {
+    let notify = if youtube_notify_subscribers(opts) { "true" } else { "false" }
+    "$YOUTUBE_UPLOAD_ENDPOINT?uploadType=resumable&part=snippet,status&notifySubscribers=$notify"
+}
+
+priv fn youtube_insert_value(title: str, description: str, visibility: str, opts: Option<YouTubeOptions>) -> std.json.Value fails { Invalid } {
+    let privacy = first(visibility, "private")
+    if !names("public private unlisted").contains(privacy) {
+        fail Invalid { reason: "Use public, private or unlisted for YouTube visibility" }
+    }
+    let validated: Option<YouTubeOptions> = if opts is .Some(raw) {
+        .Some(youtube_options_validate(raw)?)
+    } else {
+        .None
+    }
+    let snippet = std.json.object()
+    snippet.push("title", quoted(title))
+    snippet.push("description", quoted(description))
+    let status = std.json.object()
+    status.push("privacyStatus", quoted(privacy))
+    if validated is .Some(o) {
+        if !o.tags.is_empty() {
+            let tag_items: Vec<std.json.Value> = []
+            for tag in o.tags { tag_items.push(quoted(tag)) }
+            snippet.push("tags", .List(tag_items.items))
+        }
+        if !o.category_id.is_empty() {
+            snippet.push("categoryId", quoted(o.category_id))
+        }
+        if !o.default_language.is_empty() {
+            snippet.push("defaultLanguage", quoted(o.default_language))
+        }
+        if o.self_declared_made_for_kids is .Some(kids) {
+            status.push("selfDeclaredMadeForKids", .Bool(kids))
+        }
+        if o.contains_synthetic_media is .Some(synthetic) {
+            status.push("containsSyntheticMedia", .Bool(synthetic))
+        }
+    }
+    let body = std.json.object()
+    body.push("snippet", snippet.finish())
+    body.push("status", status.finish())
+    body.finish()
+}
+
+priv fn youtube_insert_body(title: str, description: str, visibility: str, opts: Option<YouTubeOptions>) -> str fails { Invalid } {
+    youtube_insert_value(title, description, visibility, opts)?.encode()
+}
+
+priv fn youtube_insert_plan(title: str, description: str, visibility: str, opts: Option<YouTubeOptions>) -> YouTubeInsertPlan fails { Invalid } {
+    let body = youtube_insert_body(title, description, visibility, opts)?
+    let notify = youtube_notify_subscribers(opts)
+    let endpoint = youtube_upload_init_url(opts)
+    YouTubeInsertPlan { endpoint, body, notify_subscribers: notify }
+}
+
+// Preserves the exact existing preview summary when no options are set.
+priv fn youtube_preview_summary(actor: str, visibility: str, opts: Option<YouTubeOptions>) -> str {
+    let privacy = first(visibility, "private")
+    let notify_text = if youtube_notify_subscribers(opts) {
+        "with subscriber notifications"
+    } else {
+        "without subscriber notifications"
+    }
+    let base = "Upload to $actor as $privacy $notify_text."
+    let .Some(o) = opts else { return base }
+    let details: Vec<str> = []
+    if !o.tags.is_empty() { details.push(counted(o.tags.len().to_i64(), "tag")) }
+    if !o.category_id.is_empty() { details.push("category ${o.category_id}") }
+    if !o.default_language.is_empty() { details.push("language ${o.default_language}") }
+    if o.self_declared_made_for_kids is .Some(kids) {
+        details.push(if kids { "made for kids" } else { "not made for kids" })
+    }
+    if o.contains_synthetic_media is .Some(synthetic) {
+        details.push(if synthetic { "altered/synthetic media disclosed" } else { "no altered/synthetic media" })
+    }
+    if details.is_empty() { return base }
+    "$base ${std.text.join(details, " · ")}."
+}
+
+priv fn youtube_preview_warnings(visibility: str, has_first_comment: bool, opts: Option<YouTubeOptions>) -> Vec<str> {
+    let warnings: Vec<str> = []
+    let .Some(o) = opts else { return warnings }
+    let privacy = first(visibility, "private")
+    if o.notify_subscribers == .Some(true) && privacy != "public" {
+        warnings.push("Subscriber notifications are enabled, but YouTube only notifies subscribers for public videos.")
+    }
+    if o.self_declared_made_for_kids == .Some(true) {
+        warnings.push("Marked as made for kids. YouTube restricts comments, notifications and personalized features on child-directed videos.")
+        if has_first_comment {
+            warnings.push("YouTube disables comments on videos marked made for kids. Remove the first comment before scheduling.")
+        }
+    }
+    if o.contains_synthetic_media == .Some(true) {
+        warnings.push("Discloses realistic altered or synthetic media. YouTube may display an altered or synthetic content label.")
+    }
+    let seen_lower: Vec<str> = []
+    let has_duplicate = false
+    let has_single_latin1 = false
+    for raw in o.tags {
+        let tag = raw.trim()
+        let key = lower(tag)
+        if seen_lower.contains(key) { has_duplicate = true } else { seen_lower.push(key) }
+        if youtube_is_single_latin1(tag) { has_single_latin1 = true }
+    }
+    if has_duplicate {
+        warnings.push("Duplicate YouTube tags are silently dropped by YouTube.")
+    }
+    if has_single_latin1 {
+        warnings.push("Single-character ASCII or Latin-1 YouTube tags are silently dropped by YouTube.")
+    }
+    warnings
+}

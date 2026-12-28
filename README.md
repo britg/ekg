@@ -415,6 +415,24 @@ Bring a file into the private media library with `ekg media add FILE --project s
 
 Inspect `ekg posts --project shop` and `ekg post receipts --project shop --id 1`. A confirmed failure can be edited independently and returned to drafts. If an outcome is uncertain, inspect the destination yourself. Use `ekg post reconcile --help` to record a verified result. Marking it sent never resends the post or its first comment. Confirmed absence permits a separate retry.
 
+### Customize a cross-post
+
+In **Compose → Customize by account**, choose different text, media, visibility or a first comment for each selected account. Use **Skip shared fields** to omit a shared value. The advanced JSON input accepts other accounts alongside those controls. Use just one method per account.
+
+Each `ekg_post_preview` row carries the same `review_token` for the entire batch. Give the owner the final copy, account, media, disclosures, notification settings and delivery time for every destination. After approval, pass the token back with the unchanged inputs to `ekg_post_enqueue`, a stable `idempotency_key` and `confirm=true`. The web composer requires the token. Older API and CLI clients can omit it. When supplied, changes to any resolved copy, account binding or slot reject the whole transaction. Get a fresh preview before retrying.
+
+```sh
+ekg post preview --project shop --to sky,studio --text 'Meet release two' \
+  --overrides '{"sky":{"bluesky_card":{"uri":"https://example.com/v2","title":"Release notes","description":"See what changed."}},"studio":{"text":"We just shipped release two."}}'
+ekg post preview --project shop --to video --media "$MOVIE" \
+  --text 'A two-minute tour' --title 'Release two' --visibility unlisted \
+  --youtube '{"tags":["release","product tour"],"category_id":"28","default_language":"en-US","notify_subscribers":false}'
+```
+
+- **Bluesky** accepts a native [website card](https://docs.bsky.app/docs/advanced-guides/posts#website-card-embeds) via `--bluesky-card` or `bluesky_card` in an account override. Supply your own HTTPS `uri` and `title` plus an optional `description` and `thumb`. The thumbnail must be a completed still JPEG, PNG or WebP `asset:…` in this project, at most [1,000,000 bytes](https://github.com/bluesky-social/atproto/blob/main/packages/api/lexicons/app/bsky/embed/external.json). Include essential visual context in the description. ekg never fetches the destination. Use a card in place of photo or video attachments. Standard links and hashtags in the message still work.
+- **YouTube** accepts [upload metadata](https://developers.google.com/youtube/v3/docs/videos) via `--youtube` or `youtube` in an account override. Use a numeric string for a valid category in your region, a BCP 47 language tag, and up to 500 characters of tags including separators and quotes. Set `self_declared_made_for_kids` and `contains_synthetic_media` only from the creator’s choices. Omitting a disclosure leaves it unset. Explicit `false` is sent as false. The upload defaults to private and [subscriber notifications](https://developers.google.com/youtube/v3/docs/videos/insert) default to off. YouTube determines whether any notification is delivered. Omit first comments for private videos and videos made for kids.
+- In a launch or post targeting multiple networks, place provider settings on the matching account. A YouTube override merges fields with shared options. A card override replaces the card. A `null` override clears the corresponding object. On `post edit`, omit the object to keep the saved value, pass a replacement or pass `{}` to clear it. Editing scheduled copy in place keeps both objects unchanged.
+
 ### Publish a first comment or reply
 
 Check `can_first_comment` in `ekg accounts`. This checks local settings. The provider still enforces scopes and the audience of the post. Use `--first-comment` for follow-up text, or set `first_comment` on one target in `--overrides`. Preview each destination before approving.

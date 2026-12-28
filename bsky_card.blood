@@ -1,0 +1,424 @@
+namespace ekg
+
+// Pure validation and construction for optional Bluesky website link cards
+// (app.bsky.embed.external). Performs zero network requests, zero URL
+// discovery/fetching, and zero filesystem/DB access.
+//
+// Official references:
+// - https://github.com/bluesky-social/atproto/blob/main/packages/api/lexicons/app/bsky/embed/external.json
+// - https://github.com/bluesky-social/atproto/blob/main/packages/api/lexicons/app/bsky/feed/post.json
+// - https://docs.bsky.app/docs/advanced-guides/posts
+// - https://atproto.com/specs/lexicon
+priv const BSKY_CARD_EMBED_TYPE: str = "app.bsky.embed.external"
+priv const BSKY_CARD_URI_MAX_BYTES: u64 = 2048
+priv const BSKY_CARD_TITLE_MAX_GRAPHEMES: u64 = 300
+priv const BSKY_CARD_TITLE_MAX_BYTES: u64 = 1000
+priv const BSKY_CARD_TITLE_WARN_GRAPHEMES: u64 = 100
+priv const BSKY_CARD_DESC_MAX_GRAPHEMES: u64 = 1000
+priv const BSKY_CARD_DESC_MAX_BYTES: u64 = 3000
+priv const BSKY_CARD_DESC_WARN_GRAPHEMES: u64 = 300
+// Lexicon app.bsky.embed.external#external.thumb caps blobs at 1,000,000 bytes
+// (decimal 1 MB), distinct from app.bsky.embed.images (2,000,000 bytes).
+priv const BSKY_CARD_THUMB_MAX_BYTES: i64 = 1_000_000
+priv const BSKY_CARD_THUMB_WARN_PX: i64 = 4000
+priv const BSKY_CARD_THUMB_ALT_WARNING: str = "Bluesky link card thumbnails do not have an alt text field, so alt text will not be sent. Put essential visual context in the card description or post text, or use a Bluesky image post."
+priv const BSKY_CARD_THUMB_DESC_HINT: str = "Bluesky link card thumbnails do not have an alt text field. Add a card description or post context if the thumbnail conveys meaning."
+
+@derive(std.Json)
+priv struct BskyCard {
+    uri: str = "",
+    title: str = "",
+    description: str = "",
+    thumb: str = "",
+}
+
+@derive(std.Json)
+priv struct BskyCardPreview {
+    uri: str,
+    title: str,
+    description: str = "",
+    thumb: str = "",
+    has_thumb: bool = false,
+    title_graphemes: u64 = 0,
+    description_graphemes: u64 = 0,
+    ready: bool = true,
+    thumb_check: Option<MediaReview> = .None,
+    issues: Vec<str> = [],
+    warnings: Vec<str> = [],
+}
+
+priv fn bsky_card_present(card: BskyCard) -> bool {
+    !card.uri.trim().is_empty() || !card.title.trim().is_empty() ||
+        !card.description.trim().is_empty() || !card.thumb.trim().is_empty()
+}
+
+priv fn bsky_card_thumb_mime(mime: str) -> bool {
+    mime == "image/jpeg" || mime == "image/png" || mime == "image/webp"
+}
+
+priv fn bsky_card_valid_thumb_ref(ref: str) -> bool {
+    ref.starts_with("asset:") && slug(ref[6..ref.len()])
+}
+
+priv fn bsky_card_has_control(text: str, allow_newline: bool) -> bool {
+    let pos: u64 = 0
+    while pos < text.len() {
+        let d = std.text.decode_char(text, pos)
+        let c = d.c
+        if c < 32u32 && !(allow_newline && c == 10u32) { return true }
+        if c == 127u32 || (c >= 0x80u32 && c <= 0x9Fu32) { return true }
+        pos += d.len
+    }
+    false
+}
+
+priv fn bsky_card_valid_host(authority: str) -> bool {
+    if authority.is_empty() || authority.contains("@") || authority.contains("[") || authority.contains("]") {
+        return false
+    }
+    let host_end = authority.len()
+    let colon_seen = false
+    for i in 0..authority.len() {
+        if authority.byte(i) == ':' {
+            if colon_seen { return false }
+            colon_seen = true
+            host_end = i
+        }
+    }
+    if colon_seen {
+        let port_str = authority[host_end + 1..authority.len()]
+        if port_str.is_empty() || port_str.len() > 5 || port_str.byte(0) == '0' { return false }
+        let port: u64 = 0
+        for i in 0..port_str.len() {
+            let b = port_str.byte(i)
+            if b < '0' || b > '9' { return false }
+            port = port * 10 + (b - '0').to_u64()
+        }
+        if port < 1 || port > 65535 { return false }
+    }
+    let host = authority[0..host_end]
+    if host.len() < 3 || host.len() > 253 { return false }
+    let labels: u64 = 0
+    let label_len: u64 = 0
+    let label_start: u64 = 0
+    let label_first: u8 = 0
+    let last_byte: u8 = 0
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if b == '.' {
+            if label_len == 0 || label_len > 63 || last_byte == '-' { return false }
+            labels += 1
+            label_len = 0
+            label_start = i + 1
+            continue
+        }
+        if !(std.text.is_ascii_alnum(b) || b == '-') { return false }
+        if label_len == 0 {
+            if b == '-' { return false }
+            label_first = b
+        }
+        label_len += 1
+        if label_len > 63 { return false }
+        last_byte = b
+    }
+    if label_len < 2 || label_len > 63 || last_byte == '-' { return false }
+    labels += 1
+    if labels < 2 || !std.text.is_ascii_alpha(label_first) { return false }
+    let tld = lower(host[label_start..host.len()].clone())
+    tld != "localhost"
+}
+
+priv fn bsky_card_valid_uri(uri: str) -> bool {
+    if !uri.starts_with("https://") || uri.len() > BSKY_CARD_URI_MAX_BYTES { return false }
+    if !allowed_address(uri.split("?")[0].split("#")[0]) { return false }
+    let pos: u64 = 0
+    while pos < uri.len() {
+        let d = std.text.decode_char(uri, pos)
+        let c = d.c
+        if c <= 32u32 || c == 127u32 || (c >= 0x80u32 && c <= 0x9Fu32) || std.text.is_whitespace(c) {
+            return false
+        }
+        if c == 60u32 || c == 62u32 || c == 34u32 || c == 92u32 || c == 96u32 { return false }
+        pos += d.len
+    }
+    let parts = uri.split("/")
+    if parts.len() < 3 { return false }
+    bsky_card_valid_host(parts[2].split("?")[0].split("#")[0])
+}
+
+priv fn bsky_card_normalize_desc(raw: str) -> str {
+    raw.replace("\r\n", "\n").trim()
+}
+
+priv fn bsky_card_validate(card: BskyCard) -> BskyCard fails { Invalid } {
+    let uri = card.uri.trim()
+    let title = card.title.trim()
+    let description = bsky_card_normalize_desc(card.description)
+    let thumb = card.thumb.trim()
+    if uri.is_empty() {
+        fail Invalid { reason: "Provide an HTTPS URL for the Bluesky link card." }
+    }
+    if !bsky_card_valid_uri(uri) {
+        fail Invalid { reason: "Use a valid public HTTPS URL of up to $BSKY_CARD_URI_MAX_BYTES bytes for the Bluesky link card." }
+    }
+    if title.is_empty() {
+        fail Invalid { reason: "Provide a title for the Bluesky link card." }
+    }
+    if bsky_card_has_control(title, false) {
+        fail Invalid { reason: "Use a single-line Bluesky link card title without control characters." }
+    }
+    if std.text.grapheme_count(title) > BSKY_CARD_TITLE_MAX_GRAPHEMES || title.len() > BSKY_CARD_TITLE_MAX_BYTES {
+        fail Invalid { reason: "Keep the Bluesky link card title within $BSKY_CARD_TITLE_MAX_GRAPHEMES characters ($BSKY_CARD_TITLE_MAX_BYTES bytes)." }
+    }
+    if bsky_card_has_control(description, true) {
+        fail Invalid { reason: "Remove control characters from the Bluesky link card description." }
+    }
+    if std.text.grapheme_count(description) > BSKY_CARD_DESC_MAX_GRAPHEMES || description.len() > BSKY_CARD_DESC_MAX_BYTES {
+        fail Invalid { reason: "Keep the Bluesky link card description within $BSKY_CARD_DESC_MAX_GRAPHEMES characters ($BSKY_CARD_DESC_MAX_BYTES bytes)." }
+    }
+    if !thumb.is_empty() && !bsky_card_valid_thumb_ref(thumb) {
+        fail Invalid { reason: "Use a single local asset reference (asset:<id>) for the Bluesky link card thumbnail." }
+    }
+    BskyCard { uri, title, description, thumb }
+}
+
+priv fn bsky_card_validate_optional(card: Option<BskyCard>, has_other_embed: bool) -> Option<BskyCard> fails { Invalid } {
+    let .Some(raw) = card else { return .None }
+    if !bsky_card_present(raw) { return .None }
+    if has_other_embed {
+        fail Invalid { reason: "Bluesky posts support either a link card or media attachments (images or video), not both." }
+    }
+    .Some(bsky_card_validate(raw)?)
+}
+
+priv fn bsky_card_from_json(v: std.json.Value) -> Option<BskyCard> fails { Invalid } {
+    if v.is_null() { return .None }
+    let .Object { keys, values } = v else {
+        fail Invalid { reason: "Pass Bluesky link card details as a JSON object." }
+    }
+    let allowed = names("uri title description thumb")
+    let seen: Vec<str> = []
+    let card = BskyCard {}
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key == "alt" || key == "thumb_alt" {
+            fail Invalid { reason: BSKY_CARD_THUMB_ALT_WARNING.clone() }
+        }
+        if !allowed.contains(key) || seen.contains(key) {
+            fail Invalid { reason: "Unknown or duplicate Bluesky link card field: $key" }
+        }
+        let value = values[i].as_str() ?? fail Invalid { reason: "Use a string for Bluesky link card field $key." }
+        seen.push(key.clone())
+        match key {
+            "uri" => card.uri = value
+            "title" => card.title = value
+            "description" => card.description = value
+            "thumb" => card.thumb = value
+            _ => ()
+        }
+    }
+    if !bsky_card_present(card) { return .None }
+    .Some(bsky_card_validate(card)?)
+}
+
+priv fn bsky_card_thumb_issues(f: Asset) -> MediaReview {
+    let r = MediaReview {
+        network: "bluesky",
+        role: "card_thumbnail",
+        reference: f.reference.clone(),
+        mime: f.mime.clone(),
+        total_bytes: f.total_bytes,
+        width: f.width,
+        height: f.height,
+        aspect_ratio: f.aspect_ratio,
+        duration_ms: f.duration_ms,
+        video_codec: f.video_codec.clone(),
+        rotation: f.rotation,
+        frame_rate: f.frame_rate,
+    }
+    if !bsky_card_valid_thumb_ref(f.reference) {
+        r.issues.push("Use a local asset reference for the Bluesky link card thumbnail.")
+    }
+    if f.total_bytes <= 0 || f.stored_bytes != f.total_bytes {
+        r.issues.push("Finish uploading the Bluesky link card thumbnail before attaching it.")
+    }
+    if !bsky_card_thumb_mime(f.mime) {
+        r.issues.push("Use a still JPEG, PNG or WebP image for the Bluesky link card thumbnail.")
+    }
+    if f.total_bytes > BSKY_CARD_THUMB_MAX_BYTES {
+        r.issues.push("Bluesky link card thumbnails must be at most 1,000,000 bytes (1 MB).")
+    }
+    let width = f.width ?? 0
+    let height = f.height ?? 0
+    if f.animated == .Some(true) {
+        r.issues.push("Bluesky link card thumbnails must be still images, not animated images.")
+    } else if bsky_card_thumb_mime(f.mime) && (width <= 0 || height <= 0 || f.animated != .Some(false)) {
+        r.issues.push("Bluesky link card thumbnails must be indexed local still images with readable dimensions.")
+    }
+    if f.exif_detected {
+        r.warnings.push("The thumbnail includes EXIF metadata. Remove sensitive location or camera details before sharing.")
+    }
+    if width > BSKY_CARD_THUMB_WARN_PX || height > BSKY_CARD_THUMB_WARN_PX {
+        r.warnings.push("Bluesky may resize thumbnails larger than 4000 pixels on either side.")
+    }
+    r.compatible = r.issues.is_empty()
+    r
+}
+
+priv fn bsky_card_check_thumb(card: BskyCard, thumb: Option<Asset>) -> Option<MediaReview> fails { Invalid } {
+    let clean = bsky_card_validate(card)?
+    if clean.thumb.is_empty() {
+        if thumb.is_some() {
+            fail Invalid { reason: "Unexpected thumbnail asset for a Bluesky link card without a thumb reference." }
+        }
+        return .None
+    }
+    let .Some(asset) = thumb else {
+        fail Invalid { reason: "Choose a complete local image from this project's media library for the Bluesky link card thumbnail." }
+    }
+    if asset.reference != clean.thumb {
+        fail Invalid { reason: "The selected Bluesky link card thumbnail does not match the requested asset reference." }
+    }
+    .Some(bsky_card_thumb_issues(asset))
+}
+
+priv fn bsky_card_thumb_blob(v: std.json.Value, expected_mime: str = "") -> Option<std.json.Value> {
+    if !v.is_object() { return .None }
+    if get(v, "$$type") != "blob" { return .None }
+    let ref_obj = field(v, "ref")
+    if !ref_obj.is_object() { return .None }
+    let link = get(ref_obj, "$$link")
+    if !repost_valid_cid(link) { return .None }
+    let mime = get(v, "mimeType")
+    if !bsky_card_thumb_mime(mime) { return .None }
+    if !expected_mime.is_empty() && mime != expected_mime { return .None }
+    let size = field(v, "size").as_i64() ?? return .None
+    if size < 1 || size > BSKY_CARD_THUMB_MAX_BYTES { return .None }
+    let ref_clean = std.json.object()
+    ref_clean.push("$$link", quoted(link))
+    let blob = std.json.object()
+    blob.push("$$type", quoted("blob"))
+    blob.push("ref", ref_clean.finish())
+    blob.push("mimeType", quoted(mime))
+    blob.push("size", std.json.Value.from_i64(size))
+    .Some(blob.finish())
+}
+
+priv fn bsky_card_embed(card: BskyCard, thumb_blob: Option<std.json.Value> = .None) -> std.json.Value fails { Invalid } {
+    let clean = bsky_card_validate(card)?
+    let external = std.json.object()
+    external.push("uri", quoted(clean.uri))
+    external.push("title", quoted(clean.title))
+    external.push("description", quoted(clean.description))
+    if clean.thumb.is_empty() {
+        if thumb_blob.is_some() {
+            fail Invalid { reason: "Unexpected thumbnail blob for a Bluesky link card without a thumb reference." }
+        }
+    } else {
+        let .Some(raw_blob) = thumb_blob else {
+            fail Invalid { reason: "Upload the Bluesky link card thumbnail before building the embed." }
+        }
+        let valid_blob = bsky_card_thumb_blob(raw_blob) ??
+            fail Invalid { reason: "Bluesky did not return a valid thumbnail image blob." }
+        external.push("thumb", valid_blob)
+    }
+    let embed = std.json.object()
+    embed.push("$$type", quoted(BSKY_CARD_EMBED_TYPE))
+    embed.push("external", external.finish())
+    embed.finish()
+}
+
+priv fn bsky_card_optional_embed(
+    card: Option<BskyCard>,
+    has_other_embed: bool,
+    thumb_blob: Option<std.json.Value> = .None,
+) -> Option<std.json.Value> fails { Invalid } {
+    let validated = bsky_card_validate_optional(card, has_other_embed)?
+    let .Some(clean) = validated else {
+        if thumb_blob.is_some() {
+            fail Invalid { reason: "Unexpected thumbnail blob without a Bluesky link card." }
+        }
+        return .None
+    }
+    .Some(bsky_card_embed(clean, thumb_blob)?)
+}
+
+priv fn bsky_card_preview(
+    card: Option<BskyCard>,
+    has_other_embed: bool,
+    thumb: Option<Asset> = .None,
+    alt_supplied: bool = false,
+) -> Option<BskyCardPreview> {
+    let .Some(raw) = card else { return .None }
+    if !bsky_card_present(raw) { return .None }
+    let uri = raw.uri.trim()
+    let title = raw.title.trim()
+    let description = bsky_card_normalize_desc(raw.description)
+    let thumb_ref = raw.thumb.trim()
+    let title_g = std.text.grapheme_count(title)
+    let desc_g = std.text.grapheme_count(description)
+    let view = BskyCardPreview {
+        uri: uri.clone(),
+        title: title.clone(),
+        description: description.clone(),
+        thumb: thumb_ref.clone(),
+        has_thumb: !thumb_ref.is_empty(),
+        title_graphemes: title_g,
+        description_graphemes: desc_g,
+    }
+    if has_other_embed {
+        view.issues.push("Bluesky posts support either a link card or media attachments (images or video), not both.")
+    }
+    if uri.is_empty() {
+        view.issues.push("Provide an HTTPS URL for the Bluesky link card.")
+    } else if !bsky_card_valid_uri(uri) {
+        view.issues.push("Use a valid public HTTPS URL of up to $BSKY_CARD_URI_MAX_BYTES bytes for the Bluesky link card.")
+    }
+    if title.is_empty() {
+        view.issues.push("Provide a title for the Bluesky link card.")
+    } else {
+        if bsky_card_has_control(title, false) {
+            view.issues.push("Use a single-line Bluesky link card title without control characters.")
+        }
+        if title_g > BSKY_CARD_TITLE_MAX_GRAPHEMES || title.len() > BSKY_CARD_TITLE_MAX_BYTES {
+            view.issues.push("Keep the Bluesky link card title within $BSKY_CARD_TITLE_MAX_GRAPHEMES characters ($BSKY_CARD_TITLE_MAX_BYTES bytes).")
+        } else if title_g > BSKY_CARD_TITLE_WARN_GRAPHEMES {
+            view.warnings.push("Bluesky clients may truncate link card titles longer than $BSKY_CARD_TITLE_WARN_GRAPHEMES characters.")
+        }
+    }
+    if bsky_card_has_control(description, true) {
+        view.issues.push("Remove control characters from the Bluesky link card description.")
+    }
+    if desc_g > BSKY_CARD_DESC_MAX_GRAPHEMES || description.len() > BSKY_CARD_DESC_MAX_BYTES {
+        view.issues.push("Keep the Bluesky link card description within $BSKY_CARD_DESC_MAX_GRAPHEMES characters ($BSKY_CARD_DESC_MAX_BYTES bytes).")
+    } else if desc_g > BSKY_CARD_DESC_WARN_GRAPHEMES {
+        view.warnings.push("Bluesky clients may truncate link card descriptions longer than $BSKY_CARD_DESC_WARN_GRAPHEMES characters.")
+    }
+    if thumb_ref.is_empty() {
+        if thumb.is_some() {
+            view.issues.push("Unexpected thumbnail asset for a Bluesky link card without a thumb reference.")
+        }
+    } else if !bsky_card_valid_thumb_ref(thumb_ref) {
+        view.issues.push("Use a single local asset reference (asset:<id>) for the Bluesky link card thumbnail.")
+    } else {
+        if thumb is .Some(asset) {
+            if asset.reference != thumb_ref {
+                view.issues.push("The selected Bluesky link card thumbnail does not match the requested asset reference.")
+            } else {
+                let check = bsky_card_thumb_issues(asset)
+                for issue in check.issues { view.issues.push(issue.clone()) }
+                for note in check.warnings { view.warnings.push(note.clone()) }
+                view.thumb_check = .Some(move check)
+            }
+        } else {
+            view.issues.push("Choose a complete local image from this project's media library for the Bluesky link card thumbnail.")
+        }
+        if alt_supplied {
+            view.warnings.push(BSKY_CARD_THUMB_ALT_WARNING.clone())
+        } else if description.is_empty() {
+            view.warnings.push(BSKY_CARD_THUMB_DESC_HINT.clone())
+        }
+    }
+    view.ready = view.issues.is_empty()
+    .Some(view)
+}
