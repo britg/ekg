@@ -1,0 +1,141 @@
+namespace ekg
+
+priv fn authors() -> Settings {
+    Settings {home:"/private",accounts:[
+        Account {id:"dev",network:"devto",secret:"dev-test",sync_minutes:60},
+        Account {id:"blog",network:"wordpress",actor:"app",secret:"secret",base:"https://blog.example",sync_minutes:60},
+    ]}
+}
+
+priv layer AuthorFixture:Transport {
+    fn send(req:Outgoing) -> Reply {
+        let address=req.address
+        let body=std.text.from_utf8_slice(req.payload.view_of()) ?? ""
+        let data=std.json.Value.parse(body) ?? .Null
+        if address.starts_with("https://dev.to/api/") {
+            assert req.headers.contains("Accept: application/vnd.forem.api-v1+json")
+            if address.contains("/comments?a_id=51") {
+                assert !req.headers.contains("api-key: dev-test")
+                return Reply {status:200,body:r#"[{"id_code":"xyz","user":{"username":"dev1"},"body_html":"<p>Launch?</p>","children":[{"id_code":"xyz1","body_html":"Yes"}]}]"#}
+            }
+            assert req.headers.contains("api-key: dev-test")
+            if address.ends_with("/articles") && req.method=="POST" {
+                let article=field(data,"article")
+                assert get(article,"title")=="Launch" && get(article,"canonical_url")=="https://example.org/post"
+                assert get(article,"body_markdown")=="**Live**" && field(article,"published").as_bool()==.Some(true)
+                assert get(article,"main_image")=="https://example.org/img.jpg"
+                return Reply {status:201,body:r#"{"id":51,"url":"https://dev.to/dev1/launch","published_at":"2025-06-01T00:00:00Z"}"#}
+            }
+            if address.contains("/articles/me/published?") {
+                return Reply {status:200,body:r#"[{"id":51,"title":"Launch","published_at":"2025-06-01T00:00:00Z","comments_count":2,"public_reactions_count":5},{"id":52,"title":"Unpublished","published":false,"comments_count":0}]"#}
+            }
+            assert address.ends_with("/analytics/totals") || address.ends_with("/analytics/totals?article_id=51")
+            return Reply {status:200,body:r#"{"page_views":{"total":81},"reactions":{"total":14,"readinglist":4,"like":9},"comments":{"total":2},"follows":{"total":1}}"#}
+        }
+        assert address.starts_with("https://blog.example/wp-json/wp/v2/")
+        assert req.headers.contains("Authorization: Basic YXBwOnNlY3JldA==")
+        if req.method=="POST" {
+            if address.ends_with("/media") {
+                assert body.contains("GIF89apicture") && body.contains("alt_text") && body.contains("The logo")
+                return Reply {status:201,body:r#"{"id":10}"#}
+            }
+            if address.ends_with("/comments") {
+                assert integer(data,"post",0)==90 && integer(data,"parent",0)==35 && get(data,"content")=="Thank you &amp; welcome"
+                return Reply {status:201,body:r#"{"id":71,"parent":35,"post":90,"status":"approved","link":"https://blog.example/hello/#comment-71"}"#}
+            }
+            assert address.ends_with("/posts")
+            assert integer(data,"featured_media",0)==10 && get(data,"status")=="publish"
+            assert get(data,"title")=="New &amp; improved"
+            assert get(data,"content")=="<p>&lt;hello&gt;<br>line</p><p>&#91;gallery&#93;</p>"
+            return Reply {status:201,body:r#"{"id":90,"link":"https://blog.example/hello/","status":"publish"}"#}
+        }
+        if address.contains("/posts/90?") { return Reply {status:200,body:r#"{"id":90,"date_gmt":"2025-06-01T00:00:00"}"#} }
+        if address.contains("/posts?") && !address.contains("_envelope") {
+            return Reply {status:200,body:r#"[{"id":90,"date_gmt":"2025-06-01T00:00:00","title":{"rendered":"Hello &amp; welcome"},"link":"https://blog.example/hello/","status":"publish"},{"id":91,"status":"draft"}]"#}
+        }
+        assert address.contains("_envelope=1")
+        if address.contains("post=90") && address.contains("per_page=50") {
+            return Reply {status:200,body:r#"{"status":200,"headers":{"X-WP-Total":"1"},"body":[{"id":35,"parent":0,"status":"approved","post":90,"author_name":"Sam","content":{"rendered":"<p>Good &amp; ready</p>"}},{"id":38,"post":92,"status":"approved"}]}"#}
+        }
+        if address.contains("/posts?") { return Reply {status:200,body:r#"{"status":200,"headers":{"X-WP-Total":"14"},"body":[{"id":90}]}"#} }
+        if address.contains("post=99") { return Reply {status:200,body:r#"{"status":401,"body":{"code":"rest_forbidden"}}"#} }
+        return Reply {status:200,body:r#"{"status":200,"headers":{"x-wp-total":1},"body":[{"id":35}]}"#}
+    }
+}
+
+test "DEV publishes reviewed Markdown, tracks analytics and imports nested public comments without a reply capability" {
+    let cfg=authors()
+    provide {std.sys.Host,sql.sqlite.Memory,AuthorFixture} {
+        migrate()?
+        let t=now()
+        let draft=Draft {text:"**Live**",targets:["dev"],media:Attachments {title:"Launch",link:"https://example.org/post",urls:["https://example.org/img.jpg"]}}
+        assert previews(cfg,"shop",draft,t)?[0].text=="**Live**"
+        let _=enqueue(cfg,"shop",draft,t)?
+        assert deliver_one(cfg,t)?
+        assert list_posts("shop","sent",10)?[0].remote_id=="51"
+        let profile=sync_account(cfg,"shop","dev",t,true)?
+        assert profile.measurements.len()==6 && profile.measurements[0].value==81.0
+        let report=import_posts(cfg,"shop","dev",10,t)?
+        assert report.refreshed==1 && report.skipped==1
+        let id=report.track_ids[0]
+        let track=sync_post(cfg,"shop",id,t+1,true)?
+        assert track.status==200 && track.post_id>0
+        assert sql"SELECT total FROM post_metrics WHERE track_id=$id AND name='saves'".scalar<i64>()?==4
+        let page=sync_inbox(cfg,"shop","dev",id,t,true)?
+        assert page.added==2
+        assert sql"SELECT parent_id FROM inbox_items WHERE remote_id='xyz1'".scalar<str>()?=="xyz"
+        assert !reply_capable(cfg.accounts[0])
+        draft.text="---\npublished: false\n---\nBody"
+        assert (try validate_draft(cfg,"shop",draft)).is_err()
+    }
+}
+
+test "WordPress defers comment counts until measured and binds replies to the imported post" {
+    let cfg=authors()
+    provide {std.sys.Host,sql.sqlite.Memory,AuthorFixture} {
+        migrate()?
+        let t=now()
+        let imported=import_posts(cfg,"shop","blog",5,t)?
+        assert imported.added==1 && imported.awaiting_metrics==1 && imported.skipped==1
+        let id=imported.track_ids[0]
+        let row=sql"SELECT * FROM tracked_posts WHERE id=$id".query_one<Tracked>()?
+        assert row.title=="Hello & welcome" && row.success_ms==0 && row.next_ms==t && row.status==0
+        assert publication(row)?.published_ms==provider_time("2025-06-01T00:00:00Z")
+        assert sync_post(cfg,"shop",id,t+1,true)?.success_ms==t+1
+        assert sql"SELECT total FROM post_metrics WHERE track_id=$id AND name='comments'".scalar<i64>()?==1
+        let page=sync_inbox(cfg,"shop","blog",id,t,true)?
+        assert page.added==1
+        let msg=sql"SELECT * FROM inbox_items WHERE remote_id='35'".query_one<InboxItem>()?
+        assert msg.body=="Good & ready" && msg.root_id=="90"
+        let fields=std.json.Value.parse("{\"id\":${msg.id},\"text\":\"Thank you & welcome\"}") ?? fail Invalid {reason:"fixture"}
+        let draft=inbox_copy(cfg,"shop",fields)?
+        let _=enqueue(cfg,"shop",draft,t)?
+        assert deliver_one(cfg,t)?
+        assert list_posts("shop","sent",1)?[0].remote_id=="71"
+        assert sql"SELECT count(*) FROM tracked_posts".scalar<i64>()?==1
+        let profile=sync_account(cfg,"shop","blog",t,true)?
+        assert profile.measurements.len()==2 && profile.measurements[0].value==14.0
+        assert wp_envelope(wp_counts_request(cfg.accounts[1],"comments","99")).status==401
+    }
+}
+
+test "WordPress persists the media receipt and escapes markup and shortcodes before publication" {
+    let cfg=authors()
+    provide {std.sys.Host,sql.sqlite.Memory,AuthorFixture} {
+        provide {std.sys.MemFs()} {
+            migrate()?
+            let t=now()
+            let file=create_asset(cfg,"shop","a.gif",b"GIF89apicture",13,t)?
+            let draft=Draft {text:"<hello>\nline\n\n[gallery]",targets:["blog"],
+                media:Attachments {title:"New & improved",urls:[file.reference.clone()],alt:"The logo"}}
+            let _=enqueue(cfg,"shop",draft,t)?
+            assert deliver_one(cfg,t)?
+            let pending=list_posts("shop","processing",1)?[0]
+            assert pending.remote_id=="media-10"
+            assert deliver_one(cfg,pending.next_ms)?
+            assert list_posts("shop","sent",1)?[0].remote_id=="90"
+            draft.media.visibility="private"
+            assert (try validate_draft(cfg,"shop",draft)).is_err()
+        }
+    }
+}

@@ -1,0 +1,135 @@
+namespace ekg
+
+priv fn dev_headers(a:Account) -> Vec<str> {
+    ["api-key: ${a.secret}","Accept: application/vnd.forem.api-v1+json"]
+}
+
+priv fn wp_headers(a:Account) -> Vec<str> {
+    let credentials=std.bytes.of_str("${a.actor}:${a.secret}")
+    ["Authorization: Basic ${std.enc.base64_str(credentials.view_of(),.Standard)}"]
+}
+
+priv fn wp_root(a:Account) -> str { "${a.base}/wp-json/wp/v2" }
+
+priv fn validate_article(a:Account,d:Draft) fails { Invalid } {
+    let m=d.media
+    if m.title.trim().is_empty() || !no_lines(m.title) || d.text.trim().is_empty() {
+        fail Invalid {reason:"Provide an article with a single-line title and a body"}
+    }
+    if m.urls.len()>1 || !m.media_type.is_empty() && m.media_type!="image" {
+        fail Invalid {reason:"Use one article cover image"}
+    }
+    if !m.link.is_empty() && !m.link.starts_with("https://") { fail Invalid {reason:"Use an HTTPS article link"} }
+    if a.network=="devto" {
+        if d.text.trim().replace("\u{feff}","").trim().starts_with("---") {
+            fail Invalid {reason:"Remove DEV front matter. Use title, link and media fields to set article metadata."}
+        }
+        if std.text.grapheme_count(m.title)>128 || first(m.visibility,"public")!="public" {
+            fail Invalid {reason:"DEV posts use a title up to 128 characters and public visibility. Save a local draft until ready."}
+        }
+        if !m.urls.is_empty() && (m.urls[0].starts_with("asset:") || is_video(m,m.urls[0])) {
+            fail Invalid {reason:"Use a persistent HTTPS image URL for the DEV cover"}
+        }
+    } else {
+        if !names("public private").contains(first(m.visibility,"public")) {
+            fail Invalid {reason:"Use public or private visibility for WordPress"}
+        }
+        if !m.urls.is_empty() && !m.urls[0].starts_with("asset:") {
+            fail Invalid {reason:"Import a local featured image with ekg media add FILE"}
+        }
+        if !m.urls.is_empty() && m.visibility=="private" {
+            fail Invalid {reason:"WordPress uploads may be public. Omit the image on private posts."}
+        }
+    }
+}
+
+priv fn publish_dev(a:Account,p:Post,m:Attachments) -> Delivery needs { Transport } {
+    let extra=""
+    if !m.link.is_empty() { extra.push(",\"canonical_url\":${j(m.link)}") }
+    if !m.urls.is_empty() { extra.push(",\"main_image\":${j(m.urls[0])}") }
+    let body="""
+        {"article":{"title":${j(m.title)},"body_markdown":${j(p.body)},"published":true$extra}}
+        """
+    let res=Transport.send(json_post("https://dev.to/api/articles",dev_headers(a),body))
+    if !accepted(res) { return rejection(res,false) }
+    let draft=response_data(res)
+    let id=get(draft,"id")
+    if !digits(id) || field(draft,"published").as_bool() is .Some(false) || get(draft,"published_at").is_empty() {
+        return uncertain("Check whether DEV published the article before retrying.",id)
+    }
+    sent(id,get(draft,"url"))
+}
+
+// WordPress processes shortcodes even in plain text. Preserve them as text.
+priv fn wp_text(value:str) -> str {
+    esc(value).replace("[","&#91;").replace("]","&#93;")
+}
+
+priv fn wp_content(text:str,link:str) -> str {
+    let lines=wp_text(text.replace("\r\n","\n").replace("\r","\n"))
+    let content="<p>${lines.replace("\n\n","</p><p>").replace("\n","<br>")}</p>"
+    if !link.is_empty() { content.push("<p><a href=\"${attr(link)}\">${wp_text(link)}</a></p>") }
+    content
+}
+
+priv fn wp_upload(cfg:Settings,a:Account,batch:MediaBatch) -> Delivery
+    needs { std.sys.Fs,std.sys.Random,Transport } {
+    let asset=batch.files[0]
+    let bytes=file_payload(cfg,asset) ?? return file_failure()
+    let form=upload_form() ?? return failed("Cannot prepare the WordPress upload")
+    if !batch.media.alt.is_empty() { add_part(mut form,"alt_text",batch.media.alt) }
+    add_part_file(mut form,"file",asset,bytes.view_of())
+    let res=Transport.send(multipart_post(move form,"${wp_root(a)}/media",wp_headers(a)))
+    if !accepted(res) { return rejection(res,false) }
+    let id=integer(response_data(res),"id",0)
+    if id<=0 { return uncertain("Check the WordPress media library. No article was submitted.") }
+    processing("media-$id","Featured image uploaded. Waiting to publish the article.",5)
+}
+
+priv fn publish_wp(cfg:Settings,a:Account,p:Post,batch:MediaBatch) -> Delivery
+    needs { std.sys.Fs,std.sys.Random,Transport } {
+    let m=batch.media
+    if !batch.files.is_empty() && p.remote_id.is_empty() { return wp_upload(cfg,a,batch) }
+    let image=""
+    if !p.remote_id.is_empty() {
+        let id=p.remote_id
+        if !id.starts_with("media-") || !digits(id[6..id.len()]) || batch.files.is_empty() {
+            return uncertain("Check the WordPress media library and post history first.",id)
+        }
+        image=",\"featured_media\":${id[6..id.len()]}"
+    }
+    let visibility=if m.visibility=="private" { "private" } else { "publish" }
+    let body="""
+        {"title":${j(wp_text(m.title))},"content":${j(wp_content(p.body,m.link))},"status":${j(visibility)}$image}
+        """
+    let res=Transport.send(json_post("${wp_root(a)}/posts",wp_headers(a),body))
+    if !accepted(res) {
+        let problem=rejection(res,false)
+        if problem.state=="retry" { problem.remote_id=p.remote_id.clone() }
+        return problem
+    }
+    let row=response_data(res)
+    let id=get(row,"id")
+    if !digits(id) || get(row,"status")!=visibility {
+        return uncertain("Check the article status and visibility on WordPress before retrying.",id)
+    }
+    sent(id,get(row,"link"))
+}
+
+priv fn wordpress_reply(a:Account,p:Post,m:Attachments) -> Delivery needs { Transport } {
+    let parent=std.num.parse_i64(m.reply_to) ?? 0
+    let post=std.num.parse_i64(m.inbox_root) ?? 0
+    if parent<=0 || post<=0 { return failed("Check the WordPress post and comment identifiers") }
+    let text=wp_text(p.body)
+    let body="""
+        {"post":$post,"parent":$parent,"content":${j(text)}}
+        """
+    let res=Transport.send(json_post("${wp_root(a)}/comments",wp_headers(a),body))
+    if !accepted(res) { return rejection(res,false) }
+    let row=response_data(res)
+    let id=get(row,"id")
+    if !digits(id) || integer(row,"parent",0)!=parent || integer(row,"post",0)!=post || get(row,"status")!="approved" {
+        return uncertain("Check WordPress comment moderation before attempting another reply.",id)
+    }
+    sent(id,get(row,"link"))
+}

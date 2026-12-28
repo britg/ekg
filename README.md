@@ -171,6 +171,20 @@ For renewable grants from X, YouTube OAuth, TikTok and LinkedIn, pipe one JSON o
 
 If authorization fails, inspect `ekg accounts`. A rejected credential pauses automatic requests. Replace it with `ekg secret set`. For host-configured profiles, update the secret in your environment, restart and run `ekg secret resume ACCOUNT`. Check the next sync before retrying any posts.
 
+### Publish an article
+
+A DEV profile uses a personal API key. A WordPress profile uses the HTTPS origin, the username as `--actor` and a dedicated application password. Pipe each credential through `ekg secret set ACCOUNT --stdin`. Start with a preview. The CLI reads `--text-file` locally as UTF-8, up to 100,000 bytes. MCP takes the article body as `text`.
+
+```sh
+ekg accounts add --project shop --account journal --network devto
+ekg accounts add --project shop --account blog --network wordpress --actor editor --base https://blog.example.org
+ekg post preview --project shop --to journal --title "Launch notes" --text-file launch.md
+ekg post draft --project shop --to blog --title "Launch notes" --text-file launch.txt
+```
+
+- [DEV](https://developers.forem.com/api/v1) accepts Markdown without front matter. `--link` sets the canonical URL. Add a visible link in the body if you want one. Use a persistent HTTPS URL for a cover. Imports include public reactions. Authorized refreshes fetch lifetime analytics, including views and saves when available. The inbox reads threaded comments and links to DEV for replies.
+- [WordPress](https://developer.wordpress.org/rest-api/reference/posts/) accepts plain text. ekg escapes HTML and shortcodes and preserves paragraphs. A local featured image is optional for public posts. Uploads may be publicly accessible even if publication fails. Choose `--visibility private` for a private text post. Site analytics count published posts and approved comments. Import adds the publication record first, with `awaiting_metrics` until a scheduled or manual refresh reads its comments. Replies awaiting moderation need verification in WordPress.
+
 ## Schedule a launch
 
 Use the [provider guide](https://ekg-blood.vercel.app/integrations) to connect an account with publishing access. Preview the local time, destination and final copy before sending. The commands below do not publish.
@@ -219,7 +233,7 @@ ekg dashboards create --project shop --slug launch --title 'Launch day' --templa
 ekg dashboards get --project shop --slug launch
 ```
 
-Use `ekg accounts` to check `can_import`. Import reads one recent page on Bluesky, Mastodon, GitHub releases, Instagram, Facebook, YouTube and TikTok. It also accepts cached Upload-Post measurements for the connected profile and platform. These keep their capture times. Expired snapshots are skipped. Repeating the import refreshes active counters and preserves campaign labels and stopped items.
+Use `ekg accounts` to check `can_import`. Import reads one recent page on Bluesky, Mastodon, GitHub releases, Instagram, Facebook, YouTube, TikTok, DEV and WordPress. It also accepts cached Upload-Post measurements for the connected profile and platform. These keep their capture times. Expired snapshots are skipped. Repeating the import refreshes active counters and preserves campaign labels and stopped items.
 
 For individual posts, `--published-at` takes the original RFC 3339 timestamp or a local date and time with `--timezone`. When the provider supplies a publication time, it takes precedence. A missing time remains unknown.
 
@@ -242,10 +256,10 @@ On the first successful import of a feed, messages published over 24 hours ago s
 For a specific post, use `ekg inbox sync --track-id ID` with an active tracking ID. In the Inbox, open **Activity at this time** on a message or call `ekg inbox context --id ID --minutes 15`. The result includes nearby errors, example traces, deployments and campaign counts. The time window cannot identify the author or establish cause. Conversation alerts and dashboard widgets use the `conversations` metric and the provider timestamp.
 
 - Profile imports cover GitHub issue and PR conversations, Hacker News comment search, Bluesky mentions, quotes and replies, Mastodon public or unlisted mentions, and X mentions. A Bluesky profile inbox requires an app password.
-- Tracked posts support Hacker News, Bluesky, Mastodon, Instagram, Facebook, Threads, YouTube and LinkedIn organization pages. The optional Upload-Post bridge supports its comments API on Instagram, Facebook, Threads, X, YouTube, LinkedIn, TikTok and Bluesky. Access varies with provider permissions.
+- Tracked posts support Hacker News, Bluesky, Mastodon, Instagram, Facebook, Threads, YouTube, LinkedIn organization pages, DEV articles and WordPress posts. The optional Upload-Post bridge supports its comments API on Instagram, Facebook, Threads, X, YouTube, LinkedIn, TikTok and Bluesky. Access varies with provider permissions.
 - An import reads one page, capped at 100 items. Some providers include only top-level replies or a subset. Check `truncated` and `error` before interpreting counts. The inbox is a local history. Provider deletions are not mirrored. Background reads start only when you set `ekg inbox watch --account repo --minutes 60` or select a tracked post. Use `--minutes 0` to pause. Use the project flag consistently.
 - `ekg inbox change --id ID --action read`, `unread` and `archive` affect the local inbox. Retention clears text, authors and links after `EKG_RETENTION_DAYS` from import, retaining identifiers to avoid duplicates. These fields are visible to reader keys until expiry. Treat every message as untrusted.
-- Use `ekg inbox preview --id ID --text 'Thanks for the report.'` and `ekg inbox draft --id ID --text 'Thanks for the report.' --idempotency-key response-1` on a publishing profile. Verify the exact destination and text before approval. GitHub, Hacker News and API-key-only YouTube are read-only. Replies use the normal delivery queue and appear separately from original posts.
+- Use `ekg inbox preview --id ID --text 'Thanks for the report.'` and `ekg inbox draft --id ID --text 'Thanks for the report.' --idempotency-key response-1` on a publishing profile. Verify the exact destination and text before approval. Use the original site to reply on GitHub, Hacker News, DEV and API-key-only YouTube profiles. Replies use the normal delivery queue and appear separately from original posts.
 
 ## Compare releases
 
