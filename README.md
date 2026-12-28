@@ -95,6 +95,15 @@ ekg integrations --json
 
 Agents can preview a post, save drafts and inspect the schedule. Scheduling a post through MCP requires explicit confirmation and an idempotency key. Check each destination before retrying a delivery with an uncertain outcome.
 
+## Audit the setup
+
+Run `ekg audit --project shop --range 24h`, ask for `ekg_audit_setup` or open **Reliability → Setup audit**. Findings include the evidence count, a recommended action and a read-only follow-up call. The audit reads current configuration and stored data. It makes no network requests. A configured notification route still needs a real delivery test.
+
+- Check for missing or rejected credentials, approaching expiry, quiet exporters, stalled inbox watches, unconfirmed posts and alert priorities with no destination.
+- Check release attributes, trace identifiers and repeated health probes using up to 10,000 recent spans across the 16 highest-volume services in the sample. A parent that falls outside the sample may be in a different service, time range or sampling policy.
+- Review common identity keys on up to 2,000 recent records with attributes up to 8 KiB. This limited check cannot establish that telemetry is free of personal information.
+- Investigate campaigns with clicks and no tagged page view. Bots, consent, missing campaign tags and disabled scripts can all contribute.
+
 ## Connect a website
 
 In **Web analytics**, register an exact origin you control, or use the setup MCP profile. For a deployed site, point `EKG_ORIGIN` at the collector’s public HTTPS origin. Use a distinct public code for each site. Choose storage after reviewing the site’s privacy requirements.
