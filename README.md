@@ -32,6 +32,8 @@ Use `ekg down` to stop a background collector. Start it again after a reboot or 
 
 ### Build from source
 
+The [source guide](src/README.md) maps the collector, agent tools, dashboard and social integrations to their directories. The executable starts in [`src/main.blood`](src/main.blood).
+
 Build with [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Git, Make and Clang 16 or newer. Outbound HTTPS uses the host libcurl. Ubuntu builds need `libcurl4-openssl-dev`.
 
 ```sh
