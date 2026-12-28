@@ -205,6 +205,17 @@ The [multiwindow burn-rate approach](https://sre.google/workbook/alerting-on-slo
 
 Use `ekg alerts add --project shop --account ops --priority critical --confirm` to restrict an alert route. Other choices are `warning`, `general` for monitors and rules, and `all` (the default). Recovery goes to the routes that received the opening or escalation.
 
+## Inspect infrastructure
+
+```sh
+ekg infra --project shop --range 24h
+ekg infra history --project shop --source agent --metric system.cpu.utilization --attr-key host.name --attr-val edge-1
+```
+
+**Infrastructure** ranks each resource and metric by its observed peak. Open a time interval to see samples or inspect logs and traces within five minutes of the peak. Set matching host, container or pod attributes on those signals.
+
+Supported inputs include [system CPU and memory gauges](https://opentelemetry.io/docs/specs/semconv/system/system-metrics/), filesystem utilization, process CPU, container CPU and memory utilization, and [Kubernetes pod and container limit ratios](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/main/receiver/kubeletstatsreceiver/documentation.md). Use ratios with unit `1` or explicit percentages. For split gauges, ekg inverts CPU idle and selects used memory and filesystem values. The peak spans all reported components, including individual cores and mounts. A missing interval has no value.
+
 ## Check the collector
 
 ```sh

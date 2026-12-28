@@ -1,0 +1,103 @@
+namespace ekg
+
+@derive(sql.Row,std.Json)
+priv struct Utilization {
+    source:str, environment:str, entity:str, attr_key:str, attr_val:str, name:str,
+    peak_pct:f64, peak_ms:i64, peak_component:str, latest_pct:f64, last_ms:i64,
+    samples:i64, first_ms:i64,
+}
+
+priv fn infra_filter(project:str,w:Window,v:std.json.Value) -> Filter fails { Invalid } {
+    let f=Filter {project:project.clone(),start:w.start,end:w.end-1,kind:"metric",
+        source:get(v,"source"),environment:get(v,"environment"),name:get(v,"metric"),
+        attr_key:get(v,"attr_key"),attr_val:get(v,"attr_val")}
+    validate_filter(f)?
+    f
+}
+
+// A state series such as CPU "user" or memory "available" is not total
+// utilization. Accept a direct gauge, invert idle, or take the used series.
+priv fn infra_samples(f:Filter) -> sql.Query {
+    let where=signal_where(f)
+    sql"""
+      WITH raw AS (
+        SELECT id,at_ms,name,source,${release_environment()} AS environment,attrs,
+            CASE WHEN unit IN ('%','percent') THEN value ELSE value*100.0 END AS pct,
+            nullif(json_extract(attrs,'$$."host.name"'),'') AS host,
+            nullif(json_extract(attrs,'$$."host.id"'),'') AS host_id,
+            nullif(json_extract(attrs,'$$."k8s.node.name"'),'') AS node,
+            nullif(json_extract(attrs,'$$."k8s.pod.name"'),'') AS pod,
+            nullif(json_extract(attrs,'$$."k8s.pod.uid"'),'') AS pod_id,
+            nullif(json_extract(attrs,'$$."k8s.container.name"'),'') AS kube,
+            nullif(json_extract(attrs,'$$."container.id"'),'') AS container_id,
+            nullif(json_extract(attrs,'$$."container.name"'),'') AS container,
+            nullif(json_extract(attrs,'$$."service.instance.id"'),'') AS instance,
+            CASE WHEN name='system.cpu.utilization'
+                 THEN lower(coalesce(json_extract(attrs,'$$."cpu.mode"'),json_extract(attrs,'$$."system.cpu.state"'),json_extract(attrs,'$$.state'),''))
+                 WHEN name='system.memory.utilization'
+                 THEN lower(coalesce(json_extract(attrs,'$$."system.memory.state"'),json_extract(attrs,'$$.state'),''))
+                 WHEN name='system.filesystem.utilization'
+                 THEN lower(coalesce(json_extract(attrs,'$$."system.filesystem.state"'),json_extract(attrs,'$$.state'),''))
+                 ELSE '' END AS mode
+        FROM signals WHERE $where AND name IN (
+            'system.cpu.utilization','system.memory.utilization','system.filesystem.utilization',
+            'process.cpu.utilization','container.cpu.utilization','container.memory.utilization',
+            'k8s.container.cpu_limit_utilization','k8s.container.memory_limit_utilization',
+            'k8s.pod.cpu_limit_utilization','k8s.pod.memory_limit_utilization'
+        ) AND unit IN ('','1','%','percent') AND value>=0
+      ), normalized AS (
+        SELECT *,
+          CASE WHEN mode='idle' THEN 100.0-pct ELSE pct END AS utilization,
+          CASE WHEN name LIKE 'system.%' AND host_id IS NOT NULL THEN 'host.id'
+               WHEN name LIKE 'system.%' AND host IS NOT NULL THEN 'host.name'
+               WHEN name LIKE 'system.%' AND node IS NOT NULL THEN 'k8s.node.name'
+               WHEN name LIKE 'k8s.pod.%' AND pod_id IS NOT NULL THEN 'k8s.pod.uid'
+               WHEN name LIKE 'k8s.pod.%' AND pod IS NOT NULL THEN 'k8s.pod.name'
+               WHEN container_id IS NOT NULL THEN 'container.id'
+               WHEN kube IS NOT NULL AND pod_id IS NOT NULL THEN 'k8s.pod.uid'
+               WHEN kube IS NOT NULL AND pod IS NOT NULL THEN 'k8s.pod.name'
+               WHEN container IS NOT NULL THEN 'container.name'
+               WHEN instance IS NOT NULL THEN 'service.instance.id'
+               WHEN pod_id IS NOT NULL THEN 'k8s.pod.uid'
+               WHEN pod IS NOT NULL THEN 'k8s.pod.name'
+               WHEN host_id IS NOT NULL THEN 'host.id'
+               WHEN host IS NOT NULL THEN 'host.name'
+               WHEN node IS NOT NULL THEN 'k8s.node.name'
+               ELSE '' END AS key,
+          CASE WHEN name='system.cpu.utilization' THEN
+              coalesce(json_extract(attrs,'$$."cpu.logical_number"'),json_extract(attrs,'$$.cpu'),'')
+            WHEN name='system.filesystem.utilization' THEN coalesce(json_extract(attrs,'$$."system.filesystem.mountpoint"'),
+              json_extract(attrs,'$$.mountpoint'),json_extract(attrs,'$$.device'),'')
+            ELSE '' END AS component
+        FROM raw WHERE mode IN ('','used','busy') OR (name='system.cpu.utilization' AND mode='idle' AND pct<=100)
+      ), samples AS (
+        SELECT id,source,name,environment,at_ms,utilization,CAST(component AS TEXT) AS component,
+            key AS attr_key,CAST(coalesce(json_extract(attrs,'$$."'||key||'"'),'') AS TEXT) AS attr_val,
+            CAST(CASE WHEN key LIKE 'host.%' THEN coalesce(host,host_id)
+                 WHEN key='k8s.node.name' THEN node
+                 WHEN name LIKE 'k8s.pod.%' THEN coalesce(pod,pod_id,source)
+                 WHEN key LIKE 'k8s.pod.%' AND kube IS NOT NULL THEN coalesce(pod,pod_id)||' / '||kube
+                 WHEN key LIKE 'container.%' THEN coalesce(container,kube,container_id)
+                 ELSE coalesce(instance,pod,pod_id,source) END AS TEXT) AS entity
+        FROM normalized WHERE pct<=100 OR (name LIKE 'k8s.%' AND pct<10000)
+      )
+      """
+}
+
+priv fn infrastructure(project:str,w:Window,v:std.json.Value,limit:i64) -> Vec<Utilization> needs { sql.Db } fails { sql.Error,Invalid } {
+    let head=infra_samples(infra_filter(project,w,v)?)
+    sql"""
+        $head, ranked AS (
+          SELECT *,
+            row_number() OVER (PARTITION BY source,environment,attr_key,attr_val,entity,name ORDER BY utilization DESC,at_ms DESC,id DESC) AS peak,
+            row_number() OVER (PARTITION BY source,environment,attr_key,attr_val,entity,name ORDER BY at_ms DESC,utilization DESC,id DESC) AS recent
+          FROM samples
+        )
+        SELECT source,environment,attr_key,attr_val,entity,name,count(*) AS samples,
+          max(utilization) AS peak_pct,max(at_ms) FILTER (WHERE peak=1) AS peak_ms,
+          max(component) FILTER (WHERE peak=1) AS peak_component,
+          max(utilization) FILTER (WHERE recent=1) AS latest_pct,min(at_ms) AS first_ms,max(at_ms) AS last_ms
+        FROM ranked GROUP BY source,environment,attr_key,attr_val,entity,name
+        ORDER BY peak_pct DESC,last_ms DESC,source,entity,name LIMIT $limit
+        """.query_as<Utilization>()?
+}
