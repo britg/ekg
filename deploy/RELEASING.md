@@ -33,10 +33,7 @@ blood --frozen lint
 blood --frozen build -o ./ekg
 ./ekg version
 ./ekg skill | diff -u skills/ekg/SKILL.md -
-sh tests/lifecycle.sh
-sh tests/status.sh
-sh tests/heartbeats.sh
-sh tests/reports.sh
+make test-built
 file ./ekg
 otool -l ./ekg | grep -A 3 LC_BUILD_VERSION
 codesign --verify --strict ./ekg
