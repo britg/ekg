@@ -186,14 +186,21 @@ priv fn has_baseline_error(
     env_key: str,
 ) -> bool needs { sql.Db } fails { sql.Error } {
     if baseline_id <= 0 { return false }
-    let found = tx.scalar_opt<i64>(sql"""
-        SELECT 1 FROM signal_issues
-        WHERE project=$project AND id<=$baseline_id AND source=$source
-          AND (issue_key=$key OR issue_key IN (${active_member_subquery(project, source, key)}))
-          AND env_key=${content_digest(env_key)}
-        LIMIT 1
+    let env_hash = content_digest(env_key)
+    let found = tx.scalar<i64>(sql"""
+        SELECT (EXISTS (
+            SELECT 1 FROM signal_issues
+            WHERE project=$project AND issue_key=$key AND source=$source
+              AND id<=$baseline_id AND env_key=$env_hash
+        ) OR EXISTS (
+            SELECT 1 FROM issue_combine_members em
+            CROSS JOIN signal_issues e
+              ON e.project=em.project AND e.issue_key=em.member_key AND e.source=em.source
+            WHERE em.project=$project AND em.source=$source AND em.primary_key=$key AND em.undone_ms=0
+              AND e.id<=$baseline_id AND e.env_key=$env_hash
+        ))
         """)?
-    found.is_some()
+    found == 1
 }
 
 priv fn eligible_error_routes(tx: sql.Tx, project: str, allowed_ids: Vec<i64>) -> Vec<ErrorRouteRef>
@@ -303,12 +310,17 @@ priv fn evaluate_project_error_notices(policy: ErrorPolicyRow, t: i64, batch_lim
                 last_signal_id: 0, last_seen_ms: 0,
             }
 
-            if existing.is_none() && !is_regression {
+            if g.first_notified_ms == 0 && !is_regression {
                 let member_notified = tx.scalar_opt<i64>(sql"""
                     SELECT 1 FROM error_notice_groups
                     WHERE project=${current.project} AND source=$service_key AND env_key=$environment_key
                       AND first_notified_ms<>0
-                      AND (name=$error_key OR name IN (${active_member_subquery(current.project, s.source, error_key)}))
+                      AND name IN (
+                          SELECT $error_key
+                          UNION ALL
+                          SELECT member_key FROM issue_combine_members
+                          WHERE project=${current.project} AND source=${s.source} AND primary_key=$error_key AND undone_ms=0
+                      )
                     LIMIT 1
                     """)?
                 if member_notified.is_some() || (current.baseline_id > 0 && has_baseline_error(tx, current.project, current.baseline_id, s.source, error_key, env_key)?) {
@@ -423,20 +435,20 @@ priv fn evaluate_project_error_notices(policy: ErrorPolicyRow, t: i64, batch_lim
                     last_signal_id=excluded.last_signal_id,
                     last_seen_ms=excluded.last_seen_ms
                 """)?
-            // Suppress duplicate first-seen notifications on a merged member after undo
-            // once the combined primary has already accounted for this environment.
-            if raw_key != error_key && g.first_notified_ms != 0 {
-                let _ = tx.exec(sql"""
-                    INSERT INTO error_notice_groups(
-                        project,source,name,env_key,seen_count,first_seen_ms,first_notified_ms,first_capped,
-                        reg_epoch,reg_through_id,reg_count,reg_first_ms,reg_notified_ms,reg_capped,last_signal_id,last_seen_ms)
-                    VALUES(${current.project},$service_key,$raw_key,$environment_key,1,${s.at_ms},-1,0,
-                        0,0,0,0,0,0,${s.id},${s.at_ms})
-                    ON CONFLICT(project,source,name,env_key) DO UPDATE SET
-                        first_notified_ms=CASE WHEN first_notified_ms<>0 THEN first_notified_ms ELSE -1 END,
-                        last_signal_id=max(last_signal_id,excluded.last_signal_id),
-                        last_seen_ms=max(last_seen_ms,excluded.last_seen_ms)
-                    """)?
+            // Keep all active combined members suppressed for this environment once
+            // the canonical group has accounted for first-seen, even if only the primary fired.
+            if g.first_notified_ms != 0 {
+                sync_active_member_first_seen_tx(tx, ActiveMemberFirstSeen {
+                    project: current.project.clone(),
+                    source: s.source.clone(),
+                    service_key: service_key.clone(),
+                    canonical_key: error_key.clone(),
+                    raw_key: raw_key.clone(),
+                    env_key: environment_key.clone(),
+                    signal_id: s.id,
+                    at_ms: s.at_ms,
+                    now_ms: t,
+                })?
             }
         }
 
