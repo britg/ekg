@@ -4,7 +4,7 @@
 
 ## Give this to your agent
 
-> Set up ekg for my project using https://raw.githubusercontent.com/britg/ekg/main/skills/ekg/SKILL.md. Inspect the repo, connect OpenTelemetry and verify a real trace. Help me connect social accounts using secure credential input. Keep sample posts as drafts. Show me whether my project has life.
+> Set up ekg for my project using https://ekg-blood.vercel.app/SKILL.md. Inspect the repo, connect OpenTelemetry and verify a real trace. Help me connect social accounts using secure credential input. Keep sample posts as drafts. Show me whether my project has life.
 
 [Website](https://ekg-blood.vercel.app) · [MCP guide](https://ekg-blood.vercel.app/mcp) · [Read the skill](skills/ekg/SKILL.md) · [Source license](LICENSE) · [Builds](https://github.com/britg/ekg/actions/workflows/build.yml)
 
@@ -245,6 +245,25 @@ Bring a file into the private media library with `ekg media add FILE --project s
 Inspect `ekg posts --project shop` and `ekg post receipts --project shop --id 1`. A confirmed failure can be edited independently and returned to drafts. If an outcome is uncertain, inspect the destination yourself. Use `ekg post reconcile --help` to record a verified result. Marking it sent never resends the post or its first comment. Confirmed absence permits a separate retry.
 
 For links, set `EKG_ORIGIN` to your public HTTPS origin. Run `ekg links add --help` to create a campaign redirect. Preserve `utm_campaign` and `ekg_link` in your landing page integration. Redirects count clicks, while conversion events come from your application.
+
+### Review several accounts together
+
+Choose **Campaigns → Plan a launch** or ask an agent to run the `announce` prompt. This example uses two connected profiles and places the second link in a Mastodon reply. Both commands leave the posts unpublished.
+
+```sh
+ekg launch preview --project shop --campaign v2 --to studio,community \
+  --destination-url https://example.com/releases/v2 --text 'Version 2 is here' \
+  --overrides '{"community":{"text":"See what changed","link_placement":"first_comment"}}'
+ekg launch draft --project shop --campaign v2 --to studio,community \
+  --destination-url https://example.com/releases/v2 --text 'Version 2 is here' \
+  --overrides '{"community":{"text":"See what changed","link_placement":"first_comment"}}'
+```
+
+Use the same arguments in both calls. Each copy gets a distinct `ekg_link` and the account slug as `utm_source`. Set `EKG_ORIGIN` to the collector’s reachable HTTPS origin for short links. They stay private until their posts are scheduled. Without a public collector, direct tagged links support landing page attribution. They cannot record redirect clicks. Set `--link-mode direct` or `--link-mode redirect` to require one behavior.
+
+The default idempotency key is the campaign. Use a different `--idempotency-key` for a follow-up announcement. Retry a draft request with its original arguments to reopen the same posts. A change to any target, schedule slot or draft requires a fresh review. **Launches** shows each delivery and links to the campaign funnel, inbox and performance reports.
+
+Run `ekg launch get --project shop --id ID` to inspect the final copy, warnings and proposed times. After explicit approval, `ekg launch schedule` accepts the ID, `--review-token`, `--confirm` and `--delivery slots`, `--delivery time --scheduled-at TIMESTAMP` or `--delivery now`. All posts enter the queue together. Remote platforms can still accept or reject their own deliveries independently.
 
 ### Publish a thread
 

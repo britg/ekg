@@ -1,0 +1,102 @@
+namespace ekg
+
+@derive(sql.Row,std.Json)
+priv struct LaunchSummary {
+    id:i64,project:str,campaign:str,destination_url:str,link_mode:str,created_ms:i64,
+    total:i64,drafts:i64,pending:i64,published:i64,attention:i64,cancelled:i64,
+}
+
+priv fn launches(project:str,campaign:str,limit:i64) -> Vec<LaunchSummary> needs {sql.Db} fails {sql.Error} {
+    sql"""
+        SELECT l.id,l.project,l.campaign,l.destination AS destination_url,
+            CASE WHEN l.origin='' THEN 'direct' ELSE 'redirect' END AS link_mode,
+            l.created_ms,count(*) AS total,count(*) FILTER(WHERE p.state='draft') AS drafts,
+            count(*) FILTER(WHERE p.state IN ('queued','sending','processing','retry')) AS pending,
+            count(*) FILTER(WHERE p.state IN ('sent','simulated')) AS published,
+            count(*) FILTER(WHERE p.state IN ('failed','uncertain')) AS attention,
+            count(*) FILTER(WHERE p.state='cancelled') AS cancelled
+        FROM launches l JOIN launch_items i ON l.id=i.launch_id JOIN posts p ON p.id=i.post_id
+        WHERE l.project=$project AND ($campaign='' OR l.campaign=$campaign)
+        GROUP BY l.id ORDER BY l.created_ms DESC,l.id DESC LIMIT $limit
+        """.query_as<LaunchSummary>()?
+}
+
+priv fn launch_opening(tx:sql.Tx,project:str,target:str,t:i64) -> Option<Opening>
+    needs {sql.Db,std.sys.Fs} fails {sql.Error,Invalid} {
+    if tx.scalar<i64>(sql"SELECT count(*) FROM slots WHERE project=$project AND account=$target")? == 0 {return .None}
+    .Some(next_opening(tx,project,target,t)?)
+}
+
+priv fn load_launch(tx:sql.Tx,project:str,id:i64,t:i64) -> LaunchBundle
+    needs {sql.Db,std.sys.Fs} fails {sql.Error,Invalid} {
+    let l=tx.query_opt<Launch>(sql"SELECT * FROM launches WHERE id=$id AND project=$project")? ??
+        fail Invalid {reason:"Launch not found in this project"}
+    let entries=tx.query_as<LaunchMeta>(sql"SELECT * FROM launch_items WHERE launch_id=$id ORDER BY post_id")?
+    let result=LaunchBundle {launch:l}
+    for meta in entries {
+        let p=tx.query_one<Post>(sql"SELECT * FROM posts WHERE id=${meta.post_id} AND project=$project")?
+        let slot:Option<Opening> = if p.state=="draft" {launch_opening(tx,project,p.target,t)?} else {.None}
+        result.copies.push(LaunchCopy {meta:meta.clone(),draft:post_copy(p)?,state:p.state.clone(),due_ms:p.due_ms,slot})
+    }
+    result
+}
+
+priv fn save_launch(mut tx:sql.Tx,cfg:Settings,b:LaunchBundle,t:i64) -> i64
+    needs {sql.Db,std.sys.Fs} fails {Invalid,sql.Error} {
+    let l=b.launch
+    let existing=tx.query_opt<Launch>(sql"SELECT * FROM launches WHERE project=${l.project} AND pack_key=${l.pack_key}")?
+    if existing is .Some(prior) {
+        if prior.fingerprint!=l.fingerprint {fail Invalid {reason:"This launch key already belongs to different copy or targets. Use a new idempotency_key for a new announcement."}}
+        return prior.id
+    }
+    let row=tx.returning_one<Id>(sql"""
+        INSERT INTO launches(project,pack_key,fingerprint,campaign,destination,origin,created_ms)
+        VALUES(${l.project},${l.pack_key},${l.fingerprint},${l.campaign},${l.destination},${l.origin},$t) RETURNING id
+        """)?
+    for c in b.copies {
+        let d=c.draft
+        let m=c.meta
+        let p=insert_copy(mut tx,cfg,l.project,d,d,t)?
+        if !l.origin.is_empty() {
+            // A reserved code is neither public nor resumable until the corresponding post is approved.
+            let n=tx.exec(sql"""
+                INSERT OR IGNORE INTO links(code,project,campaign,source,destination,created_ms,active)
+                VALUES(${m.code},${l.project},${l.campaign},${p.target},${l.destination},$t,-1)
+                """)?
+            if n!=1 {fail Invalid {reason:"Link code unavailable. Try a new launch key."}}
+        }
+        let _=tx.exec(sql"""
+            INSERT INTO launch_items(post_id,launch_id,code,placement,network,account_binding)
+            VALUES(${p.id},${row.id},${m.code},${m.placement},${m.network},${m.account_binding})
+            """)?
+    }
+    row.id
+}
+
+priv fn validate_launch_copy(cfg:Settings,l:Launch,m:LaunchMeta,d:Draft) fails {Invalid} {
+    let target=d.targets[0]
+    let a=account(cfg,l.project,target) ?? fail Invalid {reason:"Reconnect $target to review this launch"}
+    if launch_binding(a)!=m.account_binding || a.network!=m.network {
+        fail Invalid {reason:"The account for $target changed. Start a new launch for that destination."}
+    }
+    if !l.origin.is_empty() && cfg.origin!=l.origin {fail Invalid {reason:"The collector origin changed. Restore the original launch origin or create a fresh draft."}}
+    let (link,_)=launch_url(l,target,m.code)
+    let location=if m.placement=="body" {d.text.clone()} else {d.media.first_comment.clone()}
+    if d.campaign!=l.campaign || !d.media.reply_to.is_empty() || !location.contains(link) {
+        fail Invalid {reason:"Keep the launch campaign and its original link in the selected location. Use a new launch for a different destination."}
+    }
+}
+
+priv fn check_launch_post(mut tx:sql.Tx,cfg:Settings,project:str,id:i64,d:Draft,activate:bool)
+    needs {sql.Db} fails {sql.Error,Invalid} {
+    let item=tx.query_opt<LaunchMeta>(sql"SELECT * FROM launch_items WHERE post_id=$id")?
+    let .Some(m)=item else {return}
+    let l=tx.query_one<Launch>(sql"SELECT * FROM launches WHERE id=${m.launch_id} AND project=$project")?
+    validate_launch_copy(cfg,l,m,d)?
+    if activate && !l.origin.is_empty() {
+        let _=tx.exec(sql"UPDATE links SET active=1 WHERE project=$project AND code=${m.code} AND active=-1")?
+        if tx.scalar<i64>(sql"SELECT count(*) FROM links WHERE project=$project AND code=${m.code} AND active=1")? != 1 {
+            fail Invalid {reason:"Resume the paused campaign link before scheduling this post"}
+        }
+    }
+}

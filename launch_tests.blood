@@ -1,0 +1,113 @@
+namespace ekg
+
+priv fn launch_sample() -> std.json.Value {
+    std.json.Value.parse(r#"{"campaign":"launch","destination_url":"https://site.example/release?ref=home#guide","targets":["orbit-social","changelog"],"text":"New release","overrides":{"changelog":{"text":"Details","link_placement":"first_comment","first_comment":"Learn more"}}}"#) ?? .Null
+}
+
+priv fn launch_approval(report:LaunchReview,delivery:str) -> std.json.Value {
+    std.json.Value.parse("{\"id\":${report.id},\"delivery\":${j(delivery)},\"review_token\":${j(report.review_token)},\"confirm\":true}") ?? .Null
+}
+
+test "launch preview, private idempotent drafts and approval bind every post and activate only reviewed redirects" {
+    let cfg=Settings {accounts:demo_accounts(),origin:"https://pulse.example",project:"studio",demo:true}
+    provide {std.sys.Host,sql.sqlite.Memory,FakePublisher} {
+        migrate()?
+        let t=now()
+        let v=launch_sample()
+        let preview=prepare_launch(cfg,"studio",v,t,false)?
+        assert preview.id==0 && preview.count==2 && preview.link_mode=="redirect"
+        assert preview.items[0].public_url!=preview.items[1].public_url
+        assert preview.items[0].public_url.starts_with("https://pulse.example/r/")
+        assert preview.items[0].landing_url.contains("ref=home&utm_source=orbit-social&utm_medium=social&utm_campaign=launch")
+        assert preview.items[0].landing_url.ends_with("#guide")
+        assert preview.items[0].preview.text.contains(preview.items[0].public_url)
+        assert preview.items[1].preview.text=="Details" && preview.items[1].preview.attachments.first_comment.ends_with(preview.items[1].public_url)
+        assert list_posts("studio","",20)?.is_empty() && tracked_links("studio")?.is_empty()
+        assert !run_command(cfg,"ekg_launch_draft",v,true).ok
+        let saved=prepare_launch(cfg,"studio",v,t,true)?
+        assert saved.id>0 && saved.ready && !saved.review_token.is_empty() && saved.items[1].next_slot.is_none()
+        assert saved.items[0].public_url==preview.items[0].public_url
+        assert sql"SELECT count(*) FROM links WHERE active=-1".scalar<i64>()? == 2
+        assert tracked_links("studio")?.is_empty()
+        let code=saved.items[0].code
+        let resumed=run_command(cfg,"link_change",std.json.Value.parse("{\"code\":${j(code)},\"action\":\"resume\"}")?,false)
+        assert !resumed.ok && claim_post(t+HOUR)?.is_none()
+        let again=prepare_launch(cfg,"studio",v,t+1,true)?
+        assert again.id==saved.id && again.review_token==saved.review_token
+        assert list_posts("studio","",20)?.len()==2 && launches("studio","launch",2)?[0].drafts==2
+        assert launches("other","",10)?.is_empty()
+        let changed=std.json.Value.parse(v.encode().replace("New release","Another release"))?
+        let duplicate:Option<LaunchReview> = try prepare_launch(cfg,"studio",changed,t,true)
+        assert duplicate.is_none()
+        let wrong:Option<LaunchReview> = try inspect_launch(cfg,"other",saved.id,t)
+        assert wrong.is_none()
+        let missing=std.json.Value.parse("{\"text\":\"no link\"}")?
+        let removed:Option<Post> = try edit_post(cfg,"studio",saved.items[0].post_id,missing,t)
+        assert removed.is_none()
+        let edit=std.json.Value.parse("{\"text\":\"A better headline\"}")?
+        let _=edit_post(cfg,"studio",saved.items[1].post_id,edit,t)?
+        let stale:Option<LaunchReview> = try schedule_launch(cfg,"studio",launch_approval(saved,"now"),t)
+        assert stale.is_none() && tracked_links("studio")?.is_empty()
+        let reviewed=inspect_launch(cfg,"studio",saved.id,t)?
+        assert reviewed.review_token!=saved.review_token
+        let queued=schedule_launch(cfg,"studio",launch_approval(reviewed,"now"),t)?
+        assert !queued.ready && queued.review_token.is_empty()
+        assert launches("studio","",10)?[0].pending==2 && tracked_links("studio")?.len()==2
+        let repeat:Option<LaunchReview> = try schedule_launch(cfg,"studio",launch_approval(reviewed,"now"),t)
+        assert repeat.is_none()
+        assert deliver_one(cfg,t)? && deliver_one(cfg,t+MINUTE)?
+        assert launches("studio","",10)?[0].published==2
+    }
+}
+
+test "launch slot planning rejects conflicts and rolls back all reservations and queued jobs" {
+    let cfg=Settings {accounts:demo_accounts(),origin:"https://ekg.example",project:"studio",demo:true}
+    provide {std.sys.Host,sql.sqlite.Memory,FakePublisher} {
+        migrate()?
+        let t=now()
+        let v=launch_sample()
+        let one=std.json.Value.parse(r#"{"account":"orbit-social","days":"daily","local_time":"09:00","timezone":"America/Chicago"}"#)?
+        let _=add_slot(cfg,"studio",one)?
+        let saved=prepare_launch(cfg,"studio",v,t,true)?
+        assert saved.items[0].next_slot.is_some() && !saved.all_slots
+        let no_slot:Option<LaunchReview> = try schedule_launch(cfg,"studio",launch_approval(saved,"slots"),t)
+        assert no_slot.is_none() && list_posts("studio","draft",20)?.len()==2 && tracked_links("studio")?.is_empty()
+        let _=add_slot(cfg,"studio",std.json.Value.parse(one.encode().replace("orbit-social","changelog"))?)?
+        let both=inspect_launch(cfg,"studio",saved.id,t)?
+        assert both.all_slots && both.review_token!=saved.review_token
+        let _=enqueue(cfg,"studio",Draft {targets:["changelog"],text:"Another post",next_slot:true},t)?
+        let conflict:Option<LaunchReview> = try schedule_launch(cfg,"studio",launch_approval(both,"slots"),t)
+        assert conflict.is_none() && list_posts("studio","draft",20)?.len()==2 && tracked_links("studio")?.is_empty()
+        let final=inspect_launch(cfg,"studio",saved.id,t)?
+        let result=schedule_launch(cfg,"studio",launch_approval(final,"slots"),t)?
+        assert result.items[0].due_ms>t && result.items[1].due_ms>result.items[0].due_ms
+        assert tracked_links("studio")?.len()==2 && claim_post(t)?.is_none()
+    }
+}
+
+test "direct launch mode avoids local short links, rejects sensitive destinations and rolls back invalid media" {
+    let cfg=Settings {accounts:demo_accounts(),demo:true,project:"studio"}
+    provide {std.sys.Host,sql.sqlite.Memory,FakePublisher} {
+        migrate()?
+        let t=now()
+        let v=launch_sample()
+        let p=prepare_launch(cfg,"studio",v,t,false)?
+        assert p.link_mode=="direct" && p.items[0].public_url==p.items[0].landing_url
+        assert !std.json.encode(p).contains("127.0.0.1")
+        for attack in ["https://test.example/?token=q","http://localhost:8000/x","https://127.0.0.1/start",
+            "https://test.example/path?utm_source=external","https://name@site.example/path","https://test.example/path?%75tm_medium=other"] {
+            let changed=std.json.Value.parse(v.encode().replace("https://site.example/release?ref=home#guide",attack))?
+            assert (try launch_plan(cfg,"studio",changed,t)).is_err()
+        }
+        let bad=std.json.Value.parse(v.encode().replace("\"Details\"","\"Details\",\"media\":[\"asset:missing\"]"))?
+        let rejected:Option<LaunchReview> = try prepare_launch(cfg,"studio",bad,t,true)
+        assert rejected.is_none() && list_posts("studio","",20)?.is_empty()
+        assert sql"SELECT count(*) FROM launches".scalar<i64>()? == 0
+        let draft=prepare_launch(cfg,"studio",v,t,true)?
+        assert draft.ready && draft.id>0 && sql"SELECT count(*) FROM links".scalar<i64>()? == 0
+        let scheduled=launch_approval(draft,"time")
+        let args=std.json.Value.parse(scheduled.encode().replace("\"time\"","\"time\",\"scheduled_at\":${j(stamp(t+HOUR))}"))?
+        let queued=schedule_launch(cfg,"studio",args,t)?
+        assert queued.items[0].due_ms==t+HOUR && queued.items[1].due_ms==t+HOUR
+    }
+}

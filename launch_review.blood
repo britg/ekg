@@ -1,0 +1,95 @@
+namespace ekg
+
+priv fn launch_review(cfg:Settings,b:LaunchBundle,t:i64) -> LaunchReview
+    needs {sql.Db,std.sys.Fs} fails {Invalid,sql.Error} {
+    let l=b.launch
+    let mode=if l.origin.is_empty() {"direct"} else {"redirect"}
+    let result=LaunchReview {id:l.id,project:l.project.clone(),campaign:l.campaign.clone(),destination_url:l.destination.clone(),link_mode:mode.clone()}
+    if mode=="direct" {
+        result.notes.push("Direct links attribute visits on the destination. The collector cannot count redirect clicks. Set a public EKG_ORIGIN before drafting to use short links.")
+    } else {
+        result.notes.push("Short links stay private until their posts are scheduled. Test the collector’s public HTTPS origin before publication.")
+    }
+    for c in b.copies {
+        let d=c.draft
+        let target=d.targets[0]
+        validate_launch_copy(cfg,l,c.meta,d)?
+        let a=account(cfg,l.project,target) ?? fail Invalid {reason:"This account was disconnected"}
+        let view=previews(cfg,l.project,d,t)?[0].clone()
+        let (link,landing)=launch_url(l,target,c.meta.code)
+        let comments=publish_count(view.network,d.media.first_comment)
+        let max_comment=if view.network=="telegram" {4096} else {view.suggested_limit}
+        let fits=view.suggested_limit==0 || view.characters<=view.suggested_limit
+        let comment_fits=max_comment==0 || comments<=max_comment
+        if !comment_fits {view.warnings.push("The first comment exceeds the typical $max_comment character limit.")}
+        if names("instagram tiktok").contains(view.network) {view.warnings.push("Caption and comment links may appear as plain text. Check the profile’s link options.")}
+        let open=c.state=="draft" || c.state=="preview"
+        let ready=open && publish_capable(a) && fits && comment_fits
+        let slot=if c.state=="preview" {sql.tx({mut tx => launch_opening(tx,l.project,target,t)?})?} else {c.slot.clone()}
+        if slot.is_none() {result.all_slots=false}
+        if !ready {result.ready=false}
+        result.items.push(LaunchItem {post_id:c.meta.post_id,target:target.clone(),state:c.state.clone(),
+            network:view.network.clone(),placement:c.meta.placement.clone(),code:c.meta.code.clone(),public_url:link,
+            landing_url:landing,next_slot:slot,due_ms:if open {0} else {c.due_ms},preview:view,comment_characters:comments,ready})
+    }
+    result.count=result.items.len()
+    if l.id==0 {result.notes.push("Preview only. Nothing was saved. Reuse these arguments with ekg_launch_draft to save all targets.")}
+    else if result.ready {
+        result.review_token=launch_fingerprint(b,true)
+        result.notes.push("Review every post, first comment, destination and delivery time with the owner. Scheduling requires this review_token and explicit approval.")
+    } else {
+        result.notes.push("Group scheduling requires every post to be an unpublished draft within its suggested limits and every account to have publishing access.")
+    }
+    result
+}
+
+priv fn inspect_launch(cfg:Settings,project:str,id:i64,t:i64) -> LaunchReview
+    needs {sql.Db,std.sys.Fs} fails {Invalid,sql.Error} {
+    let b=sql.tx({mut tx => load_launch(tx,project,id,t)?})?
+    launch_review(cfg,b,t)?
+}
+
+priv fn prepare_launch(cfg:Settings,project:str,v:std.json.Value,t:i64,save:bool) -> LaunchReview
+    needs {sql.Db,std.sys.Fs} fails {Invalid,sql.Error} {
+    let b=launch_plan(cfg,project,v,t)?
+    if !save {return launch_review(cfg,b,t)?}
+    let id=sql.tx_write({mut tx => save_launch(mut tx,cfg,b,t)?})?
+    inspect_launch(cfg,project,id,t)?
+}
+
+priv fn schedule_launch(cfg:Settings,project:str,v:std.json.Value,t:i64) -> LaunchReview
+    needs {sql.Db,std.sys.Fs} fails {Invalid,sql.Error} {
+    if !(field(v,"confirm").as_bool() ?? false) { fail Invalid {reason:"Review and approve the entire launch before scheduling"} }
+    let id=integer(v,"id",0)
+    let token=get(v,"review_token")
+    let delivery=get(v,"delivery")
+    if !names("now slots time").contains(delivery) { fail Invalid {reason:"Choose now, slots or time for delivery"} }
+    let at=get(v,"scheduled_at")
+    let zone=get(v,"timezone")
+    if delivery!="time" && (!at.is_empty() || !zone.is_empty()) { fail Invalid {reason:"Supply scheduled_at and timezone only with delivery=time"} }
+    let when=if delivery=="time" {local_schedule(at,zone)?} else {t}
+    if delivery=="time" && (when<=t || when>MAX_TIME) { fail Invalid {reason:"Choose a future date and time"} }
+    let review=inspect_launch(cfg,project,id,t)?
+    if !review.ready {fail Invalid {reason:"Check drafts, account permissions and character limits before scheduling"}}
+    if token.is_empty() || review.review_token!=token {fail Invalid {reason:"Launch contents or times changed. Read ekg_launch_get and approve the new review."}}
+    sql.tx_write({mut tx =>
+        let b=load_launch(tx,project,id,t)?
+        if launch_fingerprint(b,true)!=token {fail Invalid {reason:"Launch changed. Review again before scheduling."}}
+        for c in b.copies {
+            let d=c.draft
+            let post_id=c.meta.post_id
+            let due=if delivery=="slots" {
+                let slot=c.slot ?? fail Invalid {reason:"Add a publishing slot for ${d.targets[0]} before scheduling the launch"}
+                slot.due_ms
+            } else {when}
+            file_preflight(tx,cfg,project,d,true)?
+            check_launch_post(mut tx,cfg,project,post_id,d,true)?
+            let n=tx.exec(sql"""
+                UPDATE posts SET state='queued',due_ms=$due,next_ms=$due,note=''
+                WHERE project=$project AND id=$post_id AND state='draft' AND attempts=0
+                """)?
+            if n!=1 {fail Invalid {reason:"One post is no longer a draft. Check the launch before proceeding."}}
+        }
+    })?
+    inspect_launch(cfg,project,id,t)?
+}
