@@ -1,0 +1,122 @@
+namespace ekg
+
+priv fn option(args: Vec<str>, key: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == key { return args.get(i + 1) ?? "" }
+    }
+    ""
+}
+
+priv fn home_dir() -> str needs { std.sys.Env } fails { Invalid } {
+    let path = env("EKG_HOME")
+    if !path.is_empty() { return path }
+    let home = env("HOME")
+    if home.is_empty() { fail Invalid { reason: "Set EKG_HOME to a private directory" } }
+    std.path.join(home, ".ekg")
+}
+
+priv fn read_secret(path: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    let stat = std.sys.Fs.lstat(path) ?? fail Invalid { reason: "Credential file unavailable" }
+    if stat.kind != .File || stat.mode & 63 != 0 {
+        fail Invalid { reason: "Expected an owner-only 0600 credential file" }
+    }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 65536) ?? fail Invalid { reason: "Credential file is unreadable" }
+    let s = data.to_str() ?? fail Invalid { reason: "Credential files must be UTF-8" }
+    let value = s.trim()
+    if !no_lines(value) || value.is_empty() { fail Invalid { reason: "Credentials must be nonempty, single-line values" } }
+    value
+}
+
+priv fn get_key(dir: str, name: str, explicit: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Invalid } {
+    if !explicit.is_empty() { return explicit.clone() }
+    let path = std.path.join(dir, "$name.key")
+    if !(std.sys.Fs.exists(path) ?? fail Invalid { reason: "Cannot check key file" }) {
+        let value = token() ?? fail Invalid { reason: "OS randomness unavailable" }
+        std.sys.Fs.write_atomic(path, "$value\n") ?? fail Invalid { reason: "Cannot save $name key in EKG_HOME" }
+    }
+    read_secret(path)?
+}
+
+priv fn credentials(dir: str) -> (str,str,str) needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Invalid } {
+    std.sys.Fs.make_dir_all(dir) ?? fail Invalid { reason: "Cannot create the ekg data directory" }
+    let meta = std.sys.Fs.lstat(dir) ?? fail Invalid { reason: "Cannot inspect EKG_HOME" }
+    if meta.kind != .Dir || meta.mode & 18 != 0 { fail Invalid { reason: "EKG_HOME must be a directory writable only by its owner" } }
+    std.sys.Fs.with_lock(std.path.join(dir, ".setup.lock"), .Exclusive) {
+        let owner = get_key(dir, "owner", env("EKG_TOKEN"))?
+        let ingest = get_key(dir, "ingest", env("EKG_INGEST_TOKEN"))?
+        let reader = get_key(dir, "reader", env("EKG_READ_TOKEN"))?
+        (owner, ingest, reader)
+    } catch {
+        std.sys.IoError { .. } => fail Invalid { reason: "Cannot lock EKG_HOME" }
+        e => fail e
+    }
+}
+
+priv fn base_url(cfg: Settings) -> str {
+    first(cfg.origin, "http://127.0.0.1:${cfg.port}")
+}
+
+@derive(std.Json)
+priv struct Setup {
+    version: str, project: str, data_dir: str, database: str, base_url: str,
+    mcp_http_url: str, mcp_stdio_cmd: str, claude_mcp_add_cmd: str, codex_mcp_add_cmd: str,
+    claude_mcp_add_http_cmd: str, codex_mcp_add_http_cmd: str,
+    otlp_endpoint: str, otlp_protocol: str, otlp_env_command: str, next_steps: Vec<str>,
+}
+
+priv fn shell_quote(s: str) -> str {
+    "'${s.replace("'", "'\\''")}'"
+}
+
+priv fn setup_info(cfg: Settings) -> Setup {
+    let base = base_url(cfg)
+    let command = "env EKG_HOME=${shell_quote(cfg.home)} EKG_DB=${shell_quote(cfg.db)} EKG_PORT=${cfg.port} EKG_PROJECT=${shell_quote(cfg.project)} ekg mcp"
+    Setup {
+        version: VERSION, project: cfg.project.clone(), data_dir: cfg.home.clone(), database: cfg.db.clone(),
+        base_url: base.clone(), mcp_http_url: "$base/mcp", mcp_stdio_cmd: command.clone(),
+        claude_mcp_add_cmd: "claude mcp add --transport stdio ekg -- $command",
+        codex_mcp_add_cmd: "codex mcp add ekg -- $command",
+        claude_mcp_add_http_cmd: "claude mcp add --transport http ekg ${shell_quote(base)}/mcp --header 'Authorization: Bearer $${EKG_READ_TOKEN}'",
+        codex_mcp_add_http_cmd: "codex mcp add ekg --url ${shell_quote(base)}/mcp --bearer-token-env-var EKG_READ_TOKEN",
+        otlp_endpoint: base, otlp_protocol: "http/protobuf", otlp_env_command: "ekg env --otel --json",
+        next_steps: ["Start the collector with ekg start", "Run ekg doctor --json",
+                     "Set OTLP variables privately in the instrumented process using ekg env --otel --reveal",
+                     "Run ekg integrations --json to choose social accounts", "Run ekg diagnose --json"],
+    }
+}
+
+priv fn otel_env(cfg: Settings, project: str, json: bool, reveal: bool) -> str {
+    let base = base_url(cfg)
+    let key = if reveal { cfg.ingest_key.clone() } else { "<ingest-key>" }
+    let headers = "Authorization=Bearer%20$key,X-Ekg-Project=$project"
+    if json {
+        let out = std.json.object()
+        out.push("OTEL_EXPORTER_OTLP_ENDPOINT", quoted(base))
+        out.push("OTEL_EXPORTER_OTLP_PROTOCOL", quoted("http/protobuf"))
+        out.push("OTEL_EXPORTER_OTLP_HEADERS", quoted(headers))
+        return "${out.finish().encode()}\n"
+    }
+    """
+    export OTEL_EXPORTER_OTLP_ENDPOINT='$base'
+    export OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'
+    export OTEL_EXPORTER_OTLP_HEADERS='$headers'
+
+    """
+}
+
+priv fn secret_action(cfg: Settings, args: Vec<str>) -> str needs { std.sys.Stdio, std.sys.Fs } fails { Invalid } {
+    let id = args.get(2) ?? ""
+    if (args.get(1) ?? "") != "set" || !slug(id) || !args.contains("--stdin") {
+        fail Invalid { reason: "Use ekg secret set ACCOUNT_ID --stdin with input from a secret manager" }
+    }
+    let input = std.sys.Stdio.read_all_bytes(65536) ?? fail Invalid { reason: "Cannot read secret" }
+    let text = input.to_str() ?? fail Invalid { reason: "Expected UTF-8" }
+    let value = text.trim()
+    if value.is_empty() || !no_lines(value) { fail Invalid { reason: "Expected one nonempty line" } }
+    let dir = std.path.join(cfg.home, "secrets")
+    std.sys.Fs.make_dir_all(dir) ?? fail Invalid { reason: "Cannot create the secrets directory" }
+    std.sys.Fs.write_atomic(std.path.join(dir, id), value) ?? fail Invalid { reason: "Cannot save credential" }
+    """
+        {"stored":true,"account":${j(id)}}
+        """
+}

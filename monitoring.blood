@@ -1,0 +1,221 @@
+namespace ekg
+
+@derive(sql.Row, std.Json)
+priv struct Monitor {
+    id: i64, project: str, name: str, url: str, every_s: i64, next_ms: i64, status: i64,
+    checked_ms: i64, failures: i64, active: i64,
+}
+
+@derive(sql.Row, std.Json)
+priv struct Rule {
+    id: i64, project: str, name: str, metric: str, direction: str, threshold: f64,
+    minutes: i64, next_ms: i64, active: i64,
+}
+
+@derive(sql.Row, std.Json)
+priv struct Incident {
+    id: i64, project: str, name: str, detail: str, opened_ms: i64, closed_ms: i64, ack_ms: i64,
+}
+
+@derive(sql.Row, Copy)
+priv struct Id { id: i64 }
+
+priv fn monitors(project: str) -> Vec<Monitor> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM monitors WHERE project=$project ORDER BY name".query_as<Monitor>()?
+}
+
+priv fn rules(project: str) -> Vec<Rule> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM rules WHERE project=$project ORDER BY name".query_as<Rule>()?
+}
+
+priv fn incidents(project: str) -> Vec<Incident> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM incidents WHERE project=$project ORDER BY closed_ms=0 DESC,id DESC LIMIT 200".query_as<Incident>()?
+}
+
+priv fn add_monitor(project: str, v: std.json.Value, t: i64) -> Monitor needs { sql.Db } fails { sql.Error, Invalid } {
+    let name = get(v, "name").trim()
+    let address = get(v, "url").trim()
+    let every = integer(v, "every_s", 60)
+    if name.is_empty() || name.len() > 80 || !no_lines(name) { fail Invalid { reason: "Give the monitor a short name" } }
+    if !allowed_address(address) || address.contains("#") {
+        fail Invalid { reason: "Choose HTTPS or an explicit loopback port" }
+    }
+    if every < 10 || every > 86400 { fail Invalid { reason: "Choose a check interval between 10 and 86400 seconds" } }
+    let m = sql"""
+        INSERT OR IGNORE INTO monitors(project,name,url,every_s,next_ms) VALUES($project,$name,$address,$every,$t) RETURNING *
+        """.returning_opt<Monitor>()?
+    m ?? fail Invalid { reason: "Monitor name already in use" }
+}
+
+priv fn add_rule(project: str, v: std.json.Value, t: i64) -> Rule needs { sql.Db } fails { sql.Error, Invalid } {
+    let name = get(v, "name").trim()
+    let metric = get(v, "metric")
+    let minutes = integer(v, "minutes", 5)
+    let direction = first(get(v, "direction"), "above")
+    let threshold = decimal(v, "threshold", -1.0)
+    if name.is_empty() || name.len() > 80 || !no_lines(name) { fail Invalid { reason: "Give the rule a short name" } }
+    if direction != "above" && direction != "below" { fail Invalid { reason: "Choose above or below" } }
+    if minutes < 1 || minutes > 10080 || !std.f64.is_finite(threshold) || threshold < 0.0 {
+        fail Invalid { reason: "Choose a non-negative threshold and a 1–10080 minute window" }
+    }
+    if !(metric == "error_pct" || metric == "errors" || metric == "p95_ms" || metric == "requests" ||
+         metric == "signals" || metric == "events" || metric == "clicks" || metric == "social" ||
+         metric == "uptime_pct" || metric == "failed_posts" || metric == "heartbeats") {
+        fail Invalid { reason: "Unknown alert metric" }
+    }
+    let r = sql"""
+        INSERT OR IGNORE INTO rules(project,name,metric,direction,threshold,minutes,next_ms)
+        VALUES($project,$name,$metric,$direction,$threshold,$minutes,$t) RETURNING *
+        """.returning_opt<Rule>()?
+    r ?? fail Invalid { reason: "Rule name already in use" }
+}
+
+priv fn transition(tx: sql.Tx, project: str, name: str, detail: str, firing: bool, t: i64, notify: bool)
+    needs { sql.Db } fails { sql.Error } {
+    let existing = tx.scalar_opt<i64>(sql"SELECT id FROM incidents WHERE project=$project AND name=$name AND closed_ms=0 LIMIT 1")?
+    if firing == existing.is_some() { return }
+    let id = if existing is .Some(n) {
+        let _ = tx.exec(sql"UPDATE incidents SET closed_ms=$t WHERE id=$n AND closed_ms=0")?
+        n
+    } else {
+        tx.returning_one<Id>(sql"""
+            INSERT INTO incidents(project,name,detail,opened_ms) VALUES($project,$name,$detail,$t) RETURNING id
+            """)?.id
+    }
+    if notify {
+        let label = if firing { "opened" } else { "resolved" }
+        let _ = tx.exec(sql"INSERT INTO notices(incident_id,transition,next_ms) VALUES($id,$label,$t)")?
+    }
+}
+
+priv fn change_watch(project: str, kind: str, id: i64, action: str, t: i64, notify: bool)
+    needs { sql.Db } fails { sql.Error, Invalid } {
+    if kind == "incidents" {
+        if action != "ack" { fail Invalid { reason: "Unknown incident action" } }
+        let n = sql"UPDATE incidents SET ack_ms=$t WHERE project=$project AND id=$id AND closed_ms=0".exec()?
+        if n != 1 { fail Invalid { reason: "No matching open incident" } }
+        return
+    }
+    if kind != "monitors" && kind != "rules" { fail Invalid { reason: "Unknown watch type" } }
+    if action != "pause" && action != "resume" && action != "delete" { fail Invalid { reason: "Unknown action" } }
+    let table = sql.ident(kind)
+    let active: i64 = if action == "resume" { 1 } else { 0 }
+    let prefix = if kind == "monitors" { "Uptime" } else { "Rule" }
+    sql.tx_write({ mut tx =>
+        let name = tx.scalar_opt<str>(sql"SELECT name FROM $table WHERE project=$project AND id=$id")? ??
+            fail Invalid { reason: "Unknown monitor or rule" }
+        if action == "delete" {
+            let _ = tx.exec(sql"DELETE FROM $table WHERE project=$project AND id=$id")?
+        } else {
+            let _ = tx.exec(sql"UPDATE $table SET active=$active,next_ms=$t WHERE project=$project AND id=$id")?
+        }
+        if active == 0 { transition(tx, project, "$prefix · $name", "", false, t, notify)? }
+    })?
+}
+
+priv fn check_one(t: i64, notify: bool) -> bool needs { sql.Db, std.sys.Clock, Transport } fails { sql.Error } {
+    let next = sql"SELECT * FROM monitors WHERE active=1 AND next_ms<=$t ORDER BY next_ms,id LIMIT 1".query_opt<Monitor>()?
+    let .Some(m) = next else { return false }
+    let lease = t + m.every_s * 1000
+    let acquired = sql"UPDATE monitors SET next_ms=$lease WHERE id=${m.id} AND next_ms=${m.next_ms} AND active=1".exec()?
+    if acquired == 0 { return true }
+    let start = std.sys.Clock.now()
+    let result = Transport.send(Outgoing { address: m.url.clone(), timeout_ms: 9000 })
+    let elapsed = (std.sys.Clock.now() - start).to_f64() / 1_000_000.0
+    let ok = result.status >= 200 && result.status < 400
+    let status = result.status
+    let failures = if ok { 0 } else { m.failures + 1 }
+    let level = if ok { "info" } else { "error" }
+    let detail = if status == 0 { "Transport error ${result.error}" } else { "HTTP $status" }
+    let attrs = """
+        {"status":$status,"error":${result.error},"monitor_id":${m.id}}
+        """
+    sql.tx_write({ mut tx =>
+        let n = tx.exec(sql"""
+            UPDATE monitors SET checked_ms=$t,status=$status,failures=$failures
+            WHERE id=${m.id} AND active=1 AND next_ms=$lease
+            """)?
+        if n == 1 {
+            let _ = tx.exec(sql"""
+                INSERT INTO signals(project,at_ms,kind,source,name,level,value,unit,trace_id,span_id,parent_id,session_id,campaign,attrs)
+                VALUES(${m.project},$t,'check',${m.name},$detail,$level,$elapsed,'ms','','','','','',$attrs)
+                """)?
+            if ok || failures >= 2 { transition(tx, m.project, "Uptime · ${m.name}", detail, !ok, t, notify)? }
+        }
+    })?
+    true
+}
+
+priv fn evaluate(rule: Rule, t: i64) -> Option<f64> needs { sql.Db } fails { sql.Error } {
+    let w = Window { start: t - rule.minutes * MINUTE, end: t + 1 }
+    let c = totals(rule.project, w)?
+    let x: f64 = match rule.metric {
+        "requests" => c.requests.to_f64()
+        "signals" => c.signals.to_f64()
+        "errors" => c.errors.to_f64()
+        "events" => c.events.to_f64()
+        "clicks" => c.clicks.to_f64()
+        "social" => c.social.to_f64()
+        "uptime_pct" if c.checks > 0 => percentage(c.checks - c.down, c.checks)
+        "error_pct" if c.requests > 0 => percentage(c.failed, c.requests)
+        "p95_ms" if c.requests > 0 => quantile(rule.project, w, c.requests, 95)?
+        "failed_posts" => sql"""
+            SELECT count(*) FROM signals WHERE project=${rule.project} AND kind='post' AND level='error'
+            AND at_ms>=${w.start} AND at_ms<${w.end}
+            """.scalar<i64>()?.to_f64()
+        "heartbeats" => sql"""
+            SELECT count(*) FROM signals WHERE project=${rule.project} AND kind='heartbeat'
+            AND at_ms>=${w.start} AND at_ms<${w.end}
+            """.scalar<i64>()?.to_f64()
+        _ => return .None
+    }
+    .Some(x)
+}
+
+priv fn evaluate_one(t: i64, notify: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(rule) = sql"SELECT * FROM rules WHERE active=1 AND next_ms<=$t ORDER BY next_ms,id LIMIT 1".query_opt<Rule>()? else { return false }
+    let value = evaluate(rule, t)?
+    sql.tx_write({ mut tx =>
+        let n = tx.exec(sql"UPDATE rules SET next_ms=${t + MINUTE} WHERE id=${rule.id} AND active=1 AND next_ms=${rule.next_ms}")?
+        if n == 1 && value is .Some(x) {
+            let fired = if rule.direction == "above" { x > rule.threshold } else { x < rule.threshold }
+            let detail = "${rule.metric} ${fmt(x, 2)} · ${rule.direction} ${rule.threshold} over ${rule.minutes}m"
+            transition(tx, rule.project, "Rule · ${rule.name}", detail, fired, t, notify)?
+        }
+    })?
+    true
+}
+
+@derive(sql.Row)
+priv struct Notice { id: i64, incident_id: i64, transition: str, attempts: i64 }
+
+priv fn notify_one(address: str, t: i64) -> bool needs { sql.Db, Transport } fails { sql.Error } {
+    if address.is_empty() { return false }
+    let .Some(task) = sql"""
+        SELECT * FROM notices WHERE state='pending' AND next_ms<=$t ORDER BY next_ms,id LIMIT 1
+        """.query_opt<Notice>()? else { return false }
+    let incident = sql"SELECT * FROM incidents WHERE id=${task.incident_id}".query_one<Incident>()?
+    let body = """
+        {"event":${j(task.transition)},"incident":${std.json.encode(incident)}}
+        """
+    let res = Transport.send(json_post(address, ["Idempotency-Key: ekg-notice-${task.id}"], body))
+    let state = if accepted(res) { "sent" } else if task.attempts >= 4 { "failed" } else { "pending" }
+    let _ = sql"""
+        UPDATE notices SET attempts=attempts+1,state=$state,next_ms=${t + (task.attempts + 1) * MINUTE}
+        WHERE id=${task.id}
+        """.exec()?
+    true
+}
+
+priv fn observe(cfg: Settings) needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Transport } {
+    let notify = !cfg.alerts.is_empty() && !cfg.demo
+    while true {
+        let t = now()
+        let monitored = if cfg.demo { false } else {
+            check_one(t, notify) catch { e => { std.sys.Stdio.eprintln("ekg · monitor failed ($e)"); false } }
+        }
+        let evaluated = evaluate_one(t, notify) catch { e => { std.sys.Stdio.eprintln("ekg · rule evaluation failed ($e)"); false } }
+        if notify { let _ = notify_one(cfg.alerts, t) ?? false }
+        std.tasks.sleep(std.time.millis(if monitored || evaluated { 10 } else { 1000 })) ?? return
+    }
+}

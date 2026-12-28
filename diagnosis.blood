@@ -1,0 +1,140 @@
+namespace ekg
+
+@derive(sql.Row, std.Json)
+priv struct ProjectInfo { project: str, signals: i64, last_ms: i64 }
+
+priv fn projects() -> Vec<ProjectInfo> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT project,count(*) AS signals,max(at_ms) AS last_ms FROM signals GROUP BY project ORDER BY last_ms DESC LIMIT 100".query_as<ProjectInfo>()?
+}
+
+@derive(sql.Row, std.Json)
+priv struct Moment {
+    at_ms: i64, kind: str, name: str, source: str, campaign: str,
+}
+
+@derive(std.Json)
+priv struct Comparison {
+    marker: Moment, minutes: i64, requests_before: i64, requests_after: i64,
+    events_before: i64, events_after: i64, errors_before: i64, errors_after: i64,
+}
+
+priv fn comparisons(project: str, w: Window) -> Vec<Comparison> needs { sql.Db } fails { sql.Error } {
+    let marks = sql"""
+        SELECT at_ms,kind,name,source,campaign FROM signals WHERE project=$project AND at_ms>=${w.start} AND at_ms<${w.end}
+        AND (kind='deploy' OR (kind='post' AND name IN ('sent','simulated'))) ORDER BY at_ms DESC LIMIT 4
+        """.query_as<Moment>()?
+    let rows: Vec<Comparison> = []
+    for m in marks {
+        let minutes = std.num.min<i64>(30, (w.end - m.at_ms) / MINUTE)
+        if minutes < 1 { continue }
+        let a = totals(project, Window { start: m.at_ms - minutes * MINUTE, end: m.at_ms })?
+        let b = totals(project, Window { start: m.at_ms, end: m.at_ms + minutes * MINUTE })?
+        rows.push(Comparison { marker: m.clone(), minutes, requests_before: a.requests, requests_after: b.requests,
+                              events_before: a.events, events_after: b.events, errors_before: a.errors, errors_after: b.errors })
+    }
+    rows
+}
+
+@derive(std.Json)
+priv struct Trend { account: str, metric: str, latest: f64, delta: Option<f64>, last_ms: i64 }
+
+@derive(std.Json)
+priv struct Diagnosis {
+    project: str, technical: str, audience: str, summary: str,
+    last_signal_ms: i64, requests: i64, request_delta: i64, error_pct: f64, previous_error_pct: f64,
+    p95_ms: Option<f64>, previous_p95_ms: Option<f64>, uptime_pct: Option<f64>,
+    sessions: i64, session_delta: i64, events: i64, event_delta: i64, clicks: i64,
+    posts: i64, social: Vec<Trend>, campaigns: Vec<Campaign>, comparisons: Vec<Comparison>,
+    attention: Vec<str>, next_actions: Vec<str>,
+}
+
+priv fn diagnose(cfg: Settings, project: str, w: Window) -> Diagnosis needs { sql.Db } fails { sql.Error } {
+    let p = pulse(project, w)?
+    let c = p.current.clone()
+    let prev = p.previous.clone()
+    let alerts: Vec<str> = []
+    let next: Vec<str> = []
+    if p.open_incidents > 0 {
+        alerts.push("${p.open_incidents} open incident(s)")
+        next.push("ekg_incidents_list")
+    }
+    if c.errors > 0 {
+        let problems = issues(project, w)?
+        if problems.get_view(0) is .Some(top) {
+            alerts.push("${c.errors} errors. Most frequent in ${top.source} · ${short(top.name, 120)} (${top.count})")
+            next.push("ekg_issues")
+        }
+    }
+    let failed = sql"SELECT count(*) FROM posts WHERE project=$project AND state IN ('failed','uncertain')".scalar<i64>()?
+    if failed > 0 { alerts.push("$failed failed or uncertain deliveries"); next.push("ekg_posts_list") }
+    if c.spans + c.metrics + c.logs == 0 {
+        alerts.push("No spans, logs or metrics in this window")
+        next.push("ekg_otel_snippet")
+    }
+    let trends: Vec<Trend> = []
+    let rising: i64 = 0
+    let falling: i64 = 0
+    for s in series(project, w, "social")? {
+        let d = s.latest - s.initial
+        if s.samples > 1 && (s.name == "followers" || s.name == "stars" || s.name == "subscribers" || s.name == "members") {
+            if d > 0.0 { rising += 1 }
+            if d < 0.0 { falling += 1 }
+        }
+        if trends.len() < 12 {
+            trends.push(Trend { account: s.source.clone(), metric: s.name.clone(), latest: s.latest,
+                                delta: if s.samples > 1 { .Some(d) } else { .None }, last_ms: s.at_ms })
+        }
+    }
+    if trends.is_empty() && accounts_for(cfg, project).is_empty() {
+        alerts.push("Social reach is unmeasured. No profiles are connected")
+        next.push("ekg_integration_guide")
+    }
+    let audience = if rising > 0 && falling == 0 { "growing" }
+                   else if rising > 0 && falling > 0 { "mixed" }
+                   else if falling > 0 { "declining" }
+                   else { p.audience.clone() }
+    let summary = if c.signals == 0 {
+        "No recent evidence for $project. Check instrumentation before calling it inactive."
+    } else {
+        "$project · ${p.state} service status, $audience audience. ${c.requests} root requests, ${c.visitors} sessions, ${c.events} product events, ${c.clicks} tracked clicks."
+    }
+    let prior = Window { start: w.start - (w.end - w.start), end: w.start }
+    let campaigns_here = campaigns(project, w)?
+    Diagnosis {
+        project: project.clone(), technical: p.state.clone(), audience, summary, last_signal_ms: c.last_ms,
+        requests: c.requests, request_delta: c.requests - prev.requests, error_pct: p.error_pct,
+        previous_error_pct: percentage(prev.failed, prev.requests),
+        p95_ms: if c.requests > 0 { .Some(p.p95_ms) } else { .None },
+        previous_p95_ms: if prev.requests > 0 { .Some(quantile(project, prior, prev.requests, 95)?) } else { .None },
+        uptime_pct: p.uptime_pct, sessions: c.visitors, session_delta: c.visitors - prev.visitors,
+        events: c.events, event_delta: c.events - prev.events, clicks: c.clicks,
+        posts: c.published, social: trends, campaigns: campaigns_here.slice(0, std.num.min<u64>(5, campaigns_here.len())),
+        comparisons: comparisons(project, w)?, attention: alerts, next_actions: next,
+    }
+}
+
+@derive(std.Json)
+priv struct Readiness {
+    project: str, version: str, database: str, collector: str, mcp_http: str, mcp_stdio: str,
+    telemetry_last_ms: Option<i64>, social_last_ms: Option<i64>, active_monitors: i64, open_incidents: i64,
+    queued_posts: i64, accounts: Vec<AccountInfo>, next_steps: Vec<str>,
+}
+
+priv fn readiness(cfg: Settings, project: str) -> Readiness needs { sql.Db } fails { sql.Error } {
+    let telemetry = sql"SELECT max(at_ms) FROM signals WHERE project=$project AND kind IN ('log','metric','span')".scalar_opt<i64>()?
+    let social = sql"SELECT max(at_ms) FROM signals WHERE project=$project AND kind='social'".scalar_opt<i64>()?
+    let count = sql"SELECT count(*) FROM monitors WHERE project=$project AND active=1".scalar<i64>()?
+    let open = sql"SELECT count(*) FROM incidents WHERE project=$project AND closed_ms=0".scalar<i64>()?
+    let queued = sql"SELECT count(*) FROM posts WHERE project=$project AND state IN ('queued','retry')".scalar<i64>()?
+    let accounts = accounts_for(cfg, project)
+    let steps: Vec<str> = []
+    if telemetry.is_none() { steps.push("Use ekg_otel_snippet, send a trace and verify it with ekg_search_signals") }
+    if accounts.is_empty() { steps.push("Use ekg_integration_guide to choose a network") }
+    if count == 0 { steps.push("Use ekg_monitor_add for a public health endpoint") }
+    if open > 0 { steps.push("Review ekg_incidents_list") }
+    Readiness {
+        project: project.clone(), version: VERSION, database: "ready", collector: base_url(cfg),
+        mcp_http: "${base_url(cfg)}/mcp", mcp_stdio: "ekg mcp", telemetry_last_ms: telemetry,
+        social_last_ms: social, active_monitors: count, open_incidents: open, queued_posts: queued, accounts, next_steps: steps,
+    }
+}

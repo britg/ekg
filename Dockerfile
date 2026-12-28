@@ -28,7 +28,7 @@ COPY LICENSE /usr/share/doc/ekg/LICENSE
 COPY licenses /usr/share/doc/ekg/licenses
 WORKDIR /data
 USER 10001:10001
-ENV EKG_LISTEN=0.0.0.0 EKG_DB=/data/ekg.sqlite
+ENV EKG_HOME=/data/.ekg EKG_LISTEN=0.0.0.0 EKG_DB=/data/ekg.sqlite
 EXPOSE 7331
 ENTRYPOINT ["ekg"]
 CMD ["serve"]

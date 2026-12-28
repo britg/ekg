@@ -7,6 +7,8 @@ priv extern service FileMode {
 
 priv struct Settings {
     demo: bool = false,
+    home: str = "",
+    read_key: str = "",
     port: u16 = 7331,
     external: bool = false,
     db: str = "ekg.sqlite",
@@ -16,35 +18,48 @@ priv struct Settings {
     origin: str = "",
     retention: i64 = 30,
     accounts: Vec<Account> = [],
+    alerts: str = "",
+    public_status: bool = false,
 }
 
 priv fn env(key: str) -> str needs { std.sys.Env } {
     std.sys.Env.var(key) ?? ""
 }
 
-priv fn configuration(demo: bool) -> Settings needs { std.sys.Env, std.sys.Fs } fails { Invalid } {
+priv fn configuration(demo: bool, managed: bool) -> Settings needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Invalid } {
     let port = std.num.parse_u64(first(env("EKG_PORT"), "7331")) ?? 0
     if port == 0 || port > 65535 { fail Invalid { reason: "EKG_PORT must be 1–65535" } }
     if demo { return Settings { demo: true, port: port.to_u16(), project: "orbit", accounts: demo_accounts() } }
-    let owner_key = env("EKG_TOKEN")
+    let home = home_dir()?
+    let (owner_key, ingest_key, read_key) = if managed { credentials(home)? } else {
+        (env("EKG_TOKEN"), env("EKG_INGEST_TOKEN"), env("EKG_READ_TOKEN"))
+    }
     if owner_key.len() < 24 || !slug(owner_key) {
         fail Invalid { reason: "Set EKG_TOKEN to 24–64 characters. Run 'ekg keygen' for a random key." }
     }
-    let ingest_key = env("EKG_INGEST_TOKEN")
+    if !read_key.is_empty() && (read_key.len() < 24 || !slug(read_key) || read_key == owner_key || read_key == ingest_key) {
+        fail Invalid { reason: "EKG_READ_TOKEN must be a distinct 24–64 character key" }
+    }
     if !ingest_key.is_empty() && (ingest_key.len() < 24 || !slug(ingest_key) || owner_key == ingest_key) {
         fail Invalid { reason: "EKG_INGEST_TOKEN must be a distinct 24–64 character key" }
     }
-    let project = first(env("EKG_PROJECT"), "default")
+    let project = first(option(std.os.args(), "--project"), first(env("EKG_PROJECT"), "default"))
     if !slug(project) { fail Invalid { reason: "Invalid EKG_PROJECT" } }
     let retention = std.num.parse_i64(first(env("EKG_RETENTION_DAYS"), "30")) ?? -1
     if retention < 1 || retention > 3650 { fail Invalid { reason: "EKG_RETENTION_DAYS must be 1–3650" } }
     let listen = first(env("EKG_LISTEN"), "127.0.0.1")
     if listen != "127.0.0.1" && listen != "0.0.0.0" { fail Invalid { reason: "EKG_LISTEN must be 127.0.0.1 or 0.0.0.0" } }
     let origin = env("EKG_ORIGIN")
-    if !origin.is_empty() && (!origin.starts_with("https://") || origin.ends_with("/")) {
+    if !origin.is_empty() && (!origin.starts_with("https://") || !allowed_address(origin) || origin.contains("'") || origin.split("/").len() != 3) {
         fail Invalid { reason: "EKG_ORIGIN must be an HTTPS origin without a trailing slash" }
     }
-    Settings { port: port.to_u16(), external: listen == "0.0.0.0", db: first(env("EKG_DB"), "ekg.sqlite"),
+    let alerts = env("EKG_ALERT_WEBHOOK")
+    if !alerts.is_empty() && !allowed_address(alerts) { fail Invalid { reason: "Invalid EKG_ALERT_WEBHOOK" } }
+    if !managed && env("EKG_DB").is_empty() {
+        std.sys.Fs.make_dir_all(home) ?? fail Invalid { reason: "Cannot create EKG_HOME" }
+    }
+    let fallback_db = std.path.join(home, "ekg.sqlite")
+    Settings { home, read_key, alerts, public_status: env("EKG_PUBLIC_STATUS") == "1", port: port.to_u16(), external: listen == "0.0.0.0", db: first(env("EKG_DB"), fallback_db),
                owner_key, ingest_key, project, origin, retention, accounts: load_accounts()? }
 }
 
@@ -67,6 +82,8 @@ priv fn serve(cfg: Settings) needs { sql.Db, Transport, std.tasks.Tasks, std.sys
         scope {
             let worker = fork { background(cfg) }
             defer std.tasks.Task.cancel(move worker)
+            let watcher = fork { observe(cfg) }
+            defer std.tasks.Task.cancel(move watcher)
             http.serve_on_signals(listener, signals, options, { _ => .Continue })?
         }
     }
@@ -75,6 +92,31 @@ priv fn serve(cfg: Settings) needs { sql.Db, Transport, std.tasks.Tasks, std.sys
 priv fn usage() -> str {
     """
     ekg $VERSION    technical + social observability
+
+      ekg init      initialize private storage and keys
+      ekg start     initialize and serve at 127.0.0.1:7331
+      ekg env       print OTLP settings (key hidden unless --reveal)
+      ekg doctor    check the database, collector and setup progress
+      ekg mcp       serve MCP over stdio (optional --read-only)
+      ekg skill     print the agent setup guide
+      ekg openapi   print the OpenAPI schema for the tool and ingest endpoints
+      ekg tools     list operations, arguments and write permissions
+      ekg call NAME run a tool with a JSON object or --stdin
+      ekg diagnose  check service health and audience change
+      ekg pulse     compare activity and latency over --range 24h
+      ekg search    search events by --kind, --source, --level or --q
+      ekg record    save an event with --name NAME and optional --kind TYPE
+      ekg status    show the last signals and setup gaps
+      ekg otel      get instrumentation steps for --stack NAME
+      ekg integrations   list network requirements
+      ekg posts     list deliveries
+      ekg post preview --to ACCOUNT --text MESSAGE
+      ekg monitors  manage uptime checks with add, change and list
+      ekg rules     manage alert thresholds with add, change and list
+      ekg incidents review or acknowledge an incident
+      ekg accounts  list connected social profiles
+      ekg secret set ACCOUNT --stdin   read a secret from a private pipe
+      ekg key ROLE  print one of owner, ingest, reader
 
       ekg demo      explore a temporary project on 127.0.0.1:7331
       ekg probe URL check an HTTPS endpoint once
@@ -91,7 +133,21 @@ priv fn usage() -> str {
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         provide { FileMode } { let _ = FileMode.mask(63) }
-        let action = std.sys.Env.arg(0) ?? "help"
+        let args = std.os.args()
+        let action = args.get(0) ?? "help"
+        if args.contains("--help") || args.contains("-h") || action == "help" {
+            std.sys.Stdio.write_out(command_help(args)) ?? return 1
+            return 0
+        }
+        if action == "skill" || action == "openapi" {
+            let body = if action == "skill" { skill_guide() } else { openapi() }
+            std.sys.Stdio.write_out(body) ?? return 1
+            return 0
+        }
+        if action == "tools" { return cli_tools(args.contains("--read-only")) }
+        if !known_command(args) {
+            return cli_print(command_error("unknown_command", "Unknown ekg command", "Run ekg --help to list commands"))
+        }
         if action == "version" || action == "--version" {
             std.sys.Stdio.write_out("ekg $VERSION\n") ?? return 1
             return 0
@@ -114,16 +170,32 @@ pub fn main() -> u8 {
             std.sys.Stdio.write_out("$key\n") ?? return 1
             return 0
         }
-        if action != "demo" && action != "serve" {
-            std.sys.Stdio.write_out(usage()) ?? return 1
-            if action == "--help" || action == "-h" || action == "help" { return 0 }
-            return 2
-        }
-        let cfg = configuration(action == "demo") catch {
+        let cfg = configuration(action == "demo", action != "serve") catch {
             Invalid { reason } => {
                 std.sys.Stdio.eprintln("ekg · $reason")
                 return 2
             }
+        }
+        if action == "key" {
+            let secret = match args.get(1) ?? "" {
+                "owner" => cfg.owner_key.clone()
+                "reader" => cfg.read_key.clone()
+                "ingest" => cfg.ingest_key.clone()
+                _ => return 2
+            }
+            std.sys.Stdio.write_out("$secret\n") ?? return 1
+            return 0
+        }
+        if action == "env" {
+            std.sys.Stdio.write_out(otel_env(cfg, cfg.project, args.contains("--json"), args.contains("--reveal"))) ?? return 1
+            return 0
+        }
+        if action == "secret" {
+            let message = secret_action(cfg, args) catch {
+                Invalid { reason } => { std.sys.Stdio.eprintln(reason); return 2 }
+            }
+            std.sys.Stdio.write_out("$message\n") ?? return 1
+            return 0
         }
         try {
             provide { Curl, SystemTransport, std.tasks.PoolTasks } {
@@ -132,7 +204,23 @@ pub fn main() -> u8 {
                 if cfg.demo {
                     provide { sql.sqlite.Memory } { serve(cfg)? }
                 } else {
-                    provide { sql.sqlite.Open(cfg.db, .{}) } { serve(cfg)? }
+                    provide { sql.sqlite.Open(cfg.db, .{}) } {
+                        if action == "serve" || action == "start" {
+                            serve(cfg)?
+                        } else {
+                            migrate()?
+                            if action == "init" {
+                                let info = setup_info(cfg)
+                                if args.contains("--json") {
+                                    std.sys.Stdio.write_out("${std.json.encode(info)}\n")?
+                                } else {
+                                    std.sys.Stdio.write_out("Ready in ${cfg.home}\nStart with ekg start\nConnect your agent with ${info.mcp_stdio_cmd}\n")?
+                                }
+                            } else {
+                                return cli(cfg, args)
+                            }
+                        }
+                    }
                 }
             }
         } catch {
