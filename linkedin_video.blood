@@ -1,0 +1,68 @@
+namespace ekg
+
+priv struct LinkedPart {address:str,start:u64,size:u64}
+
+priv fn linkedin_parts(data:std.json.Value,total:i64) -> Option<Vec<LinkedPart>> {
+    let entries=items(field(data,"uploadInstructions"))
+    if entries.is_empty() || entries.len()>128 || total<=0 || total>MEDIA_MAX {return .None}
+    let parts:Vec<LinkedPart>=[]
+    let next:i64=0
+    for item in entries {
+        let address=get(item,"uploadUrl")
+        let start=integer(item,"firstByte",-1)
+        let last=integer(item,"lastByte",-1)
+        if !allowed_address(address) || address.contains("#") ||
+            !(address.starts_with("https://www.linkedin.com/dms-uploads/") || address.starts_with("https://www.linkedin.com/dms-mpf-uploads/")) {
+            return .None
+        }
+        // The last instruction can describe a whole part, even for a file
+        // smaller than one part. Never read beyond the actual end of file.
+        if start!=next || start>=total || last<start || last-start>=67108864 {return .None}
+        next=std.num.min<i64>(total,last+1)
+        parts.push(LinkedPart {address,start:start.to_u64(),size:(next-start).to_u64()})
+    }
+    if next!=total {return .None}
+    .Some(parts)
+}
+
+priv fn linkedin_part_id(header:str) -> Option<str> {
+    let id=header.trim()
+    if id.len()>=2 && id.starts_with("\"") && id.ends_with("\"") {id=id[1..id.len()-1].clone()}
+    if id.is_empty() || id.len()>8192 || !no_lines(id) || id.contains("\"") || id.contains(" ") {return .None}
+    .Some(id.clone())
+}
+
+priv fn linkedin_video(cfg:Settings,a:Account,p:Post,f:Asset) -> Delivery needs {Transport,std.sys.Fs,sql.Db} {
+    let url="https://api.linkedin.com/rest/videos"
+    let body="""
+        {"initializeUploadRequest":{"owner":${j(a.actor)},"fileSizeBytes":${f.total_bytes},"uploadCaptions":false,"uploadThumbnail":false}}
+        """
+    let ticket=Transport.send(json_post("$url?action=initializeUpload",linkedin_auth(a),body))
+    if !accepted(ticket) {return rejection(ticket,true)}
+    let value=field(response_data(ticket),"value")
+    let id=get(value,"video")
+    let token=field(value,"uploadToken").as_str() ?? ""
+    if !id.starts_with("urn:li:video:") || !slug(id[13..]) || token.len()>8192 || !no_lines(token) {
+        return failed("LinkedIn did not return a valid video upload session.")
+    }
+    let parts=linkedin_parts(value,f.total_bytes) ?? return failed("LinkedIn returned invalid upload locations or byte ranges.")
+    if !reserve_upload(p,id) {return failed("Unable to save the LinkedIn upload identifier. No video was sent.")}
+    let tags:Vec<str>=[]
+    for part in parts {
+        let data=read_asset(cfg,f,part.start,part.size) ?? return file_failure()
+        let res=Transport.send(Outgoing {method:"PUT",address:part.address.clone(),payload:data,
+            headers:["Content-Type: application/octet-stream"],timeout_ms:120000})
+        if !accepted(res) {return failed("LinkedIn video transfer interrupted. No post was requested. Check the file and retry.")}
+        let tag=linkedin_part_id(res.etag) ?? return failed("Missing LinkedIn video part receipt. No post was requested.")
+        tags.push(tag)
+    }
+    let finalize="""
+        {"finalizeUploadRequest":{"video":${j(id)},"uploadToken":${j(token)},"uploadedPartIds":${std.json.encode(tags)}}}
+        """
+    let done=Transport.send(json_post("$url?action=finalizeUpload",linkedin_auth(a),finalize))
+    if accepted(done) {return processing(id,"Waiting for the LinkedIn video",10)}
+    if done.status==0 || done.status==408 || done.status>=500 {
+        return processing(id,"Checking whether LinkedIn processed the video",20)
+    }
+    failed("LinkedIn declined the video upload (HTTP ${done.status}). Check the account and upload rights. No post was requested.")
+}

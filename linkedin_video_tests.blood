@@ -1,0 +1,95 @@
+namespace ekg
+
+priv layer LinkedTransfer:Transport {
+    fn send(req:Outgoing) -> Reply {
+        if req.method=="PUT" {
+            assert req.headers==["Content-Type: application/octet-stream"]
+            if req.address=="https://www.linkedin.com/dms-uploads/a?signature=first-private" {
+                assert req.payload.len()==4096 && std.bytes.starts_with(req.payload[4..8],b"ftyp")
+                return Reply {status:200,etag:"\"/signed/id-A\""}
+            }
+            assert req.address=="https://www.linkedin.com/dms-uploads/b?signature=second-private"
+            assert req.payload.len()==mp4_sample(81000).len()-4096
+            return Reply {status:200,etag:"/signed/id-B"}
+        }
+        assert req.headers.contains("Authorization: Bearer li-private")
+        let body=std.json.Value.parse_bytes(req.payload) ?? .Null
+        if req.address=="https://api.linkedin.com/rest/videos?action=initializeUpload" {
+            let init=field(body,"initializeUploadRequest")
+            assert integer(init,"fileSizeBytes",0)==mp4_sample(81000).len().to_i64()
+            assert get(init,"owner")=="urn:li:person:member"
+            return Reply {status:200,body:r#"{"value":{"video":"urn:li:video:pending","uploadToken":"opaque-private","uploadInstructions":[{"firstByte":0,"lastByte":4095,"uploadUrl":"https://www.linkedin.com/dms-uploads/a?signature=first-private"},{"firstByte":4096,"lastByte":4194303,"uploadUrl":"https://www.linkedin.com/dms-uploads/b?signature=second-private"}]}}"#}
+        }
+        assert req.address=="https://api.linkedin.com/rest/videos?action=finalizeUpload"
+        let message=field(body,"finalizeUploadRequest")
+        assert get(message,"video")=="urn:li:video:pending" && get(message,"uploadToken")=="opaque-private"
+        let tags=items(field(message,"uploadedPartIds"))
+        assert tags.len()==2 && string(tags[0])=="/signed/id-A" && string(tags[1])=="/signed/id-B"
+        // The worker must poll this URN even if finalization times out.
+        Reply {status:0,error:28}
+    }
+}
+
+priv layer LinkedPublished:Transport {
+    fn send(req:Outgoing) -> Reply {
+        assert req.headers.contains("Authorization: Bearer li-private")
+        if req.method=="GET" {
+            assert req.address=="https://api.linkedin.com/rest/videos/urn%3Ali%3Avideo%3Apending"
+            return Reply {status:200,body:r#"{"id":"urn:li:video:pending","owner":"urn:li:person:member","status":"AVAILABLE"}"#}
+        }
+        assert req.address=="https://api.linkedin.com/rest/posts"
+        let body=std.json.Value.parse_bytes(req.payload) ?? .Null
+        let media=field(field(body,"content"),"media")
+        assert get(media,"id")=="urn:li:video:pending" && get(media,"title")=="April release" && field(media,"altText").is_null()
+        assert get(body,"author")=="urn:li:person:member" && get(body,"commentary")=="Watch the release"
+        Reply {status:201,created_id:"urn:li:share:123"}
+    }
+}
+
+test "LinkedIn joins ordered video parts and recovers from a lost finalize response without reuploading" {
+    let cfg=Settings {home:"/vault",project:"site",accounts:[
+        Account {id:"author",network:"linkedin",actor:"urn:li:person:member",secret:"li-private"}]}
+    provide {std.sys.Host,sql.sqlite.Memory} {
+        provide {std.sys.MemFs()} {
+            migrate()?
+            let t=now()
+            let bytes=mp4_sample(81000)
+            let clip=create_asset(cfg,"site","film.mp4",bytes.view_of(),bytes.len().to_i64(),t)?
+            let d=Draft {text:"Watch the release",targets:["author"],media:Attachments {urls:[clip.reference.clone()],title:"April release"}}
+            assert file_issues(clip,"linkedin").compatible
+            let p=enqueue(cfg,"site",d,t)?[0]
+            provide {LinkedTransfer} {
+                let first=claim_post(t)? ?? fail timezone_error()
+                let result=publish(cfg,first,t)?
+                let saved=list_posts("site","sending",1)?[0]
+                assert saved.remote_id=="urn:li:video:pending" && result.state=="processing"
+                assert !reserve_upload(first,"urn:li:video:other")
+                complete(cfg,first,result,t)?
+            }
+            assert !std.json.encode(list_posts("site","processing",1)?).contains("private")
+            assert post_receipts("site",p.id,10)?.is_empty()
+            provide {LinkedPublished} {
+                assert deliver_one(cfg,t+MINUTE)?
+            }
+            let receipt=post_receipts("site",p.id,10)?[0]
+            assert receipt.state=="sent" && receipt.remote_id=="urn:li:share:123" && receipt.attempt==2
+            assert !std.json.encode(receipt).contains("private")
+        }
+    }
+}
+
+test "LinkedIn video rejects unexpected upload hosts, gaps, overlap, invalid tags and short clips" {
+    let ok="https://www.linkedin.com/dms-uploads/part"
+    for (first,last,address) in [(0i64,98i64,ok.clone()),(1,99,ok.clone()),(0,-1,ok.clone()),(0,99,"https://example.org/dms-uploads/part")] {
+        let data=std.json.Value.parse("{\"uploadInstructions\":[{\"firstByte\":$first,\"lastByte\":$last,\"uploadUrl\":${j(address)}}]}")?
+        assert linkedin_parts(data,100).is_none()
+    }
+    let overlap=std.json.Value.parse(r#"{"uploadInstructions":[{"firstByte":0,"lastByte":9,"uploadUrl":"https://www.linkedin.com/dms-uploads/a"},{"firstByte":9,"lastByte":19,"uploadUrl":"https://www.linkedin.com/dms-uploads/b"}]}"#)?
+    assert linkedin_parts(overlap,20).is_none()
+    assert linkedin_part_id("").is_none() && linkedin_part_id("a\nb").is_none() && linkedin_part_id("\"\"").is_none()
+    let small=Asset {id:"id",reference:"asset:id",project:"site",name:"clip",mime:"video/mp4",created_ms:1,
+        total_bytes:80000,stored_bytes:80000,duration_ms:.Some(2999)}
+    assert !file_issues(small,"linkedin").compatible
+    small.duration_ms=.Some(3000)
+    assert file_issues(small,"linkedin").compatible
+}
