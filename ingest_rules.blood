@@ -3,6 +3,7 @@ namespace ekg
 @derive(sql.Row,std.Json)
 priv struct IngestRule {
     id:i64=0,project:str,action:str,kind:str,source:str,signal_name:str,attr_key:str,redact_field:str,
+    parse_format:str="",on_conflict:str="",
     active:i64=1,created_ms:i64=0,matched:i64=0,affected:i64=0,protected:i64=0,last_match_ms:i64=0,
 }
 
@@ -10,12 +11,15 @@ priv struct IngestRule {
 priv struct IngestPreview {
     rule:IngestRule,window:Window,sampled:i64=0,truncated:bool=false,matched:i64=0,affected:i64=0,
     errors_matched:i64=0,protected:i64=0,
+    malformed:i64=0,conflicts:i64=0,redacted_fields:i64=0,
+    extracted_keys:Vec<ParseKeyPreview> = [],
     note:str="Examines up to 10000 recent stored candidates. Existing rules or retention can hide past matches. A rule affects future imports only. Errors and HTTP failures are protected from drops.",
 }
 
 priv fn define_ingest_rule(project:str,v:std.json.Value) -> IngestRule fails { Invalid } {
     let r=IngestRule {project:project.clone(),action:get(v,"action"),kind:get(v,"kind"),source:get(v,"source"),
-        signal_name:get(v,"signal_name"),attr_key:lower(get(v,"attr_key").trim()),redact_field:get(v,"redact_field")}
+        signal_name:get(v,"signal_name"),attr_key:lower(get(v,"attr_key").trim()),redact_field:get(v,"redact_field"),
+        parse_format:lower(get(v,"parse_format").trim()),on_conflict:lower(get(v,"on_conflict").trim())}
     if !r.kind.is_empty() && !names("span log metric event pageview click deploy heartbeat social").contains(r.kind) {
         fail Invalid {reason:"Choose a supported incoming signal kind"}
     }
@@ -25,10 +29,13 @@ priv fn define_ingest_rule(project:str,v:std.json.Value) -> IngestRule fails { I
     }
     if r.action=="drop" {
         if !names("span log metric event pageview click").contains(r.kind) || r.signal_name.is_empty() ||
-            !r.attr_key.is_empty() || !r.redact_field.is_empty() {
-            fail Invalid {reason:"Drop requires kind and an exact signal_name. Optionally limit the source. Omit redaction fields."}
+            !r.attr_key.is_empty() || !r.redact_field.is_empty() || !r.parse_format.is_empty() || !r.on_conflict.is_empty() {
+            fail Invalid {reason:"Drop requires kind and an exact signal_name. Optionally limit the source. Omit redaction and parse fields."}
         }
     } else if r.action=="redact" {
+        if !r.parse_format.is_empty() || !r.on_conflict.is_empty() {
+            fail Invalid {reason:"Omit parse_format and on_conflict for redact rules"}
+        }
         if r.attr_key.is_empty()==r.redact_field.is_empty() || !r.attr_key.is_empty() && !allowed_key(r.attr_key) {
             fail Invalid {reason:"Choose one exact attribute key or one signal field to redact"}
         }
@@ -36,7 +43,21 @@ priv fn define_ingest_rule(project:str,v:std.json.Value) -> IngestRule fails { I
             fail Invalid {reason:"Use name, session_id or campaign as the signal field"}
         }
         if r.redact_field=="name" && r.kind.is_empty() { fail Invalid {reason:"Limit signal name redaction to a kind such as log"} }
-    } else { fail Invalid {reason:"Choose drop or redact"} }
+    } else if r.action=="parse" {
+        if r.kind.is_empty() { r.kind="log" }
+        if r.kind!="log" { fail Invalid {reason:"Parse rules only apply to kind log"} }
+        if !r.signal_name.is_empty() || !r.attr_key.is_empty() || !r.redact_field.is_empty() {
+            fail Invalid {reason:"Parse rules do not use signal_name, attr_key or redact_field. Optionally limit by source."}
+        }
+        r.parse_format=first(r.parse_format,"auto")
+        if !names("auto json logfmt").contains(r.parse_format) {
+            fail Invalid {reason:"Choose parse_format auto, json or logfmt"}
+        }
+        r.on_conflict=first(r.on_conflict,"keep")
+        if !names("keep prefix overwrite").contains(r.on_conflict) {
+            fail Invalid {reason:"Choose on_conflict keep, prefix or overwrite"}
+        }
+    } else { fail Invalid {reason:"Choose drop, redact or parse"} }
     r
 }
 
@@ -51,13 +72,18 @@ priv fn add_ingest_rule(r:IngestRule,t:i64) -> IngestRule needs { sql.Db } fails
               AND signal_name=${r.signal_name} AND attr_key=${r.attr_key} AND redact_field=${r.redact_field}
             """
         let existing=tx.query_opt<IngestRule>(sql"SELECT * FROM ingest_rules WHERE $match_rule")?
-        if existing is .Some(saved) { return saved }
+        if existing is .Some(saved) {
+            if r.action=="parse" && (saved.parse_format!=r.parse_format || saved.on_conflict!=r.on_conflict) {
+                fail Invalid {reason:"A log parse rule (#${saved.id}) already exists for this scope (${saved.parse_format}, conflict ${saved.on_conflict}). Delete it before adding a different one."}
+            }
+            return saved
+        }
         if tx.scalar<i64>(sql"SELECT count(*) FROM ingest_rules WHERE project=${r.project}")?>=32 {
             fail Invalid {reason:"At most 32 ingest rules per project. Remove unused rules first."}
         }
         tx.returning_one<IngestRule>(sql"""
-            INSERT INTO ingest_rules(project,action,kind,source,signal_name,attr_key,redact_field,created_ms)
-            VALUES(${r.project},${r.action},${r.kind},${r.source},${r.signal_name},${r.attr_key},${r.redact_field},$t)
+            INSERT INTO ingest_rules(project,action,kind,source,signal_name,attr_key,redact_field,parse_format,on_conflict,created_ms)
+            VALUES(${r.project},${r.action},${r.kind},${r.source},${r.signal_name},${r.attr_key},${r.redact_field},${r.parse_format},${r.on_conflict},$t)
             RETURNING *
             """)?
     })?
@@ -74,11 +100,19 @@ priv fn change_ingest_rule(project:str,id:i64,action:str) -> str needs { sql.Db 
 
 priv fn ingest_preview(r:IngestRule,w:Window) -> IngestPreview needs { sql.Db } fails { sql.Error } {
     let report=IngestPreview {rule:r.clone(),window:w}
+    if r.action=="parse" {
+        report.note="Examines up to 10000 recent stored logs without writes or raw values. Parses up to 32 scalar fields per log (depth 4, 8 KiB body, 512 B values). Malformed logs stay readable. Built-in and active project redact rules apply before storage. A rule affects future imports only."
+    }
     let filter=Filter {project:r.project.clone(),kind:r.kind.clone(),source:r.source.clone(),name:r.signal_name.clone(),
         start:w.start,end:w.end-1}
     let condition=signal_where(filter)
     let before:i64=9223372036854775807
+    let key_index:Map<str,u64> = Map.new()
+    let keys:Vec<ParseKeyPreview> = []
     sql.tx({ mut tx =>
+        let redacts:Vec<IngestRule> = if r.action=="parse" {
+            tx.query_as<IngestRule>(sql"SELECT * FROM ingest_rules WHERE project=${r.project} AND active=1 AND action='redact' ORDER BY id")?
+        } else { [] }
         while true {
             let rows=tx.query_as<Signal>(sql"""
                 SELECT * FROM signals WHERE $condition AND id<$before
@@ -90,6 +124,31 @@ priv fn ingest_preview(r:IngestRule,w:Window) -> IngestPreview needs { sql.Db } 
                 report.sampled+=1
                 let error=preserve_signal(row)
                 let copy=row.clone()
+                if r.action=="parse" {
+                    report.matched+=1
+                    if body_redacted_by(redacts,row) {
+                        if error { report.errors_matched+=1 }
+                        continue
+                    }
+                    let outcome=parse_log_signal(mut copy,r,redacts)
+                    if error || preserve_signal(copy) { report.errors_matched+=1 }
+                    if outcome.malformed { report.malformed+=1 }
+                    if outcome.affected { report.affected+=1 }
+                    report.conflicts+=outcome.conflicts
+                    report.redacted_fields+=outcome.redacted
+                    for f in outcome.fields {
+                        let pos=key_index.get(f.key) ?? keys.len()
+                        if pos==keys.len() {
+                            if keys.len()>=128 { continue }
+                            key_index.insert(f.key.clone(),pos)
+                            keys.push(ParseKeyPreview {key:f.key.clone()})
+                        }
+                        keys[pos].count+=1
+                        if f.conflict { keys[pos].conflicts+=1 }
+                        if f.redacted { keys[pos].redacted+=1 }
+                    }
+                    continue
+                }
                 if r.action=="redact" && !redact_signal(mut copy,r) { continue }
                 report.matched+=1
                 if error { report.errors_matched+=1 }
@@ -100,5 +159,10 @@ priv fn ingest_preview(r:IngestRule,w:Window) -> IngestPreview needs { sql.Db } 
             before=rows[rows.len()-1].id
         }
     })?
+    if !keys.is_empty() {
+        keys.sort_by { a,b => if a.count!=b.count { b.count.cmp(a.count) } else { a.key.cmp(b.key) } }
+        if keys.len()>MAX_PREVIEW_KEYS { keys=keys.slice(0,MAX_PREVIEW_KEYS) }
+        report.extracted_keys=keys
+    }
     report
 }
