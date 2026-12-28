@@ -1,0 +1,124 @@
+namespace ekg
+
+@derive(sql.Row,Copy)
+priv struct TimedCounter { published_ms:i64, measured_ms:i64, total:i64 }
+
+@derive(std.Json)
+priv struct HourPerformance {
+    local_time:str,sample_size:u64,median:f64,median_age_hours:f64,next_utc:str="",next_local:str="",
+}
+
+@derive(std.Json)
+priv struct PostingTimes {
+    account:str,metric:str,timezone:str,source:str="tracked_posts",confidence:str="none",
+    sample_size:u64,median:Option<f64> = .None,reason:str="",truncated:bool,
+    by_hour:Vec<HourPerformance> = [],best_times:Vec<HourPerformance> = [],
+    method:str="Median latest lifetime count by local posting hour. Includes posts in the last 180 days measured at least 24 hours after publication. Age and content vary. Times describe observations, not guaranteed results.",
+}
+
+priv fn usual_metric(platform:str) -> str {
+    match platform {
+        "github" => "downloads"
+        "hn" => "points"
+        "facebook" => "reactions"
+        "youtube" | "tiktok" => "views"
+        "pinterest" => "saves"
+        _ => "likes"
+    }
+}
+
+priv fn middle_value(move values:Vec<i64>) -> f64 {
+    if values.is_empty() { return 0.0 }
+    values.sort_by { a,b => a.cmp(b) }
+    let m=values.len()/2
+    (values[m].to_f64()+values[(values.len()-1)/2].to_f64())/2.0
+}
+
+priv fn posting_hours(mut report:PostingTimes,rows:Vec<TimedCounter>,zone:Zone) {
+    let totals:Vec<i64> = []
+    for row in rows { totals.push(row.total) }
+    if totals.is_empty() {
+        report.reason="No eligible readings yet. Import posts or track a publication time and refresh after 24 hours."
+        return
+    }
+    let baseline=middle_value(totals)
+    report.median=.Some(baseline)
+    let ranked:Vec<HourPerformance> = []
+    for i in 0..24 {
+        let values:Vec<i64> = []
+        let ages:Vec<i64> = []
+        for row in rows {
+            let hour=wall_time(zone,row.published_ms)%DAY/HOUR
+            if hour!=i.to_i64() { continue }
+            values.push(row.total)
+            ages.push(row.measured_ms-row.published_ms)
+        }
+        if values.is_empty() { continue }
+        let count=values.len()
+        let result=HourPerformance {local_time:"${two_digits(i.to_i64())}:00",sample_size:count,median:middle_value(values),
+            median_age_hours:middle_value(ages)/HOUR.to_f64()}
+        if count>=3 { ranked.push(result.clone()) }
+        report.by_hour.push(result)
+    }
+    if rows.len()<10 {
+        report.reason="Need ten eligible posts. ${rows.len()} qualify for ${report.metric} so far."
+        return
+    }
+    if ranked.len()<2 {
+        report.reason="Need at least two different posting hours with three measured posts each."
+        return
+    }
+    ranked.sort_by { a,b =>
+        if a.median!=b.median { descending(a.median,b.median) }
+        else if a.sample_size!=b.sample_size { b.sample_size.cmp(a.sample_size) }
+        else { a.local_time.cmp(b.local_time) }
+    }
+    if ranked[0].median==ranked[ranked.len()-1].median || ranked[0].median<=baseline {
+        report.reason="No repeated posting hour stands out above the typical result."
+        return
+    }
+    for hour in ranked {
+        if hour.median<=baseline || report.best_times.len()>=3 { break }
+        report.best_times.push(hour.clone())
+    }
+    report.confidence=if rows.len()>=30 && ranked[0].sample_size>=5 { "medium" } else { "low" }
+}
+
+priv struct TimeRequest { account:str,metric:str="",timezone:str="" }
+
+priv fn post_times(cfg:Settings,project:str,request:TimeRequest,t:i64) -> PostingTimes
+    needs { sql.Db,std.sys.Fs } fails { sql.Error,Invalid } {
+    let id=request.account
+    let a=account(cfg,project,id) ?? fail Invalid {reason:"Choose an account from ekg_accounts_list"}
+    if !post_source(a) { fail Invalid {reason:"This account does not support post analytics"} }
+    let platform=post_platform(a)
+    let metric=first(request.metric,usual_metric(platform))
+    if !post_metric_names().contains(metric) { fail Invalid {reason:"Choose a post counter such as views, likes or downloads"} }
+    let timezone=first(request.timezone,"UTC")
+    let zone=load_zone(timezone)?
+    let rows=sql"""
+        SELECT coalesce(d.published_ms,q.sent_ms,0) AS published_ms,m.at_ms AS measured_ms,m.total
+        FROM tracked_posts p
+        JOIN post_metrics m ON m.track_id=p.id AND m.at_ms=p.success_ms AND m.name=$metric
+        LEFT JOIN post_publications d ON d.track_id=p.id
+        LEFT JOIN posts q ON p.post_id=q.id AND p.project=q.project AND q.state='sent'
+        WHERE p.project=$project AND p.account=$id AND p.network=${a.network} AND p.platform=$platform AND p.active=1
+            AND coalesce(d.published_ms,q.sent_ms,0)>0 AND coalesce(d.published_ms,q.sent_ms,0)>=${t-180*DAY}
+            AND m.at_ms>=coalesce(d.published_ms,q.sent_ms,0)+$DAY AND m.at_ms<=$t
+        ORDER BY published_ms DESC,p.id DESC LIMIT 2001
+        """.query_as<TimedCounter>()?
+    let truncated=rows.len()>2000
+    if truncated { rows=rows.slice(0,2000) }
+    let report=PostingTimes {account:id.clone(),metric,timezone:timezone.clone(),sample_size:rows.len(),truncated}
+    posting_hours(mut report,rows,zone)
+    if !report.best_times.is_empty() {
+        let busy=sql.tx({ mut tx => taken_minutes(tx,project,id,t)? })?
+        for hour in mut report.best_times {
+            let slot=Slot {id:0,project:project.clone(),account:id.clone(),local_time:hour.local_time.clone(),
+                days:standard_days("daily")?,timezone:timezone.clone()}
+            let at=slot_candidate(slot,busy,t)?
+            if at>0 { hour.next_utc=stamp(at);hour.next_local=short(stamp(wall_time(zone,at)),16) }
+        }
+    }
+    report
+}
