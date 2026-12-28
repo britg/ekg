@@ -4,7 +4,7 @@
 
 ## Pin the release revision
 
-Start with a clean checkout of the merged release commit. Compare the version in `common.blood`, `package.blood` and `site/install.sh`.
+Start with a clean checkout of the merged release commit. Compare the version in [`src/runtime/common.blood`](../src/runtime/common.blood), `package.blood` and `site/install.sh`.
 
 ```sh
 test -z "$(git status --porcelain)"
