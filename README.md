@@ -932,16 +932,17 @@ ekg rules preview --project shop --range 1h --name checkout \
 
 ekg rules preview --project shop --range 1h --name traffic \
   --metric requests --source web --minutes 10 --direction below \
-  --compare-to day --change-mode percent --threshold -50
+  --compare-to day --change-mode percent --min-samples 20 \
+  --missing-baseline skip --threshold -50
 
 ekg rules history --project shop --id 1
 ```
 
 The first example measures p95 over five minutes. Two of the last three checks must exceed 300 ms, including the current one. Two critical checks over 500 ms, including the current one, escalate the incident or open it at critical severity. Escalation clears the previous acknowledgement. The incident stays at its highest severity until two consecutive readings at or below 250 ms. The sample floor holds the current state if fewer than 20 requests arrived. Without a warning threshold, alerts keep the `general` routing priority.
 
-The second example detects a drop greater than 50% against the same ten minutes yesterday. Set `--compare-to previous` for the preceding window or use `hour`, `day` or `week` for a fixed offset in elapsed time. The default percent change is `100 × (current − baseline) / |baseline|`. A zero denominator skips the check. Choose `--change-mode absolute` for the signed difference in the metric’s own units. Keep enough history for both periods.
+The second example detects a drop greater than 50% against the same ten minutes yesterday once yesterday had at least 20 requests. Set `--compare-to previous` for the preceding window or use `hour`, `day` or `week` for a fixed offset in elapsed time. The default percent change is `100 × (current − baseline) / |baseline|`. A zero denominator skips the check. Choose `--change-mode absolute` for the signed difference in the metric’s own units. Set `--missing-baseline skip` (default) to hold state when the earlier window is missing or below `--min-samples`, `alert` to count it as a breach, or `zero` with `--change-mode absolute` and `--min-samples 0` for sampled series. Keep enough history for both periods.
 
-- Counts include zero. For percentages, p95 and individual series, `--no-data skip` preserves the current incident, `alert` counts a missing reading as a breach and `zero` supplies zero. An unavailable baseline always skips the comparison. A skipped check cannot close an incident and interrupts a recovery streak.
+- Counts include zero. With `--compare-to`, `--min-samples` acts as a baseline floor for count rules without hiding sharp drops in active traffic. For percentages, p95 and individual series, `--no-data skip` preserves the current incident, `alert` counts a missing reading as a breach and `zero` supplies zero. A skipped check cannot close an incident and interrupts a recovery streak.
 - Checks run once a minute. Previews start with no open incident and replay up to 60 checks. Rules with multiple checks, warning levels or a recovery threshold use at most the latest hour. For other rules a longer preview samples more widely and may miss brief changes.
 - Change `preview` to `add` and remove `--range` after reviewing the result. Select a saved rule to inspect its last 60 checks. In the history, `firing` means an incident is open, `breach` means this reading crossed a threshold, and `action` and `reason` explain the decision. Pausing resolves an open incident and resets the running counts. Deleting the rule clears its checks.
 
