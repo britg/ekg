@@ -30,6 +30,8 @@ Answer “does my project have life?” with evidence from the application and i
 - Sync the selected account with `ekg_account_sync` and report the latest successful sample. One sample is a baseline. For an approved Search Console property use read-only access and check the final dates in `ekg_search_pages`. See [provider details](https://ekg-blood.vercel.app/integrations).
 - Keep examples as private drafts. Preview with `ekg_post_preview` before `ekg_post_draft`. In the social profile review each destination, audience, copy, media, time and time zone before any public write. Require explicit authorization, the operation’s confirmation fields and a stable idempotency key where supported. A repost or TikTok Direct Post needs its own review. For uncertain delivery inspect `ekg_post_receipts` and the destination before reconciliation. Never blindly retry.
 
+- For a queued correction, use `ekg_post_scheduled_edit_preview`. Get approval for the account, exact copy, first comment and unchanged time before `ekg_post_scheduled_edit`. Saving with `ekg_post_edit` instead clears the schedule.
+
 ## 4. Report what is alive
 
 Use `ekg_diagnose` and `ekg_pulse` with an explicit project and range. Separate service health and traffic from audience activity and outcomes. Include freshness, sample sizes and gaps. Name the verified trace, connected accounts, pending permissions, and one useful next action. If you lack a live signal, say what is missing. Avoid causal claims from timing alone.

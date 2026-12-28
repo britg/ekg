@@ -450,6 +450,20 @@ ekg post repost-preview --project shop --account studio --post-id 42 --next-slot
 - Suggested times require at least ten measured posts and repeated activity at the same hours. Inspect the sample and coverage before applying a reviewed suggestion. The suggestion is observational.
 - From **Post performance** or **Calendar**, preview a native [Mastodon boost](https://docs.joinmastodon.org/methods/statuses/#boost), [Bluesky repost](https://docs.bsky.app/docs/api/com-atproto-repo-create-record), [X repost](https://docs.x.com/x-api/users/repost-post) or [Threads repost](https://developers.facebook.com/docs/threads/repost-posts). Use a sent `post_id`, an active `track_id` or a `remote_id` you verified. Choose `scheduled_at`, `next_slot` or a `delay_minutes` offset from a known original time. For an authorized repost, repeat the preview arguments in `ekg_post_repost` with `review_token`, `idempotency_key` and `confirm=true`. A repost gets its own receipt and stays separate from original-post analytics.
 
+### Correct a scheduled post
+
+In **Calendar**, choose **Edit copy** on an unsent post. Compare the replacement with the queued copy, verify the account and time, then choose **Save and keep schedule**. The original stays queued until you approve.
+
+```sh
+ekg posts --project shop --state queued
+ekg post scheduled-edit-preview --project shop --id 42 --text 'Version 2 ships Friday'
+```
+
+- An agent can use `ekg_post_scheduled_edit_preview` from the drafts or social profile. After approval, repeat the same arguments with `ekg_post_scheduled_edit` in the social profile, its `review_token` and `confirm: true`. The equivalent CLI command is `ekg post scheduled-edit` with `--review-token` and `--confirm`.
+- Supply the full text, including any unchanged lines. Omitted `title` and `first_comment` stay as saved. Use an explicit empty string to remove one where the destination permits it. The account, audience, media, campaign and time stay fixed.
+- Reviews expire after ten minutes or one minute before delivery, whichever comes first. A concurrent change invalidates the review. Editing leaves a paused queue paused. If a response is lost, read the post again before deciding what to do.
+- Use this for one standalone post with no attempts. Shared cross-posts, launches, threads, replies, reposts and TikTok have separate approval requirements. **Edit as draft** lets you change more fields on eligible posts and clears the schedule when saved.
+
 ### Review several accounts together
 
 Choose **Campaigns → Plan a launch** or ask an agent to run the `announce` prompt. This example uses two connected profiles and places the second link in a Mastodon reply. Both commands leave the posts unpublished.
