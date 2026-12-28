@@ -1,0 +1,153 @@
+namespace ekg
+
+@derive(sql.Row)
+priv struct ChangeRecord {
+    id:i64,project:str,post_id:i64,target:str,network:str,remote_id:str,action:str,state:str,
+    before_json:str,after_json:str,created_ms:i64,finished_ms:i64,note:str,
+}
+
+@derive(std.Json)
+priv struct LiveChange {
+    id:i64,project:str,post_id:i64,target:str,network:str,remote_id:str,action:str,state:str,
+    original:LiveCopy,replacement:Option<LiveCopy>,created_ms:i64,finished_ms:i64,note:str,
+}
+
+priv fn live_change(row:ChangeRecord) -> LiveChange fails {sql.Error} {
+    let original=std.json.decode<LiveCopy>(row.before_json) ?? fail sql.Error.Decode
+    let replacement:Option<LiveCopy> = if row.after_json.is_empty() {.None}
+        else {.Some(std.json.decode<LiveCopy>(row.after_json) ?? fail sql.Error.Decode)}
+    LiveChange {id:row.id,project:row.project.clone(),post_id:row.post_id,target:row.target.clone(),network:row.network.clone(),
+        remote_id:row.remote_id.clone(),action:row.action.clone(),state:row.state.clone(),original,replacement,
+        created_ms:row.created_ms,finished_ms:row.finished_ms,note:row.note.clone()}
+}
+
+priv fn live_history(project:str,id:i64,limit:i64) -> Vec<LiveChange> needs {sql.Db} fails {sql.Error} {
+    let rows=sql"""
+        SELECT * FROM live_changes WHERE project=$project AND ($id=0 OR post_id=$id) ORDER BY id DESC LIMIT $limit
+        """.query_as<ChangeRecord>()?
+    let history:Vec<LiveChange> = []
+    for item in rows {history.push(live_change(item)?)}
+    history
+}
+
+priv fn preview_change(cfg:Settings,project:str,id:i64,v:std.json.Value,remove:bool,t:i64)
+    -> LivePreview needs {sql.Db} fails {sql.Error,Invalid} {
+    sql.tx({mut tx => live_preview(mut tx,cfg,project,id,v,remove,t)?.review})?
+}
+
+// Reserve first, then release the write transaction before touching a provider.
+// Every attempt advances the revision, including a definite rejection.
+priv fn reserve_change(cfg:Settings,project:str,id:i64,v:std.json.Value,remove:bool,t:i64)
+    -> (LivePlan,i64) needs {sql.Db} fails {sql.Error,Invalid} {
+    if !(field(v,"confirm").as_bool() is .Some(true)) {fail Invalid {reason:"Get approval for this exact destination and change"}}
+    sql.tx_write({mut tx =>
+        let plan=live_preview(mut tx,cfg,project,id,v,remove,t)?
+        if plan.review.review_token!=get(v,"review_token") {
+            fail Invalid {reason:"The action, destination or copy changed. Preview again and request approval for the new review_token."}
+        }
+        let before=std.json.encode(plan.review.original)
+        let after=if plan.review.replacement is .Some(change) {std.json.encode(change)} else {""}
+        let change=tx.returning_one<Id>(sql"""
+            INSERT INTO live_changes(project,post_id,target,network,remote_id,action,state,before_json,after_json,created_ms)
+            VALUES($project,$id,${plan.post.target},${plan.account.network},${plan.post.remote_id},${plan.review.action},'sending',$before,$after,$t)
+            RETURNING id
+            """)?
+        (plan,change.id)
+    })?
+}
+
+priv fn apply_live_edit(tx:sql.Tx,p:Post,copy:LiveCopy,note:str,href:str) needs {sql.Db} fails {sql.Error} {
+    let m=std.json.decode<Attachments>(p.media) ?? fail sql.Error.Decode
+    m.title=copy.title.clone()
+    m.visibility=copy.visibility.clone()
+    m.link=copy.link.clone()
+    m.revision+=1
+    let url=if href.starts_with("https://") && allowed_address(href) && href.len()<=2048 {href.clone()} else {p.url.clone()}
+    let changed=tx.exec(sql"""
+        UPDATE posts SET body=${copy.text},media=${std.json.encode(m)},note=$note,url=$url
+        WHERE id=${p.id} AND project=${p.project} AND state='sent'
+        """)?
+    if changed!=1 {fail sql.Error.Constraint}
+    let title=short(first(copy.title,copy.text),240)
+    let _=tx.exec(sql"""
+        UPDATE tracked_posts SET title=$title,url=CASE WHEN $url='' THEN url ELSE $url END
+        WHERE project=${p.project} AND post_id=${p.id}
+        """)?
+}
+
+priv fn apply_removal(tx:sql.Tx,p:Post,note:str) needs {sql.Db} fails {sql.Error} {
+    let changed=tx.exec(sql"""
+        UPDATE posts SET state='unpublished',note=$note,next_ms=0 WHERE id=${p.id} AND project=${p.project} AND state='sent'
+        """)?
+    if changed!=1 {fail sql.Error.Constraint}
+    let _=tx.exec(sql"""
+        DELETE FROM inbox_feeds WHERE project=${p.project} AND track_id IN
+        (SELECT id FROM tracked_posts WHERE project=${p.project} AND post_id=${p.id})
+        """)?
+    let _=tx.exec(sql"""
+        UPDATE tracked_posts SET active=0,next_ms=0,status=0,error='Unpublished'
+        WHERE project=${p.project} AND post_id=${p.id}
+        """)?
+}
+
+priv fn finish_live_change(mut tx:sql.Tx,row:ChangeRecord,outcome:Delivery,t:i64,verified:bool)
+    -> LiveChange needs {sql.Db} fails {sql.Error} {
+    let saved=tx.returning_one<ChangeRecord>(sql"""
+        UPDATE live_changes SET state=${outcome.state},finished_ms=$t,note=${outcome.note}
+        WHERE id=${row.id} AND state=${row.state} RETURNING *
+        """)?
+    let change=live_change(saved)?
+    let p=tx.query_one<Post>(sql"""
+        SELECT * FROM posts WHERE project=${row.project} AND id=${row.post_id} AND state='sent'
+          AND remote_id=${row.remote_id} AND target=${row.target}
+        """)?
+    if change.state=="applied" {
+        if change.replacement is .Some(copy) {apply_live_edit(tx,p,copy,change.note,outcome.link)?}
+        else {apply_removal(tx,p,change.note)?}
+        let m=std.json.decode<Attachments>(p.media) ?? fail sql.Error.Decode
+        if m.thread_id>0 {
+            let removed=if change.action=="unpublish" {
+                let remaining=tx.scalar<i64>(sql"""
+                    SELECT count(*) FROM thread_parts x JOIN posts r ON r.id=x.post_id
+                    WHERE x.thread_id=${m.thread_id} AND r.state='sent'
+                    """)?
+                if remaining==0 {"unpublished"} else {"partially_removed"}
+            } else {""}
+            let _=tx.exec(sql"""
+                UPDATE post_threads SET revision=revision+1,state=CASE WHEN $removed='' THEN state ELSE $removed END
+                WHERE project=${p.project} AND id=${m.thread_id}
+                """)?
+        }
+    }
+    let event=if outcome.state=="applied" {if row.action=="edit" {"edited"} else {"unpublished"}} else {outcome.state.clone()}
+    let receipt=Delivery {state:event,remote_id:p.remote_id.clone(),link:first(outcome.link,p.url),note:outcome.note.clone()}
+    let origin=if verified {"live_verified_${change.action}"} else {"live_${change.action}"}
+    log_receipt(mut tx,p,receipt,t,origin)?
+    change
+}
+
+priv fn recover_live_changes(t:i64) needs {sql.Db} fails {sql.Error} {
+    sql.tx_write({mut tx =>
+        let rows=tx.query_as<ChangeRecord>(sql"SELECT * FROM live_changes WHERE state='sending' AND created_ms<${t-5*MINUTE} LIMIT 100")?
+        for row in rows {
+            let outcome=uncertain("Interrupted during a live change. Verify the post on the provider before continuing.")
+            let _=finish_live_change(mut tx,row,outcome,t,false)?
+        }
+    })?
+}
+
+priv fn resolve_live_change(project:str,id:i64,v:std.json.Value,t:i64) -> LiveChange needs {sql.Db} fails {sql.Error,Invalid} {
+    let change=integer(v,"change_id",0)
+    let state=get(v,"state")
+    if !(field(v,"confirm").as_bool() is .Some(true)) || !names("applied unchanged").contains(state) {
+        fail Invalid {reason:"Verify this exact change at the destination and confirm applied or unchanged"}
+    }
+    sql.tx_write({mut tx =>
+        let row=tx.query_opt<ChangeRecord>(sql"""
+            SELECT * FROM live_changes WHERE project=$project AND post_id=$id AND id=$change
+                AND (state='uncertain' OR (state='sending' AND created_ms<${t-5*MINUTE}))
+            """)? ?? fail Invalid {reason:"Select an uncertain change for this post. A recently started change may still be running."}
+        let result=Delivery {state:state.clone(),note:"Verified $state at the destination. No request was sent."}
+        finish_live_change(mut tx,row,result,t,true)?
+    })?
+}

@@ -1,0 +1,98 @@
+namespace ekg
+
+priv fn applied(link:str="") -> Delivery {
+    let href=if link.starts_with("https://") && link.len()<=2048 && allowed_address(link) {link.clone()} else {""}
+    Delivery {state:"applied",note:"Confirmed by the destination.",link:href}
+}
+
+priv fn live_problem(r:Reply,read:bool=false) -> Delivery {
+    let result=rejection(r,false)
+    if !read && (result.state=="uncertain" || r.status==202 || r.status==408 || r.status>=500) {
+        return uncertain("The request may have reached the provider. Check the live item before recording its outcome.")
+    }
+    let note=if read {"The provider check failed. No change was submitted. "} else {""}
+    Delivery {state:"failed",note:"$note${result.note}",unauthorized:result.unauthorized}
+}
+
+priv fn unverifiable() -> Delivery {
+    uncertain("The provider responded without a matching confirmation. Verify the live item before recording the result.")
+}
+
+priv fn changed_elsewhere() -> Delivery {
+    failed("The destination no longer matches the saved item. Inspect the current post in the native application. No change was submitted.")
+}
+
+priv fn live_delete(endpoint:str,headers:Vec<str>) -> Reply needs {Transport} {
+    Transport.send(Outgoing {method:"DELETE",address:endpoint.clone(),headers:headers.clone()})
+}
+
+priv fn live_send(a:Account,plan:LivePlan) -> Delivery needs {Transport} {
+    let remove=plan.review.action=="unpublish"
+    let post=plan.post.clone()
+    let m=plan.media.clone()
+    if plan.review.replacement is .Some(next) {
+        post.body=next.text.clone()
+        m.title=next.title.clone()
+        m.link=next.link.clone()
+        m.visibility=next.visibility.clone()
+    }
+    let text=live_text(a,post,m)
+    let id=post.remote_id
+    match a.network {
+        "upload-post" => change_bridge(a,plan,text,m,remove)
+        "mastodon" => change_mastodon(a,plan,text,remove)
+        "wordpress" => change_wordpress(a,plan,post,m,remove)
+        "devto" => change_dev(a,plan,post,m,remove)
+        "bluesky" => remove_bluesky(a,plan)
+        "youtube" => change_youtube(a,plan,text,m,remove)
+        "slack" | "telegram" | "discord" => change_chat(a,plan,text,remove)
+        "linkedin" => {
+            let endpoint="https://api.linkedin.com/rest/posts/${url(id)}"
+            let headers=linkedin_auth(a)
+            headers.push(if remove {"X-RestLi-Method: DELETE"} else {"X-RestLi-Method: PARTIAL_UPDATE"})
+            let res=if remove {live_delete(endpoint,headers)} else {
+                let body="""
+                    {"patch":{"$$set":{"commentary":${j(linkedin_copy(text))}}}}
+                    """
+                Transport.send(json_post(endpoint,headers,body))
+            }
+            if !accepted(res) {return live_problem(res)}
+            if res.status==204 {applied()} else {unverifiable()}
+        }
+        "x" => {
+            let res=live_delete("https://api.x.com/2/tweets/$id",bearer(a.secret))
+            if !accepted(res) {return live_problem(res)}
+            if field(field(response_data(res),"data"),"deleted").as_bool() is .Some(true) {applied()} else {unverifiable()}
+        }
+        "facebook" | "threads" => {
+            let endpoint="${graph_root(a)}/$id"
+            let res=if remove {live_delete(endpoint,bearer(a.secret))} else {
+                Transport.send(json_post(endpoint,bearer(a.secret),"{\"message\":${j(text)}}"))
+            }
+            if !accepted(res) {return live_problem(res)}
+            let data=response_data(res)
+            if !(field(data,"success").as_bool() is .Some(true)) {return unverifiable()}
+            if a.network=="threads" && get(data,"deleted_id")!=id {return unverifiable()}
+            applied()
+        }
+        _ => failed("This destination does not support live changes.")
+    }
+}
+
+priv fn send_change(cfg:Settings,project:str,id:i64,v:std.json.Value,remove:bool,t:i64)
+    -> LiveChange needs {sql.Db,std.sys.Fs,Transport} fails {sql.Error,Invalid} {
+    let (plan,change)=reserve_change(cfg,project,id,v,remove,t)?
+    let access=refresh_access(cfg,plan.account,t,false)
+    let result=if access.problem!=0 {
+        Delivery {state:"failed",note:"Credential renewal failed. The post was not changed.",unauthorized:access.problem==401}
+    } else if !publish_capable(access.profile) || live_binding(access.profile)!=plan.origin.binding {
+        failed("The account changed during approval. No request was sent.")
+    } else {live_send(access.profile,plan)}
+    let saved=sql.tx_write({mut tx =>
+        let row=tx.query_one<ChangeRecord>(sql"SELECT * FROM live_changes WHERE id=$change AND state='sending'")?
+        finish_live_change(mut tx,row,result,t,false)?
+    })?
+    if result.unauthorized {deactivate_key(cfg,project,access.profile,t)?}
+    if saved.state!="applied" {fail Invalid {reason:"Change $change · ${saved.state}. ${saved.note} See ekg_post_live_history."}}
+    saved
+}

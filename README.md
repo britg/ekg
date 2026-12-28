@@ -310,6 +310,32 @@ Each destination has a separate draft and revision. Use the actual ID and revisi
 
 A reply waits for its parent’s receipt. If the provider rejects a part, correct it with `thread edit` using its one-based `--position` and review the new revision. If a response is lost, verify the post and use `post reconcile` with the **post** ID. Sent thread parts require the native `--remote-id` and Bluesky additionally requires the record’s `--cid`. Review the remaining thread before resuming. Cancelling a thread leaves published parts online.
 
+### Correct a live post
+
+Open a sent receipt in **Calendar** or ask your agent to use the `correct` prompt. Start with the local delivery ID. The preview shows the last copy saved by ekg and sends nothing. Compare it with the current post on the network. Verify the account, audience, link and requested change.
+
+```sh
+ekg post live-edit-preview --project shop --id 42 --text 'Version 2 ships Friday'
+ekg post unpublish-preview --project shop --id 42
+ekg post live-history --project shop --id 42
+```
+
+Choose one action. After approval, repeat the exact inputs with `post live-edit` or `post unpublish` and add that preview’s `--review-token` and `--confirm`. A change to the copy, destination, action or attempt history invalidates the review. Only an original receipt recorded by a version of ekg that saved its destination binding qualifies. Imported items, manual confirmations, simulations and earlier deliveries stay under native management.
+
+| Destination | Edit | Remove |
+| --- | --- | --- |
+| [Mastodon](https://docs.joinmastodon.org/methods/statuses/), LinkedIn, Facebook Page feed posts without media | Text | Delete |
+| [WordPress](https://developer.wordpress.org/rest-api/reference/posts/) | Title, body, link, public or private visibility | Move to Trash |
+| [DEV](https://developers.forem.com/api/v1) | Title, Markdown, canonical URL | Return to draft |
+| [YouTube](https://developers.google.com/youtube/v3/docs/videos/update) | Video title or description | Delete video |
+| Slack bot, Discord bot or webhook, Telegram single message | Message text or caption | Delete message. Telegram limits bot deletion to 48 hours |
+| X, Threads, Bluesky | Use the network | Delete. Bluesky requires the original record version |
+| Optional [Upload-Post bridge](https://docs.upload-post.com/api/edit-post) | Facebook, LinkedIn and YouTube | [Unpublish](https://docs.upload-post.com/api/unpublish-post) those three plus X, Threads, Pinterest, Mastodon, WordPress and DEV with a platform receipt |
+
+Provider permissions still apply. There is no cross-account cascade. Finish threads and resolve pending replies first. Previous readings, receipts and campaign links stay in ekg. Removal stops polling the item. Networks can retain history or remove related replies.
+
+If a connection drops, check `post live-history` and inspect the provider. Never retry a change while its outcome is unknown. Once verified, record `post live-resolve --project shop --id 42 --change-id ID --state applied --confirm` or choose `unchanged`. Recording the result sends no request.
+
 ## Measure the launch
 
 ekg tracks successful sends on supported networks. You can also import an existing public post or release. Substitute a release tag from your connected repository.
