@@ -758,6 +758,19 @@ For a specific post, use `ekg inbox sync --track-id ID` with an active tracking 
 - Use `ekg inbox preview --id ID --text 'Thanks for the report.'` and `ekg inbox draft --id ID --text 'Thanks for the report.' --idempotency-key response-1` on a publishing profile. Verify the exact destination and text before approval. Use the original site to reply on GitHub, Hacker News, DEV and API-key-only YouTube profiles. Replies use the normal delivery queue and appear separately from original posts.
 - Preview a keyword reply rule without saving a rule, creating drafts, mutating the inbox or contacting any network using `ekg inbox rule-preview --account NAME --keywords download,link --text 'Here is the download link.'` (or `--track-id ID`, and `ekg_inbox_rule_preview` over MCP). Keywords match whole Unicode alphanumeric words using locale-independent 1:1 Unicode simple case folding across whitespace, punctuation and underscores while keeping single word-internal apostrophes (`'`/`’` normalized to `'`); it does not perform locale-specific casing (such as Turkish `I`/`ı`), multi-character full case folding (`ß`/`ss`), Unicode NFC/NFD normalization, stemming or unspaced-script segmentation. Preview reads one consistent local snapshot ordered by comment time (up to 1,000 newest comments plus up to 2,000 answered-history rows, with a 200 KB item payload cap), reuses provider reply limits and reports `scan_truncated`, `history_truncated`, `items_truncated` and `byte_truncated` truthfully. Each item distinguishes unknown vs uncertain vs self authors, nested comments, repeat authors across relevant matching comments (excluding self and counting previously answered matches even outside the returned page), age window (`--max-age-hours`), inactive tracking and account reply credentials/capabilities with no private provider identifiers.
 
+### Follow a delivered link
+
+Ask your agent “Which posts led to signups, and where did checkout fail?” or call `ekg_link_outcomes` with a project and an exact browser event.
+
+```sh
+ekg link outcomes --project shop --campaign v2 --goal signup --range 7d
+ekg link outcomes --project shop --post-id 42 --goal checkout_complete --site store
+```
+
+Each row represents one standalone link or a confirmed launch delivery. The report counts a visit only after a tagged page view on the destination site. Repeat goals in one session increase `goal_events` once per event and `goal_sessions` once per session. A direct link has no redirect counter, so `clicks` is null. Zero observed sessions leaves the conversion rate unknown.
+
+Follow `next` to inspect a linked failure or fetch another page. To repeat a measurement, use the returned window as `--from-ms` (inclusive) and `--to-ms` (exclusive) without `--range`. Tags can be copied, and consent or sampling can hide activity. These observations cannot establish causation.
+
 ## What changed after launch?
 
 Open **Before and after** or use the read-only `compare` MCP prompt in the observe or social profile. With no timestamp, ekg uses the latest deployment. Choose one boundary per request. A launch starts at its earliest confirmed delivery. Use `--post-id` to isolate the time a specific copy went out.
