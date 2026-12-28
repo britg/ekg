@@ -90,7 +90,8 @@ priv struct AudienceActivity {
     limitations: Vec<str> = [],
     by_hour: Vec<AudienceHour> = [],
     best_times: Vec<AudienceHour> = [],
-    method: str = "Separate from observed post performance. Reads official provider hourly online-follower insights in the provider reporting time zone and projects each recorded date into the requested preview time zone. Requires at least 7 distinct days and 12 qualified hours before suggesting peak audience hours. Never infers unavailable audience activity or mutates the publishing calendar.",
+    skipped: Vec<SkippedSuggestion> = [],
+    method: str = "Separate from observed post performance. Reads official provider hourly online-follower insights in the provider reporting time zone and projects each recorded date into the requested preview time zone, preserving fractional UTC minute offsets. Requires at least 7 distinct local dates per time bucket and 12 qualified buckets before suggesting peak audience times, and excludes DST-ambiguous or skipped recurring wall times. Never infers unavailable audience activity or mutates the publishing calendar.",
 }
 
 priv fn audience_activity_supported(a: Account) -> bool {
@@ -120,6 +121,26 @@ priv fn audience_unavailable_reason(a: Account) -> str {
     }
 }
 
+priv struct AudienceBucket {
+    minute: u64,
+    counts: Vec<i64> = [],
+    dates: Vec<i64> = [],
+    source_hours: Vec<u8> = [],
+}
+
+priv fn wall_day(wall_ms: i64) -> i64 {
+    if wall_ms >= 0 { wall_ms / DAY } else { (wall_ms - DAY + 1) / DAY }
+}
+
+priv fn wall_minute_of_day(wall_ms: i64) -> u64 {
+    (((wall_ms % DAY + DAY) % DAY) / MINUTE).to_u64()
+}
+
+priv fn clock_label(minute_of_day: u64) -> str {
+    let m = minute_of_day.to_i64()
+    "${two_digits(m / 60)}:${two_digits(m % 60)}"
+}
+
 priv fn audience_binding(project: str, a: Account) -> str {
     let origin = origin_of(graph_root(a)) ?? ""
     let cred = if a.managed && a.renewable && !a.grant_identity.is_empty() {
@@ -128,7 +149,8 @@ priv fn audience_binding(project: str, a: Account) -> str {
         "secret:${content_digest(a.secret)}"
     }
     let an = if a.analytics { "1" } else { "0" }
-    content_digest("$project\u{0}${a.id}\u{0}${a.network}\u{0}${a.actor}\u{0}${a.channel}\u{0}$origin\u{0}${a.version}\u{0}${a.subject_id}\u{0}$an\u{0}$cred")
+    let mg = if a.managed { "1" } else { "0" }
+    content_digest("$project\u{0}${a.id}\u{0}${a.network}\u{0}${a.actor}\u{0}${a.channel}\u{0}$origin\u{0}${a.version}\u{0}${a.subject_id}\u{0}${a.subject_handle}\u{0}$mg\u{0}$an\u{0}$cred")
 }
 
 priv fn clear_audience_activity(tx: sql.Tx, id: str, project: str = "") needs { sql.Db } fails { sql.Error } {
@@ -152,17 +174,19 @@ priv fn load_audience_snapshot(project: str, a: Account, t: i64, retention: i64)
     .Some(saved)
 }
 
-priv fn claim_audience_read(project: str, account_id: str, t: i64, claim: str) needs { sql.Db } fails { sql.Error, Invalid } {
+priv fn claim_audience_read(project: str, a: Account, t: i64, claim: str) needs { sql.Db } fails { sql.Error, Invalid } {
+    let binding = audience_binding(project, a)
     sql.tx_write({ mut tx =>
+        let _ = tx.exec(sql"DELETE FROM audience_activity_reads WHERE project=$project AND account=${a.id} AND until_ms<=$t")?
         let changed = tx.exec(sql"""
-            INSERT INTO audience_activity_reads(project,account,claim,until_ms)
-            VALUES($project,$account_id,$claim,${t + 2 * MINUTE})
-            ON CONFLICT(project,account) DO UPDATE SET claim=excluded.claim,until_ms=excluded.until_ms,status=-1
+            INSERT INTO audience_activity_reads(project,account,binding,claim,until_ms)
+            VALUES($project,${a.id},$binding,$claim,${t + 2 * MINUTE})
+            ON CONFLICT(project,account,binding) DO UPDATE SET claim=excluded.claim,until_ms=excluded.until_ms,status=-1
             WHERE audience_activity_reads.until_ms<=$t
             """)?
         if changed != 1 {
-            let retry = tx.scalar<i64>(sql"SELECT until_ms FROM audience_activity_reads WHERE project=$project AND account=$account_id")?
-            let status = tx.scalar<i64>(sql"SELECT status FROM audience_activity_reads WHERE project=$project AND account=$account_id")?
+            let retry = tx.scalar<i64>(sql"SELECT until_ms FROM audience_activity_reads WHERE project=$project AND account=${a.id} AND binding=$binding")?
+            let status = tx.scalar<i64>(sql"SELECT status FROM audience_activity_reads WHERE project=$project AND account=${a.id} AND binding=$binding")?
             let why = match status {
                 -1 => "An audience activity refresh is already in progress."
                 429 => "Provider rate limit reached for audience activity (HTTP 429)."
@@ -178,10 +202,17 @@ priv fn finish_audience_read(project: str, a: Account, claim: str, until: i64, r
     needs { sql.Db } fails { sql.Error } {
     let binding = audience_binding(project, a)
     sql.tx_write({ mut tx =>
-        let updated = tx.exec(sql"""
-            UPDATE audience_activity_reads SET until_ms=$until,claim='',status=$status
-            WHERE project=$project AND account=${a.id} AND claim=$claim
-            """)?
+        let updated = if until <= 0 || result.is_some() {
+            tx.exec(sql"""
+                DELETE FROM audience_activity_reads
+                WHERE project=$project AND account=${a.id} AND binding=$binding AND claim=$claim
+                """)?
+        } else {
+            tx.exec(sql"""
+                UPDATE audience_activity_reads SET until_ms=$until,claim='',status=$status
+                WHERE project=$project AND account=${a.id} AND binding=$binding AND claim=$claim
+                """)?
+        }
         if updated == 1 && result is .Some(snap) {
             let _ = tx.exec(sql"""
                 INSERT INTO audience_activity(project,account,network,actor,binding,checked_ms,expires_ms,summary)
@@ -232,22 +263,15 @@ priv fn project_audience_snapshot(project: str, a: Account, snap: AudienceSnapsh
     let source_zone = load_zone(report_tz)?
     let limitations = base_audience_limitations(a, preview_tz)
 
-    let buckets: Vec<Vec<i64>> = []
-    let source_hours: Vec<Vec<u8>> = []
-    for _ in 0..24 {
-        buckets.push([])
-        source_hours.push([])
-    }
+    let buckets: Vec<AudienceBucket> = []
     let all_counts: Vec<i64> = []
+    let observed_days: Vec<i64> = []
     let start_date = ""
     let end_date = ""
-    let days_observed: u64 = 0
 
     for day in snap.days {
         if day.hours.is_empty() { continue }
-        days_observed += 1
-        if start_date.is_empty() || day.date < start_date { start_date = day.date.clone() }
-        if end_date.is_empty() || day.date > end_date { end_date = day.date.clone() }
+        let day_used = false
         for entry in day.hours {
             if entry.hour > 23 || entry.count < 0 { continue }
             let wall_ms = day.day_num * DAY + entry.hour.to_i64() * HOUR
@@ -256,31 +280,54 @@ priv fn project_audience_snapshot(project: str, a: Account, snap: AudienceSnapsh
             let at_ms = matches[0]
             for m in matches { if m < at_ms { at_ms = m } }
             let local_wall = wall_time(target_zone, at_ms)
-            let local_hour = ((local_wall % DAY + DAY) % DAY / HOUR).to_u64()
-            if local_hour < 24 {
-                buckets[local_hour].push(entry.count)
-                source_hours[local_hour].push(entry.hour)
+            let local_day = wall_day(local_wall)
+            let local_min = wall_minute_of_day(local_wall)
+            if local_min < 1440 {
+                day_used = true
+                let found = for b in mut buckets {
+                    if b.minute == local_min {
+                        b.counts.push(entry.count)
+                        if !b.dates.contains(local_day) { b.dates.push(local_day) }
+                        b.source_hours.push(entry.hour)
+                        break true
+                    }
+                } else { false }
+                if !found {
+                    buckets.push(AudienceBucket {
+                        minute: local_min,
+                        counts: [entry.count],
+                        dates: [local_day],
+                        source_hours: [entry.hour],
+                    })
+                }
                 all_counts.push(entry.count)
             }
         }
+        if day_used {
+            if !observed_days.contains(day.day_num) { observed_days.push(day.day_num) }
+            if start_date.is_empty() || day.date < start_date { start_date = day.date.clone() }
+            if end_date.is_empty() || day.date > end_date { end_date = day.date.clone() }
+        }
     }
+    let days_observed = observed_days.len()
+    buckets.sort_by { x, y => x.minute.cmp(y.minute) }
 
     let by_hour: Vec<AudienceHour> = []
     let qualified: Vec<AudienceHour> = []
     let peak_online = 0.0
-    for i in 0..24 {
-        if buckets[i].is_empty() { continue }
-        let min_v = buckets[i][0]
-        let max_v = buckets[i][0]
-        for v in buckets[i] {
+    for b in buckets {
+        if b.counts.is_empty() { continue }
+        let min_v = b.counts[0]
+        let max_v = b.counts[0]
+        for v in b.counts {
             if v < min_v { min_v = v }
             if v > max_v { max_v = v }
         }
-        let med = round_2(middle_value(buckets[i].clone()))
+        let med = round_2(middle_value(b.counts.clone()))
         let item = AudienceHour {
-            local_time: "${two_digits(i.to_i64())}:00",
-            reporting_time: audience_reporting_label(source_hours[i].clone(), report_tz),
-            days_observed: buckets[i].len(),
+            local_time: clock_label(b.minute),
+            reporting_time: audience_reporting_label(b.source_hours, report_tz),
+            days_observed: b.dates.len(),
             median_online: med,
             min_online: min_v,
             max_online: max_v,
@@ -363,28 +410,46 @@ priv fn project_audience_snapshot(project: str, a: Account, snap: AudienceSnapsh
         report.reason = "Follower online activity is flat across observed hours; no hour stands out above the typical count."
         return report
     }
+    let busy = sql.tx({ mut tx => taken_minutes(tx, project, a.id, t)? })?
     for h in qualified {
-        if h.median_online <= typical || report.best_times.len() >= 3 { break }
-        report.best_times.push(h.clone())
+        if h.median_online <= typical { break }
+        if dst_skip_suggestion(target_zone, preview_tz, h.local_time, t, h.days_observed, h.median_online)? is .Some(skip) {
+            report.skipped.push(skip)
+            continue
+        }
+        let slot = Slot {
+            id: 0, project: project.clone(), account: a.id.clone(),
+            local_time: h.local_time.clone(), days: standard_days("daily")?, timezone: preview_tz.clone(),
+        }
+        let at = slot_candidate(slot, busy, t)?
+        if at == 0 {
+            report.skipped.push(SkippedSuggestion {
+                local_time: h.local_time.clone(),
+                reason: "no_future_occurrence",
+                detail: "No free future occurrence for ${h.local_time} in $preview_tz over the next year.",
+                sample_size: h.days_observed,
+                median: h.median_online,
+            })
+            continue
+        }
+        if report.best_times.len() < 3 {
+            let item = h.clone()
+            item.next_utc = stamp(at)
+            item.next_local = short(stamp(wall_time(target_zone, at)), 16)
+            report.best_times.push(item)
+        }
     }
-    if !report.best_times.is_empty() {
-        let busy = sql.tx({ mut tx => taken_minutes(tx, project, a.id, t)? })?
-        for hour in mut report.best_times {
-            let slot = Slot {
-                id: 0, project: project.clone(), account: a.id.clone(),
-                local_time: hour.local_time.clone(), days: standard_days("daily")?, timezone: preview_tz.clone(),
-            }
-            let at = slot_candidate(slot, busy, t)?
-            if at > 0 {
-                hour.next_utc = stamp(at)
-                hour.next_local = short(stamp(wall_time(target_zone, at)), 16)
-            }
-        }
-        report.confidence = if days_observed >= AUDIENCE_MIN_DAYS_MEDIUM && report.best_times[0].days_observed >= AUDIENCE_MIN_DAYS_MEDIUM {
-            "medium"
-        } else {
-            "low"
-        }
+    if !report.skipped.is_empty() {
+        report.limitations.push("Skipped ${report.skipped.len()} peak local time(s) affected by DST transitions or unavailable recurring occurrences in $preview_tz.")
+    }
+    if report.best_times.is_empty() {
+        report.reason = "All qualifying peak hours were skipped because of DST transitions or unavailable occurrences."
+        return report
+    }
+    report.confidence = if days_observed >= AUDIENCE_MIN_DAYS_MEDIUM && report.best_times[0].days_observed >= AUDIENCE_MIN_DAYS_MEDIUM {
+        "medium"
+    } else {
+        "low"
     }
     report
 }
