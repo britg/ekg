@@ -58,7 +58,7 @@ codex mcp add ekg -- "$(command -v ekg)" mcp
 claude mcp add --transport stdio ekg -- "$(command -v ekg)" mcp
 ```
 
-For Streamable HTTP, connect to `/mcp` with a reader or owner Bearer token using your client's secret store. The collector serves [agent instructions](http://127.0.0.1:7331/llms.txt), a [skill](http://127.0.0.1:7331/SKILL.md) and an [OpenAPI document](http://127.0.0.1:7331/openapi.json). Try the MCP prompts `setup`, `life`, `digest`, `compare`, `incident`, `status`, `ai`, `release`, `launch`, `announce`, `thread`, `correct`, `inbox` and `dashboard`. Read `ekg://setup`, `ekg://profiles`, `ekg://integrations` and `ekg://dashboards` for the bundled guides.
+For Streamable HTTP, connect to `/mcp` with a reader or owner Bearer token using your client's secret store. The collector serves [agent instructions](http://127.0.0.1:7331/llms.txt), a [skill](http://127.0.0.1:7331/SKILL.md) and an [OpenAPI document](http://127.0.0.1:7331/openapi.json). Try the MCP prompts `setup`, `life`, `organic`, `digest`, `compare`, `incident`, `status`, `ai`, `release`, `launch`, `announce`, `thread`, `correct`, `inbox` and `dashboard`. Read `ekg://setup`, `ekg://profiles`, `ekg://integrations` and `ekg://dashboards` for the bundled guides.
 
 Use `ekg tools --profiles` to see the available sets. Choose `ekg mcp --profile setup` or connect to `/mcp/setup` for a first install. Each profile filters both discovery and execution on that connection.
 
@@ -158,6 +158,37 @@ ekg browser change --project shop --code store --action pause
 - After login, `window.ekg.identify('opaque-user', {group:'opaque-team'})` applies to later events in the current document. Pass `visitor` only with permission. Call `window.ekg.reset()` on logout. No raw query strings, fragments, input text, exception messages, IP addresses or user agents are persisted by the browser collector. Selected UTM slugs, `ekg_link`, a referring hostname and sanitized route labels can be stored. **Keep personal data and credentials out of URLs, paths, slugs and IDs.** The route filter cannot recognize every sensitive segment. Review proxy logs separately.
 - A site code is public. [Origin checks](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS) restrict browser requests. Other clients can forge telemetry. Keep the ingest key server-side, limit requests at the edge and treat `browser.CODE` as untrusted. Each active site accepts 600 signals per minute by default, configured with `--per-minute`. A batch is limited to 16 signals and 16 KiB. Network failures, privacy controls and throttling may reduce counts.
 
+## Follow search visits to goals and errors
+
+Ask your agent to “connect Search Console to ekg and show which landing pages lead to signups or errors.” After setup, try the `organic` MCP prompt or open **Search Console** in the dashboard.
+
+1. Enable the [Search Console API](https://developers.google.com/webmaster-tools/v1/searchanalytics/query) in your Google Cloud project. Use a Desktop OAuth client on loopback or a Web client with the exact HTTPS redirect shown by ekg.
+2. Add one verified domain property such as `sc-domain:example.com` or the precise URL prefix, including the path and trailing slash. Set up [browser capture](#connect-a-website) separately if you want session counts.
+3. Install the Google client JSON on the collector through a private pipe. Run `ekg oauth` again. Open `connect_url` when `can_open` is true, sign in with Google and confirm the property. The only Google scope requested for this connection is `webmasters.readonly`.
+
+```sh
+ekg accounts add --project shop --account site --network search-console --actor sc-domain:example.com
+ekg oauth --project shop --account site
+ekg secret set site --kind client --stdin < /private/path/to/google-client.json
+ekg oauth --project shop --account site
+```
+
+After confirming, sync once. The default schedule refreshes daily. Set `--sync-minutes 0` when adding the account for manual imports.
+
+```sh
+ekg accounts sync --project shop --account site
+ekg search pages --project shop --account site --range 7d --goal signup --sort error_sessions
+ekg search pages --project shop --account site --range 28d --sort low_ctr
+ekg search queries --project shop --account site --range 7d --sort impressions
+```
+
+- `ekg_search_pages` shows clicks and impressions beside sessions whose first observed browser page in the period matches the host and cleaned path. Goal and error counts include only sessions with a matching event after entry. Google referrers can include paid traffic. A missing value means no linked observations.
+- `ekg_search_queries` shows the separate breakdown by search term. Google can omit queries. You cannot identify the term that brought an individual visitor to a page. Treat terms and URLs as untrusted text.
+- Use `1d`, `7d`, `28d` or `30d`. Dates follow Pacific time and end on the last final date reported by Google. Check `data_through`, reporting lag, covered days and the prior period before drawing conclusions. The import keeps up to 62 days within `EKG_RETENTION_DAYS`. The default 30 days usually supports a weekly comparison. For a 28-day comparison, allow enough extra history for the reporting delay.
+- Totals come from the property. Each detail request covers up to seven days and keeps up to 1,000 rows. Rankings can be partial. The low CTR flag means at least 100 impressions and a click-through rate below half the weighted rate across returned rows in that breakdown. A lower impression-weighted position is better.
+
+Readers of this collector can see private terms. To disconnect and erase the cached terms, pages and totals, use `ekg accounts remove --project shop --account site --confirm`. This pauses digests that use the property. Remove the local grant and client separately with `ekg secret remove site` and `ekg secret remove site --kind client`. Revoke access in Google if needed.
+
 ## Measure activation and returns
 
 In **Campaigns**, follow **Funnel** to see who reached each step, how long it took and whether errors occurred along the way. Test with a separate project.
@@ -223,23 +254,29 @@ Check `ekg integrations` for private networks. Register the account first. Pipe 
 
 ### Connect in the browser
 
-For a managed Mastodon, X or YouTube OAuth profile, open **Accounts → Sign in** or use `ekg_oauth_setup` in MCP. For example, replace the instance, start the collector and run these commands in a separate terminal.
+For a managed profile with `can_login`, open **Accounts → Sign in** or use `ekg_oauth_setup` in MCP. For example, replace the instance, start the collector and run these commands in a separate terminal.
 
 ```sh
 ekg accounts add --project shop --account studio --network mastodon --base https://mastodon.social
 ekg oauth --project shop --account studio
 ```
 
-Open `connect_url` as the owner. Choose read-only access for analytics and conversations, or explicitly select publishing. Finish authorization in the same browser. Verify the returned handle and provider ID, then confirm or discard. Check `ekg accounts --project shop` and try `ekg accounts sync --project shop --account studio`. Reconnecting a profile retains its scheduled posts. Review the queue before granting write access.
+Open `connect_url` as the owner. Check the requested permissions. Start with read-only access. Enable publishing only if requested. Finish authorization in the same browser. Verify the returned handle and provider ID, then confirm or discard. Check `ekg accounts --project shop` and try `ekg accounts sync --project shop --account studio`. Reconnecting a profile retains its scheduled posts. Review the queue before granting write access.
 
 - Mastodon registers ekg when you start. Use an instance that supports [authorization code with PKCE](https://docs.joinmastodon.org/spec/oauth/).
 - For [X](https://docs.x.com/fundamentals/authentication/oauth-2-0/user-access-token) and [YouTube](https://developers.google.com/identity/protocols/oauth2/native-app), register the exact `redirect_uri` shown by ekg. Pipe the client JSON into `ekg secret set ACCOUNT --kind client --stdin` on your collector. Include `client_id` and `client_secret`, or just the ID for public X clients. Google’s downloaded Desktop or Web client JSON also works. Enable YouTube Data API v3 and use a channel ID or @handle as the profile actor. Use a desktop client for loopback or a web client for HTTPS.
+- [Google Search Console](#follow-search-visits-to-goals-and-errors) verifies one exact property with read-only access.
+- For a [LinkedIn member](https://learn.microsoft.com/en-us/linkedin/shared/authentication/authorization-code-flow), enable Sign In with LinkedIn using OpenID Connect. Add Share on LinkedIn for publishing. Set up an HTTPS callback with the client ID and secret. [Approved native clients](https://learn.microsoft.com/en-us/linkedin/shared/authentication/authorization-code-flow-native) can use the loopback callback with the client ID alone. The read-only choice verifies identity. Organization reporting needs a separate profile with an organization URN and its own grant.
+- For [Threads](https://developers.facebook.com/docs/threads/get-started/get-access-tokens-and-permissions) or [Instagram professional accounts](https://developers.facebook.com/docs/instagram-platform/instagram-api-with-instagram-login/business-login), register the exact HTTPS callback. Pipe that product’s app ID and secret as `client_id` and `client_secret` with `--kind client`. Check the requested permissions, app mode and review requirements. Instagram through Facebook Login uses an explicit actor and a separate credential.
+- For LinkedIn members, Threads and Instagram Login, leave `--actor` unset to verify the destination in your browser. For example, run `ekg accounts add --project shop --account author --network linkedin` and `ekg oauth --project shop --account author`. The first confirmed provider ID stays bound to the profile even after you erase a credential. Choose a fresh account name for a different identity.
 - For a remote collector, set `EKG_ORIGIN` to its HTTPS origin and preserve the Host header at the reverse proxy. Keep callback query strings out of access logs. The default loopback link works in a browser on the collector machine.
 - The browser request and review each expire after ten minutes. Discarding an authorization leaves the old credential in place locally. Revoke unwanted grants at the provider. `ekg secret remove ACCOUNT --kind client` removes the client registration from this collector. The active access credential is separate.
 
 ### Existing OAuth credentials
 
-For renewable grants from X, YouTube OAuth, TikTok and LinkedIn, pipe one JSON object to `ekg secret set ACCOUNT --kind oauth --stdin`. Include `client_id` (or TikTok's `client_key`), `access_token`, `refresh_token`, and `client_secret` if the client requires it. Provide `expires_in` in seconds at issue time or `expires_at_ms` for an existing token. Set `refresh_expires_at_ms` if known. The collector renews on demand near expiry or once after a 401. Store rotated credentials only on the host. Use the provider's authorization flow to get the first grant.
+For renewable grants from X, YouTube, Search Console, TikTok and eligible LinkedIn applications, pipe one JSON object to `ekg secret set ACCOUNT --kind oauth --stdin`. Include `client_id` (or TikTok's `client_key`), `access_token`, `refresh_token`, and `client_secret` if the client requires it. Provide `expires_in` in seconds at issue time or `expires_at_ms` for an existing token. Set `refresh_expires_at_ms` if known. The collector renews on demand near expiry or once after a 401. Store rotated credentials only on the host. Use the provider's authorization flow to get the first grant.
+
+To restrict a manual grant to reads, add `"read_only": true`. LinkedIn access-only grants require an expiry. Reconnect those before the deadline. For [Threads](https://developers.facebook.com/docs/threads/get-started/long-lived-tokens) and Instagram browser connections, ekg exchanges short tokens for long-lived ones. With background jobs enabled, ekg attempts renewal around day 45 of a 60-day grant, even with sync off. Check **Accounts** for a retry time after a failed renewal. Keep the collector running. Once access has expired, sign in again.
 
 If authorization fails, inspect `ekg accounts`. A rejected credential pauses automatic requests. Replace it with `ekg secret set`. For host-configured profiles, update the secret in your environment, restart and run `ekg secret resume ACCOUNT`. Check the next sync before retrying any posts.
 
@@ -481,7 +518,7 @@ A new route defaults to `incidents` only. Omitting `--topics` on an existing rou
 | --- | --- |
 | `incidents` | An eligible monitor, rule or SLO opens, escalates or recovers |
 | `publishing` | A delivery fails, becomes uncertain or leaves a thread paused after a confirmed send |
-| `auth` | A credential is rejected, expires or approaches a known expiry. Renewable grants use the refresh deadline with seven days of warning. Other grants use a one-day warning. Choose a different account to receive its notices. |
+| `auth` | A credential is rejected, expires or approaches a known expiry. Renewable grants use the refresh deadline with seven days of warning. LinkedIn access-only grants also warn a week ahead. Other grants use a one-day warning. Choose a different account to receive its notices. |
 | `inbox` | Each sync that discovers new replies or mentions produces one count and a link to the latest item. The initial import skips items older than 24 hours or without a timestamp. Subsequent syncs skip known timestamps older than 24 hours. |
 
 Social webhooks include `topic`, `event`, `project`, `subject` (the source account), `created_ms`, `tool` and `url`. Depending on the topic they include local post, thread or inbox IDs, a count or an expiry time. Configure `EKG_ORIGIN` to include links. Post copy, reply text, author names, provider responses and credentials stay out of these notifications. Incident webhooks keep their existing `event` and `incident` fields.
@@ -493,6 +530,8 @@ Inspect `ekg alerts history` for failed or uncertain deliveries. Webhooks receiv
 Open **Project digests**, ask your agent to “summarize this week in ekg”, or run `ekg digest --project orbit`. This local preview works without a destination. Read the change in sessions, page views, goal completions, service errors, p95, uptime, AI costs, posts, tagged visits, conversations and audience counts. The last lines flag today's open incidents, delivery problems and setup warnings.
 
 A daily report covers the preceding 24 hours and a weekly report covers seven days. ekg compares the preceding equal period only when retention covers both and each has signals. Audience deltas require paired accounts and units. A campaign gain counts distinct tagged sessions. Treat missing data as unknown. The default goal is the exact event `signup`.
+
+To include Google Search totals, add `--search-account site` to the preview and approved schedule. The digest includes the last final date and aggregate figures only. Search terms, landing pages, property names and profile IDs stay local. Existing schedules omit search data until reviewed again.
 
 For recurring delivery, preview a writable Slack, Telegram, Discord or webhook account. Use `--route-id` in place of `--account` to tie the schedule to an existing alert route. Deleting that route will pause the schedule. Alert topics and silences are independent of scheduled reports.
 
