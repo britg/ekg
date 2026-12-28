@@ -46,6 +46,45 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         run("record", "--kind", "span", "--name", "synthetic", "--trace-id", "11223344" * 4, "--span-id", "55667788" * 2, "--value", "5")
         pre = json.loads(run("status"))
         assert not pre["steps"]["trace"]["verified"] and pre["steps"]["trace"]["span_count"] == 0
+        cal = os.path.join(home, "calendar.csv")
+        with open(cal, "w", encoding="utf-8") as handle:
+            handle.write(
+                "row_id,targets,local_time,timezone,campaign,text\n"
+                "pre,news,2026-03-07 09:00,America/Chicago,spring,Before DST\n"
+                "gap,news,2026-03-08 02:30,America/Chicago,spring,Skipped hour\n"
+                "bad,ghost,2026-03-07 09:00,America/Nowhere,spring,\n"
+                "dup,news,2026-03-09 09:00,America/Chicago,spring,After DST\n"
+                "dup2,news,2026-03-09 10:00,America/New_York,spring,Collides\n"
+            )
+        prev = json.loads(run("calendar", "import-preview", "--project", "cal", "--file", cal))
+        errs = {r["row"]: {e["code"] for e in r["errors"]} for r in prev["rows"]}
+        assert prev["valid_rows"] == 1 and prev["invalid_rows"] == 4 and not prev["can_import"]
+        assert "dst_nonexistent" in errs[2] and {"invalid_timezone", "invalid_destination", "missing_text"} <= errs[3]
+        assert "file_collision" in errs[4] and "file_collision" in errs[5]
+        assert json.loads(run("posts", "--project", "cal"))["count"] == 0
+        assert subprocess.run([binary, "calendar", "import", "--project", "cal", "--file", cal,
+                               "--review-token", prev["review_token"], "--confirm"], env=env, capture_output=True).returncode != 0
+        part = json.loads(run("calendar", "import", "--project", "cal", "--file", cal,
+                              "--review-token", prev["review_token"], "--skip-invalid", "--confirm"))
+        assert part["created_count"] == 1 and part["skipped_invalid_rows"] == 4 and part["queued_count"] == 0
+        with open(cal, "w", encoding="utf-8") as handle:
+            handle.write(
+                "row_id,targets,local_time,timezone,campaign,text\n"
+                "pre,news,2026-03-07 09:00,America/Chicago,spring,Before DST\n"
+                "gap,news,2026-03-08 09:00,America/Chicago,spring,Fixed DST\n"
+                "fall,news,2026-11-01T01:30:00-05:00,,autumn,Explicit offset\n"
+            )
+        fixed = json.loads(run("calendar", "import-preview", "--project", "cal", "--file", cal, "--timezone", "UTC"))
+        assert fixed["can_import"] and fixed["drafts_already_imported"] == 1 and fixed["drafts_to_create"] == 2
+        assert fixed["rows"][1]["scheduled_at"] == "2026-03-08T14:00:00Z" and fixed["rows"][2]["scheduled_at"] == "2026-11-01T06:30:00Z"
+        imp = json.loads(run("calendar", "import", "--project", "cal", "--file", cal, "--timezone", "UTC",
+                             "--review-token", fixed["review_token"], "--confirm"))
+        rep = json.loads(run("calendar", "import", "--project", "cal", "--file", cal, "--timezone", "UTC",
+                             "--review-token", fixed["review_token"], "--confirm"))
+        assert imp["created_count"] == 2 and rep["idempotent_replay"] and rep["created_count"] == 0
+        assert json.loads(run("posts", "--project", "cal", "--state", "draft"))["count"] == 3
+        assert json.loads(run("posts", "--project", "cal", "--state", "queued"))["count"] == 0 and not site.received
+
         now = time.time_ns()
         span = {"traceId": "abc12345" * 4, "spanId": "def67890" * 2, "kind": 2, "name": "GET /shop",
                 "startTimeUnixNano": str(now - 10_000_000), "endTimeUnixNano": str(now)}

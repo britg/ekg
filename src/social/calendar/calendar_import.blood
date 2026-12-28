@@ -1,0 +1,144 @@
+namespace ekg
+
+@derive(std.Json)
+priv struct CalendarImportedDraft {
+    row: i64,
+    line: i64 = 0,
+    row_id: str = "",
+    post_id: i64,
+    target: str,
+    state: str,
+    action: str,
+    due_ms: i64,
+    scheduled_at: str,
+    local_time: str,
+    timezone: str,
+    utc_offset: str,
+    campaign: str,
+    dedupe_key: str,
+    warnings: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct CalendarSkippedRow {
+    row: i64,
+    line: i64 = 0,
+    row_id: str = "",
+    errors: Vec<CalendarFieldError> = [],
+}
+
+@derive(std.Json)
+priv struct CalendarImportResult {
+    project: str,
+    format: str,
+    review_token: str,
+    idempotent_replay: bool = false,
+    skip_invalid: bool = false,
+    total_rows: u64 = 0,
+    imported_rows: u64 = 0,
+    skipped_invalid_rows: u64 = 0,
+    created_count: u64 = 0,
+    already_existing_count: u64 = 0,
+    queued_count: u64 = 0,
+    drafts: Vec<CalendarImportedDraft> = [],
+    skipped_rows: Vec<CalendarSkippedRow> = [],
+    guidance: str = "",
+    next: Vec<AuditStep> = [],
+}
+
+priv fn preview_calendar_import(cfg: Settings, project: str, v: std.json.Value, t: i64)
+    -> CalendarImportPreview needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    let input = read_calendar_import_input(v, false)?
+    sql.tx({ mut tx =>
+        plan_calendar_import(tx, cfg, project, input, t)?.preview
+    })?
+}
+
+priv fn apply_calendar_import(cfg: Settings, project: str, v: std.json.Value, t: i64)
+    -> CalendarImportResult needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    let input = read_calendar_import_input(v, true)?
+    sql.tx_write({ mut tx =>
+        let plan = plan_calendar_import(tx, cfg, project, input, t)?
+        let preview = plan.preview
+        if preview.valid_rows == 0 {
+            fail Invalid { reason: "No valid calendar rows to import. Fix the reported row errors and preview again." }
+        }
+        if preview.invalid_rows > 0 && !input.skip_invalid {
+            fail Invalid { reason: "Calendar has ${preview.invalid_rows} invalid row(s). Fix them and preview again, or pass skip_invalid=true with the matching review_token to import only the ${preview.valid_rows} valid row(s)." }
+        }
+        if preview.review_token.is_empty() || !std.crypto.ct_eq(preview.review_token, input.review_token) {
+            fail Invalid { reason: "Calendar content, accounts, media assets or existing posts changed since preview. Run ekg_calendar_import_preview again and approve the new review_token." }
+        }
+
+        let imported_drafts: Vec<CalendarImportedDraft> = []
+        let skipped_rows: Vec<CalendarSkippedRow> = []
+        let created_count: u64 = 0
+        let already_existing_count: u64 = 0
+        let imported_rows: u64 = 0
+
+        for r in plan.rows {
+            if !r.valid {
+                skipped_rows.push(CalendarSkippedRow {
+                    row: r.raw.row, line: r.raw.line, row_id: r.raw.row_id.clone(),
+                    errors: r.errors.clone(),
+                })
+                continue
+            }
+            let rt = r.resolved_time ?? fail Invalid { reason: "Missing resolved time on valid row ${r.raw.row}." }
+            imported_rows += 1
+            for tgt in r.targets {
+                let existing = tx.query_opt<Post>(sql"""
+                    SELECT * FROM posts WHERE project=$project AND target=${tgt.target} AND dedupe=${tgt.dedupe_key}
+                    """)?
+                let (post, action) = if existing is .Some(p) {
+                    already_existing_count += 1
+                    (p, "already_existing")
+                } else {
+                    created_count += 1
+                    (insert_copy(mut tx, cfg, project, tgt.draft, tgt.draft, t)?, "created")
+                }
+                imported_drafts.push(CalendarImportedDraft {
+                    row: r.raw.row, line: r.raw.line, row_id: r.raw.row_id.clone(),
+                    post_id: post.id, target: post.target.clone(), state: post.state.clone(),
+                    action,
+                    due_ms: post.due_ms, scheduled_at: stamp(post.due_ms),
+                    local_time: rt.local_time.clone(), timezone: rt.timezone.clone(),
+                    utc_offset: rt.utc_offset.clone(), campaign: post.campaign.clone(),
+                    dedupe_key: tgt.dedupe_key.clone(), warnings: tgt.preview.warnings.clone(),
+                })
+            }
+        }
+
+        let replay = created_count == 0 && already_existing_count > 0
+        let guidance = if replay {
+            "Idempotent replay: all $already_existing_count draft(s) already existed (0 created, 0 queued). Review drafts with ekg_posts_list (state=draft) and schedule approved drafts individually with ekg_post_reschedule."
+        } else if !skipped_rows.is_empty() {
+            "Created $created_count private draft(s) ($already_existing_count already existed, ${skipped_rows.len()} invalid row(s) skipped, 0 queued). Fix the skipped rows in the file, preview again and re-run ekg_calendar_import; previously imported drafts will replay idempotently."
+        } else {
+            "Created $created_count private draft(s) ($already_existing_count already existed, 0 queued). Review drafts with ekg_posts_list (state=draft), edit with ekg_post_edit if needed, and schedule each approved draft with ekg_post_reschedule (or publish with ekg_post_publish)."
+        }
+
+        let next: Vec<AuditStep> = [
+            calendar_next_step(project, "ekg_posts_list", std.json.Value.parse(r#"{"state":"draft"}"#) ?? .Null, "Review the imported private drafts and compare planned times to the calendar."),
+            calendar_next_step(project, "ekg_posts_list", std.json.Value.parse(r#"{"state":"queued"}"#) ?? .Null, "Verify the delivery queue remains empty until drafts are explicitly scheduled."),
+        ]
+
+        CalendarImportResult {
+            project: project.clone(),
+            format: preview.format.clone(),
+            review_token: preview.review_token.clone(),
+            idempotent_replay: replay,
+            skip_invalid: input.skip_invalid,
+            total_rows: preview.total_rows,
+            imported_rows,
+            skipped_invalid_rows: skipped_rows.len(),
+            created_count,
+            already_existing_count,
+            queued_count: 0,
+            drafts: imported_drafts,
+            skipped_rows,
+            guidance,
+            next,
+        }
+    })?
+}
