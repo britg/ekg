@@ -6,7 +6,7 @@
 
 > Set up ekg for my project using https://ekg-blood.vercel.app/SKILL.md. Inspect the repo, connect OpenTelemetry and verify a real trace. Help me connect social accounts using secure credential input. Keep sample posts as drafts. Show me whether my project has life.
 
-[Website](https://ekg-blood.vercel.app) · [MCP guide](https://ekg-blood.vercel.app/mcp) · [Read the skill](skills/ekg/SKILL.md) · [Source license](LICENSE) · [Builds](https://github.com/britg/ekg/actions/workflows/build.yml)
+[Website](https://ekg-blood.vercel.app) · [MCP guide](https://ekg-blood.vercel.app/mcp) · [Read the skill](skills/ekg/SKILL.md) · [Verify setup](deploy/agent-setup.md) · [Source license](LICENSE) · [Builds](https://github.com/britg/ekg/actions/workflows/build.yml)
 
 ## Install
 
