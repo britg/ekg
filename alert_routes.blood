@@ -1,0 +1,161 @@
+namespace ekg
+
+@derive(sql.Row, std.Json)
+priv struct AlertRoute {
+    id: i64, project: str, account: str, network: str, created_ms: i64,
+}
+
+@derive(sql.Row, std.Json)
+priv struct AlertDelivery {
+    id: i64, project: str, account: str, network: str, incident_id: i64, transition: str,
+    created_ms: i64, next_ms: i64, attempts: i64, state: str, note: str,
+}
+
+priv fn alert_network(network: str) -> bool { names("slack discord telegram webhook").contains(network) }
+
+priv fn alert_routes(project: str) -> Vec<AlertRoute> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM alert_routes WHERE project=$project ORDER BY account".query_as<AlertRoute>()?
+}
+
+priv fn alert_history(project: str, limit: i64) -> Vec<AlertDelivery> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM routed_notices WHERE project=$project ORDER BY id DESC LIMIT $limit".query_as<AlertDelivery>()?
+}
+
+priv fn add_alert_route(cfg: Settings, project: str, id: str, t: i64) -> AlertRoute needs { sql.Db } fails { sql.Error, Invalid } {
+    let a = account(cfg,project,id) ?? fail Invalid { reason: "Account not found" }
+    if cfg.demo || !alert_network(a.network) || !publish_capable(a) {
+        fail Invalid { reason: "Use a connected Slack, Discord, Telegram or webhook account" }
+    }
+    sql.tx_write({ mut tx =>
+        let _ = tx.exec(sql"INSERT OR IGNORE INTO alert_routes(project,account,network,created_ms) VALUES($project,$id,${a.network},$t)")?
+        tx.query_one<AlertRoute>(sql"SELECT * FROM alert_routes WHERE project=$project AND account=$id")?
+    })?
+}
+
+priv fn stop_alerts(project: str, id: i64) needs { sql.Db } fails { sql.Error, Invalid } {
+    sql.tx_write({ mut tx =>
+        let row = tx.returning_opt<AlertRoute>(sql"DELETE FROM alert_routes WHERE project=$project AND id=$id RETURNING *")? ??
+            fail Invalid { reason: "No alert route with that id" }
+        let _ = tx.exec(sql"""
+            UPDATE routed_notices SET state='cancelled'
+            WHERE project=$project AND account=${row.account} AND state='pending'
+            """)?
+    })?
+}
+
+priv fn dispatch_notice(cfg: Settings, task: AlertDelivery, i: Incident) -> Delivery needs { Transport } {
+    let a = account(cfg,i.project,task.account) ?? return failed("Account unavailable")
+    if cfg.demo || !alert_network(a.network) || task.network != a.network || !publish_capable(a) {
+        return failed("Verify alert destination and credential")
+    }
+    if a.network == "webhook" {
+        let headers = bearer(a.secret)
+        headers.push("Idempotency-Key: ekg-alert-${task.id}-${task.created_ms}")
+        let payload = """
+            {"event":${j(task.transition)},"incident":${std.json.encode(i)}}
+            """
+        let res = Transport.send(json_post(a.base,headers,payload))
+        if accepted(res) { return sent("","") }
+        return rejection(res,true)
+    }
+    let human = if task.transition == "resolved" { "Recovered" } else { "Incident" }
+    let body = "$human · ${i.project} · ${i.name}\n${i.detail}\n${stamp(task.created_ms)}"
+    if !cfg.origin.is_empty() { body.push("\n${cfg.origin}/alerts?project=${url(i.project)}") }
+    let p = Post { id: -task.id, project: i.project.clone(), target: task.account.clone(), body, media: "{}",
+        campaign: "",state: "sending",created_ms: task.created_ms,due_ms: task.created_ms,sent_ms: 0,attempts: task.attempts,
+        next_ms: task.next_ms,remote_id: "",url: "",note: "" }
+    publish_chat(a,p,Attachments {})
+}
+
+priv fn route_notice(cfg: Settings, t: i64) -> bool needs { sql.Db, Transport, std.sys.Fs } fails { sql.Error } {
+    let job = sql"""
+        UPDATE routed_notices SET state='sending',attempts=attempts+1,next_ms=$t
+        WHERE id=(SELECT id FROM routed_notices WHERE state='pending' AND next_ms<=$t ORDER BY next_ms,id LIMIT 1)
+        AND state='pending' RETURNING *
+        """.returning_opt<AlertDelivery>()?
+    let .Some(task) = job else { return false }
+    let event = sql"SELECT * FROM incidents WHERE project=${task.project} AND id=${task.incident_id}".query_one<Incident>()?
+    let result = dispatch_notice(connected(cfg,task.project)?,task,event)
+    let state = if result.state != "retry" { result.state } else if task.attempts >= 5 { "failed" } else { "pending" }
+    let delay = std.num.max<i64>(task.attempts * 60,result.backoff_s) * 1000
+    let _ = sql"""
+        UPDATE routed_notices SET state=$state,note=${result.note},next_ms=${t + delay}
+        WHERE id=${task.id} AND state='sending' AND attempts=${task.attempts}
+        """.exec()?
+    true
+}
+
+priv fn alerts_config(cfg: Settings, c: Panel) -> str needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<str> = []
+    for a in accounts_for(cfg,c.project) { if a.can_publish && alert_network(a.network) { ids.push(a.id.clone()) } }
+    let rows = ""
+    for r in alert_routes(c.project)? {
+        rows.push("""
+            <tr><td>${esc(r.account)}</td><td>${esc(r.network)}</td>
+            <td>${action_form(c,"alert_route_remove",r.id,"Stop alerts")}</td></tr>
+            """)
+    }
+    let destinations = table("Account|Network|Action",rows,"No connected accounts receive alerts.")
+    let hook = if cfg.alerts.is_empty() { "" } else { "<p>The host also sends incident updates to its configured webhook.</p>" }
+    let add = if c.demo { "<p>Live notifications are disabled in the demo.</p>" }
+              else if ids.is_empty() { anchor(link(c,"accounts"),"Connect a chat account or webhook →") } else {
+        """
+        ${form_open(c,"alert_route_add")}<div class="stack">
+        <label>Notify this account${dropdown("account",ids,ids[0])}</label>
+        <label class="target"><input type="checkbox" name="confirm" value="true" required>
+        Allow incident and recovery messages in this channel.</label><button>Enable notifications</button>
+        </div></form>
+        """
+    }
+    let history = ""
+    for d in alert_history(c.project,10)? {
+        history.push("""
+            <tr><td>#${d.incident_id}</td><td>${esc(d.account)}</td><td>${esc(d.transition)}</td>
+            <td>${badge(d.state)}<br><small>${esc(d.note)}</small></td><td>${ago(c.t,d.created_ms)}</td></tr>
+            """)
+    }
+    let recent = table("Incident|Account|Change|Delivery|When",history,"No notifications in this project yet.")
+    let channels = box("Notify a channel","$destinations<div class=\"pad stack\">$hook$add</div>")
+    "<div class=\"columns\">$channels${box("Recent notifications",recent)}</div>"
+}
+
+priv layer NotificationTest: Transport {
+    fn send(req: Outgoing) -> Reply {
+        let body = std.json.Value.parse_bytes(req.payload) ?? std.json.Value.Null
+        if req.address == "https://slack.com/api/chat.postMessage" {
+            assert req.headers.contains("Authorization: Bearer temporary")
+            assert get(body,"channel") == "C01"
+            assert get(body,"text").contains("cron")
+            return Reply { status: 200, body: r#"{"ok":true,"ts":"mock-ts"}"# }
+        }
+        assert req.address == "https://alerts.example/hook"
+        assert get(body,"event") == "opened"
+        return Reply { status: 429, retry_after: 121 }
+    }
+}
+
+test "per-project alert routes deliver once per transition and stop pending retries when removed" {
+    let cfg = Settings { accounts: [
+        Account { id: "team", network: "slack", secret: "temporary", channel: "C01" },
+        Account { id: "hook", network: "webhook", base: "https://alerts.example/hook" },
+    ] }
+    provide { std.sys.Host, sql.sqlite.Memory, NotificationTest } {
+        migrate()?
+        let _ = add_alert_route(cfg,"shop","team",100)?
+        let hook = add_alert_route(cfg,"shop","hook",100)?
+        let spec = std.json.Value.parse(r#"{"name":"cron","metric":"heartbeats","minutes":5,"direction":"below","threshold":1}"#)?
+        let _ = add_rule("shop",spec,500000)?
+        assert evaluate_one(500000,false)?
+        assert route_notice(cfg,500000)? && route_notice(cfg,500000)?
+        assert !route_notice(cfg,610000)?
+        assert alert_history("another",10)?.is_empty()
+        stop_alerts("shop",hook.id)?
+        assert !route_notice(cfg,700000)?
+        record([Signal { project: "shop",kind: "heartbeat",at_ms: 720000,name: "nightly",source: "cron" }])?
+        assert evaluate_one(740000,false)? && route_notice(cfg,740000)?
+        let sent = alert_history("shop",10)?
+        assert sent.len() == 3 && sent[0].transition == "resolved" && sent[0].state == "sent"
+        assert !std.json.encode(sent).contains("temporary")
+        assert list_posts("shop","",10)?.is_empty()
+    }
+}
