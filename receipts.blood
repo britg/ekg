@@ -1,0 +1,103 @@
+namespace ekg
+
+@derive(sql.Row,std.Json)
+priv struct DeliveryReceipt {
+    id:i64, project:str, post_id:i64, target:str, at_ms:i64, attempt:i64,
+    origin:str, state:str, remote_id:str, url:str, note:str,
+}
+
+priv fn post_receipts(project:str,id:i64,limit:i64) -> Vec<DeliveryReceipt> needs { sql.Db } fails { sql.Error } {
+    if id>0 {
+        return sql"SELECT * FROM delivery_receipts WHERE project=$project AND post_id=$id ORDER BY id DESC LIMIT $limit".query_as<DeliveryReceipt>()?
+    }
+    sql"SELECT * FROM delivery_receipts WHERE project=$project ORDER BY id DESC LIMIT $limit".query_as<DeliveryReceipt>()?
+}
+
+priv fn log_receipt(mut tx:sql.Tx,p:Post,receipt:Delivery,t:i64,origin:str) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        INSERT INTO delivery_receipts(project,post_id,target,at_ms,attempt,origin,state,remote_id,url,note)
+        VALUES(${p.project},${p.id},${p.target},$t,${p.attempts},$origin,${receipt.state},${receipt.remote_id},${receipt.link},${receipt.note})
+        """)?
+    if origin=="edit" || origin=="operator" && receipt.state=="failed" { return }
+    let level = if names("failed uncertain").contains(receipt.state) { "error" } else { "info" }
+    let attrs = """
+        {"post_id":${p.id},"attempt":${p.attempts},"state":${j(receipt.state)},"origin":${j(origin)},"url":${j(receipt.link)}}
+        """
+    let media=std.json.decode<Attachments>(p.media) ?? Attachments {}
+    let kind=if media.reply_to.is_empty() && !media.parent_required { "post" } else { "reply" }
+    insert_batch(mut tx,[Signal { project:p.project.clone(),at_ms:t,kind,source:p.target.clone(),name:receipt.state.clone(),
+        level,value:1.0,unit:"post",campaign:p.campaign.clone(),attrs }])?
+}
+
+priv fn reconcile(cfg:Settings,project:str,id:i64,v:std.json.Value,t:i64) -> Post needs { sql.Db } fails { sql.Error,Invalid } {
+    let state=get(v,"state")
+    let remote=get(v,"remote_id").trim()
+    let href=get(v,"url").trim()
+    if !names("sent failed").contains(state) { fail Invalid { reason:"Choose sent or failed after inspecting the remote account" } }
+    if state=="sent" && remote.is_empty() && href.is_empty() {
+        fail Invalid { reason:"Provide the published post's remote_id or a public HTTPS url" }
+    }
+    if state=="failed" && (!remote.is_empty() || !href.is_empty()) {
+        fail Invalid { reason:"Only supply a receipt for a confirmed sent post" }
+    }
+    if remote.len()>512 || !no_lines(remote) || !href.is_empty() && (!href.starts_with("https://") || !allowed_address(href) || href.len()>2048) {
+        fail Invalid { reason:"Use a single-line post id or a public HTTPS URL" }
+    }
+    sql.tx_write({ mut tx =>
+        let saved=tx.query_opt<Post>(sql"SELECT * FROM posts WHERE project=$project AND id=$id AND state='uncertain'")?
+        let p=saved ?? fail Invalid { reason:"Only an uncertain delivery in this project can be reconciled" }
+        let done=if state=="sent" { t } else { 0 }
+        let note=if state=="sent" { "Verified at the destination. No follow-up was sent." }
+                 else { "Verified absent at the destination. You can now edit or retry." }
+        let receipt=Delivery { state:state.clone(),remote_id:remote.clone(),link:href.clone(),note:note.clone() }
+        let post=tx.returning_one<Post>(sql"""
+            UPDATE posts SET state=$state,sent_ms=$done,remote_id=$remote,url=$href,note=$note,next_ms=$t
+            WHERE project=$project AND id=$id AND state='uncertain' RETURNING *
+            """)?
+        log_receipt(mut tx,p,receipt,t,"operator")?
+        if state=="sent" && !remote.is_empty() {
+            if account(cfg,project,p.target) is .Some(a) { track_delivery(mut tx,a,p,receipt,t)? }
+        }
+        post
+    })?
+}
+
+priv fn recover_interrupted(t:i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx =>
+        let rows=tx.query_as<Post>(sql"SELECT * FROM posts WHERE state='sending' AND next_ms<${t-HOUR} LIMIT 100")?
+        for p in rows {
+            let outcome=uncertain("Interrupted during delivery. Check the destination before reconciling.",p.remote_id)
+            let _=tx.exec(sql"UPDATE posts SET state='uncertain',note=${outcome.note} WHERE id=${p.id}")?
+            log_receipt(mut tx,p,outcome,t,"interrupted")?
+        }
+    })?
+}
+
+priv fn reconciliation_form(c:Panel,p:Post) -> str {
+    let fields="""
+        <label>Verified result<select name="state" required>
+        <option value="">Choose a result</option><option value="sent">Published</option><option value="failed">Not published</option></select></label>
+        <label>Published post ID<input name="remote_id" maxlength="512" placeholder="If published"></label>
+        <label>Public link<input type="url" name="url" maxlength="2048" placeholder="https://"></label>
+        <label class="target"><input type="checkbox" name="confirm" required value="true"> I checked the account</label>
+        """
+    """
+        <details><summary>Verify delivery</summary>
+        <p>Check the destination first. If published, include its ID or link. This records the outcome without sending anything.</p>
+        ${action_form(c,"post_reconcile",p.id,"Record outcome",fields)}</details>
+        """
+}
+
+priv fn receipt_history(c:Panel,id:i64) -> str needs { sql.Db } fails { sql.Error } {
+    let list=post_receipts(c.project,id,50)?
+    if list.is_empty() { return "" }
+    let rows=""
+    for item in list {
+        let detail=first(item.note,item.remote_id)
+        rows.push("""
+            <tr><td>${date_time(item.at_ms)}</td><td>${esc(item.origin)}</td><td>${item.attempt}</td>
+            <td>${badge(item.state)}</td><td class="event">${esc(detail)}</td></tr>
+            """)
+    }
+    box("Delivery history · #${id}",table("UTC|Source|Attempt|Outcome|Details",rows,""),anchor(link(c,"calendar"),"Close"))
+}
