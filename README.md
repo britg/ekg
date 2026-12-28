@@ -365,6 +365,22 @@ Bring a file into the private media library with `ekg media add FILE --project s
 
 Inspect `ekg posts --project shop` and `ekg post receipts --project shop --id 1`. A confirmed failure can be edited independently and returned to drafts. If an outcome is uncertain, inspect the destination yourself. Use `ekg post reconcile --help` to record a verified result. Marking it sent never resends the post or its first comment. Confirmed absence permits a separate retry.
 
+### Publish a first comment or reply
+
+Check `can_first_comment` in `ekg accounts`. This checks local settings. The provider still enforces scopes and the audience of the post. Use `--first-comment` for follow-up text, or set `first_comment` on one target in `--overrides`. Preview each destination before approving.
+
+```sh
+ekg post preview --project shop --to author --text 'The release is live' \
+  --first-comment 'Read the notes at https://example.com/notes'
+ekg post preview --project shop --to video --text 'Thanks for trying it' \
+  --reply-to comment:TOP_LEVEL_ID
+```
+
+- For [YouTube comments](https://developers.google.com/youtube/v3/docs/commentThreads/insert), sign in to the intended channel with `youtube.force-ssl`. Videos default to private and [private videos disable comments](https://support.google.com/youtube/answer/6000964). A first comment needs an explicitly public or unlisted video with comments enabled. ekg leaves the audience you chose intact. For an existing video use `--reply-to VIDEO_ID` or its watch URL. To [reply to a top-level comment](https://developers.google.com/youtube/v3/docs/comments/insert) use `comment:TOP_LEVEL_ID` or a watch URL with `lc`.
+- For [LinkedIn comments](https://learn.microsoft.com/en-us/linkedin/marketing/community-management/shares/comments-api), choose publishing with comments when signing in as a member. The app needs `w_member_social_feed` alongside the regular publishing permission. Organizations need a permitted role and `w_organization_social_feed`. Use `--reply-to` with a `urn:li:share:…` or `urn:li:ugcPost:…` for an existing post or the full comment URN for a nested reply. Use plain text, up to 1,250 characters.
+
+The first comment is a separate queue item created after the original post is confirmed. If the comment fails, check its receipt and retry only that item. For an uncertain result, verify on the network before reconciling.
+
 For links, set `EKG_ORIGIN` to your public HTTPS origin. Run `ekg links add --help` to create a campaign redirect. Preserve `utm_campaign` and `ekg_link` in your landing page integration. Redirects count clicks, while conversion events come from your application.
 
 ### Check an attachment before launch
