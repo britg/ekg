@@ -1,0 +1,112 @@
+# Run ekg on a persistent host
+
+One ekg process runs the collector, private dashboard, MCP server and workers. The optional [Compose file](compose.yaml) builds that process from this checkout, stores its data in a named volume and adds [Caddy](https://caddyserver.com/docs/running#docker-compose) for HTTPS. A standalone [systemd user service](ekg.service) is also included.
+
+## Public HTTPS with Docker Compose
+
+Use a Linux host with Docker Compose v2 or later, a hostname with DNS pointing to this host and inbound TCP ports 80 and 443. Forward UDP 443 for HTTP/3 if desired. Choose a dedicated hostname. Caddy manages its [certificates and redirects](https://caddyserver.com/docs/automatic-https/). Only the proxy publishes host ports.
+
+From the repository root, create `deploy/.env` with the public hostname, a project slug and retention. Set `EKG_DOMAIN` to the name only. Keep tokens out of this file.
+
+```dotenv
+EKG_DOMAIN=ekg.example.org
+EKG_PROJECT=orbit
+EKG_RETENTION_DAYS=30
+EKG_PUBLIC_STATUS=0
+EKG_PAUSE_JOBS=0
+```
+
+Run from the `deploy` directory.
+
+```sh
+cd deploy
+docker compose config --quiet
+docker compose up --build --wait -d
+docker compose exec -T ekg ekg doctor --json
+curl --fail https://ekg.example.org/healthz
+```
+
+The collector initializes separate keys under `/data/.ekg` on first start. The database is `/data/ekg.sqlite`. Production retains both inside the `collector` volume. Caddy keeps its own state in `caddy-data` and `caddy-config`. Preserve those volumes across upgrades.
+
+### Sign in and connect an agent
+
+On your private terminal run `docker compose exec -T ekg ekg key owner`, then use that key to sign in at your hostname. For an agent, transfer the reader key directly into the client's secret store. Connect to `https://ekg.example.org/mcp` or `/mcp/pulse`. Use the owner key only for intended changes. Export the ingest key from the secret store into the app's instrumentation environment. Send OTLP/HTTP to the same HTTPS origin and select a project with `X-Ekg-Project`.
+
+Agents should keep key output out of chat, terminal captures and command arguments. On the collector host, an interactive Bash session can connect a private account after registration.
+
+```bash
+read -rs -p 'Account token › ' ACCOUNT_TOKEN
+printf '%s' "$ACCOUNT_TOKEN" | docker compose exec -T ekg ekg secret set community --stdin
+unset ACCOUNT_TOKEN
+```
+
+The project argument selects data. Authorization keys are instance-wide. Give unrelated owners separate deployments. The public marketing site does not proxy personal telemetry. `/healthz` reports process readiness. `/status` and `/status.json` are off by default. Enabling them publishes monitor names and results for the default project.
+
+## Local HTTPS rehearsal
+
+Use an isolated Compose project on loopback. These settings keep the listener local and ask Caddy to use its local certificate authority.
+
+```sh
+cd deploy
+export COMPOSE_PROJECT_NAME=ekg-rehearsal
+export EKG_DOMAIN=localhost EKG_ORIGIN=https://localhost:17443
+export EKG_BIND_IP=127.0.0.1 EKG_HTTPS_PORT=17443 EKG_HTTP_PORT=17080
+export EKG_PAUSE_JOBS=1
+docker compose up --build --wait -d
+cert=$(mktemp)
+docker compose exec -T caddy cat /data/caddy/pki/authorities/local/root.crt > "$cert"
+curl --fail --cacert "$cert" https://localhost:17443/healthz
+rm "$cert"
+docker compose down
+```
+
+Use a fresh shell for the production deployment so the rehearsal variables do not carry over.
+
+## Cold backups and recovery
+
+Store archives privately outside the source tree and encrypt them in your backup system. They contain account credentials, active session data, media, messages and telemetry. Quiesce external writers and stop the collector before copying. Avoid the Docker option that removes volumes. In the `deploy` directory, this example restarts the original instance even if archiving fails.
+
+```sh
+(
+  set -eu
+  umask 077
+  mkdir -p "$HOME/ekg-backups"
+  archive=$(mktemp "$HOME/ekg-backups/ekg-XXXXXXXX")
+  docker compose stop ekg
+  trap 'docker compose up --no-build --wait -d ekg' EXIT
+  docker compose run --rm --no-deps -T --entrypoint tar ekg -C /data -czf - . > "$archive"
+  tar -tzf "$archive" >/dev/null
+  printf 'Backed up to %s\n' "$archive"
+)
+```
+
+Restore a trusted archive into a **new, empty volume**. Set `archive` to the backup path. The following commands use a different project and only start an interactive CLI. No background jobs run.
+
+```sh
+export COMPOSE_PROJECT_NAME=ekg-restored
+export EKG_PAUSE_JOBS=1
+docker compose build ekg
+docker compose run --rm --no-deps -T --entrypoint sh ekg -ec \
+  'test -z "$(ls -A /data)" && exec tar -C /data -xzf -' < "$archive"
+docker compose run --rm --no-deps -T ekg storage stats
+docker compose run --rm --no-deps -T ekg posts
+docker compose run --rm --no-deps -T ekg post receipts
+```
+
+Review all relevant projects. Reconcile any deliveries made since the snapshot with remote destinations and cancel stale queued copies. A restored database can contain jobs that already ran on the original host. Keep one live scheduler. Never enable both the original and restored deployments against the same accounts. Recheck account credentials, especially rotating OAuth grants.
+
+`EKG_PAUSE_JOBS=1` keeps the dashboard and API available while automatic posting, synchronization, monitoring, alerts and retention cleanup are stopped. Explicit API and CLI actions still work. Set it persistently on a restored server until the queue and alerts are reviewed. When ready to cut over, keep the original deployment stopped, set `EKG_PAUSE_JOBS=0` and run `docker compose up --no-build --wait -d`. Due jobs are eligible immediately.
+
+## Standalone Linux service
+
+Install the native Linux binary at `$HOME/.local/bin/ekg`. This [user service](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html) binds loopback and uses the same user data directory as the CLI. Configure nonsecret settings such as `EKG_PROJECT` in `~/.config/ekg/service.env`. If you already run an HTTPS proxy, point it at loopback port 7331 and set `EKG_ORIGIN` to your exact external origin.
+
+```sh
+mkdir -p "$HOME/.config/systemd/user"
+install -m 0644 deploy/ekg.service "$HOME/.config/systemd/user/ekg.service"
+systemctl --user daemon-reload
+systemctl --user enable --now ekg.service
+"$HOME/.local/bin/ekg" doctor --json
+```
+
+For unattended operation, configure the host to keep the user service running after logout. Stop it before making a cold copy of `EKG_HOME` and any separate `EKG_DB` path. Keep those settings consistent across the service, MCP and CLI processes.
