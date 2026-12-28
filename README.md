@@ -177,6 +177,7 @@ Open **Reliability → Ingest rules** or preview a change with your agent. Dropp
 ekg ingest preview --project shop --action drop --kind span --source api --signal-name 'GET /healthz'
 ekg ingest preview --project shop --action redact --attr-key user.email
 ekg ingest preview --project shop --action redact --kind log --source payments --redact-field name
+ekg ingest preview --project shop --action parse --kind log --source api --parse-format auto --on-conflict keep
 ekg ingest rules --project shop
 ```
 
@@ -184,6 +185,7 @@ After approval, use `ekg ingest add` with the same filters and `--confirm`. Leav
 
 - Rules affect future OTLP signals, website capture, `/api/events` and `ekg_record_signal`. The preview inspects up to 10,000 recent stored candidates. Previously dropped data is unavailable. Internal measurements such as link counters can appear in history but are outside the incoming filter.
 - Drop uses an exact kind and signal name, optionally scoped to one source. Failures marked by severity, OTLP error status or an HTTP response status of at least 400 are kept.
+- Parse extracts up to 32 searchable fields from a JSON or logfmt message (8 KiB maximum). Choose `auto`, `json` or `logfmt`. On a name collision, `keep` preserves the original attribute, `prefix` places the new value under `parsed.` and `overwrite` replaces ordinary attributes. A source-specific parser takes priority over the project default. Masking an entire message also prevents extraction.
 - Redaction masks literal attribute keys, ignoring case, including nested objects, OTLP key and value pairs, and complete JSON log bodies. To scrub unstructured log text, choose `--kind log --redact-field name`. Use `--redact-field session_id` or `--redact-field campaign` for those indexed fields. Filters and counters are visible to readers. Keep secrets and personal values out of the rule definition itself.
 - `/api/events` returns counts for stored (`accepted`), `dropped`, `redacted` and `protected` rows. Rule drops alone do not count as OTLP rejections. Browser rate limits still cover discarded events.
 - Pausing or deleting a rule can admit previously masked data. A new rule leaves history unchanged. Remove sensitive data before export wherever possible.
@@ -697,7 +699,8 @@ If a connection drops, check `post live-history` and inspect the provider. Never
 ekg tracks successful sends on supported networks. You can also import an existing public post or release. Substitute a release tag from your connected repository.
 
 ```sh
-ekg post import --project shop --account repo --limit 20
+ekg post import --project shop --account repo --limit 20 --pages 3
+ekg post import --project shop --account repo --resume
 ekg post track --project shop --account repo --remote-id v0.1.0 --campaign v2
 ekg post stats --project shop --campaign v2 --range 7d
 ekg post times --project shop --account repo --metric downloads --timezone America/Chicago
@@ -706,7 +709,7 @@ ekg dashboards create --project shop --slug launch --title 'Launch day' --templa
 ekg dashboards get --project shop --slug launch
 ```
 
-Use `ekg accounts` to check `can_import`. Import reads one recent page on Bluesky, Mastodon, GitHub releases, Instagram, Facebook, YouTube, TikTok, Pinterest, DEV and WordPress. It also accepts cached Upload-Post measurements for the connected profile and platform. These keep their capture times. Expired snapshots are skipped. Repeating the import refreshes active counters and preserves campaign labels and stopped items.
+Use `ekg accounts` to check `can_import`. Pass `--pages` (1–10) to backfill across pages on Bluesky, Mastodon, GitHub releases, Instagram, Facebook, YouTube, TikTok, Pinterest, DEV and WordPress, and continue with `--cursor` or `--resume` after a page bound, rate limit or restart without duplicating tracks or measurements. Cached Upload-Post snapshots return a single page with an explicit `stop_reason` because that endpoint has no pagination. Expired snapshots are skipped. Repeating an import preserves campaign labels and stopped items.
 
 For individual posts, `--published-at` takes the original RFC 3339 timestamp or a local date and time with `--timezone`. When the provider supplies a publication time, it takes precedence. A missing time remains unknown.
 
@@ -1161,7 +1164,7 @@ Current status uses the latest retained activity for each source. Historical rec
 
 ## Operate privately
 
-Use the [deployment guide](deploy/README.md) for Docker Compose with automatic HTTPS, a loopback TLS rehearsal, a Linux user service, and tested cold backup and restore steps. To compare collectors and move an existing OpenTelemetry project from Maple with a clean rollback, see the [Maple migration guide](deploy/from-maple.md). Set `EKG_PAUSE_JOBS=1` before starting a restored copy. It pauses automatic delivery, sync, monitoring and cleanup. Review overdue jobs and credentials before resuming.
+Use the [deployment guide](deploy/README.md) for Docker Compose with automatic HTTPS, a loopback TLS rehearsal, a Linux user service, and tested cold backup, owner preflight (`ekg backup preflight`), paused restore rehearsal (`ekg backup restore`) and cutover (`ekg backup cutover`) steps. To compare collectors and move an existing OpenTelemetry project from Maple with a clean rollback, see the [Maple migration guide](deploy/from-maple.md). Set `EKG_PAUSE_JOBS=1` before starting a restored copy. Restored databases stay held in paused mode until explicit cutover after reviewing overdue jobs and credentials.
 
 Set `EKG_HOME` to choose a private directory, `EKG_PORT` for the listener, `EKG_PROJECT` for the default project and `EKG_RETENTION_DAYS` for signal retention (30 days by default). The default bind address is loopback. Use a TLS reverse proxy and set `EKG_ORIGIN` to the public HTTPS origin for remote access. Use `ekg serve` for environment-managed deployments with `EKG_TOKEN`, `EKG_READ_TOKEN` and `EKG_INGEST_TOKEN`. Use distinct keys generated by `ekg keygen`.
 
