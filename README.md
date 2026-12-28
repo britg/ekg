@@ -52,7 +52,20 @@ codex mcp add ekg -- "$(command -v ekg)" mcp
 claude mcp add --transport stdio ekg -- "$(command -v ekg)" mcp
 ```
 
-For Streamable HTTP, connect to `/mcp` with a reader or owner Bearer token using your client's secret store. The collector serves [agent instructions](http://127.0.0.1:7331/llms.txt), a [skill](http://127.0.0.1:7331/SKILL.md) and an [OpenAPI document](http://127.0.0.1:7331/openapi.json). Try the MCP prompts `setup`, `life`, `incident`, `launch` and `dashboard`. The bundled skill, provider guide and dashboard definitions are also served at `ekg://setup`, `ekg://integrations` and `ekg://dashboards`.
+For Streamable HTTP, connect to `/mcp` with a reader or owner Bearer token using your client's secret store. The collector serves [agent instructions](http://127.0.0.1:7331/llms.txt), a [skill](http://127.0.0.1:7331/SKILL.md) and an [OpenAPI document](http://127.0.0.1:7331/openapi.json). Try the MCP prompts `setup`, `life`, `incident`, `release`, `launch`, `inbox` and `dashboard`. Read `ekg://setup`, `ekg://profiles`, `ekg://integrations` and `ekg://dashboards` for the bundled guides.
+
+Use `ekg tools --profiles` to see the available sets. Choose `ekg mcp --profile setup` or connect to `/mcp/setup` for a first install. Each profile filters both discovery and execution on that connection.
+
+| Profile | Intended work |
+| --- | --- |
+| `setup` | Instrument a project, connect selected accounts and verify the first observations |
+| `pulse` | Read the current evidence of life and investigate a trace |
+| `observe` | Inspect and manage telemetry, releases, dashboards, SLOs, uptime and incidents |
+| `social` | Manage accounts, publishing, analytics, campaigns and the inbox |
+| `drafts` | Inspect and preview. The only writes are creating private drafts |
+| `all` | The full catalog, the default on `/mcp` and stdio |
+
+A profile leaves the underlying credential unchanged. Use a reader key or `--read-only` for inspection. Anyone with an owner key can switch to another endpoint. A local agent with shell access can use the CLI.
 
 ```sh
 ekg doctor --json
