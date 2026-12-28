@@ -728,6 +728,8 @@ ekg inbox --project shop --state unread
 ekg inbox feeds --project shop
 ```
 
+Inbox results and `ekg inbox context` report `suggested_reply`. A verified account and a stable provider ID are required for reply eligibility. Display names and handles alone never qualify. Counts cover retained comments for that account only. The author key stays private. Disconnecting a profile or replacing its managed credential clears the association. A suggestion never sends a reply.
+
 On the first successful import of a feed, messages published over 24 hours ago start as read. Use `ekg inbox --state all` for history. To catch up, filter the Inbox by account or use `ekg inbox read-through --account repo --id 42` with an actual local inbox ID from that account. It marks matching unread messages up to and including that ID. Archived messages and newer imports keep their state. Supply `--track-id`, `--campaign`, `--kind` or `--q` to narrow the action.
 
 For a specific post, use `ekg inbox sync --track-id ID` with an active tracking ID. In the Inbox, open **Activity at this time** on a message or call `ekg inbox context --id ID --minutes 15`. The result includes nearby errors, example traces, deployments and campaign counts. The time window cannot identify the author or establish cause. Conversation alerts and dashboard widgets use the `conversations` metric and the provider timestamp.
