@@ -707,7 +707,8 @@ If a connection drops, check `post live-history` and inspect the provider. Never
 ekg tracks successful sends on supported networks. You can also import an existing public post or release. Substitute a release tag from your connected repository.
 
 ```sh
-ekg post import --project shop --account repo --limit 20
+ekg post import --project shop --account repo --limit 20 --pages 3
+ekg post import --project shop --account repo --resume
 ekg post track --project shop --account repo --remote-id v0.1.0 --campaign v2
 ekg post stats --project shop --campaign v2 --range 7d
 ekg post times --project shop --account repo --metric downloads --timezone America/Chicago
@@ -716,7 +717,7 @@ ekg dashboards create --project shop --slug launch --title 'Launch day' --templa
 ekg dashboards get --project shop --slug launch
 ```
 
-Use `ekg accounts` to check `can_import`. Import reads one recent page on Bluesky, Mastodon, GitHub releases, Instagram, Facebook, YouTube, TikTok, Pinterest, DEV and WordPress. It also accepts cached Upload-Post measurements for the connected profile and platform. These keep their capture times. Expired snapshots are skipped. Repeating the import refreshes active counters and preserves campaign labels and stopped items.
+Use `ekg accounts` to check `can_import`. Pass `--pages` (1–10) to backfill across pages on Bluesky, Mastodon, GitHub releases, Instagram, Facebook, YouTube, TikTok, Pinterest, DEV and WordPress, and continue with `--cursor` or `--resume` after a page bound, rate limit or restart without duplicating tracks or measurements. Cached Upload-Post snapshots return a single page with an explicit `stop_reason` because that endpoint has no pagination. Expired snapshots are skipped. Repeating an import preserves campaign labels and stopped items.
 
 For individual posts, `--published-at` takes the original RFC 3339 timestamp or a local date and time with `--timezone`. When the provider supplies a publication time, it takes precedence. A missing time remains unknown.
 
