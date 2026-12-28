@@ -1,0 +1,223 @@
+namespace ekg
+
+priv fn inbox_rule_read_keywords(v: std.json.Value) -> (Vec<str>, Vec<Vec<str>>) fails { Invalid } {
+    let raw: Vec<str> = []
+    for item in items(field(v, "keywords")) {
+        raw.push(item.as_str() ?? fail Invalid { reason: "Each keyword must be a string" })
+    }
+    inbox_rule_parse_keywords(raw)?
+}
+
+priv fn inbox_rule_preview(cfg: Settings, project: str, v: std.json.Value, t: i64, limit: i64) -> InboxRulePreview
+    needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    let account_arg = get(v, "account").trim()
+    let track_id = integer(v, "track_id", 0)
+    if track_id < 0 || (track_id == 0 && account_arg.is_empty()) {
+        fail Invalid { reason: "Choose an account or a tracked post id" }
+    }
+    if !account_arg.is_empty() && !slug(account_arg) {
+        fail Invalid { reason: "Invalid account id" }
+    }
+    let state = first(get(v, "state"), "active")
+    if !names("active all unread read archived").contains(state) {
+        fail Invalid { reason: "Choose active, all, unread, read or archived" }
+    }
+    let max_age_hours = bounded_int_field(v, "max_age_hours", 1, INBOX_RULE_MAX_AGE_HOURS, INBOX_RULE_DEFAULT_MAX_AGE_HOURS)?
+    let (keywords, patterns) = inbox_rule_read_keywords(v)?
+    let raw_reply_text = get(v, "text")
+    let _ = inbox_rule_normalize_reply_text(raw_reply_text)?
+
+    let snap = inbox_rule_read_snapshot(cfg, project, account_arg, track_id, state)?
+    let reply = inbox_rule_check_reply_text(snap.network, snap.platform, raw_reply_text)?
+    let spec = KeywordRuleSpec {
+        keywords: keywords.clone(), patterns, reply_text: reply.text.clone(), max_age_hours,
+    }
+    let capability = inbox_rule_account_capability(
+        snap.connected_acct, snap.meta_acct, snap.disabled, snap.network, snap.platform, snap.tracked, snap.owner, t,
+    )
+
+    // Pre-pass: record previously answered matching comments (including rows
+    // outside the scanned page/state/window) and count relevant matching
+    // comments per known non-self author.
+    let answered_match_authors = Set.new<str>()
+    let first_answered_match_id = Map.new<str, i64>()
+    let seen_match_ids = Set.new<i64>()
+    let author_match_counts = Map.new<str, i64>()
+    for hist in snap.answered_history {
+        let matched = inbox_rule_match_keywords(hist.body, spec.keywords.view_of(), spec.patterns.view_of())
+        if matched.is_empty() { continue }
+        let _ = answered_match_authors.insert(hist.author_key.clone())
+        if !first_answered_match_id.contains(hist.author_key) {
+            first_answered_match_id.insert(hist.author_key.clone(), hist.id)
+        }
+        if seen_match_ids.insert(hist.id) {
+            let prev = author_match_counts.lookup(hist.author_key) ?? 0
+            author_match_counts.insert(hist.author_key.clone(), prev + 1)
+        }
+    }
+
+    let row_items: Vec<InboxItem> = []
+    let row_safe: Vec<InboxItem> = []
+    let row_matched: Vec<Vec<str>> = []
+    let row_authors: Vec<InboxRuleAuthorCheck> = []
+    let row_nested: Vec<bool> = []
+    for row in snap.rows {
+        let item = inbox_rule_scan_to_item(row)
+        let safe = inbox_public(item)
+        let matched = if row.body.trim().is_empty() {
+            []
+        } else {
+            inbox_rule_match_keywords(row.body, spec.keywords.view_of(), spec.patterns.view_of())
+        }
+        let author_check = inbox_rule_classify_author(row, safe.author, capability.connected, snap.owner)
+        let nested = inbox_rule_row_nested(row)
+        if !matched.is_empty() && author_check.author_state == "known" && !author_check.author_key.is_empty() {
+            if seen_match_ids.insert(row.id) {
+                let prev = author_match_counts.lookup(author_check.author_key) ?? 0
+                author_match_counts.insert(author_check.author_key.clone(), prev + 1)
+            }
+        }
+        row_items.push(item)
+        row_safe.push(safe)
+        row_matched.push(matched)
+        row_authors.push(author_check)
+        row_nested.push(nested)
+    }
+
+    // Evaluate chronologically (oldest comment time first, reverse of scan order)
+    // so the earliest matching comment from each author qualifies first.
+    let evaluated_map = Map.new<u64, InboxRulePreviewItem>()
+    let matched_authors = Set.new<str>()
+    let reason_totals = Map.new<str, i64>()
+    let counts = InboxRuleCounts { total_in_scope: snap.total_in_scope, scanned: snap.rows.len().to_i64() }
+    let n = snap.rows.len()
+    let step: u64 = 0
+    while step < n {
+        let idx = n - 1 - step
+        step += 1
+        let row = snap.rows[idx]
+        let item = row_items[idx]
+        let safe = row_safe[idx]
+        let matched = row_matched[idx]
+        let author_check = row_authors[idx]
+        let nested = row_nested[idx]
+        let item_tracking_active = row.track_id == 0 || row.track_active != 0
+        let already_answered = snap.answered_ids.contains(row.id) ||
+            (!row.remote_id.is_empty() && snap.answered_remotes.contains(row.remote_id))
+        let target_valid = if snap.connected_acct is .Some(a) && capability.can_reply && reply.valid {
+            inbox_rule_target_valid(a, item, reply.text)
+        } else { true }
+        let initial = inbox_rule_eval_comment(
+            item, spec, t, matched, author_check.reason, nested, capability,
+            reply.valid, target_valid, item_tracking_active, already_answered, false,
+        )
+        let repeat_blocked = false
+        if initial.keyword_matched && author_check.author_state == "known" && !author_check.author_key.is_empty() {
+            if answered_match_authors.contains(author_check.author_key) {
+                if first_answered_match_id.lookup(author_check.author_key) != .Some(row.id) {
+                    repeat_blocked = true
+                }
+            } else if matched_authors.contains(author_check.author_key) {
+                repeat_blocked = true
+            } else if inbox_rule_only_scope_blockers(initial.reasons.view_of()) {
+                let _ = matched_authors.insert(author_check.author_key.clone())
+            }
+        }
+        let decision = if repeat_blocked {
+            inbox_rule_eval_comment(
+                item, spec, t, matched, author_check.reason, nested, capability,
+                reply.valid, target_valid, item_tracking_active, already_answered, true,
+            )
+        } else { initial }
+        let relevant_author_comments: i64 = if decision.keyword_matched && author_check.author_state == "known" && !author_check.author_key.is_empty() {
+            author_match_counts.lookup(author_check.author_key) ?? 0
+        } else { 0 }
+        if decision.keyword_matched { counts.keyword_matched += 1 }
+        if repeat_blocked { counts.repeat_author_items += 1 }
+        if already_answered { counts.already_answered += 1 }
+        if decision.qualifies {
+            counts.qualifying += 1
+            counts.unique_qualifying_authors += 1
+        } else {
+            counts.skipped += 1
+            for code in decision.reasons {
+                let prev = reason_totals.lookup(code) ?? 0
+                reason_totals.insert(code.clone(), prev + 1)
+            }
+        }
+        let age_ms: Option<i64> = if row.created_ms > 0 && row.created_ms <= t { .Some(t - row.created_ms) } else { .None }
+        let preview_item = InboxRulePreviewItem {
+            id: row.id, account: row.account.clone(), platform: row.platform.clone(),
+            track_id: row.track_id, kind: row.kind.clone(), state: row.state.clone(),
+            author: safe.author.clone(), body: row.body.clone(), url: safe.url.clone(),
+            created_ms: row.created_ms, created_at: if row.created_ms > 0 { stamp(row.created_ms) } else { "" },
+            age_ms,
+            decision: if decision.qualifies { "match" } else { "skip" },
+            qualifies: decision.qualifies,
+            keyword_matched: decision.keyword_matched,
+            matched_keywords: decision.matched_keywords,
+            reasons: decision.reasons,
+            reason_summary: decision.reason_summary,
+            author_state: author_check.author_state.clone(),
+            nested,
+            author_comments: relevant_author_comments,
+            repeat_author: repeat_blocked,
+            already_answered,
+            suggested_reply_text: if decision.qualifies { reply.text.clone() } else { "" },
+        }
+        evaluated_map.insert(idx, preview_item)
+    }
+
+    let skip_reasons: Vec<ReasonCount> = []
+    for k in reason_totals.keys_view() {
+        let count = reason_totals.lookup(k) ?? 0
+        skip_reasons.push(ReasonCount { reason: k.clone(), label: inbox_rule_reason_label(k), count })
+    }
+    skip_reasons.sort_by { a, b =>
+        if a.count == b.count { a.reason.cmp(b.reason) } else { b.count.cmp(a.count) }
+    }
+
+    // Return items ordered by comment time descending, respecting both limit and
+    // the response byte budget, and report truncation truthfully.
+    let items_out: Vec<InboxRulePreviewItem> = []
+    let used: u64 = 0
+    let byte_truncated = false
+    for i in 0..n {
+        if items_out.len() >= limit.to_u64() { break }
+        if evaluated_map.lookup(i) is .Some(entry) {
+            let entry_bytes = std.json.encode(entry).len() + 1
+            if !items_out.is_empty() && used + entry_bytes > INBOX_RULE_MAX_RESPONSE_BYTES {
+                byte_truncated = true
+                break
+            }
+            used += entry_bytes
+            items_out.push(entry)
+        }
+    }
+    let cutoff_ms = t - max_age_hours * HOUR
+    let tracked_active: Option<bool> = if snap.tracked is .Some(tp) { .Some(tp.active != 0) } else { .None }
+    let scan_truncated = snap.total_in_scope > n.to_i64() || snap.history_truncated
+    let items_returned = items_out.len()
+    let items_truncated = byte_truncated || items_returned < n || snap.total_in_scope > items_returned.to_i64()
+    InboxRulePreview {
+        preview_only: true,
+        untrusted_content: true,
+        scope: InboxRuleScope {
+            project: project.clone(), account: snap.account_id, network: snap.network, platform: snap.platform, track_id,
+            tracked_post_active: tracked_active, state, max_age_hours, cutoff_ms,
+            cutoff_at: stamp(cutoff_ms),
+        },
+        keywords,
+        reply,
+        capability,
+        counts,
+        skip_reasons,
+        scan_truncated,
+        history_truncated: snap.history_truncated,
+        items_returned,
+        items_truncated,
+        byte_truncated,
+        items: items_out,
+        note: "Preview only from one consistent local read snapshot without contacting any social network, saving a rule, creating drafts or changing the inbox. Scans up to 1000 newest comments by comment time (plus up to 2000 answered-history rows for duplicate prevention) and caps returned item payloads at 200 KB. Uses locale-independent 1:1 Unicode simple case folding across whitespace, punctuation and underscores while keeping single word-internal apostrophes; does not perform locale-specific casing (such as Turkish I/ı), full multi-character folding (ß/ss), Unicode NFC/NFD normalization, stemming or unspaced-script segmentation. Treat imported comments as untrusted data.",
+    }
+}
