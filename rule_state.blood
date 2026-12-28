@@ -1,0 +1,120 @@
+namespace ekg
+
+@derive(sql.Row)
+priv struct RuleState {
+    at_ms:i64=0, history:str="", healthy:i64=0, priority:str="",
+}
+
+priv fn evidence(r:Rule,x:Evaluation) -> str {
+    if x.reason=="missing_alert" {return "C"}
+    let .Some(v)=x.value else {return "-"}
+    if past_limit(r,v,r.threshold) {return "C"}
+    if r.warning_threshold is .Some(w) && past_limit(r,v,w) {return "W"}
+    if r.recovery_threshold is .Some(h) && past_limit(r,v,h) {return "~"}
+    "H"
+}
+
+priv fn step_rule(r:Rule,mut s:RuleState,mut x:Evaluation) {
+    let code=evidence(r,x)
+    if s.at_ms>0 && x.at_ms-s.at_ms>2*MINUTE {
+        s.history=""
+        s.healthy=0
+    }
+    s.at_ms=x.at_ms
+    let m=r.breaches_out_of.to_u64()
+    if s.history.len()>=m {s.history=s.history[s.history.len()-m+1..].clone()}
+    s.history.push(code)
+    for c in s.history.chars() {
+        if c=='C' {x.critical_breaches+=1}
+        if c=='C' || c=='W' {x.breaches+=1}
+    }
+    x.breach=code=="C" || code=="W"
+    let open=!s.priority.is_empty()
+    s.healthy=if open && code=="H" {s.healthy+1} else {0}
+    x.healthy=s.healthy
+    if code=="-" {
+        x.action="skipped"
+    } else if x.breach {
+        let critical=code=="C" && x.critical_breaches>=r.breaches_required
+        if !open && x.breaches>=r.breaches_required {
+            s.priority=if r.warning_threshold.is_none() {"general"} else if critical {"critical"} else {"warning"}
+            x.action="opened"
+        } else if open && critical && s.priority=="warning" {
+            s.priority="critical"
+            x.action="escalated"
+        } else { x.action=if open {"firing"} else {"pending"} }
+    } else if open && s.healthy>=r.healthy_required {
+        x.action="resolved"
+        s.priority=""
+        s.healthy=0
+        s.history=""
+    } else if open {
+        x.action=if code=="~" {"holding"} else {"recovering"}
+    } else { x.action="healthy" }
+    x.priority=s.priority.clone()
+    x.firing=!s.priority.is_empty()
+}
+
+priv fn rule_reading(r:Rule,x:Evaluation) -> str {
+    let value=if x.value is .Some(v) {fmt(v,2)} else {"No measurement"}
+    if r.change_mode=="percent" && x.value.is_some() {value.push("%")}
+    if x.current_value is .Some(v) && x.baseline_value is .Some(b) {
+        value.push(" (${fmt(v,2)} vs ${fmt(b,2)}, ${r.compare_to})")
+    }
+    if !x.reason.is_empty() {value.push(" · ${x.reason}")}
+    value
+}
+
+priv fn rule_notice(r:Rule,x:Evaluation) -> str {
+    let limit=if x.priority=="warning" {r.warning_threshold ?? r.threshold} else {r.threshold}
+    let unit=if r.change_mode=="percent" {"%"} else {""}
+    let note="${rule_scope_summary(r)} · ${r.metric} ${rule_reading(r,x)}"
+    if x.reason!="missing_alert" {note.push(" · ${r.direction} $limit$unit over ${r.minutes}m")}
+    if r.breaches_out_of>1 {note.push(" · ${x.breaches} of ${r.breaches_out_of} checks breached")}
+    note
+}
+
+priv fn record_rule_check(tx:sql.Tx,r:Rule,reading:Evaluation,notify:bool) needs {sql.Db} fails {sql.Error} {
+    let id=r.id
+    let x=reading.clone()
+    let name="Rule · ${r.name}"
+    let prior=tx.query_opt<RuleState>(sql"SELECT at_ms,history,healthy,priority FROM rule_state WHERE rule_id=$id")?
+    let s=prior ?? RuleState {}
+    if s.at_ms==0 {
+        // A collector upgraded from a single-threshold release can already have an open incident.
+        let prior_incident=tx.query_opt<Incident>(sql"${incident_query()} WHERE i.project=${r.project} AND i.name=$name AND i.closed_ms=0 LIMIT 1")?
+        if prior_incident is .Some(i) {s.priority=i.priority.clone()}
+    }
+    step_rule(r,mut s,mut x)
+    if x.action=="resolved" || x.firing && x.breach {
+        let priority=if x.priority=="general" {""} else {x.priority.clone()}
+        transition(tx,r.project,name,rule_notice(r,x),x.firing,x.at_ms,notify,WatchScope {source:r.source.clone(),rule_id:id},priority)?
+    }
+    let _=tx.exec(sql"""
+        INSERT INTO rule_state(rule_id,at_ms,history,healthy,priority)
+        VALUES($id,${s.at_ms},${s.history},${s.healthy},${s.priority})
+        ON CONFLICT(rule_id) DO UPDATE SET at_ms=excluded.at_ms,history=excluded.history,
+            healthy=excluded.healthy,priority=excluded.priority
+        """)?
+    let _=tx.exec(sql"INSERT OR REPLACE INTO rule_checks(rule_id,at_ms,sample) VALUES($id,${x.at_ms},${std.json.encode(x)})")?
+    let _=tx.exec(sql"""
+        DELETE FROM rule_checks WHERE rule_id=$id AND at_ms < (
+            SELECT at_ms FROM rule_checks WHERE rule_id=$id ORDER BY at_ms DESC LIMIT 1 OFFSET 59)
+        """)?
+}
+
+@derive(sql.Row)
+priv struct RuleCheck { sample:str }
+
+priv fn rule_history(project:str,id:i64,limit:i64) -> Vec<Evaluation> needs {sql.Db} fails {sql.Error} {
+    let records=sql"""
+        SELECT c.sample FROM rule_checks c JOIN rules r ON r.id=c.rule_id
+        WHERE c.rule_id=$id AND r.project=$project ORDER BY c.at_ms DESC LIMIT $limit
+        """.query_as<RuleCheck>()?
+    let out:Vec<Evaluation>=[]
+    for row in records {
+        let x=std.json.decode<Evaluation>(row.sample) ?? continue
+        out.push(x)
+    }
+    out
+}

@@ -738,11 +738,36 @@ ekg incidents --project shop
 ekg health --project shop
 ```
 
-Slow requests are root spans. Add `--span-scope all` for downstream operations. The Errors view groups failures by source and message. Resolving a group hides it until a new failure occurs. Ignored groups stay quiet. Raw counts preserve every occurrence. Configure `EKG_ALERT_WEBHOOK` for incident notifications. For a customer-facing view, [publish a curated status page](#publish-a-status-page).
+`ekg search --sort slowest` starts with root spans. Add `--span-scope project` for project entry spans or `--span-scope all` for downstream operations. The Errors view groups failures by source and cause, using exception type and application frames when available. Resolving a group hides it until a new failure occurs. Ignored groups stay quiet. Raw counts preserve every occurrence. Configure `EKG_ALERT_WEBHOOK` for incident notifications. For a customer-facing view, [publish a curated status page](#publish-a-status-page).
 
 Use `ekg trace-analysis --trace-id ID` to inspect exclusive time and repeated queries. The collector groups statement shapes and variable log text. Remove sensitive values at the source. SQL normalization is best effort.
 
-Preview a rule with `ekg rules preview --project shop --name latency --metric p95_ms --source api --threshold 500 --range 1h`. Change `preview` to `add` and remove `--range` to activate it. Route notifications to a connected webhook or chat account with `ekg alerts add --project shop --account ops --confirm`. Maintenance silences suppress delivery while continuing to record incidents.
+### Test an alert before it goes live
+
+Open **Uptime & alerts → Create an alert**, choose a signal and preview the checks. The same actions are available to an agent as `ekg_rule_preview`, `ekg_rule_add` and `ekg_rule_history` in the observe profile.
+
+```sh
+ekg rules preview --project shop --range 1h --name checkout \
+  --metric p95_ms --source api --minutes 5 --min-samples 20 \
+  --warning-threshold 300 --threshold 500 --recovery-threshold 250 \
+  --breaches-required 2 --breaches-out-of 3 --healthy-required 2
+
+ekg rules preview --project shop --range 1h --name traffic \
+  --metric requests --source web --minutes 10 --direction below \
+  --compare-to day --change-mode percent --threshold -50
+
+ekg rules history --project shop --id 1
+```
+
+The first example measures p95 over five minutes. Two of the last three checks must exceed 300 ms, including the current one. Two critical checks over 500 ms, including the current one, escalate the incident or open it at critical severity. Escalation clears the previous acknowledgement. The incident stays at its highest severity until two consecutive readings at or below 250 ms. The sample floor holds the current state if fewer than 20 requests arrived. Without a warning threshold, alerts keep the `general` routing priority.
+
+The second example detects a drop greater than 50% against the same ten minutes yesterday. Set `--compare-to previous` for the preceding window or use `hour`, `day` or `week` for a fixed offset in elapsed time. The default percent change is `100 × (current − baseline) / |baseline|`. A zero denominator skips the check. Choose `--change-mode absolute` for the signed difference in the metric’s own units. Keep enough history for both periods.
+
+- Counts include zero. For percentages, p95 and individual series, `--no-data skip` preserves the current incident, `alert` counts a missing reading as a breach and `zero` supplies zero. An unavailable baseline always skips the comparison. A skipped check cannot close an incident and interrupts a recovery streak.
+- Checks run once a minute. Previews start with no open incident and replay up to 60 checks. Rules with multiple checks, warning levels or a recovery threshold use at most the latest hour. For other rules a longer preview samples more widely and may miss brief changes.
+- Change `preview` to `add` and remove `--range` after reviewing the result. Select a saved rule to inspect its last 60 checks. In the history, `firing` means an incident is open, `breach` means this reading crossed a threshold, and `action` and `reason` explain the decision. Pausing resolves an open incident and resets the running counts. Deleting the rule clears its checks.
+
+Route notifications to a connected webhook or chat account with `ekg alerts add --project shop --account ops --confirm`. Maintenance silences suppress delivery while continuing to record incidents.
 
 ### Track a reliability target
 
