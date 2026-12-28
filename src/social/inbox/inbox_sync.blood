@@ -1,106 +1,318 @@
 namespace ekg
 
-priv fn claim_inbox(project:str,a:Account,track:i64,t:i64,manual:bool) -> InboxFeed
-    needs { sql.Db } fails { sql.Error,Invalid } {
-    sql.tx_write({ mut tx =>
-        let key=a.id
-        require_google_connection(tx,project,a,t)?
-        let cooldown=tx.scalar_opt<i64>(sql"SELECT until_ms FROM post_sync_limits WHERE project=$project AND account=$key")? ?? 0
-        if cooldown>t { fail Invalid { reason:"This account is rate limited until ${stamp(cooldown)}" } }
-        let force:i64=if manual { 1 } else { 0 }
-        if manual {
-            let _=tx.exec(sql"INSERT OR IGNORE INTO inbox_feeds(project,account,track_id) VALUES($project,$key,$track)")?
-        }
-        let feed=tx.returning_opt<InboxFeed>(sql"""
-            UPDATE inbox_feeds SET checked_ms=$t,next_ms=${t+2*MINUTE},status=-1
-            WHERE project=$project AND account=$key AND track_id=$track
-              AND (status<>-1 OR checked_ms<=${t-2*MINUTE})
-              AND ($force=1 OR (minutes>0 AND next_ms>0 AND next_ms<=$t))
-            RETURNING *
-            """)?
-        feed ?? fail Invalid { reason:"This inbox sync is in progress or paused" }
-    })?
-}
-
 priv fn inbox_save_state(tx:sql.Tx,state:InboxSyncState) needs { sql.Db } fails { sql.Error } {
     let _=tx.exec(sql"""
         INSERT INTO inbox_sync_state(
             feed_id,project,account,track_id,binding,cred_digest,remote_id,
-            head_id,head_created_ms,pending_head_id,pending_head_created_ms,
+            head_id,head_created_ms,head_anchors,
+            pending_head_id,pending_head_created_ms,pending_head_anchors,
             walk_started_ms,walk_backfill,cursor_kind,cursor_token,cursor_page,
-            seen_cursors,pages_fetched,continuation,warning,updated_ms
+            seen_cursors,nested_truncated,nested_warning,pages_fetched,
+            continuation,warning,claim_token,claim_until_ms,updated_ms
         ) VALUES(
             ${state.feed_id},${state.project},${state.account},${state.track_id},
             ${state.binding},${state.cred_digest},${state.remote_id},
-            ${state.head_id},${state.head_created_ms},${state.pending_head_id},${state.pending_head_created_ms},
+            ${state.head_id},${state.head_created_ms},${state.head_anchors},
+            ${state.pending_head_id},${state.pending_head_created_ms},${state.pending_head_anchors},
             ${state.walk_started_ms},${state.walk_backfill},${state.cursor_kind},${state.cursor_token},${state.cursor_page},
-            ${state.seen_cursors},${state.pages_fetched},${state.continuation},${state.warning},${state.updated_ms}
+            ${state.seen_cursors},${state.nested_truncated},${state.nested_warning},${state.pages_fetched},
+            ${state.continuation},${state.warning},${state.claim_token},${state.claim_until_ms},${state.updated_ms}
         )
         ON CONFLICT(feed_id) DO UPDATE SET
             binding=excluded.binding,cred_digest=excluded.cred_digest,remote_id=excluded.remote_id,
-            head_id=excluded.head_id,head_created_ms=excluded.head_created_ms,
+            head_id=excluded.head_id,head_created_ms=excluded.head_created_ms,head_anchors=excluded.head_anchors,
             pending_head_id=excluded.pending_head_id,pending_head_created_ms=excluded.pending_head_created_ms,
+            pending_head_anchors=excluded.pending_head_anchors,
             walk_started_ms=excluded.walk_started_ms,walk_backfill=excluded.walk_backfill,
             cursor_kind=excluded.cursor_kind,cursor_token=excluded.cursor_token,cursor_page=excluded.cursor_page,
-            seen_cursors=excluded.seen_cursors,pages_fetched=excluded.pages_fetched,
-            continuation=excluded.continuation,warning=excluded.warning,updated_ms=excluded.updated_ms
+            seen_cursors=excluded.seen_cursors,nested_truncated=excluded.nested_truncated,
+            nested_warning=excluded.nested_warning,pages_fetched=excluded.pages_fetched,
+            continuation=excluded.continuation,warning=excluded.warning,
+            claim_token=excluded.claim_token,claim_until_ms=excluded.claim_until_ms,
+            updated_ms=excluded.updated_ms
         """)?
 }
 
-priv fn inbox_load_state(claimed:InboxFeed,source:FeedSource,t:i64) -> InboxSyncState needs { sql.Db } fails { sql.Error } {
-    let a=source.profile
-    let binding=launch_binding(a)
-    let cred_digest=inbox_cred_digest(a)
-    let expected_kind=inbox_cursor_kind(a,source.track_id>0)
+priv fn inbox_clear_walk_progress(mut state:InboxSyncState) {
+    state.pending_head_id=""
+    state.pending_head_created_ms=0
+    state.pending_head_anchors="[]"
+    state.cursor_kind=""
+    state.cursor_token=""
+    state.cursor_page=0
+    state.seen_cursors="[]"
+    state.nested_truncated=0
+    state.nested_warning=""
+}
+
+priv fn inbox_clear_all_progress(mut state:InboxSyncState) {
+    state.head_id=""
+    state.head_created_ms=0
+    state.head_anchors="[]"
+    inbox_clear_walk_progress(mut state)
+}
+
+priv fn inbox_has_cursor(state:InboxSyncState) -> bool {
+    !state.cursor_kind.is_empty() && (!state.cursor_token.is_empty() || state.cursor_page>0)
+}
+
+priv fn inbox_decode_anchors(raw:str) -> Vec<str> {
+    let data=std.json.Value.parse(raw) ?? return []
+    let out:Vec<str> = []
+    for item in items(data) {
+        if item.as_str() is .Some(s) && !s.is_empty() && out.len()<INBOX_MAX_ANCHORS { out.push(s) }
+    }
+    out
+}
+
+priv fn inbox_merge_anchors(existing:str,additions:Vec<str>) -> str {
+    let out=inbox_decode_anchors(existing)
+    for id in additions {
+        if out.len()>=INBOX_MAX_ANCHORS { break }
+        if !id.is_empty() && !out.contains(id) { out.push(id.clone()) }
+    }
+    std.json.encode(out)
+}
+
+priv fn inbox_prepare_state(claimed:InboxFeed,source:FeedSource,binding:str,cred_digest:str,saved:Option<InboxSyncState>,t:i64) -> InboxSyncState {
+    let expected_kind=inbox_cursor_kind(source.profile,source.track_id>0)
     let fresh=InboxSyncState {
         feed_id:claimed.id,project:claimed.project.clone(),account:claimed.account.clone(),track_id:claimed.track_id,
         binding:binding.clone(),cred_digest:cred_digest.clone(),remote_id:source.remote.clone(),
         walk_started_ms:t,walk_backfill:if claimed.success_ms==0 { 1 } else { 0 },updated_ms:t,
     }
-    let saved=sql"SELECT * FROM inbox_sync_state WHERE feed_id=${claimed.id}".query_opt<InboxSyncState>()?
-    let .Some(row)=saved else { return fresh }
+    let .Some(row)=saved.clone() else { return fresh }
     // Reset continuation and watermark on account, credential, or post replacement.
-    if row.binding!=binding || row.cred_digest!=cred_digest || row.remote_id!=source.remote {
+    if !std.crypto.ct_eq(row.binding,binding) || !std.crypto.ct_eq(row.cred_digest,cred_digest) || row.remote_id!=source.remote {
         return fresh
     }
     if !row.cursor_kind.is_empty() && row.cursor_kind!=expected_kind {
-        row.cursor_kind=""
-        row.cursor_token=""
-        row.cursor_page=0
-        row.pending_head_id=""
-        row.pending_head_created_ms=0
-        row.seen_cursors="[]"
+        inbox_clear_walk_progress(mut row)
     }
-    if row.cursor_kind.is_empty() {
+    if !inbox_has_cursor(row) {
+        inbox_clear_walk_progress(mut row)
         row.walk_started_ms=t
         row.walk_backfill=if claimed.success_ms==0 { 1 } else { 0 }
-        row.pending_head_id=""
-        row.pending_head_created_ms=0
-        row.seen_cursors="[]"
     }
-    row
+    row.clone()
 }
 
-priv fn inbox_decode_seen(raw:str) -> Vec<str> {
-    std.json.decode<Vec<str>>(raw) ?? []
+priv fn active_inbox_source(cfg:Settings,project:str,key:str,track:i64,remote:str,binding:str,cred_digest:str,allow_expired:bool=false) -> Option<FeedSource>
+    needs { sql.Db,std.sys.Fs } fails { sql.Error } {
+    if cfg.demo { return .None }
+    let account_key=key.clone()
+    let campaign=""
+    let network=""
+    let platform=""
+    if track>0 {
+        let row=sql"SELECT * FROM tracked_posts WHERE project=$project AND active=1 AND id=$track".query_opt<Tracked>()?
+        let .Some(p)=row else { return .None }
+        if !account_key.is_empty() && p.account!=account_key { return .None }
+        if p.remote_id!=remote { return .None }
+        account_key=p.account
+        campaign=p.campaign
+        network=p.network
+        platform=p.platform
+    }
+    let .Some(a)=account(connected(cfg,project)?,project,account_key) else { return .None }
+    if track>0 && (network!=a.network || platform!=post_platform(a)) { return .None }
+    if !listens(a,track>0) { return .None }
+    if !allow_expired && a.expired { return .None }
+    if a.secret.is_empty() && (needs_secret(a) || a.network=="bluesky" && track==0) { return .None }
+    if !std.crypto.ct_eq(inbox_account_binding(project,a),binding) { return .None }
+    if !std.crypto.ct_eq(inbox_cred_digest(a),cred_digest) { return .None }
+    .Some(FeedSource {profile:a,track_id:track,remote:remote.clone(),campaign})
 }
 
-priv fn inbox_page_reaches_head(tx:sql.Tx,project:str,source:FeedSource,page:CommentPage,state:InboxSyncState) -> bool
+priv fn claim_inbox(project:str,source:FeedSource,binding:str,cred_digest:str,t:i64,manual:bool) -> (InboxFeed,InboxSyncState,str)
+    needs { sql.Db } fails { sql.Error,Invalid } {
+    sql.tx_write({ mut tx =>
+        let a=source.profile
+        let key=a.id
+        let track=source.track_id
+        require_google_connection(tx,project,a,t)?
+        let cooldown=tx.scalar_opt<i64>(sql"SELECT until_ms FROM post_sync_limits WHERE project=$project AND account=$key")? ?? 0
+        if cooldown>t { fail Invalid { reason:"This account is rate limited until ${stamp(cooldown)}" } }
+        if manual {
+            let _=tx.exec(sql"INSERT OR IGNORE INTO inbox_feeds(project,account,track_id) VALUES($project,$key,$track)")?
+        }
+        let found=tx.query_opt<InboxFeed>(sql"""
+            SELECT * FROM inbox_feeds WHERE project=$project AND account=$key AND track_id=$track
+            """)?
+        let f=found ?? fail Invalid { reason:"This inbox sync is in progress or paused" }
+        if !manual && !(f.minutes>0 && f.next_ms>0 && f.next_ms<=t) {
+            fail Invalid { reason:"This inbox sync is in progress or paused" }
+        }
+        let saved=tx.query_opt<InboxSyncState>(sql"SELECT * FROM inbox_sync_state WHERE feed_id=${f.id}")?
+        if f.status==-1 {
+            let lease_until=if saved is .Some(s) && !s.claim_token.is_empty() { s.claim_until_ms }
+                            else { f.checked_ms+INBOX_CLAIM_TTL }
+            if lease_until>t { fail Invalid { reason:"This inbox sync is in progress or paused" } }
+        }
+        let lease=tx.scalar<str>(sql"SELECT 'ibx_' || lower(hex(randomblob(24)))")?
+        let until_ms=t+INBOX_CLAIM_TTL
+        let claimed=tx.returning_one<InboxFeed>(sql"""
+            UPDATE inbox_feeds SET checked_ms=$t,next_ms=$until_ms,status=-1
+            WHERE id=${f.id} RETURNING *
+            """)?
+        let state=inbox_prepare_state(claimed,source,binding,cred_digest,saved,t)
+        state.claim_token=lease.clone()
+        state.claim_until_ms=until_ms
+        state.updated_ms=t
+        inbox_save_state(tx,state)?
+        (claimed,state,lease)
+    })?
+}
+
+priv fn inbox_verify_claim(tx:sql.Tx,feed_id:i64,lease:str,t:i64) -> bool
     needs { sql.Db } fails { sql.Error } {
+    let ok=tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_feeds f
+        JOIN inbox_sync_state s ON s.feed_id=f.id
+        WHERE f.id=$feed_id AND f.status=-1 AND s.claim_token=$lease AND s.claim_until_ms>$t
+        """)?
+    ok==1
+}
+
+priv fn inbox_verify_db_source(tx:sql.Tx,project:str,source:FeedSource,allow_expired:bool=false) -> bool
+    needs { sql.Db } fails { sql.Error } {
+    let a=source.profile
+    if !allow_expired {
+        let exp=tx.scalar<i64>(sql"SELECT count(*) FROM expired_credentials WHERE project=$project AND account=${a.id}")?
+        if exp>0 { return false }
+    }
+    if a.managed {
+        let active=tx.scalar<i64>(sql"SELECT count(*) FROM connections WHERE id=${a.id} AND project=$project AND enabled=1")?
+        if active!=1 { return false }
+    }
+    if source.track_id>0 {
+        let tracked=tx.scalar<i64>(sql"""
+            SELECT count(*) FROM tracked_posts
+            WHERE id=${source.track_id} AND project=$project AND account=${a.id}
+              AND active=1 AND remote_id=${source.remote}
+            """)?
+        if tracked!=1 { return false }
+    }
+    true
+}
+
+priv fn inbox_renew_claim(feed_id:i64,lease:str,t:i64) -> bool
+    needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx =>
+        if !inbox_verify_claim(tx,feed_id,lease,t)? { return false }
+        let until_ms=t+INBOX_CLAIM_TTL
+        let _=tx.exec(sql"""
+            UPDATE inbox_sync_state SET claim_until_ms=$until_ms,updated_ms=$t
+            WHERE feed_id=$feed_id AND claim_token=$lease
+            """)?
+        let _=tx.exec(sql"UPDATE inbox_feeds SET next_ms=$until_ms WHERE id=$feed_id AND status=-1")?
+        true
+    })?
+}
+
+priv fn inbox_release_lease_only(feed_id:i64,lease:str,t:i64,source_changed:bool)
+    needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx =>
+        let owned=tx.scalar<i64>(sql"""
+            SELECT count(*) FROM inbox_feeds f
+            JOIN inbox_sync_state s ON s.feed_id=f.id
+            WHERE f.id=$feed_id AND f.status=-1 AND s.claim_token=$lease
+            """)?
+        if owned!=1 { return }
+        if source_changed {
+            let _=tx.exec(sql"""
+                UPDATE inbox_sync_state SET
+                    pending_head_id='',pending_head_created_ms=0,pending_head_anchors='[]',
+                    cursor_kind='',cursor_token='',cursor_page=0,seen_cursors='[]',
+                    nested_truncated=0,nested_warning='',continuation='error',warning='',
+                    claim_token='',claim_until_ms=0,updated_ms=$t
+                WHERE feed_id=$feed_id AND claim_token=$lease
+                """)?
+            let _=tx.exec(sql"""
+                UPDATE inbox_feeds SET status=0,
+                    error='Account credential or configuration changed during sync.',
+                    next_ms=CASE WHEN minutes>0 THEN ${t+30*MINUTE} ELSE 0 END
+                WHERE id=$feed_id AND status=-1
+                """)?
+        } else {
+            let _=tx.exec(sql"""
+                UPDATE inbox_sync_state SET
+                    claim_token='',claim_until_ms=0,
+                    warning=CASE WHEN warning='Importing older comments…' THEN
+                        CASE WHEN cursor_kind<>'' AND (cursor_token<>'' OR cursor_page>0)
+                            THEN 'Interrupted mid-sync; saved progress will resume on the next refresh.'
+                            ELSE '' END
+                    ELSE warning END,
+                    updated_ms=$t
+                WHERE feed_id=$feed_id AND claim_token=$lease
+                """)?
+            let _=tx.exec(sql"""
+                UPDATE inbox_feeds SET status=0,
+                    next_ms=CASE WHEN minutes>0 THEN 1 ELSE 0 END
+                WHERE id=$feed_id AND status=-1
+                """)?
+        }
+    })?
+}
+
+priv fn inbox_fail_claim(feed_id:i64,lease:str,reason:str,t:i64)
+    needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx =>
+        if !inbox_verify_claim(tx,feed_id,lease,t)? {
+            let owned=tx.scalar<i64>(sql"""
+                SELECT count(*) FROM inbox_feeds f
+                JOIN inbox_sync_state s ON s.feed_id=f.id
+                WHERE f.id=$feed_id AND f.status=-1 AND s.claim_token=$lease
+                """)?
+            if owned==1 {
+                let _=tx.exec(sql"""
+                    UPDATE inbox_sync_state SET claim_token='',claim_until_ms=0,
+                        warning=CASE WHEN warning='Importing older comments…' THEN
+                            CASE WHEN cursor_kind<>'' AND (cursor_token<>'' OR cursor_page>0)
+                                THEN 'Interrupted mid-sync; saved progress will resume on the next refresh.'
+                                ELSE '' END
+                        ELSE warning END
+                    WHERE feed_id=$feed_id AND claim_token=$lease
+                    """)?
+                let _=tx.exec(sql"""
+                    UPDATE inbox_feeds SET status=0,next_ms=CASE WHEN minutes>0 THEN 1 ELSE 0 END
+                    WHERE id=$feed_id AND status=-1
+                    """)?
+            }
+            return
+        }
+        let saved=tx.query_opt<InboxSyncState>(sql"SELECT * FROM inbox_sync_state WHERE feed_id=$feed_id")?
+        let resumable=if saved is .Some(s) { inbox_has_cursor(s) } else { false }
+        let cont=if resumable { "paused" } else { "error" }
+        let warn=if resumable { "Interrupted mid-sync; saved progress will resume on the next refresh." } else { "" }
+        let trunc_flag:i64=if resumable { 1 } else { 0 }
+        let _=tx.exec(sql"""
+            UPDATE inbox_sync_state SET claim_token='',claim_until_ms=0,
+                continuation=$cont,warning=$warn,updated_ms=$t
+            WHERE feed_id=$feed_id AND claim_token=$lease
+            """)?
+        let _=tx.exec(sql"""
+            UPDATE inbox_feeds SET status=0,error=$reason,
+                truncated=CASE WHEN $trunc_flag=1 THEN 1 ELSE truncated END,
+                next_ms=CASE WHEN minutes>0 THEN ${t+30*MINUTE} ELSE 0 END
+            WHERE id=$feed_id AND status=-1
+            """)?
+    })?
+}
+
+// Only stop early on a reliable boundary established by a completed walk of
+// this exact feed. Missing or equal timestamps and rows from other feeds or
+// incomplete walks never trigger an early stop.
+priv fn inbox_page_reaches_head(source:FeedSource,page:CommentPage,state:InboxSyncState) -> bool {
     if state.head_id.is_empty() || !inbox_is_newest_first(source.profile,source.track_id>0) { return false }
     if page.top_ids.contains(state.head_id) { return true }
-    if state.walk_started_ms<=0 || page.top_ids.is_empty() { return false }
+    if state.head_created_ms<=0 || page.top_ids.is_empty() { return false }
+    let anchors=inbox_decode_anchors(state.head_anchors)
+    if anchors.is_empty() { return false }
     for row in page.rows {
         if !page.top_ids.contains(row.remote_id) { continue }
-        if state.head_created_ms>0 && row.created_ms>0 && row.created_ms>state.head_created_ms { continue }
-        let hit=tx.scalar_opt<i64>(sql"""
-            SELECT id FROM inbox_items
-            WHERE project=$project AND account=${source.profile.id} AND remote_id=${row.remote_id}
-              AND imported_ms<${state.walk_started_ms}
-              AND (${source.track_id}=0 OR track_id=${source.track_id})
-            LIMIT 1
-            """)?
-        if hit.is_some() { return true }
+        if row.created_ms<=0 || row.created_ms>=state.head_created_ms { continue }
+        if anchors.contains(row.remote_id) { return true }
     }
     false
 }
@@ -115,70 +327,75 @@ priv fn inbox_next_schedule(minutes:i64,t:i64,wait:i64,paused:bool,has_error:boo
     t+std.num.max<i64>(minutes*MINUTE,wait)
 }
 
-priv fn sync_inbox(cfg:Settings,project:str,key:str,track:i64,t:i64,manual:bool,max_pages:i64=INBOX_DEFAULT_PAGES) -> InboxFeedStatus
-    needs { sql.Db,std.sys.Fs,Transport } fails { sql.Error,Invalid } {
-    if max_pages<1 || max_pages>INBOX_MAX_PAGES {
-        fail Invalid { reason:"Choose 1 to $INBOX_MAX_PAGES pages per sync" }
-    }
-    let source=feed_source(cfg,project,key,track)?
-    let a=source.profile.clone()
-    let claimed=claim_inbox(project,a,track,t,manual)?
-    let state=inbox_load_state(claimed,source,t)?
-    let seen=inbox_decode_seen(state.seen_cursors)
+priv fn run_inbox_pages(cfg:Settings,project:str,track:i64,source:FeedSource,binding:str,cred_digest:str,claimed:InboxFeed,init_state:InboxSyncState,lease:str,t:i64,max_pages:i64) -> InboxFeedStatus
+    needs { sql.Db,std.sys.Fs,Transport,std.sys.Clock } fails { sql.Error,Invalid } {
+    let state=init_state.clone()
+    let account_key=source.profile.id.clone()
+    let seen=decode_seen_cursors(state.seen_cursors)
     let auth=InboxRunAuth {}
     let run_pages:i64=0
     let run_received:i64=0
     let run_added:i64=0
-    let had_nested_trunc=false
-    let nested_warning=""
     for step in 0..max_pages {
+        let page_t=std.num.max<i64>(t,now())
+        let .Some(page_source)=active_inbox_source(cfg,project,account_key,track,source.remote,binding,cred_digest,false)? else {
+            inbox_release_lease_only(claimed.id,lease,page_t,true)?
+            fail Invalid { reason:"Account credential or configuration changed during sync." }
+        }
+        if !inbox_renew_claim(claimed.id,lease,page_t)? {
+            inbox_release_lease_only(claimed.id,lease,page_t,false)?
+            fail Invalid { reason:"Inbox sync lease expired or source changed during sync." }
+        }
+        if !auth.owner_id.is_empty() {
+            page_source.profile.subject_id=auth.owner_id.clone()
+        }
         let cursor=InboxCursor {
             kind:state.cursor_kind.clone(),
             token:state.cursor_token.clone(),
             page:state.cursor_page,
         }
         let had_cursor=!inbox_cursor_empty(cursor)
-        let res=read_authorized(cfg,project,a,t) { authorized =>
-            let r=inbox_response(authorized,source.remote,cursor,mut auth)?
+        let res=read_authorized(cfg,project,page_source.profile,page_t) { authorized =>
+            let r=inbox_response(authorized,page_source.remote,cursor,mut auth)?
             if r.status==401 && authorized.network=="bluesky" && track==0 && !auth.bsky_jwt.is_empty() {
                 auth.bsky_jwt=""
-                r=inbox_response(authorized,source.remote,cursor,mut auth)?
+                r=inbox_response(authorized,page_source.remote,cursor,mut auth)?
             }
             if accepted(r) && auth.owner_id.is_empty() {
                 let resolved=inbox_resolve_owner(authorized,project)?
                 if !resolved.subject_id.is_empty() { auth.owner_id=resolved.subject_id }
             }
             r
-        } catch {
-            Invalid { reason } => {
-                let _=sql"UPDATE inbox_feeds SET status=0,error=$reason,next_ms=CASE WHEN minutes>0 THEN ${t+30*MINUTE} ELSE 0 END WHERE id=${claimed.id} AND checked_ms=$t AND status=-1".exec()?
-                fail Invalid { reason }
-            }
-            err => fail err
+        }?
+        let after_t=std.num.max<i64>(page_t,now())
+        let allow_expired=res.status==401
+        let .Some(fresh_source)=active_inbox_source(cfg,project,account_key,track,source.remote,binding,cred_digest,allow_expired)? else {
+            inbox_release_lease_only(claimed.id,lease,after_t,true)?
+            fail Invalid { reason:"Account credential or configuration changed during sync." }
         }
         if !auth.owner_id.is_empty() {
-            source.profile.subject_id=auth.owner_id.clone()
+            fresh_source.profile.subject_id=auth.owner_id.clone()
         }
         let data=if accepted(res) { response_data(res) } else { std.json.Value.Null }
-        let page=if accepted(res) { comments(source.profile,source.remote,data) } else { CommentPage {valid:false} }
+        let page=if accepted(res) { comments(fresh_source.profile,fresh_source.remote,data) } else { CommentPage {valid:false} }
         let bad_body=accepted(res) && !page.valid
         if !accepted(res) || bad_body {
-            let reason=if res.status==401 { reconnect_hint(a) }
+            let reason=if res.status==401 { reconnect_hint(fresh_source.profile) }
                        else if bad_body { "Unrecognized comments response. Check the post and permissions." }
                        else { sync_error(res,false) }
             let stale_cursor=had_cursor && (res.status==400 || res.status==404 || res.status==410 || res.status==422)
+            let unauthorized=res.status==401
             if stale_cursor {
                 reason="Saved pagination cursor was rejected or expired; run Refresh to start from the latest page."
-                state.cursor_kind=""
-                state.cursor_token=""
-                state.cursor_page=0
-                state.pending_head_id=""
-                state.pending_head_created_ms=0
-                state.seen_cursors="[]"
+                inbox_clear_walk_progress(mut state)
+            } else if unauthorized {
+                inbox_clear_walk_progress(mut state)
             }
-            let resumable=!state.cursor_kind.is_empty() && (!state.cursor_token.is_empty() || state.cursor_page>0)
+            let resumable=inbox_has_cursor(state)
             state.pages_fetched=run_pages
-            state.updated_ms=t
+            state.updated_ms=after_t
+            state.claim_token=""
+            state.claim_until_ms=0
             if resumable {
                 state.continuation="paused"
                 state.warning=if res.status==429 { "Rate limited mid-sync; saved progress will resume after cooldown." }
@@ -189,20 +406,24 @@ priv fn sync_inbox(cfg:Settings,project:str,key:str,track:i64,t:i64,manual:bool,
             }
             let wait=if res.status==429 { if res.retry_after>0 { res.retry_after*1000 } else { 5*MINUTE } }
                      else { 30*MINUTE }
-            let trunc:i64=if resumable || stale_cursor || claimed.truncated!=0 { 1 } else { 0 }
-            let success=if run_pages>0 { t } else { claimed.success_ms }
-            let next_ms=inbox_next_schedule(claimed.minutes,t,wait,resumable,true)
+            let trunc:i64=if resumable || stale_cursor || (unauthorized && had_cursor) || claimed.truncated!=0 { 1 } else { 0 }
+            let success=if run_pages>0 { after_t } else { claimed.success_ms }
+            let next_ms=inbox_next_schedule(claimed.minutes,after_t,wait,resumable,true)
             let updated=sql.tx_write({ mut tx =>
+                if !inbox_verify_claim(tx,claimed.id,lease,after_t)? || !inbox_verify_db_source(tx,project,fresh_source,allow_expired)? {
+                    fail Invalid { reason:"Inbox sync lease expired or source changed during sync." }
+                }
+                require_google_connection(tx,project,fresh_source.profile,after_t)?
                 inbox_save_state(tx,state)?
                 let row=tx.returning_opt<InboxFeed>(sql"""
                     UPDATE inbox_feeds SET success_ms=$success,error=$reason,status=${res.status},
                         received=$run_received,added=$run_added,truncated=$trunc,next_ms=$next_ms
-                    WHERE id=${claimed.id} AND checked_ms=$t AND status=-1 RETURNING *
+                    WHERE id=${claimed.id} AND status=-1 RETURNING *
                     """)?
-                let result=row ?? fail Invalid { reason:"Inbox source changed during sync" }
+                let result=row ?? fail Invalid { reason:"Inbox sync lease expired or source changed during sync." }
                 if res.status==429 {
                     let _=tx.exec(sql"""
-                        INSERT INTO post_sync_limits(project,account,until_ms) VALUES($project,${a.id},${t+wait})
+                        INSERT INTO post_sync_limits(project,account,until_ms) VALUES($project,${fresh_source.profile.id},${after_t+wait})
                         ON CONFLICT(project,account) DO UPDATE SET until_ms=max(until_ms,excluded.until_ms)
                         """)?
                 }
@@ -211,12 +432,7 @@ priv fn sync_inbox(cfg:Settings,project:str,key:str,track:i64,t:i64,manual:bool,
             return inbox_feed_status(updated,.Some(state))
         }
 
-        let next=inbox_next_cursor(source.profile,source.remote,res,data,page,cursor)
-        if next.unsupported_overflow && !next.warning.is_empty() {
-            had_nested_trunc=true
-            nested_warning=next.warning.clone()
-        }
-        if page.nested_truncated { had_nested_trunc=true }
+        let next=inbox_next_cursor(fresh_source.profile,fresh_source.remote,res,data,page,cursor)
         let next_key=""
         if next.error.is_empty() && next.cursor is .Some(nc) {
             next_key=inbox_cursor_key(nc)
@@ -233,69 +449,101 @@ priv fn sync_inbox(cfg:Settings,project:str,key:str,track:i64,t:i64,manual:bool,
         let stop_now=false
         let final_feed:Option<InboxFeed> = .None
         sql.tx_write({ mut tx =>
-            let prev_salt=tx.scalar_opt<str>(sql"""
-                SELECT salt FROM inbox_author_salts WHERE project=$project AND account=${a.id}
-                """)? ?? ""
-            let reached_head=inbox_page_reaches_head(tx,project,source,page,state)?
-            if page.rows.is_empty() && !inbox_account_canonical_id(source.profile).is_empty() {
-                let _=ensure_inbox_salt(tx,project,source.profile,t,source.track_id>0)?
+            if !inbox_verify_claim(tx,claimed.id,lease,after_t)? || !inbox_verify_db_source(tx,project,fresh_source,false)? {
+                fail Invalid { reason:"Inbox sync lease expired or source changed during sync." }
             }
-            let added=insert_comments(mut tx,project,source,page.rows,t,t-DAY*cfg.retention,state.walk_backfill!=0)?
+            require_google_connection(tx,project,fresh_source.profile,after_t)?
+            let prev_salt=tx.scalar_opt<str>(sql"""
+                SELECT salt FROM inbox_author_salts WHERE project=$project AND account=${fresh_source.profile.id}
+                """)? ?? ""
+            if !page.rows.is_empty() || !inbox_account_canonical_id(fresh_source.profile).is_empty() {
+                let _=ensure_inbox_salt(tx,project,fresh_source.profile,after_t,fresh_source.track_id>0)?
+            }
             let curr_salt=tx.scalar_opt<str>(sql"""
-                SELECT salt FROM inbox_author_salts WHERE project=$project AND account=${a.id}
+                SELECT salt FROM inbox_author_salts WHERE project=$project AND account=${fresh_source.profile.id}
                 """)? ?? ""
             let owner_reset=!prev_salt.is_empty() && curr_salt!=prev_salt
-            run_pages+=1
-            run_received+=page.rows.len().to_i64()
-            run_added+=added
-            state.pages_fetched=run_pages
-            state.updated_ms=t
-
             if owner_reset {
-                // Verified provider owner changed: drop prior watermark and any old-owner cursor.
-                state.head_id=if had_cursor { "" } else { page.head_id.clone() }
-                state.head_created_ms=if had_cursor { 0 } else { page.head_created_ms }
-                state.pending_head_id=""
-                state.pending_head_created_ms=0
-                state.cursor_kind=""
-                state.cursor_token=""
-                state.cursor_page=0
-                state.seen_cursors="[]"
+                // Other parallel feeds for this account just lost their sync state; release their claims cleanly.
+                let _=tx.exec(sql"""
+                    UPDATE inbox_feeds SET status=0,next_ms=CASE WHEN minutes>0 THEN 1 ELSE 0 END
+                    WHERE project=$project AND account=${fresh_source.profile.id} AND id<>${claimed.id} AND status=-1
+                    """)?
+            }
+
+            if owner_reset && had_cursor {
+                // Discard the old owner's continuation and keep the new scan incomplete until a fresh pass completes.
+                inbox_clear_all_progress(mut state)
                 state.walk_backfill=0
-                state.continuation="complete"
-                state.warning=""
+                state.pages_fetched=run_pages
+                state.continuation="incomplete"
+                state.warning="Account owner changed; discarded the previous continuation. Run Refresh to verify the new account from the latest page."
+                state.claim_token=""
+                state.claim_until_ms=0
+                state.updated_ms=after_t
                 stop_now=true
+                inbox_save_state(tx,state)?
+                let success=if run_pages>0 { after_t } else { claimed.success_ms }
+                let next_ms=inbox_next_schedule(claimed.minutes,after_t,0,true,false)
+                let updated=tx.returning_opt<InboxFeed>(sql"""
+                    UPDATE inbox_feeds SET success_ms=$success,error='',status=${res.status},
+                        received=$run_received,added=$run_added,truncated=1,next_ms=$next_ms
+                    WHERE id=${claimed.id} AND status=-1 RETURNING *
+                    """)?
+                final_feed=.Some(updated ?? fail Invalid { reason:"Inbox sync lease expired or source changed during sync." })
             } else {
+                if owner_reset {
+                    // First-page owner reset: drop old boundary and continue scanning the new owner across remaining pages.
+                    inbox_clear_all_progress(mut state)
+                    seen=[]
+                    state.walk_started_ms=after_t
+                    state.walk_backfill=0
+                }
+
+                let reached_head=if owner_reset { false } else { inbox_page_reaches_head(fresh_source,page,state) }
+                let added=insert_comments(mut tx,project,fresh_source,page.rows,after_t,after_t-DAY*cfg.retention,state.walk_backfill!=0)?
+                run_pages+=1
+                run_received+=page.rows.len().to_i64()
+                run_added+=added
+                state.pages_fetched=run_pages
+                state.updated_ms=after_t
+
+                if page.nested_truncated || !next.nested_warning.is_empty() {
+                    state.nested_truncated=1
+                    if !next.nested_warning.is_empty() {
+                        state.nested_warning=next.nested_warning.clone()
+                    } else if state.nested_warning.is_empty() {
+                        state.nested_warning="Some comments or nested replies exceeded the per-page limit and could not be resumed."
+                    }
+                }
+
                 if state.pending_head_id.is_empty() && !page.head_id.is_empty() {
                     state.pending_head_id=page.head_id.clone()
                     state.pending_head_created_ms=page.head_created_ms
                 }
+                if !page.top_ids.is_empty() {
+                    state.pending_head_anchors=inbox_merge_anchors(state.pending_head_anchors,page.top_ids)
+                }
+
                 if !next.error.is_empty() {
                     // Reject bad/cross-origin/repeated cursor without promoting pending head.
-                    state.cursor_kind=""
-                    state.cursor_token=""
-                    state.cursor_page=0
-                    state.pending_head_id=""
-                    state.pending_head_created_ms=0
-                    state.seen_cursors="[]"
+                    inbox_clear_walk_progress(mut state)
                     state.continuation="error"
                     state.warning=next.error.clone()
                     stop_now=true
                 } else if reached_head || next.cursor.is_none() {
-                    if !state.pending_head_id.is_empty() {
+                    let nested_flag=state.nested_truncated!=0
+                    let nested_msg=state.nested_warning.clone()
+                    if !next.unsupported_overflow && !state.pending_head_id.is_empty() {
                         state.head_id=state.pending_head_id.clone()
                         state.head_created_ms=state.pending_head_created_ms
+                        state.head_anchors=inbox_merge_anchors(state.pending_head_anchors,inbox_decode_anchors(state.head_anchors))
                     }
-                    state.pending_head_id=""
-                    state.pending_head_created_ms=0
-                    state.cursor_kind=""
-                    state.cursor_token=""
-                    state.cursor_page=0
-                    state.seen_cursors="[]"
+                    inbox_clear_walk_progress(mut state)
                     state.walk_backfill=0
-                    if next.unsupported_overflow || had_nested_trunc {
+                    if next.unsupported_overflow || nested_flag {
                         state.continuation="unsupported"
-                        state.warning=first(first(next.warning,nested_warning),
+                        state.warning=first(first(next.warning,nested_msg),
                             "More comments may exist at the provider, but this feed does not support resumable pagination.")
                     } else {
                         state.continuation="complete"
@@ -307,7 +555,7 @@ priv fn sync_inbox(cfg:Settings,project:str,key:str,track:i64,t:i64,manual:bool,
                     state.cursor_kind=nc.kind.clone()
                     state.cursor_token=nc.token.clone()
                     state.cursor_page=nc.page
-                    state.seen_cursors=std.json.encode(seen)
+                    state.seen_cursors=encode_seen_cursors(seen)
                     state.continuation="paused"
                     if step+1>=max_pages {
                         state.warning="Paused after ${counted(run_pages,"page")}; run Refresh to import older comments."
@@ -317,38 +565,68 @@ priv fn sync_inbox(cfg:Settings,project:str,key:str,track:i64,t:i64,manual:bool,
                         stop_now=false
                     }
                 }
-            }
 
-            inbox_save_state(tx,state)?
-            let trunc:i64=if state.continuation=="complete" { 0 } else { 1 }
-            if stop_now {
-                let err_msg=if state.continuation=="error" { next.error.clone() } else { "" }
-                let wait=if err_msg.is_empty() { 0 } else { 30*MINUTE }
-                let next_ms=inbox_next_schedule(claimed.minutes,t,wait,state.continuation=="paused",!err_msg.is_empty())
-                let updated=tx.returning_opt<InboxFeed>(sql"""
-                    UPDATE inbox_feeds SET success_ms=$t,error=$err_msg,status=${res.status},
-                        received=$run_received,added=$run_added,truncated=$trunc,next_ms=$next_ms
-                    WHERE id=${claimed.id} AND checked_ms=$t AND status=-1 RETURNING *
-                    """)?
-                final_feed=.Some(updated ?? fail Invalid { reason:"Inbox source changed during sync" })
-            } else {
-                let updated=tx.returning_opt<InboxFeed>(sql"""
-                    UPDATE inbox_feeds SET success_ms=$t,received=$run_received,added=$run_added,
-                        truncated=1,next_ms=${t+2*MINUTE}
-                    WHERE id=${claimed.id} AND checked_ms=$t AND status=-1 RETURNING *
-                    """)?
-                if updated.is_none() { fail Invalid { reason:"Inbox source changed during sync" } }
+                let next_lease_until=after_t+INBOX_CLAIM_TTL
+                if stop_now {
+                    state.claim_token=""
+                    state.claim_until_ms=0
+                } else {
+                    state.claim_token=lease.clone()
+                    state.claim_until_ms=next_lease_until
+                }
+                inbox_save_state(tx,state)?
+                let trunc:i64=if state.continuation=="complete" { 0 } else { 1 }
+                if stop_now {
+                    let err_msg=if state.continuation=="error" { next.error.clone() } else { "" }
+                    let wait=if err_msg.is_empty() { 0 } else { 30*MINUTE }
+                    let next_ms=inbox_next_schedule(claimed.minutes,after_t,wait,state.continuation=="paused",!err_msg.is_empty())
+                    let updated=tx.returning_opt<InboxFeed>(sql"""
+                        UPDATE inbox_feeds SET success_ms=$after_t,error=$err_msg,status=${res.status},
+                            received=$run_received,added=$run_added,truncated=$trunc,next_ms=$next_ms
+                        WHERE id=${claimed.id} AND status=-1 RETURNING *
+                        """)?
+                    final_feed=.Some(updated ?? fail Invalid { reason:"Inbox sync lease expired or source changed during sync." })
+                } else {
+                    let updated=tx.returning_opt<InboxFeed>(sql"""
+                        UPDATE inbox_feeds SET success_ms=$after_t,error='',received=$run_received,added=$run_added,
+                            truncated=1,next_ms=$next_lease_until
+                        WHERE id=${claimed.id} AND status=-1 RETURNING *
+                        """)?
+                    if updated.is_none() { fail Invalid { reason:"Inbox sync lease expired or source changed during sync." } }
+                }
             }
         })?
         if stop_now {
-            let feed=final_feed ?? fail Invalid { reason:"Inbox source changed during sync" }
-            return inbox_feed_status(feed,.Some(state))
+            let feed=final_feed ?? fail Invalid { reason:"Inbox sync lease expired or source changed during sync." }
+            return inbox_feed_status(feed,.Some(state.clone()))
         }
     }
     fail Invalid { reason:"Inbox sync ended without completing" }
 }
 
-priv fn sync_due_inbox(cfg:Settings,t:i64) -> bool needs { sql.Db,std.sys.Fs,Transport } fails { sql.Error } {
+priv fn sync_inbox(cfg:Settings,project:str,key:str,track:i64,t:i64,manual:bool,max_pages:i64=INBOX_DEFAULT_PAGES) -> InboxFeedStatus
+    needs { sql.Db,std.sys.Fs,Transport,std.sys.Clock } fails { sql.Error,Invalid } {
+    if max_pages<1 || max_pages>INBOX_MAX_PAGES {
+        fail Invalid { reason:"Choose 1 to $INBOX_MAX_PAGES pages per sync" }
+    }
+    let source=feed_source(cfg,project,key,track)?
+    let binding=inbox_account_binding(project,source.profile)
+    let cred_digest=inbox_cred_digest(source.profile)
+    let (claimed,state,lease)=claim_inbox(project,source,binding,cred_digest,t,manual)?
+    let outcome=run_inbox_pages(cfg,project,track,source,binding,cred_digest,claimed,state,lease,t,max_pages) catch {
+        Invalid { reason } => {
+            inbox_fail_claim(claimed.id,lease,reason,std.num.max<i64>(t,now()))?
+            fail Invalid { reason }
+        }
+        err => {
+            inbox_release_lease_only(claimed.id,lease,std.num.max<i64>(t,now()),false)?
+            fail err
+        }
+    }
+    outcome
+}
+
+priv fn sync_due_inbox(cfg:Settings,t:i64) -> bool needs { sql.Db,std.sys.Fs,Transport,std.sys.Clock } fails { sql.Error } {
     let row=sql"""
         SELECT f.* FROM inbox_feeds f
         LEFT JOIN post_sync_limits l ON l.project=f.project AND l.account=f.account
@@ -361,7 +639,7 @@ priv fn sync_due_inbox(cfg:Settings,t:i64) -> bool needs { sql.Db,std.sys.Fs,Tra
         Invalid { reason } => {
             let _=sql"""
                 UPDATE inbox_feeds SET error=$reason,next_ms=${t+HOUR}
-                WHERE id=${f.id} AND minutes>0 AND next_ms=${f.next_ms}
+                WHERE id=${f.id} AND minutes>0 AND status<>-1 AND next_ms=${f.next_ms}
                 """.exec()?
             return false
         }
