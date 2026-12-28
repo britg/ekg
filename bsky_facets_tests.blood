@@ -1,0 +1,295 @@
+namespace ekg
+
+priv layer BskyNoNetwork: Transport {
+    fn send(_req: Outgoing) -> Reply {
+        assert false
+        Reply { status: 500 }
+    }
+}
+
+priv layer BskyResolveStub(sent_count: std.sync.Shared<std.sync.Atomic<u64>>): Transport {
+    fn send(req: Outgoing) -> Reply {
+        let _ = std.sync.Shared.with(sent_count) { a => a.fetch_add(1, .SeqCst) }
+        assert req.method == "GET"
+        assert req.headers.is_empty()
+        assert req.payload.is_empty()
+        assert req.timeout_ms == BSKY_RESOLVE_TIMEOUT_MS
+        assert req.address.starts_with("$BSKY_RESOLVE_HANDLE?handle=")
+        let handle = req.address["$BSKY_RESOLVE_HANDLE?handle=".len()..req.address.len()]
+        match handle {
+            "alice.bsky.social" => Reply { status: 200, body: r#"{"did":"did:plc:z72i7hdynmk6r22z27h6tvur"}"# }
+            "bob.example.org" => Reply { status: 200, body: r#"{"did":"did:web:bob.example.org"}"# }
+            "missing.bsky.social" => Reply { status: 400, body: r#"{"error":"InvalidRequest","message":"Unable to resolve handle"}"# }
+            "ratelimit.bsky.social" => Reply { status: 429, retry_after: 30 }
+            "timeout.bsky.social" => Reply { status: 0, error: 28 }
+            "badjson.bsky.social" => Reply { status: 200, body: "not-json" }
+            "baddid.bsky.social" => Reply { status: 200, body: r#"{"did":"did:PLC:bad?x=1"}"# }
+            "emptydid.bsky.social" => Reply { status: 200, body: r#"{"did":""}"# }
+            _ => {
+                if handle.starts_with("user") && handle.ends_with(".bsky.social") {
+                    let num = handle[4..handle.len() - 12]
+                    return Reply { status: 200, body: "{\"did\":\"did:plc:user$num\"}" }
+                }
+                Reply { status: 404, body: r#"{"error":"NotFound"}"# }
+            }
+        }
+    }
+}
+
+priv fn bsky_facet_slice(text: str, facet: std.json.Value) -> str {
+    let idx = field(facet, "index")
+    let start = integer(idx, "byteStart", 0).to_u64()
+    let end = integer(idx, "byteEnd", 0).to_u64()
+    text[start..end].clone()
+}
+
+priv fn bsky_facet_feature(facet: std.json.Value) -> std.json.Value {
+    items(field(facet, "features")).get(0) ?? .Null
+}
+
+test "Bluesky handle and DID validators follow ATProto syntax rules" {
+    assert bsky_valid_handle("alice.bsky.social")
+    assert bsky_valid_handle("Alice-1.Sub.Example.CO")
+    assert bsky_valid_handle("a.b")
+    assert !bsky_valid_handle("localhost")
+    assert !bsky_valid_handle("a")
+    assert !bsky_valid_handle(".alice.bsky.social")
+    assert !bsky_valid_handle("alice.bsky.social.")
+    assert !bsky_valid_handle("alice..bsky.social")
+    assert !bsky_valid_handle("-alice.bsky.social")
+    assert !bsky_valid_handle("alice-.bsky.social")
+    assert !bsky_valid_handle("1.2.3.4")
+    assert !bsky_valid_handle("v1.2")
+    assert !bsky_valid_handle("alice.123")
+    assert !bsky_valid_handle("café.bsky.social")
+    let long_label = std.text.repeat("a", 64)
+    assert !bsky_valid_handle("$long_label.com")
+    assert bsky_valid_handle("${std.text.repeat("a", 63)}.com")
+
+    assert bsky_valid_did("did:plc:z72i7hdynmk6r22z27h6tvur")
+    assert bsky_valid_did("did:web:example.com")
+    assert bsky_valid_did("did:web:example.com%3A8080")
+    assert !bsky_valid_did("did:PLC:abc")
+    assert !bsky_valid_did("did:plc:")
+    assert !bsky_valid_did("did:plc:abc:")
+    assert !bsky_valid_did("did:plc:abc%")
+    assert !bsky_valid_did("did:plc:abc%2G")
+    assert !bsky_valid_did("did:plc:abc?foo=1")
+    assert !bsky_valid_did("did:plc:abc#frag")
+    assert !bsky_valid_did("alice.bsky.social")
+}
+
+test "Bluesky lexical preview is pure, preserves UTF-8 byte offsets, Unicode, punctuation and links" {
+    let text = "🎧 Héllo @Alice.Bsky.Social's post about #Blood_Lang! Also ＃日本語。 and https://example.net/demo."
+    let preview = bsky_facet_preview(text)
+    assert !preview.truncated && preview.warnings.is_empty()
+    assert preview.handles == ["alice.bsky.social"]
+    assert preview.tags == ["Blood_Lang", "日本語"]
+    assert preview.links == ["https://example.net/demo"]
+    assert preview.candidates.len() == 4
+
+    assert preview.candidates[0].kind == "mention"
+    assert text[preview.candidates[0].byte_start..preview.candidates[0].byte_end] == "@Alice.Bsky.Social"
+    assert preview.candidates[1].kind == "tag"
+    assert text[preview.candidates[1].byte_start..preview.candidates[1].byte_end] == "#Blood_Lang"
+    assert preview.candidates[2].kind == "tag"
+    assert text[preview.candidates[2].byte_start..preview.candidates[2].byte_end] == "＃日本語"
+    assert preview.candidates[3].kind == "link"
+    assert text[preview.candidates[3].byte_start..preview.candidates[3].byte_end] == "https://example.net/demo"
+
+    // Encodable to JSON for post_preview integration without network.
+    let encoded = std.json.encode(preview)
+    assert encoded.contains("alice.bsky.social") && encoded.contains("Blood_Lang") && encoded.contains("日本語")
+}
+
+test "Bluesky lexical scanner rejects email addresses, URL false mentions, overlaps and invalid tags" {
+    let text = "Mail alice@example.com, (bob@bsky.social), mailto:carol@bsky.social, https://example.net/@dan.bsky.social#frag, http://example.net/(@eve.bsky.social)#hash, @@frank.bsky.social, @grace.bsky.social_bot, @heidi.bsky.social@evil.com, not#tag, #123, #42!, #️⃣, #... and valid (@alice.bsky.social) #100days #C++ #e\u{0301}clair!"
+    let preview = bsky_facet_preview(text)
+    assert preview.links == ["https://example.net/@dan.bsky.social#frag"]
+    assert preview.handles == ["alice.bsky.social"]
+    assert preview.tags == ["100days", "C++", "e\u{0301}clair"]
+    assert preview.candidates.len() == 5
+
+    // Verify strict non-overlapping ascending byte ranges.
+    let prev_end: u64 = 0
+    for c in preview.candidates {
+        assert c.byte_start >= prev_end && c.byte_end > c.byte_start
+        prev_end = c.byte_end
+    }
+    assert text[preview.candidates[1].byte_start..preview.candidates[1].byte_end] == "@alice.bsky.social"
+    assert text[preview.candidates[2].byte_start..preview.candidates[2].byte_end] == "#100days"
+    assert text[preview.candidates[3].byte_start..preview.candidates[3].byte_end] == "#C++"
+    assert text[preview.candidates[4].byte_start..preview.candidates[4].byte_end] == "#e\u{0301}clair"
+
+    // Tag lexicon limits: maxGraphemes = 64, maxLength = 640 UTF-8 bytes.
+    let ok_tag = "#${std.text.repeat("a", 64)}"
+    let too_many_graphemes = "#${std.text.repeat("a", 65)}"
+    let wide_grapheme = "a${std.text.repeat("\u{0301}", 20)}"
+    let too_many_bytes = "#${std.text.repeat(wide_grapheme, 20)}"
+    assert std.text.grapheme_count(too_many_bytes) == 21 && too_many_bytes.len() > BSKY_TAG_MAX_BYTES
+    assert bsky_facet_preview(ok_tag).tags.len() == 1
+    assert bsky_facet_preview(too_many_graphemes).tags.is_empty()
+    assert bsky_facet_preview(too_many_bytes).tags.is_empty()
+
+    // Unicode boundaries: ideographic space, smart apostrophe, CJK suffix, ZWSP stop, trailing underscore.
+    let unicode_text = "@alice.bsky.social\u{2019}s \u{3000}#日本語 #blood_ #split\u{200B}tail @bob.example.orgさん https://user@bad.example/(@carol.bsky.social)"
+    let u = bsky_facet_preview(unicode_text)
+    assert u.handles == ["alice.bsky.social", "bob.example.org"]
+    assert u.tags == ["日本語", "blood", "split"]
+    assert u.links.is_empty()
+    assert unicode_text[u.candidates[0].byte_start..u.candidates[0].byte_end] == "@alice.bsky.social"
+    assert unicode_text[u.candidates[1].byte_start..u.candidates[1].byte_end] == "#日本語"
+    assert unicode_text[u.candidates[2].byte_start..u.candidates[2].byte_end] == "#blood"
+    assert unicode_text[u.candidates[3].byte_start..u.candidates[3].byte_end] == "#split"
+    assert unicode_text[u.candidates[4].byte_start..u.candidates[4].byte_end] == "@bob.example.org"
+}
+
+test "Bluesky publish-time facet resolver makes zero network requests without mentions or for invalid handles" {
+    provide { BskyNoNetwork } {
+        assert bsky_resolve_handle("alice.bsky.social&extra=1").is_none()
+        assert bsky_resolve_handle("localhost").is_none()
+        assert bsky_resolve_handle("https://evil.example").is_none()
+
+        let text = "🚀 Launching #Bluesky! Read https://example.net/docs."
+        let res = resolve_bsky_facets(text)
+        assert res.requests == 0 && res.resolved.is_empty() && res.unresolved.is_empty() && !res.truncated
+        let list = items(res.facets)
+        assert list.len() == 2
+        assert bsky_facet_slice(text, list[0]) == "#Bluesky"
+        assert get(bsky_facet_feature(list[0]), "$$type") == "app.bsky.richtext.facet#tag"
+        assert get(bsky_facet_feature(list[0]), "tag") == "Bluesky"
+        assert bsky_facet_slice(text, list[1]) == "https://example.net/docs"
+        assert get(bsky_facet_feature(list[1]), "$$type") == "app.bsky.richtext.facet#link"
+        assert get(bsky_facet_feature(list[1]), "uri") == "https://example.net/docs"
+    }
+}
+
+test "Bluesky publish-time resolver dedupes handles, preserves links/tags and keeps unconfirmed mentions plain text" {
+    let calls = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move calls)
+    provide { BskyResolveStub(calls) } {
+        let text = "Hi @Alice.Bsky.Social and @alice.bsky.social... plus @missing.bsky.social @missing.bsky.social @ratelimit.bsky.social @timeout.bsky.social @badjson.bsky.social @baddid.bsky.social @emptydid.bsky.social & @bob.example.org! #Release https://example.net/v1"
+        let res = resolve_bsky_facets(text)
+        // 8 unique handles: alice (2x -> 1 req), missing (2x -> 1 req), ratelimit, timeout, badjson, baddid, emptydid, bob.
+        assert res.requests == 8 && std.sync.Shared.with(calls) { a => a.load(.SeqCst) } == 8
+        assert !res.truncated
+        assert res.resolved.len() == 2
+        assert res.unresolved.len() == 6
+
+        let list = items(res.facets)
+        // 2x alice + 1x bob + 1x #Release + 1x link = 5 facets; all 6 unconfirmed handles remain plain text.
+        assert list.len() == 5
+        assert bsky_facet_slice(text, list[0]) == "@Alice.Bsky.Social"
+        assert get(bsky_facet_feature(list[0]), "$$type") == "app.bsky.richtext.facet#mention"
+        assert get(bsky_facet_feature(list[0]), "did") == "did:plc:z72i7hdynmk6r22z27h6tvur"
+
+        assert bsky_facet_slice(text, list[1]) == "@alice.bsky.social"
+        assert get(bsky_facet_feature(list[1]), "did") == "did:plc:z72i7hdynmk6r22z27h6tvur"
+
+        assert bsky_facet_slice(text, list[2]) == "@bob.example.org"
+        assert get(bsky_facet_feature(list[2]), "did") == "did:web:bob.example.org"
+
+        assert bsky_facet_slice(text, list[3]) == "#Release"
+        assert get(bsky_facet_feature(list[3]), "$$type") == "app.bsky.richtext.facet#tag"
+        assert get(bsky_facet_feature(list[3]), "tag") == "Release"
+
+        assert bsky_facet_slice(text, list[4]) == "https://example.net/v1"
+        assert get(bsky_facet_feature(list[4]), "$$type") == "app.bsky.richtext.facet#link"
+        assert get(bsky_facet_feature(list[4]), "uri") == "https://example.net/v1"
+
+        // Drop-in helper returns identical JSON list and performs one deduped pass.
+        assert bsky_facets(text).encode() == res.facets.encode()
+        assert std.sync.Shared.with(calls) { a => a.load(.SeqCst) } == 16
+    }
+}
+
+test "Bluesky resolver bounds unique handle requests and preserves existing links under facet cap" {
+    // 1) Unique handle resolution cap (8): 10 unique handles + 1 repeat of user1.
+    let mentions = ""
+    for i in 1..11 {
+        mentions.push("@user$i.bsky.social ")
+    }
+    mentions.push("@user1.bsky.social #kept")
+    let preview = bsky_facet_preview(mentions)
+    assert preview.truncated && preview.handles.len() == BSKY_MENTION_RESOLVE_CAP && preview.candidates.len() == 10 && preview.warnings.len() == 1
+    let calls = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move calls)
+    provide { BskyResolveStub(calls) } {
+        let res = resolve_bsky_facets(mentions)
+        assert res.requests == BSKY_MENTION_RESOLVE_CAP && std.sync.Shared.with(calls) { a => a.load(.SeqCst) } == BSKY_MENTION_RESOLVE_CAP
+        assert res.truncated
+        assert res.resolved.len() == BSKY_MENTION_RESOLVE_CAP
+        assert res.unresolved.is_empty()
+        // 8 resolved + 1 cached repeat of user1 + 1 #kept = 10 facets.
+        assert items(res.facets).len() == 10
+    }
+
+    // 2) Total facet cap (50) preserves existing links and skips mention network calls when links fill cap.
+    let full_links = ""
+    for i in 0..50 {
+        full_links.push("https://example.net/$i ")
+    }
+    full_links.push("@alice.bsky.social #overflow")
+    let full_preview = bsky_facet_preview(full_links)
+    assert full_preview.links.len() == 50 && full_preview.truncated && full_preview.handles.is_empty() && full_preview.tags.is_empty()
+    provide { BskyNoNetwork } {
+        let res = resolve_bsky_facets(full_links)
+        assert res.requests == 0 && res.truncated && items(res.facets).len() == 50
+    }
+
+    // 3) Mixed links + >50 tags preserves the link at the end and caps total facets at 50.
+    let many_tags = ""
+    for i in 0..55 {
+        many_tags.push("#tag$i ")
+    }
+    many_tags.push("https://example.net/keep")
+    provide { BskyNoNetwork } {
+        let res = resolve_bsky_facets(many_tags)
+        assert res.requests == 0 && res.truncated
+        let list = items(res.facets)
+        assert list.len() == BSKY_FACET_CAP
+        assert get(bsky_facet_feature(list[49]), "uri") == "https://example.net/keep"
+    }
+}
+
+priv layer FacetDeliveryMock:Transport {
+    fn send(r:Outgoing) -> Reply {
+        if r.address.ends_with("com.atproto.server.createSession") {
+            return Reply {status:200,body:r#"{"did":"did:web:example.org","accessJwt":"only-on-pds"}"#}
+        }
+        if r.address=="$BSKY_RESOLVE_HANDLE?handle=voice.test" {
+            assert r.method=="GET" && r.headers.is_empty()
+            return Reply {status:200,body:r#"{"did":"did:web:voice.test"}"#}
+        }
+        assert r.address.ends_with("com.atproto.repo.createRecord")
+        let data=std.json.Value.parse(std.text.from_utf8_slice(r.payload.view_of()) ?? "") ?? std.json.Value.Null
+        let record=field(data,"record")
+        let text=get(record,"text")
+        let facets=items(field(record,"facets"))
+        assert facets.len()==4
+        assert bsky_facet_slice(text,facets[0])=="@Voice.test" && get(bsky_facet_feature(facets[0]),"did")=="did:web:voice.test"
+        assert bsky_facet_slice(text,facets[1])=="#音楽" && get(bsky_facet_feature(facets[1]),"tag")=="音楽"
+        assert bsky_facet_slice(text,facets[2])=="@voice.test"
+        assert bsky_facet_slice(text,facets[3])=="https://example.org/a#b"
+        Reply {status:200,body:r#"{"uri":"at://did:web:example.org/app.bsky.feed.post/abc123","cid":"cid1"}"#}
+    }
+}
+
+test "Bluesky draft preview and delivered record agree on multibyte links and deduplicated mentions" {
+    let a=Account {id:"blue",network:"bluesky",actor:"example.org",secret:"only-at-login"}
+    let cfg=Settings {accounts:[a.clone()]}
+    provide {std.sys.Host,sql.sqlite.Memory,FacetDeliveryMock} {
+        migrate()?
+        let d=Draft {targets:["blue"],text:"🎷 @Voice.test #音楽 @voice.test",
+            media:Attachments {link:"https://example.org/a#b",first_comment:"Thanks @voice.test #new"}}
+        let row=previews(cfg,"studio",d,DAY)?[0]
+        let p=row.bluesky_facets ?? fail Invalid {reason:"missing post facets"}
+        let c=row.comment_facets ?? fail Invalid {reason:"missing comment facets"}
+        assert p.handles==["voice.test"] && p.tags==["音楽"] && p.candidates.len()==4
+        assert c.handles==p.handles && c.tags==["new"]
+        assert rich_text_notes(row.bluesky_facets).contains("#音楽")
+        let post=enqueue(cfg,"studio",d,DAY)?[0]
+        let result=publish_bluesky(cfg,a,post,MediaBatch {media:d.media},DAY)
+        assert result.state=="sent"
+    }
+}

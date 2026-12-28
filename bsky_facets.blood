@@ -1,0 +1,397 @@
+namespace ekg
+
+// Bluesky rich-text facets (app.bsky.richtext.facet) for hashtags and @handle
+// mentions, integrating the existing link_facets(text) output.
+//
+// Spec references:
+// - https://docs.bsky.app/docs/advanced-guides/post-richtext
+// - https://atproto.com/specs/handle
+// - https://atproto.com/specs/did
+// - app.bsky.richtext.facet / com.atproto.identity.resolveHandle lexicons
+priv const BSKY_RESOLVE_HANDLE: str = "https://public.api.bsky.app/xrpc/com.atproto.identity.resolveHandle"
+priv const BSKY_FACET_CAP: u64 = 50
+priv const BSKY_MENTION_RESOLVE_CAP: u64 = 8
+priv const BSKY_TAG_MAX_BYTES: u64 = 640
+priv const BSKY_TAG_MAX_GRAPHEMES: u64 = 64
+priv const BSKY_HANDLE_MAX_BYTES: u64 = 253
+priv const BSKY_DID_MAX_BYTES: u64 = 2048
+priv const BSKY_RESOLVE_TIMEOUT_MS: i64 = 2500
+
+@derive(Copy)
+priv struct BskyByteSpan {
+    start: u64,
+    end: u64,
+}
+
+@derive(std.Json)
+priv struct BskyFacetCandidate {
+    kind: str,
+    value: str,
+    byte_start: u64,
+    byte_end: u64,
+}
+
+@derive(std.Json)
+priv struct BskyFacetPreview {
+    links: Vec<str> = [],
+    handles: Vec<str> = [],
+    tags: Vec<str> = [],
+    candidates: Vec<BskyFacetCandidate> = [],
+    truncated: bool = false,
+    warnings: Vec<str> = [],
+}
+
+priv struct BskyFacetResolution {
+    facets: std.json.Value,
+    resolved: Vec<(str, str)> = [],
+    unresolved: Vec<str> = [],
+    requests: u64 = 0,
+    truncated: bool = false,
+}
+
+priv fn bsky_valid_handle(handle: str) -> bool {
+    if handle.len() < 3 || handle.len() > BSKY_HANDLE_MAX_BYTES { return false }
+    let labels: u64 = 0
+    let label_len: u64 = 0
+    let label_first: u8 = 0
+    let last_byte: u8 = 0
+    for i in 0..handle.len() {
+        let b = handle.byte(i)
+        if b == '.' {
+            if label_len == 0 || label_len > 63 || last_byte == '-' { return false }
+            labels += 1
+            label_len = 0
+            continue
+        }
+        let ok = std.text.is_ascii_alnum(b) || b == '-'
+        if !ok { return false }
+        if label_len == 0 {
+            if b == '-' { return false }
+            label_first = b
+        }
+        label_len += 1
+        if label_len > 63 { return false }
+        last_byte = b
+    }
+    if label_len == 0 || label_len > 63 || last_byte == '-' { return false }
+    labels += 1
+    labels >= 2 && std.text.is_ascii_alpha(label_first)
+}
+
+priv fn bsky_valid_did(did: str) -> bool {
+    if !did.starts_with("did:") || did.len() < 7 || did.len() > BSKY_DID_MAX_BYTES { return false }
+    let i: u64 = 4
+    let method_len: u64 = 0
+    while i < did.len() {
+        let b = did.byte(i)
+        if b == ':' { break }
+        if !std.text.is_ascii_lower(b) { return false }
+        method_len += 1
+        i += 1
+    }
+    if method_len == 0 || i >= did.len() || did.byte(i) != ':' { return false }
+    i += 1
+    if i >= did.len() { return false }
+    let last = did.byte(did.len() - 1)
+    if last == ':' || last == '%' { return false }
+    while i < did.len() {
+        let b = did.byte(i)
+        if b == '%' {
+            if i + 2 >= did.len() { return false }
+            if !std.text.is_ascii_hexdigit(did.byte(i + 1)) || !std.text.is_ascii_hexdigit(did.byte(i + 2)) {
+                return false
+            }
+            i += 3
+            continue
+        }
+        if !(std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == ':' || b == '-') { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn bsky_is_punctuation(c: u32) -> bool {
+    if c < 128 {
+        return c == 33 || c == 34 || c == 35 || c == 37 || c == 38 || c == 39 ||
+            c == 40 || c == 41 || c == 42 || c == 44 || c == 45 || c == 46 ||
+            c == 47 || c == 58 || c == 59 || c == 63 || c == 64 || c == 91 ||
+            c == 92 || c == 93 || c == 95 || c == 123 || c == 125
+    }
+    if c == 0x00A1 || c == 0x00A7 || c == 0x00AB || c == 0x00B6 || c == 0x00B7 ||
+       c == 0x00BB || c == 0x00BF { return true }
+    if (c >= 0x2010 && c <= 0x2027) || (c >= 0x2030 && c <= 0x205E) { return true }
+    if (c >= 0x3001 && c <= 0x3003) || (c >= 0x3008 && c <= 0x3011) || (c >= 0x3014 && c <= 0x301F) ||
+       c == 0x3030 || c == 0x303D || c == 0x30A0 || c == 0x30FB { return true }
+    (c >= 0xFF01 && c <= 0xFF03) || (c >= 0xFF05 && c <= 0xFF0A) || (c >= 0xFF0C && c <= 0xFF0F) ||
+    c == 0xFF1A || c == 0xFF1B || c == 0xFF1F || c == 0xFF20 ||
+    (c >= 0xFF3B && c <= 0xFF3D) || c == 0xFF3F || c == 0xFF5B || c == 0xFF5D ||
+    (c >= 0xFF5F && c <= 0xFF65)
+}
+
+priv fn bsky_is_tag_break(c: std.text.Char) -> bool {
+    if std.text.is_whitespace(c) { return true }
+    c == 0x00AD || c == 0x200A || c == 0x200B || c == 0x200C ||
+    c == 0x200D || c == 0x2060 || c == 0x20E2 || c == 0x20E3
+}
+
+priv fn bsky_push_scheme_spans(bytes: [u8], needle: [u8], mut out: Vec<BskyByteSpan>) {
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let at = std.bytes.find(bytes, pos, bytes.len(), needle)
+        if at == bytes.len() { break }
+        let end = at + needle.len()
+        while end < bytes.len() {
+            let b = bytes[end]
+            if b <= 32 || b == '<' || b == '>' || b == '"' { break }
+            end += 1
+        }
+        if end > at + needle.len() {
+            out.push(BskyByteSpan { start: at, end })
+        }
+        pos = end
+    }
+}
+
+priv fn bsky_url_exclusions(text: str) -> Vec<BskyByteSpan> {
+    let bytes = std.bytes.of_str(text)
+    let spans: Vec<BskyByteSpan> = []
+    bsky_push_scheme_spans(bytes.view_of(), b"https://", mut spans)
+    bsky_push_scheme_spans(bytes.view_of(), b"http://", mut spans)
+    spans
+}
+
+priv fn bsky_prev_char(text: str, at: u64) -> Option<std.text.Char> {
+    if at == 0 { return .None }
+    let prev = std.text.char_start_before(text, at)
+    .Some(std.text.decode_char(text, prev).c)
+}
+
+priv fn bsky_scan_mention(text: str, at: u64) -> Option<BskyFacetCandidate> {
+    if bsky_prev_char(text, at) is .Some(prev) {
+        if !std.text.is_whitespace(prev) && prev != 40u32 { return .None }
+    }
+    let raw_end = at + 1
+    while raw_end < text.len() {
+        let b = text.byte(raw_end)
+        if !(std.text.is_ascii_alnum(b) || b == '.' || b == '-') { break }
+        raw_end += 1
+    }
+    if raw_end < text.len() {
+        let next = text.byte(raw_end)
+        if next == '_' || next == '@' { return .None }
+    }
+    let end = raw_end
+    while end > at + 1 && text.byte(end - 1) == '.' {
+        end -= 1
+    }
+    if end <= at + 1 { return .None }
+    let raw = text[at + 1..end].clone()
+    if !bsky_valid_handle(raw) { return .None }
+    .Some(BskyFacetCandidate {
+        kind: "mention",
+        value: lower(raw),
+        byte_start: at,
+        byte_end: end,
+    })
+}
+
+priv fn bsky_scan_tag(text: str, at: u64, prefix_len: u64) -> Option<BskyFacetCandidate> {
+    if bsky_prev_char(text, at) is .Some(prev) {
+        if !std.text.is_whitespace(prev) { return .None }
+    }
+    let tag_start = at + prefix_len
+    if tag_start >= text.len() { return .None }
+    let first = std.text.decode_char(text, tag_start)
+    if first.c == 0xFE0F || first.c == 0x20E3 { return .None }
+    let raw_end = tag_start
+    while raw_end < text.len() {
+        let d = std.text.decode_char(text, raw_end)
+        if bsky_is_tag_break(d.c) { break }
+        raw_end += d.len
+    }
+    let end = raw_end
+    while end > tag_start {
+        let prev = std.text.char_start_before(text, end)
+        let d = std.text.decode_char(text, prev)
+        if !bsky_is_punctuation(d.c) { break }
+        end = prev
+    }
+    if end <= tag_start { return .None }
+    if end - tag_start > BSKY_TAG_MAX_BYTES { return .None }
+    let tag = text[tag_start..end]
+    if std.text.grapheme_count(tag) > BSKY_TAG_MAX_GRAPHEMES { return .None }
+    let has_content = false
+    let scan = tag_start
+    while scan < end {
+        let d = std.text.decode_char(text, scan)
+        let digit = d.c >= 48u32 && d.c <= 57u32
+        if !digit && !bsky_is_punctuation(d.c) {
+            has_content = true
+            break
+        }
+        scan += d.len
+    }
+    if !has_content { return .None }
+    .Some(BskyFacetCandidate {
+        kind: "tag",
+        value: tag.clone(),
+        byte_start: at,
+        byte_end: end,
+    })
+}
+
+// Link ranges take priority. Walk URL exclusions and the message in order
+// so a large, unfinished draft does not rescan every earlier mention.
+priv fn bsky_scan(text:str) -> Vec<BskyFacetCandidate> {
+    let candidates:Vec<BskyFacetCandidate>=[]
+    for facet in items(link_facets(text)) {
+        let index=field(facet,"index")
+        let start=integer(index,"byteStart",0).to_u64()
+        let end=integer(index,"byteEnd",0).to_u64()
+        if end<=start || end>text.len() {continue}
+        candidates.push(BskyFacetCandidate {kind:"link",value:text[start..end].clone(),byte_start:start,byte_end:end})
+    }
+    let excluded=bsky_url_exclusions(text)
+    excluded.sort_by {a,b => a.start.cmp(b.start)}
+    let pos:u64=0
+    let i:u64=0
+    while pos<text.len() {
+        while i<excluded.len() && excluded[i].end<=pos {i+=1}
+        if i<excluded.len() && excluded[i].start<=pos {
+            pos=excluded[i].end
+            continue
+        }
+        let d=std.text.decode_char(text,pos)
+        let candidate:Option<BskyFacetCandidate> = if d.c==64u32 {bsky_scan_mention(text,pos)}
+            else if d.c==35u32 || d.c==0xFF03u32 {bsky_scan_tag(text,pos,d.len)}
+            else {.None}
+        if candidate is .Some(c) {
+            if i>=excluded.len() || c.byte_end<=excluded[i].start {
+                candidates.push(c.clone())
+                pos=c.byte_end
+                continue
+            }
+        }
+        pos+=d.len
+    }
+    candidates.sort_by {a,b => a.byte_start.cmp(b.byte_start)}
+    candidates
+}
+
+// Read-only lexical preview: zero network calls, zero writes.
+// Lists existing links alongside potential @handles and #tags that publish-time
+// resolution will evaluate (unconfirmed handles stay plain text on publish).
+priv fn bsky_facet_preview(text: str) -> BskyFacetPreview {
+    let scanned = bsky_scan(text)
+    let preview = BskyFacetPreview {}
+    let link_count:u64=0
+    for c in scanned {if c.kind=="link" {link_count+=1}}
+    let remaining=if BSKY_FACET_CAP>link_count {BSKY_FACET_CAP-link_count} else {0u64}
+    let resolvable_handles = std.Set.new<str>()
+    let seen_tags = std.Set.new<str>()
+    let facet_overflow = false
+    let handle_overflow = false
+    for cand in scanned {
+        if cand.kind == "link" {
+            preview.links.push(cand.value.clone())
+            preview.candidates.push(cand.clone())
+            continue
+        }
+        if remaining == 0 {
+            facet_overflow = true
+            continue
+        }
+        if cand.kind == "mention" {
+            if !resolvable_handles.contains(cand.value) {
+                if preview.handles.len() >= BSKY_MENTION_RESOLVE_CAP {
+                    handle_overflow = true
+                    continue
+                }
+                let _ = resolvable_handles.insert(cand.value.clone())
+                preview.handles.push(cand.value.clone())
+            }
+            remaining -= 1
+            preview.candidates.push(cand.clone())
+        } else if cand.kind == "tag" {
+            if seen_tags.insert(cand.value.clone()) {
+                preview.tags.push(cand.value.clone())
+            }
+            remaining -= 1
+            preview.candidates.push(cand.clone())
+        }
+    }
+    if handle_overflow {
+        preview.truncated = true
+        preview.warnings.push("More than $BSKY_MENTION_RESOLVE_CAP unique Bluesky handles. Extra handles stay as plain text.")
+    }
+    if facet_overflow {
+        preview.truncated = true
+        preview.warnings.push("More than $BSKY_FACET_CAP rich text links, mentions or tags. Extra mentions and tags stay as plain text.")
+    }
+    preview
+}
+
+priv fn bsky_facet_json(start: u64, end: u64, feature_type: str, key: str, value: str) -> std.json.Value {
+    let idx = std.json.object()
+    idx.push("byteStart", std.json.Value.from_u64(start))
+    idx.push("byteEnd", std.json.Value.from_u64(end))
+    let feature = std.json.object()
+    feature.push("$$type", quoted(feature_type))
+    feature.push(key, quoted(value))
+    let features: Vec<std.json.Value> = [feature.finish()]
+    let facet = std.json.object()
+    facet.push("index", idx.finish())
+    facet.push("features", .List(features.items))
+    facet.finish()
+}
+
+priv fn bsky_resolve_handle_request(handle: str) -> Outgoing {
+    Outgoing {
+        method: "GET",
+        address: "$BSKY_RESOLVE_HANDLE?handle=${url(handle)}",
+        headers: [],
+        timeout_ms: BSKY_RESOLVE_TIMEOUT_MS,
+    }
+}
+
+// Resolve one handle via Bluesky's single fixed public AppView endpoint with no
+// credentials. Unconfirmed or invalid responses return .None so mentions stay plain text.
+priv fn bsky_resolve_handle(handle: str) -> Option<str> needs { Transport } {
+    let clean = lower(handle)
+    if !bsky_valid_handle(clean) { return .None }
+    let res = Transport.send(bsky_resolve_handle_request(clean))
+    if !accepted(res) { return .None }
+    let did = get(response_data(res), "did")
+    if !bsky_valid_did(did) { return .None }
+    .Some(did)
+}
+
+// Resolve exactly the handles the creator saw, then project the reviewed
+// ranges into AT Protocol facets in byte order. No extra lookups on failure.
+priv fn resolve_bsky_facets(text:str) -> BskyFacetResolution needs {Transport} {
+    let review=bsky_facet_preview(text)
+    let ids=std.Map.new<str,str>()
+    let resolved:Vec<(str,str)>=[]
+    let unresolved:Vec<str>=[]
+    for handle in review.handles {
+        if bsky_resolve_handle(handle) is .Some(did) {
+            ids.insert(handle.clone(),did.clone())
+            resolved.push((handle.clone(),did.clone()))
+        } else {unresolved.push(handle.clone())}
+    }
+    let entries:Vec<std.json.Value>=[]
+    for c in review.candidates {
+        if c.kind=="link" {
+            entries.push(bsky_facet_json(c.byte_start,c.byte_end,"app.bsky.richtext.facet#link","uri",c.value))
+        } else if c.kind=="tag" {
+            entries.push(bsky_facet_json(c.byte_start,c.byte_end,"app.bsky.richtext.facet#tag","tag",c.value))
+        } else if ids.get_view(c.value) is .Some(did) {
+            entries.push(bsky_facet_json(c.byte_start,c.byte_end,"app.bsky.richtext.facet#mention","did",did))
+        }
+    }
+    BskyFacetResolution {facets:.List(entries.items),resolved,unresolved,requests:review.handles.len(),truncated:review.truncated}
+}
+
+priv fn bsky_facets(text: str) -> std.json.Value needs { Transport } {
+    resolve_bsky_facets(text).facets
+}
