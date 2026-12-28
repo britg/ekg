@@ -28,7 +28,7 @@ site: dev site-assets
 
 site-assets:
 	mkdir -p dist
-	cp -R site/fonts site/legal site/heart.webp site/site.css site/install.sh site/vercel.json dist/
+	cp -R site/fonts site/legal site/heart.webp site/site.css site/tour.css site/install.sh site/vercel.json dist/
 	@if ! echo "$(BLOOD_WEB_SHA)  dist/blood-dom.min.js" | shasum -a 256 -c - >/dev/null 2>&1; then \
 		curl -fsSL --retry 3 https://raw.githubusercontent.com/anomalyco/blood-web/$(BLOOD_WEB_COMMIT)/js/blood-dom.min.js -o dist/blood-dom.min.js; \
 	fi
