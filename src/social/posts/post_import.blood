@@ -284,9 +284,17 @@ priv fn handle_import_failure(project:str,a:Account,lease:str,res:Reply,resuming
     if res.status==429 {
         let wait=if res.retry_after>0 { res.retry_after*1000 } else { 5*MINUTE }
         let until_ms=t+wait
-        let detail="Rate limited by provider until ${stamp(until_ms)}. Resume after cooldown."
+        let capped=a.network=="x" && x_is_usage_capped(res)
+        let detail=if capped {
+            "X monthly API read cap reached until ${stamp(until_ms)}. Check your X API plan limits before resuming."
+        } else {
+            "Rate limited by provider until ${stamp(until_ms)}. Resume after cooldown."
+        }
         record_import_limit(project,a,lease,until_ms,detail,!resuming && result.pages_fetched==0,t)?
-        if result.pages_fetched==0 { fail Invalid {reason:"Rate limited until ${stamp(until_ms)}"} }
+        if result.pages_fetched==0 {
+            let reason=if capped { detail } else { "Rate limited until ${stamp(until_ms)}" }
+            fail Invalid {reason}
+        }
         result.has_more=true
         result.next_cursor=active_token.clone()
         result.stop_reason="rate_limited"
@@ -314,20 +322,21 @@ priv fn handle_import_failure(project:str,a:Account,lease:str,res:Reply,resuming
         result.stop_detail=detail
         return true
     }
-    let detail=sync_error(res,false)
+    let detail=if a.network=="x" { x_api_error(res,false) } else { sync_error(res,false) }
     if result.pages_fetched==0 {
         if !resuming {
             let _=sql"DELETE FROM post_import_runs WHERE project=$project AND account=${a.id} AND claim_token=$lease".exec()?
         }
         fail Invalid {reason:detail}
     }
+    let stop=if a.network=="x" && (res.status==402 || res.status==403) { "access_denied" } else { "provider_error" }
     let _=sql"""
-        UPDATE post_import_runs SET stop_reason='provider_error',stop_detail=$detail,updated_ms=$t
+        UPDATE post_import_runs SET stop_reason=$stop,stop_detail=$detail,updated_ms=$t
         WHERE project=$project AND account=${a.id} AND claim_token=$lease
         """.exec()?
     result.has_more=true
     result.next_cursor=active_token.clone()
-    result.stop_reason="provider_error"
+    result.stop_reason=stop
     result.stop_detail=detail
     true
 }
@@ -342,7 +351,7 @@ priv fn run_import_pages(cfg:Settings,project:str,a:Account,origin:str,binding:s
     let seen=claim.seen.clone()
     let active_token=claim.active_token.clone()
     let scope=current.scope.clone()
-    if a.network=="mastodon" || a.network=="youtube" {
+    if a.network=="mastodon" || a.network=="youtube" || a.network=="x" {
         let .Some(check_a)=active_import_account(cfg,project,a,origin,binding)? else {
             let _=sql"DELETE FROM post_import_runs WHERE project=$project AND account=${a.id} AND claim_token=${claim.lease}".exec()?
             fail Invalid {reason:"Account credential or configuration changed during import. Start a fresh import."}
@@ -358,6 +367,26 @@ priv fn run_import_pages(cfg:Settings,project:str,a:Account,origin:str,binding:s
             if !digits(id) { fail Invalid {reason:"Could not verify the Mastodon profile"} }
             if !scope.is_empty() && id!=scope {
                 let msg="Mastodon account identity changed since the import cursor was saved. Start a fresh import."
+                clear_import_cursor(project,check_a,claim.lease,ImportStop {reason:"identity_changed",detail:msg.clone()},page_t)?
+                fail Invalid {reason:msg}
+            }
+            scope=id
+        } else if check_a.network=="x" {
+            let me=read_authorized(cfg,project,check_a,page_t) { authorized => Transport.send(x_me_request(authorized)) }?
+            if !accepted(me) {
+                let _=handle_import_failure(project,check_a,claim.lease,me,resuming,active_token,mut result,page_t)?
+                return result
+            }
+            let id=x_verify_owner(check_a,response_data(me)) catch {
+                Invalid {reason} => {
+                    if !resuming {
+                        let _=sql"DELETE FROM post_import_runs WHERE project=$project AND account=${check_a.id} AND claim_token=${claim.lease}".exec()?
+                    }
+                    fail Invalid {reason}
+                }
+            }
+            if !scope.is_empty() && id!=scope {
+                let msg="X account identity changed since the import cursor was saved. Start a fresh import."
                 clear_import_cursor(project,check_a,claim.lease,ImportStop {reason:"identity_changed",detail:msg.clone()},page_t)?
                 fail Invalid {reason:msg}
             }
@@ -433,7 +462,7 @@ priv fn run_import_pages(cfg:Settings,project:str,a:Account,origin:str,binding:s
         for item in rows {
             if page_scanned>=limit { break }
             page_scanned+=1
-            if read_import(page_a,item,page_t) is .Some(row) {
+            if read_import(page_a,item,page_t,scope) is .Some(row) {
                 if row.published_ms>0 && (page_oldest==0 || row.published_ms<page_oldest) { page_oldest=row.published_ms }
                 if row.captured_ms>=page_t-DAY*cfg.retention { candidates.push(row) }
             }
@@ -541,7 +570,7 @@ priv fn import_posts(cfg:Settings,project:str,v:std.json.Value,size:i64,t:i64) -
     if needs_secret(a) && a.secret.is_empty() { fail Invalid {reason:"Store the credential on the collector host before importing"} }
     let origin=import_origin(a)?
     let binding=import_binding(project,a,origin)
-    let limit=std.num.clamp<i64>(size,1,50)
+    let limit=std.num.clamp<i64>(size,if a.network=="x" { 5 } else { 1 },50)
     let max_pages=bounded_int_field(v,"pages",1,IMPORT_MAX_PAGES,1)?
     let cursor_token=get(v,"cursor").trim()
     let has_resume=v.get_view("resume").is_some()
