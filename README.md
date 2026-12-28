@@ -515,6 +515,20 @@ Use IDs and dates from your own collector. `--at-ms` also accepts Unix milliseco
 - Compare pages, sessions, tagged campaigns, clicks, incoming conversations and a named goal event, which defaults to `signup`. Session IDs can span both windows. Campaign rows count tagged activity only. Audience deltas compare the last sample per account, counter and unit on each side.
 - AI cost separates reported and estimated USD. Missing model prices suppress the cost delta. Use `--limit` up to 50 for longer lists and check `truncated`. Each chart interval covers one twelfth of a window.
 
+## Diagnose a service
+
+Ask your agent “Did the API get slower after launch, and which trace should I open?” Start in **Services** or use the read-only `ekg_diagnose_service` tool on the observe profile with `{"project":"shop","source":"api","range":"1h"}`. Choose a service in the map to follow its callers and dependencies, then open a failing endpoint, error group or example trace.
+
+```sh
+ekg services --project shop --range 1h
+ekg service map --project shop --range 1h
+ekg diagnose service --project shop --source api --range 1h
+```
+
+The comparison uses the preceding window of the same length. You can supply `--from-ms` and `--to-ms` for an exact interval of up to 30 days. The start is inclusive and the end is exclusive. Request counts include eligible roots and incoming server spans with no parent in that service. Repeated exports of a trace and span ID count once. The explorer still shows individual exported spans. A service can be busy even when project-wide traffic is flat because a single incoming request can call several services.
+
+Check the sample counts. ekg flags p95 increases of at least 25% and 20 ms, and failure rate increases of at least one percentage point with two or more failed requests. Both comparisons require five requests in each window. The traffic flag indicates a drop of at least 30% from five or more previous requests. Error events include failing child spans and logs. An external dependency comes from client spans without an observed local server or cross-service child. Missing instrumentation can make an internal call look external. Read `notes` for missing evidence and truncated results.
+
 ## Compare releases
 
 Set [`service.version`](https://opentelemetry.io/docs/specs/semconv/resource/service/) and [`deployment.environment.name`](https://opentelemetry.io/docs/specs/semconv/registry/attributes/deployment/) on the OpenTelemetry resource. Keep service names consistent across releases. An optional deploy marker records the actual deployment time, campaign and commit. This command writes a marker only.
