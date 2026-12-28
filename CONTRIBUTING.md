@@ -2,6 +2,10 @@
 
 The [Now board](https://github.com/users/britg/projects/1/views/1) shows what’s ready, in progress and under review. [All work](https://github.com/users/britg/projects/1/views/2) also includes the backlog and completed changes.
 
+## Find the code
+
+Start with the [source guide](src/README.md). Put Blood files in the folder for the feature they implement. Run builds and checks from the repository root.
+
 ## Make one focused change
 
 1. Pick a ready [issue](https://github.com/britg/ekg/issues) or open one with an observable outcome, acceptance criteria and a way to verify it. Move it to **In progress**.
