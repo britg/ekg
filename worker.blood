@@ -1,0 +1,57 @@
+namespace ekg
+
+priv fn complete(p: Post, outcome: Delivery, t: i64) needs { sql.Db } fails { sql.Error } {
+    let state = if outcome.state == "retry" && p.attempts >= 5 { "failed" } else { outcome.state.clone() }
+    let delay = match p.attempts { 1 => 15, 2 => 60, 3 => 300, _ => 900 }
+    let next = if state == "retry" { t + std.num.max<i64>(delay, outcome.backoff_s) * 1000 } else { t }
+    let done = if state == "sent" || state == "simulated" { t } else { 0 }
+    let level = if state == "failed" || state == "uncertain" { "error" } else { "info" }
+    let attrs = """
+        {"post_id":${p.id},"attempt":${p.attempts},"state":${j(state)},"url":${j(outcome.link)}}
+        """
+    sql.tx_write({ mut tx =>
+        let changed = tx.exec(sql"""
+            UPDATE posts SET state=$state,next_ms=$next,sent_ms=$done,note=${outcome.note},remote_id=${outcome.remote_id},url=${outcome.link}
+            WHERE id=${p.id} AND state='sending' AND attempts=${p.attempts}
+            """)?
+        if changed == 1 {
+            let _ = tx.exec(sql"""
+                INSERT INTO signals(project,at_ms,kind,source,name,level,value,unit,trace_id,span_id,parent_id,session_id,campaign,attrs)
+                VALUES(${p.project},$t,'post',${p.target},$state,$level,1,'post','','','','',${p.campaign},$attrs)
+                """)?
+        }
+    })?
+}
+
+priv fn deliver_one(cfg: Settings, t: i64) -> bool needs { sql.Db, Transport, std.sys.Clock } fails { sql.Error } {
+    let .Some(p) = claim_post(t)? else { return false }
+    let result = publish(cfg, p, t)
+    complete(p, result, now())?
+    true
+}
+
+priv fn maintain(cfg: Settings, t: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM sessions WHERE expires_ms<=$t".exec()?
+    let _ = sql"""
+        UPDATE posts SET state='uncertain',note='Interrupted during delivery. Check the destination before retrying.'
+        WHERE state='sending' AND next_ms<${t - HOUR}
+        """.exec()?
+    let _ = sql"""
+        DELETE FROM signals WHERE id IN (SELECT id FROM signals WHERE at_ms<${t - DAY * cfg.retention} LIMIT 5000)
+        """.exec()?
+}
+
+priv fn background(cfg: Settings) needs { sql.Db, Transport, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let cleanup: i64 = 0
+    while true {
+        let t = now()
+        if cleanup <= t {
+            maintain(cfg, t) catch { e => std.sys.Stdio.eprintln("ekg · maintenance failed ($e)") }
+            cleanup = t + MINUTE
+        }
+        let worked = deliver_one(cfg, t) catch {
+            e => { std.sys.Stdio.eprintln("ekg · queue unavailable ($e)"); false }
+        }
+        std.tasks.sleep(std.time.millis(if worked { 5 } else { 500 })) ?? return
+    }
+}

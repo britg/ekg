@@ -1,0 +1,198 @@
+namespace ekg
+
+priv struct Delivery {
+    state: str,
+    note: str = "",
+    remote_id: str = "",
+    link: str = "",
+    backoff_s: i64 = 0,
+}
+
+priv fn sent(id: str, link: str) -> Delivery {
+    Delivery { state: "sent", remote_id: short(id, 512), link: if allowed_address(link) { link.clone() } else { "" } }
+}
+
+priv fn failed(reason: str) -> Delivery { Delivery { state: "failed", note: reason.clone() } }
+
+priv fn response_data(res: Reply) -> std.json.Value { std.json.Value.parse(res.body) ?? .Null }
+
+priv fn accepted(res: Reply) -> bool { res.status >= 200 && res.status < 300 }
+
+priv fn rejection(res: Reply, safe: bool) -> Delivery {
+    // A timeout after writing the request is ambiguous. Never replay a publish
+    // without destination idempotency or a definite rejection by the provider.
+    if res.status == 429 {
+        return Delivery { state: "retry", note: "Rate limited", backoff_s: res.retry_after }
+    }
+    if res.status == 0 || res.status == 408 || res.status >= 500 {
+        let retryable = safe || res.error == 6 || res.error == 7
+        let note = if res.status == 0 { "Transport error ${res.error}" } else { "HTTP ${res.status}" }
+        return Delivery { state: if retryable { "retry" } else { "uncertain" }, note }
+    }
+    if res.status == 401 || res.status == 403 { return failed("HTTP ${res.status} · check account authorization") }
+    failed("Destination returned HTTP ${res.status}")
+}
+
+priv fn json_post(address: str, headers: Vec<str>, body: str) -> Outgoing {
+    let lines = headers.clone()
+    lines.push("Content-Type: application/json")
+    Outgoing { address: address.clone(), headers: lines, payload: std.bytes.of_str(body), method: "POST" }
+}
+
+priv fn form_post(address: str, headers: Vec<str>, fields: Vec<(str,str)>) -> Outgoing {
+    let parts: Vec<str> = []
+    for (key, value) in fields { parts.push("${url(key)}=${url(value)}") }
+    let lines = headers.clone()
+    lines.push("Content-Type: application/x-www-form-urlencoded")
+    Outgoing { address: address.clone(), headers: lines, payload: std.bytes.of_str(std.text.join(parts, "&")), method: "POST" }
+}
+
+priv fn bearer(credential: str) -> Vec<str> {
+    if credential.is_empty() { return [] }
+    ["Authorization: Bearer $credential"]
+}
+
+priv fn j(s: str) -> str { std.json.encode(s) }
+
+priv fn post_key(p: Post) -> str { "ekg-${p.project}-${p.id}-${p.created_ms}" }
+
+priv fn append_links(p: Post, media: Attachments) -> str {
+    let body = p.body.clone()
+    if !media.link.is_empty() { body.push("\n${media.link}") }
+    for s in media.urls { body.push("\n$s") }
+    body.trim()
+}
+
+@derive(std.Json)
+priv struct Webhook {
+    id: i64, project: str, target: str, text: str, campaign: str,
+    due_ms: i64, media: Attachments,
+}
+
+priv fn publish_webhook(a: Account, p: Post, media: Attachments) -> Delivery needs { Transport } {
+    let headers = bearer(a.secret)
+    headers.push("Idempotency-Key: ${post_key(p)}")
+    let data = Webhook { id: p.id, project: p.project.clone(), target: p.target.clone(), text: p.body.clone(),
+                         campaign: p.campaign.clone(), due_ms: p.due_ms, media: media.clone() }
+    let res = Transport.send(json_post(a.base, headers, std.json.encode(data)))
+    if !accepted(res) { return rejection(res, true) }
+    let value = response_data(res)
+    if field(value, "ok").as_bool() is .Some(false) { return failed("Webhook rejected this post") }
+    sent(get(value, "id"), get(value, "url"))
+}
+
+priv fn publish_chat(a: Account, p: Post, media: Attachments) -> Delivery needs { Transport } {
+    let text = append_links(p, media)
+    if a.network == "discord" {
+        let endpoint = if a.base.is_empty() { "https://discord.com/api/v10/channels/${url(a.channel)}/messages" }
+                       else if a.base.contains("?") { "${a.base}&wait=true" } else { "${a.base}?wait=true" }
+        let headers: Vec<str> = if a.base.is_empty() { ["Authorization: Bot ${a.secret}"] } else { [] }
+        let body = """
+            {"content":${j(text)},"allowed_mentions":{"parse":[]}}
+            """
+        let res = Transport.send(json_post(endpoint, headers, body))
+        if !accepted(res) { return rejection(res, false) }
+        let value = response_data(res)
+        let id = get(value, "id")
+        let channel = get(value, "channel_id")
+        let link = if a.actor.is_empty() || id.is_empty() { "" } else { "https://discord.com/channels/${url(a.actor)}/${url(channel)}/${url(id)}" }
+        return sent(id, link)
+    }
+    if a.network == "slack" {
+        let body = """
+            {"channel":${j(a.channel)},"text":${j(text)},"unfurl_links":true}
+            """
+        let res = Transport.send(json_post("https://slack.com/api/chat.postMessage", bearer(a.secret), body))
+        if !accepted(res) { return rejection(res, false) }
+        let data = response_data(res)
+        if !(field(data, "ok").as_bool() is .Some(true)) { return failed("Slack did not accept the message") }
+        return sent(get(data, "ts"), "")
+    }
+    let endpoint = "https://api.telegram.org/bot${a.secret}"
+    let req = if media.urls.len() == 1 {
+        let src = media.urls[0]
+        let video = lower(src).contains(".mp4")
+        let action = if video { "sendVideo" } else { "sendPhoto" }
+        let key = if video { "video" } else { "photo" }
+        form_post("$endpoint/$action", [], [("chat_id", a.channel.clone()),(key, src.clone()),("caption",p.body.clone())])
+    } else {
+        form_post("$endpoint/sendMessage", [], [("chat_id", a.channel.clone()),("text",text)])
+    }
+    let res = Transport.send(req)
+    if !accepted(res) { return rejection(res, false) }
+    let data = response_data(res)
+    if !(field(data, "ok").as_bool() is .Some(true)) { return failed("Telegram rejected the message") }
+    let id = get(field(data, "result"), "message_id")
+    let link = if a.channel.starts_with("@") { "https://t.me/${url(a.channel[1..a.channel.len()])}/${url(id)}" } else { "" }
+    sent(id, link)
+}
+
+priv fn publish_mastodon(a: Account, p: Post, media: Attachments) -> Delivery needs { Transport } {
+    let headers = bearer(a.secret)
+    headers.push("Idempotency-Key: ${post_key(p)}")
+    let fields: Vec<(str,str)> = [("status", append_links(p, media))]
+    if !media.reply_to.is_empty() { fields.push(("in_reply_to_id", media.reply_to.clone())) }
+    if !media.visibility.is_empty() { fields.push(("visibility", media.visibility.clone())) }
+    let res = Transport.send(form_post("${a.base}/api/v1/statuses", headers, fields))
+    if !accepted(res) { return rejection(res, true) }
+    let data = response_data(res)
+    if get(data, "id").is_empty() { return Delivery { state: "uncertain", note: "Missing status id" } }
+    sent(get(data, "id"), get(data, "url"))
+}
+
+priv fn publish_bluesky(a: Account, p: Post, media: Attachments, t: i64) -> Delivery needs { Transport } {
+    let root = first(a.base, "https://bsky.social")
+    let session = Transport.send(json_post("$root/xrpc/com.atproto.server.createSession", [],
+        """
+            {"identifier":${j(a.actor)},"password":${j(a.secret)}}
+            """))
+    if !accepted(session) { return rejection(session, true) }
+    let user = response_data(session)
+    let did = get(user, "did")
+    let jwt = get(user, "accessJwt")
+    if did.is_empty() || jwt.is_empty() { return failed("Bluesky session could not be established") }
+    let record = """
+        {"$$type":"app.bsky.feed.post","text":${j(append_links(p, media))},"createdAt":${j(stamp(t))}}
+        """
+    let body = """
+        {"repo":${j(did)},"collection":"app.bsky.feed.post","record":$record}
+        """
+    let res = Transport.send(json_post("$root/xrpc/com.atproto.repo.createRecord", bearer(jwt), body))
+    if !accepted(res) { return rejection(res, false) }
+    let uri = get(response_data(res), "uri")
+    let parts = uri.split("/")
+    if parts.len() < 5 { return Delivery { state: "uncertain", note: "Missing record URI" } }
+    sent(uri, "https://bsky.app/profile/${url(a.actor)}/post/${url(parts[4])}")
+}
+
+priv fn publish_x(a: Account, p: Post, media: Attachments) -> Delivery needs { Transport } {
+    let payload = std.json.object()
+    payload.push("text", quoted(append_links(p, media)))
+    if !media.reply_to.is_empty() {
+        let reply = std.json.object()
+        reply.push("in_reply_to_tweet_id", quoted(media.reply_to))
+        payload.push("reply", reply.finish())
+    }
+    let res = Transport.send(json_post("https://api.x.com/2/tweets", bearer(a.secret), payload.finish().encode()))
+    if !accepted(res) { return rejection(res, false) }
+    let id = get(field(response_data(res), "data"), "id")
+    if id.is_empty() { return Delivery { state: "uncertain", note: "Missing post id" } }
+    sent(id, "https://x.com/i/status/${url(id)}")
+}
+
+priv fn publish(cfg: Settings, p: Post, t: i64) -> Delivery needs { Transport } {
+    let .Some(a) = account(cfg, p.project, p.target) else { return failed("Account no longer connected") }
+    let media = std.json.decode<Attachments>(p.media) ?? return failed("Invalid attachments")
+    if cfg.demo { return Delivery { state: "simulated", note: "Demo · nothing sent" } }
+    for item in media.urls {
+        if item.starts_with("asset:") { return failed("This destination requires an HTTPS media URL") }
+    }
+    match a.network {
+        "webhook" => publish_webhook(a, p, media)
+        "slack" | "telegram" | "discord" => publish_chat(a, p, media)
+        "mastodon" => publish_mastodon(a, p, media)
+        "bluesky" => publish_bluesky(a, p, media, t)
+        "x" => publish_x(a, p, media)
+        _ => failed("Unsupported destination")
+    }
+}
