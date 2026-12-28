@@ -1,0 +1,81 @@
+namespace ekg
+
+@derive(sql.Row)
+priv struct ParentReceipt { remote_id:str,cid:str,state:str }
+
+priv fn usable_parent(network:str,id:str,cid:str) -> bool {
+    if network=="bluesky" {
+        let parts=id.split("/")
+        return can_address(id) && id.starts_with("at://did:") && parts.len()==5 && parts[3]=="app.bsky.feed.post" &&
+            slug(parts[4]) && can_address(cid)
+    }
+    names("mastodon x threads").contains(network) && digits(id) && id.len()<=128
+}
+
+priv fn checked_receipt(p:Post,raw:Delivery) -> Delivery {
+    if raw.state!="sent" { return raw.clone() }
+    let media=std.json.decode<Attachments>(p.media) ?? return raw.clone()
+    if media.thread_id>0 && !usable_parent(media.thread_network,raw.remote_id,raw.cid) {
+        return uncertain("The network accepted this part without a usable thread receipt. Verify the post before continuing.",raw.remote_id)
+    }
+    raw.clone()
+}
+
+priv fn part_receipt(tx:sql.Tx,m:Attachments,position:i64) -> Option<ParentReceipt>
+    needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<ParentReceipt>(sql"""
+        SELECT p.remote_id,x.cid,p.state FROM thread_parts x JOIN posts p ON p.id=x.post_id
+        WHERE x.thread_id=${m.thread_id} AND x.position=$position
+        """)?
+}
+
+// Resolve both references from the durable receipt, including after a restart.
+priv fn linked_media(tx:sql.Tx,m:Attachments) -> Option<Attachments> needs { sql.Db } fails { sql.Error } {
+    if m.thread_position==1 { return .Some(m.clone()) }
+    let parent=part_receipt(tx,m,m.thread_position-1)? ?? return .None
+    let root=part_receipt(tx,m,1)? ?? return .None
+    if parent.state=="simulated" && root.state=="simulated" {
+        return .Some(Attachments {reply_to:"demo-${m.thread_position-1}",..m.clone()})
+    }
+    if parent.state!="sent" || root.state!="sent" ||
+        !usable_parent(m.thread_network,parent.remote_id,parent.cid) ||
+        !usable_parent(m.thread_network,root.remote_id,root.cid) { return .None }
+    .Some(Attachments {reply_to:parent.remote_id,parent_required:true,
+        root_uri:root.remote_id,root_cid:root.cid,parent_cid:parent.cid,..m.clone()})
+}
+
+priv fn continue_thread(mut tx:sql.Tx,m:Attachments,t:i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let next=tx.query_opt<Post>(sql"""
+        SELECT p.* FROM thread_parts x JOIN posts p ON x.post_id=p.id
+        WHERE x.thread_id=${m.thread_id} AND x.position=${m.thread_position+1} AND p.state='waiting_parent'
+        """)?
+    let p=next ?? return false
+    let media=std.json.decode<Attachments>(p.media) ?? return false
+    if media.thread_id!=m.thread_id || media.thread_position!=m.thread_position+1 ||
+        media.thread_network!=m.thread_network || !media.parent_required { return false }
+    let linked=linked_media(tx,media)? ?? return false
+    let due=t+if m.thread_network=="threads" { 5000 } else { 1000 }
+    let raw=std.json.encode(linked)
+    tx.exec(sql"""
+        UPDATE posts SET state='queued',media=$raw,due_ms=$due,next_ms=$due,note=''
+        WHERE id=${p.id} AND state='waiting_parent'
+        """)? == 1
+}
+
+priv fn note_thread_result(mut tx:sql.Tx,p:Post,m:Attachments,receipt:Delivery,t:i64,origin:str)
+    needs { sql.Db } fails { sql.Error } {
+    if m.thread_id==0 || !names("sent simulated failed uncertain").contains(receipt.state) { return }
+    let current=tx.query_opt<ThreadInfo>(sql"""
+        SELECT * FROM post_threads WHERE id=${m.thread_id} AND project=${p.project} AND target=${p.target}
+        """)?
+    let row=current ?? return
+    let state="paused"
+    if receipt.state=="sent" || receipt.state=="simulated" {
+        let _=tx.exec(sql"""
+            UPDATE thread_parts SET cid=${receipt.cid} WHERE thread_id=${m.thread_id} AND post_id=${p.id}
+            """)?
+        if row.part_count==m.thread_position { state=receipt.state.clone() }
+        else if origin=="worker" && row.state=="queued" && continue_thread(mut tx,m,t)? { state="queued" }
+    } else if receipt.state=="uncertain" { state="uncertain" }
+    let _=tx.exec(sql"UPDATE post_threads SET state=$state,revision=revision+1 WHERE id=${row.id}")?
+}

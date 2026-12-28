@@ -1,0 +1,120 @@
+namespace ekg
+
+priv fn revised_thread(tx:sql.Tx,project:str,v:std.json.Value) -> ThreadInfo needs { sql.Db } fails { sql.Error,Invalid } {
+    let header=thread_row(tx,project,integer(v,"id",0))?
+    if header.revision!=integer(v,"revision",0) { fail Invalid {reason:"The thread changed. Read its latest revision before acting."} }
+    if header.state=="uncertain" { fail Invalid {reason:"Verify the uncertain part at the destination, then record its receipt with ekg_post_reconcile."} }
+    if header.state=="sent" || header.state=="simulated" { fail Invalid {reason:"All parts have already completed"} }
+    header
+}
+
+priv fn unsent_index(posts:Vec<Post>,cancel:bool) -> u64 fails { Invalid } {
+    for i in 0..posts.len() {
+        let p=posts[i]
+        if p.state=="sent" || p.state=="simulated" { continue }
+        if p.state=="sending" || p.state=="processing" || p.state=="uncertain" || p.state=="retry" && !cancel {
+            fail Invalid {reason:"Wait for the active delivery or verify an uncertain result before changing this thread"}
+        }
+        return i
+    }
+    fail Invalid {reason:"No pending thread parts"}
+}
+
+priv fn require_thread_account(cfg:Settings,row:ThreadInfo) fails { Invalid } {
+    let a=account(cfg,row.project,row.target) ?? fail Invalid {reason:"This profile is disconnected"}
+    if a.network!=row.network || thread_limit(a.network)==0 { fail Invalid {reason:"Check the original thread destination"} }
+}
+
+priv fn reset_pending(mut tx:sql.Tx,posts:Vec<Post>,start:u64,cancel:bool,t:i64)
+    needs { sql.Db } fails { sql.Error } {
+    for i in start..posts.len() {
+        let state=if cancel { "cancelled" } else if i==start { "draft" } else { "waiting_parent" }
+        let _=tx.exec(sql"""
+            UPDATE posts SET state=$state,next_ms=$t,due_ms=$t WHERE id=${posts[i].id}
+            AND state IN ('draft','waiting_parent','cancelled','failed','queued','retry')
+            """)?
+    }
+}
+
+priv fn publish_thread(cfg:Settings,project:str,v:std.json.Value,t:i64) -> ThreadDetail
+    needs { sql.Db,std.sys.Fs } fails { sql.Error,Invalid } {
+    let due=local_schedule(get(v,"scheduled_at"),get(v,"timezone"))?
+    let next=field(v,"next_slot").as_bool() ?? false
+    if next && due>0 { fail Invalid {reason:"Choose a time or a recurring slot"} }
+    if due>0 && due+MINUTE<t { fail Invalid {reason:"Choose a time in the future"} }
+    sql.tx_write({ mut tx =>
+        let row=revised_thread(tx,project,v)?
+        require_thread_account(cfg,row)?
+        let posts=thread_posts(tx,row)?
+        let start=unsent_index(posts,false)?
+        let first=posts[start]
+        for i in start..posts.len() {
+            let d=post_copy(posts[i])?
+            if d.media.thread_id!=row.id || d.media.thread_position!=i.to_i64()+1 || d.media.thread_network!=row.network {
+                fail Invalid {reason:"The stored thread parts do not match the selected destination"}
+            }
+            validate_draft(cfg,project,d)?
+            file_preflight(tx,cfg,project,d,true)?
+        }
+        let media=linked_media(tx,post_copy(first)?.media)? ?? fail Invalid {reason:"Cannot continue without a verified parent receipt"}
+        let at=if next { next_opening(tx,project,row.target,t)?.due_ms } else { std.num.max<i64>(due,t) }
+        let raw=std.json.encode(media)
+        reset_pending(mut tx,posts,start,false,t)?
+        let _=tx.exec(sql"""
+            UPDATE posts SET state='queued',due_ms=$at,next_ms=$at,media=$raw,note='',attempts=0,remote_id='',url=''
+            WHERE id=${first.id}
+            """)?
+        let _=tx.exec(sql"UPDATE post_threads SET state='queued',revision=revision+1 WHERE id=${row.id}")?
+        read_thread(tx,project,row.id)?
+    })?
+}
+
+priv fn cancel_thread(project:str,v:std.json.Value,t:i64) -> ThreadDetail needs { sql.Db } fails { sql.Error,Invalid } {
+    sql.tx_write({ mut tx =>
+        let row=revised_thread(tx,project,v)?
+        let posts=thread_posts(tx,row)?
+        let start=unsent_index(posts,true)?
+        if halt_retry(mut tx,project,posts[start].id,t)?.is_some() { return read_thread(tx,project,row.id)? }
+        reset_pending(mut tx,posts,start,true,t)?
+        let _=tx.exec(sql"UPDATE post_threads SET state='cancelled',revision=revision+1 WHERE id=${row.id}")?
+        read_thread(tx,project,row.id)?
+    })?
+}
+
+priv fn edit_thread(cfg:Settings,project:str,v:std.json.Value,t:i64) -> ThreadDetail
+    needs { sql.Db } fails { sql.Error,Invalid } {
+    sql.tx_write({ mut tx =>
+        let row=revised_thread(tx,project,v)?
+        require_thread_account(cfg,row)?
+        let posts=thread_posts(tx,row)?
+        let start=unsent_index(posts,false)?
+        let position=integer(v,"position",0)
+        if position<=start.to_i64() || position>row.part_count { fail Invalid {reason:"Choose an unsent position in this thread"} }
+        let p=posts[position.to_u64()-1]
+        let d=post_copy(p)?
+        let replacement=ThreadCopy {text:get(v,"text").trim(),media:d.media.urls.clone(),alt:override_text(v,"alt",d.media.alt)}
+        if v.get_view("media").is_some() {
+            replacement.media=[]
+            for value in items(field(v,"media")) {
+                replacement.media.push(value.as_str() ?? fail Invalid {reason:"Supply an array of media references"})
+            }
+        }
+        check_piece(row.network,mut replacement)?
+        d.media.urls=replacement.media
+        d.media.alt=replacement.alt
+        d.media.revision+=1
+        d.text=replacement.text
+        validate_draft(cfg,project,d)?
+        file_preflight(tx,cfg,project,d,false)?
+        reset_pending(mut tx,posts,start,false,t)?
+        let raw=std.json.encode(d.media)
+        let _=tx.exec(sql"""
+            UPDATE posts SET body=${d.text},media=$raw,attempts=0,remote_id='',url='',note='' WHERE id=${p.id}
+            """)?
+        if p.attempts>0 {
+            log_receipt(mut tx,p,Delivery { state:"draft",note:"Edited thread part" },t,"edit")?
+        }
+        let _=tx.exec(sql"UPDATE post_threads SET state='draft',revision=revision+1 WHERE id=${row.id}")?
+        read_thread(tx,project,row.id)?
+    })?
+}

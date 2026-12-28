@@ -1,0 +1,107 @@
+namespace ekg
+
+@derive(std.Json,sql.Row)
+priv struct ThreadInfo {
+    id:i64,project:str,target:str,network:str,campaign:str,created_ms:i64,
+    part_count:i64,state:str,revision:i64,
+}
+
+@derive(std.Json)
+priv struct ThreadItem {
+    position:i64,post_id:i64,text:str,media:Vec<str>,alt:str,visibility:str,characters:u64,
+    state:str,due_ms:i64,sent_ms:i64,attempts:i64,remote_id:str,url:str,note:str,reply_to:str,
+}
+
+@derive(std.Json)
+priv struct ThreadDetail { thread:ThreadInfo,parts:Vec<ThreadItem> = [] }
+
+priv fn reject_thread_change(tx:sql.Tx,project:str,id:i64) needs { sql.Db } fails { sql.Error,Invalid } {
+    let linked=tx.scalar_opt<i64>(sql"""
+        SELECT x.thread_id FROM thread_parts x JOIN post_threads t ON x.thread_id=t.id WHERE x.post_id=$id AND t.project=$project
+        """)?
+    if linked is .Some(n) { fail Invalid {reason:"This is part of thread $n. Use ekg_thread_get, then edit or schedule the thread."} }
+}
+
+priv fn thread_list(project:str,account:str,limit:i64,before:i64) -> Vec<ThreadInfo> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT * FROM post_threads WHERE project=$project AND ($account='' OR target=$account) AND ($before=0 OR id<$before)
+        ORDER BY id DESC LIMIT $limit
+        """.query_as<ThreadInfo>()?
+}
+
+priv fn thread_row(tx:sql.Tx,project:str,id:i64) -> ThreadInfo needs { sql.Db } fails { sql.Error,Invalid } {
+    tx.query_opt<ThreadInfo>(sql"SELECT * FROM post_threads WHERE project=$project AND id=$id")? ?? fail Invalid {reason:"Unknown thread"}
+}
+
+priv fn thread_posts(tx:sql.Tx,row:ThreadInfo) -> Vec<Post> needs { sql.Db } fails { sql.Error,Invalid } {
+    let rows=tx.query_as<Post>(sql"""
+        SELECT p.* FROM posts p JOIN thread_parts x ON p.id=x.post_id
+        WHERE x.thread_id=${row.id} AND p.project=${row.project} AND p.target=${row.target}
+        ORDER BY x.position
+        """)?
+    if rows.len().to_i64()!=row.part_count || rows.is_empty() { fail Invalid {reason:"Incomplete thread"} }
+    rows
+}
+
+priv fn read_thread(tx:sql.Tx,project:str,id:i64) -> ThreadDetail needs { sql.Db } fails { sql.Error,Invalid } {
+    let row=thread_row(tx,project,id)?
+    let detail=ThreadDetail {thread:row.clone()}
+    for post in thread_posts(tx,row)? {
+        let m=post_copy(post)?.media
+        detail.parts.push(ThreadItem {position:m.thread_position,post_id:post.id,text:post.body.clone(),media:m.urls,
+            alt:m.alt,visibility:m.visibility,characters:publish_count(row.network,post.body),state:post.state.clone(),
+            due_ms:post.due_ms,sent_ms:post.sent_ms,attempts:post.attempts,remote_id:post.remote_id.clone(),url:post.url.clone(),
+            note:post.note.clone(),reply_to:m.reply_to})
+    }
+    detail
+}
+
+priv fn thread_get(project:str,id:i64) -> ThreadDetail needs { sql.Db } fails { sql.Error,Invalid } {
+    sql.tx({ mut tx => read_thread(tx,project,id)? })?
+}
+
+priv fn save_threads(cfg:Settings,project:str,plans:Vec<ThreadPlan>,dedupe:str,t:i64) -> Vec<ThreadInfo>
+    needs { sql.Db } fails { sql.Error,Invalid } {
+    if dedupe.len()>128 || !no_lines(dedupe) { fail Invalid {reason:"Choose a single-line idempotency key up to 128 bytes"} }
+    sql.tx_write({ mut tx =>
+        let result:Vec<ThreadInfo> = []
+        for plan in plans {
+            let snapshot=std.json.encode(plan.parts)
+            if !dedupe.is_empty() {
+                let existing=tx.query_opt<ThreadInfo>(sql"""
+                    SELECT * FROM post_threads WHERE project=$project AND target=${plan.target} AND dedupe=$dedupe
+                    """)?
+                if existing is .Some(row) {
+                    let original=tx.scalar<str>(sql"SELECT original FROM post_threads WHERE id=${row.id}")?
+                    if original!=snapshot || row.campaign!=plan.campaign || row.network!=plan.network {
+                        fail Invalid {reason:"Idempotency key already used for different thread content"}
+                    }
+                    result.push(row)
+                    continue
+                }
+            }
+            let row=tx.returning_one<ThreadInfo>(sql"""
+                INSERT INTO post_threads(project,target,network,campaign,created_ms,part_count,state,dedupe,original)
+                VALUES($project,${plan.target},${plan.network},${plan.campaign},$t,${plan.parts.len().to_i64()},'draft',NULLIF($dedupe,''),$snapshot)
+                RETURNING *
+                """)?
+            for i in 0..plan.parts.len() {
+                let part=plan.parts[i]
+                let d=part_draft(plan,part)
+                file_preflight(tx,cfg,project,d,false)?
+                let position=i.to_i64()+1
+                let attachments=Attachments {thread_id:row.id,thread_position:position,thread_network:plan.network.clone(),
+                    parent_required:i>0,..d.media}
+                let raw=std.json.encode(attachments)
+                let state=if i==0 { "draft" } else { "waiting_parent" }
+                let p=tx.returning_one<Post>(sql"""
+                    INSERT INTO posts(project,created_ms,due_ms,target,body,media,campaign,state,next_ms)
+                    VALUES($project,$t,$t,${plan.target},${part.text},$raw,${plan.campaign},$state,$t) RETURNING *
+                    """)?
+                let _=tx.exec(sql"INSERT INTO thread_parts(thread_id,position,post_id) VALUES(${row.id},$position,${p.id})")?
+            }
+            result.push(row)
+        }
+        result
+    })?
+}

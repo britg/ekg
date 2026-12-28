@@ -130,6 +130,21 @@ Inspect `ekg posts --project shop` and `ekg post receipts --project shop --id 1`
 
 For links, set `EKG_ORIGIN` to your public HTTPS origin. Run `ekg links add --help` to create a campaign redirect. Preserve `utm_campaign` and `ekg_link` in your landing page integration. Redirects count clicks, while conversion events come from your application.
 
+### Publish a thread
+
+Open **Post threads** or use the `thread` commands with native Bluesky, Mastodon, X or Threads accounts. Pass one long `--text` for automatic splitting. To force a break, put `---` on a line by itself. For exact copies, pass `--parts` as an ordered JSON array. Each part takes `text`, up to four `media` asset references and optional `alt` text.
+
+```sh
+ekg thread preview --project shop --to studio --parts '[{"text":"Release day"},{"text":"What changed"}]'
+ekg thread draft --project shop --to studio --parts '[{"text":"Release day"},{"text":"What changed"}]' --idempotency-key launch-v2-thread
+ekg threads --project shop
+ekg thread get --project shop --id 1
+```
+
+Each destination has a separate draft and revision. Use the actual ID and revision from your results. For Mastodon, choose `--reply-visibility unlisted` to limit the audience of follow-ups. Provider character and media limits vary. When every remaining part is approved, `ekg thread publish` takes `--id`, `--revision` and `--confirm`. It starts immediately unless you add `--at` or `--next-slot`.
+
+A reply waits for its parent’s receipt. If the provider rejects a part, correct it with `thread edit` using its one-based `--position` and review the new revision. If a response is lost, verify the post and use `post reconcile` with the **post** ID. Sent thread parts require the native `--remote-id` and Bluesky additionally requires the record’s `--cid`. Review the remaining thread before resuming. Cancelling a thread leaves published parts online.
+
 ## Measure the launch
 
 ekg tracks successful sends on supported networks. You can also import an existing public post or release. Substitute a release tag from your connected repository.
