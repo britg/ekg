@@ -1,6 +1,6 @@
 # Run ekg on a persistent host
 
-One ekg process runs the collector, private dashboard, MCP server and workers. The optional [Compose file](compose.yaml) builds that process from this checkout, stores its data in a named volume and adds [Caddy](https://caddyserver.com/docs/running#docker-compose) for HTTPS. A standalone [systemd user service](ekg.service) is also included.
+One ekg process runs the collector, private dashboard, MCP server and workers. The optional [Compose file](compose.yaml) builds that process from this checkout, stores its data in a named volume and adds [Caddy](https://caddyserver.com/docs/running#docker-compose) for HTTPS. A standalone [systemd user service](ekg.service) is also included. If you are moving an existing OpenTelemetry project from Maple, follow the [reversible Maple cutover guide](from-maple.md).
 
 ## Public HTTPS with Docker Compose
 
