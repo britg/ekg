@@ -70,11 +70,13 @@ For the next step, inspect `next` in `ekg_setup_status` or `ekg_diagnose`. These
 | Profile | Intended work |
 | --- | --- |
 | `setup` | Instrument a project, connect selected accounts and verify the first observations |
-| `pulse` | Read the current evidence of life and investigate a trace |
+| `pulse` | Follow a delivered launch from clicks to a failed request and trace |
 | `observe` | Inspect and manage telemetry, AI usage, product journeys, releases, dashboards, SLOs, uptime and incidents |
 | `social` | Manage accounts, publishing, analytics, campaigns and the inbox |
 | `drafts` | Inspect and preview. The only writes are creating private drafts |
 | `all` | The full catalog, the default on `/mcp` and stdio |
+
+`pulse` and `observe` show launch summaries only after a delivery. They omit draft bodies, reserved links and inbox conversations. To check access after an unknown-tool error, ask `ekg_find_tool` for the exact name, such as `{"q":"ekg_launch_get"}`. It gives the required profile or role without running the tool.
 
 A profile leaves the underlying credential unchanged. Use a reader key or `--read-only` for inspection. Anyone with an owner key can switch to another endpoint. A local agent with shell access can use the CLI.
 
@@ -300,8 +302,9 @@ ekg retention --project sandbox --anchor '{"name":"signup"}' --key-by user --int
 - Each funnel counts one first entry per ID in the selected range. Up to eight steps can match `event`, `pageview`, `click`, `error` or `any` product action. Filter steps by exact name or trailing `*`, source, campaign or attribute. The top-level source and campaign filter the **entry**. Each later signal can advance one step. Default conversion window is 24 hours inside the selected range.
 - `--exclude-errors` stops incomplete journeys at an error or fatal signal with the same ID. Entrants remain in the denominator. Inspect examples in the trace view. Still-open journeys can convert later.
 - Paths use the first matching anchor going forward and the last going backward. The nearest action comes first. Consecutive repeated actions collapse.
-- `--key-by session` uses `session_id`. For repeat visits, send an opaque `user.id`, `group.id` or consented `visitor.id` in `attrs` on every relevant event and choose the corresponding key. IDs never fall back to campaign, IP or short link. Anonymous redirect clicks count separately. Page views and click names drop query strings and fragments. Use route templates and keep personal details out of paths and names.
-- Retention groups first matches **within the selected range**, by UTC day or Monday week. Period zero counts entries. Later periods count each returning ID once. Unfinished periods have a null rate and stay out of combined percentages. The dashboard starts with user IDs for retention. CLI and MCP default to sessions.
+- `--key-by session` counts visits using `session_id`. Browser sessions expire after 30 minutes of inactivity or 24 hours total. Reloading a page in memory mode or closing the tab can also reset the session.
+- A returning visitor can start a new session. For returning visitors across days or weeks, send an opaque `user.id`, `group.id` or consented `visitor.id` in `attrs` on every relevant event and choose `--key-by user`, `group` or `visitor`. Matching entry events without a usable ID are excluded and counted in `ignored_entry_events`. ekg never infers a person from an IP address, campaign or short link. Anonymous redirect clicks count separately. Page views and click names drop query strings and fragments. Use route templates and keep personal details out of paths and names.
+- Retention groups first matches **within the selected range**, by UTC day or Monday week. Period zero counts entries. Later periods count each returning ID once. Unfinished periods have a null rate and stay out of combined percentages. The dashboard, CLI and MCP label the cohort identity, expected lifetime and excluded entries, and warn when sessions are used for day or week intervals. The dashboard starts with user IDs for retention. CLI and MCP default to sessions.
 - Reports reject ranges with over 100,000 relevant signals to avoid partial journeys. Narrow the range if needed.
 
 ## Inspect AI calls and costs
@@ -642,6 +645,8 @@ Use the same arguments in both calls. Each copy gets a distinct `ekg_link` and t
 The default idempotency key is the campaign. Use a different `--idempotency-key` for a follow-up announcement. Retry a draft request with its original arguments to reopen the same posts. A change to any target, schedule slot or draft requires a fresh review. **Launches** shows each delivery and links to the campaign funnel, inbox and performance reports.
 
 Run `ekg launch get --project shop --id ID` to inspect the final copy, warnings and proposed times. After explicit approval, `ekg launch schedule` accepts the ID, `--review-token`, `--confirm` and `--delivery slots`, `--delivery time --scheduled-at TIMESTAMP` or `--delivery now`. All posts enter the queue together. Remote platforms can still accept or reject their own deliveries independently.
+
+Once any post leaves the draft stage, `ekg launch get` and the Launches page show saved copy, the original links and the latest available receipts, including failed attempts. History remains readable after a profile disconnects or the collector origin changes. It has no scheduling token. Use `ekg post receipts` for the full attempt history and create a new launch to publish again.
 
 ### Publish a thread
 
@@ -1149,7 +1154,7 @@ Current status uses the latest retained activity for each source. Historical rec
 
 ## Operate privately
 
-Use the [deployment guide](deploy/README.md) for Docker Compose with automatic HTTPS, a loopback TLS rehearsal, a Linux user service, and tested cold backup and restore steps. Set `EKG_PAUSE_JOBS=1` before starting a restored copy. It pauses automatic delivery, sync, monitoring and cleanup. Review overdue jobs and credentials before resuming.
+Use the [deployment guide](deploy/README.md) for Docker Compose with automatic HTTPS, a loopback TLS rehearsal, a Linux user service, and tested cold backup and restore steps. To compare collectors and move an existing OpenTelemetry project from Maple with a clean rollback, see the [Maple migration guide](deploy/from-maple.md). Set `EKG_PAUSE_JOBS=1` before starting a restored copy. It pauses automatic delivery, sync, monitoring and cleanup. Review overdue jobs and credentials before resuming.
 
 Set `EKG_HOME` to choose a private directory, `EKG_PORT` for the listener, `EKG_PROJECT` for the default project and `EKG_RETENTION_DAYS` for signal retention (30 days by default). The default bind address is loopback. Use a TLS reverse proxy and set `EKG_ORIGIN` to the public HTTPS origin for remote access. Use `ekg serve` for environment-managed deployments with `EKG_TOKEN`, `EKG_READ_TOKEN` and `EKG_INGEST_TOKEN`. Use distinct keys generated by `ekg keygen`.
 
