@@ -1,0 +1,563 @@
+namespace ekg
+
+// Bounded pure native subtitle validator for creator uploads (SubRip SRT and
+// WebVTT). Linear single-pass byte scanner with O(1) extra memory, strict
+// work bounds per file/line/cue, and safe line-numbered errors that never
+// echo caption text.
+
+priv const CAPTION_MAX_BYTES: u64 = 10_000_000
+priv const CAPTION_MAX_LINES: u64 = 250_000
+priv const CAPTION_MAX_LINE_BYTES: u64 = 4_096
+priv const CAPTION_MAX_CUES: u64 = 50_000
+priv const CAPTION_MAX_CUE_LINES: u64 = 32
+priv const CAPTION_MAX_VTT_HEADER_LINES: u64 = 16
+priv const CAPTION_MAX_VTT_NOTE_LINES: u64 = 512
+priv const CAPTION_MAX_VTT_SETTINGS: u64 = 16
+priv const CAPTION_MAX_REGION_ID_BYTES: u64 = 128
+
+@derive(std.Json, std.Eq)
+priv struct CaptionCheck {
+    format: str,
+    cues: i64,
+    first_ms: i64,
+    last_ms: i64,
+    bytes: i64,
+    lines: i64,
+    bom: bool = false,
+}
+
+@derive(Copy)
+priv struct CaptionLine {
+    start: u64,
+    end: u64,
+    line_no: u64,
+}
+
+@derive(Copy)
+priv struct CaptionCursor {
+    pos: u64,
+    line_no: u64,
+}
+
+@derive(Copy)
+priv struct CaptionStats {
+    cues: i64 = 0,
+    first_ms: i64 = 0,
+    last_ms: i64 = 0,
+}
+
+priv fn caption_is_ws(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn caption_is_blank(s: str) -> bool {
+    for i in 0..s.len() {
+        if !caption_is_ws(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn caption_skip_ws(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && caption_is_ws(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn caption_trim_span(s: str) -> (u64, u64) {
+    let lo = caption_skip_ws(s, 0)
+    let hi = s.len()
+    while hi > lo && caption_is_ws(s.byte(hi - 1)) { hi -= 1 }
+    (lo, hi)
+}
+
+priv fn caption_has_visible_text(s: str) -> bool {
+    for c in s.chars() {
+        if !std.text.is_whitespace(c) { return true }
+    }
+    false
+}
+
+priv fn caption_normalize_format(format: str) -> str fails { Invalid } {
+    let norm = lower(format.trim())
+    if norm == "srt" || norm == "vtt" { return norm }
+    fail Invalid { reason: "Caption format must be 'srt' or 'vtt'." }
+}
+
+priv fn caption_next_line(text: str, mut cur: CaptionCursor) -> Option<CaptionLine> fails { Invalid } {
+    if cur.pos >= text.len() { return .None }
+    cur.line_no += 1
+    if cur.line_no > CAPTION_MAX_LINES {
+        fail Invalid { reason: "Caption file exceeds the maximum of $CAPTION_MAX_LINES lines." }
+    }
+    let start = cur.pos
+    let scan_limit = std.num.min<u64>(text.len(), start + CAPTION_MAX_LINE_BYTES + 2)
+    let i = start
+    let line_end = start
+    let next_pos = start
+    let found_eol = false
+    while i < scan_limit {
+        let b = text.byte(i)
+        if b == '\n' {
+            line_end = i
+            next_pos = i + 1
+            found_eol = true
+            break
+        }
+        if b == '\r' {
+            if i + 1 < text.len() && text.byte(i + 1) == '\n' {
+                line_end = i
+                next_pos = i + 2
+                found_eol = true
+                break
+            }
+            fail Invalid { reason: "Line ${cur.line_no}: standalone carriage return is not allowed; use LF or CRLF line endings." }
+        }
+        if b == 0 {
+            fail Invalid { reason: "Line ${cur.line_no}: NUL byte is not allowed; captions must be UTF-8 text." }
+        }
+        if (b < 0x20 && b != '\t') || b == 0x7f {
+            fail Invalid { reason: "Line ${cur.line_no}: unsupported control character." }
+        }
+        if i - start >= CAPTION_MAX_LINE_BYTES {
+            fail Invalid { reason: "Line ${cur.line_no}: exceeds the maximum length of $CAPTION_MAX_LINE_BYTES bytes." }
+        }
+        i += 1
+    }
+    if !found_eol {
+        if i < text.len() {
+            fail Invalid { reason: "Line ${cur.line_no}: exceeds the maximum length of $CAPTION_MAX_LINE_BYTES bytes." }
+        }
+        line_end = i
+        next_pos = i
+    }
+    cur.pos = next_pos
+    .Some(CaptionLine { start, end: line_end, line_no: cur.line_no })
+}
+
+priv fn caption_parse_fixed_digits(s: str, at: u64, count: u64) -> Option<u64> {
+    if at + count > s.len() { return .None }
+    let val: u64 = 0
+    for i in 0..count {
+        let b = s.byte(at + i)
+        if !ascii_digit(b) { return .None }
+        val = val * 10 + (b - '0').to_u64()
+    }
+    .Some(val)
+}
+
+// Parse well-formed SRT (HH+:MM:SS,mmm) or WebVTT (MM:SS.mmm or HH+:MM:SS.mmm)
+// timecodes starting at `at`. Hours accept 2 to 4 digits (00..9999); minutes
+// and seconds must be exact 2-digit values in 00..59; milliseconds must be
+// exact 3-digit values in 000..999.
+priv fn caption_parse_timestamp(s: str, at: u64, is_vtt: bool) -> Option<(i64, u64)> {
+    let d_end = at
+    while d_end < s.len() && ascii_digit(s.byte(d_end)) && d_end - at <= 5 {
+        d_end += 1
+    }
+    let g1_len = d_end - at
+    if g1_len < 2 || g1_len > 4 { return .None }
+    if d_end >= s.len() || s.byte(d_end) != ':' { return .None }
+    let g1 = caption_parse_fixed_digits(s, at, g1_len) ?? return .None
+    let p = d_end + 1
+    let g2 = caption_parse_fixed_digits(s, p, 2) ?? return .None
+    if g2 >= 60 { return .None }
+    p += 2
+    if p >= s.len() { return .None }
+
+    if is_vtt && s.byte(p) == '.' {
+        if g1_len != 2 || g1 >= 60 { return .None }
+        p += 1
+        let millis = caption_parse_fixed_digits(s, p, 3) ?? return .None
+        p += 3
+        if p < s.len() && ascii_digit(s.byte(p)) { return .None }
+        let ms = ((g1 * 60 + g2) * 1000 + millis).to_i64()
+        return .Some((ms, p))
+    }
+
+    if s.byte(p) != ':' { return .None }
+    p += 1
+    let secs = caption_parse_fixed_digits(s, p, 2) ?? return .None
+    if secs >= 60 { return .None }
+    p += 2
+    let frac_sep: u8 = if is_vtt { '.' } else { ',' }
+    if p >= s.len() || s.byte(p) != frac_sep { return .None }
+    p += 1
+    let millis = caption_parse_fixed_digits(s, p, 3) ?? return .None
+    p += 3
+    if p < s.len() && ascii_digit(s.byte(p)) { return .None }
+    let ms = (((g1 * 60 + g2) * 60 + secs) * 1000 + millis).to_i64()
+    .Some((ms, p))
+}
+
+priv fn caption_valid_percent(s: str) -> bool {
+    if s.len() < 2 || s.len() > 16 || s.byte(s.len() - 1) != '%' { return false }
+    let body = s[0..s.len() - 1]
+    let dot = body.find(".") ?? body.len()
+    if dot < body.len() {
+        let whole_s = body[0..dot]
+        let frac_s = body[dot + 1..body.len()]
+        if whole_s.is_empty() || frac_s.is_empty() || whole_s.len() > 6 { return false }
+        if !digits(whole_s) || !digits(frac_s) { return false }
+        let whole = std.num.parse_u64(whole_s) ?? return false
+        if whole > 100 { return false }
+        if whole == 100 {
+            for i in 0..frac_s.len() {
+                if frac_s.byte(i) != '0' { return false }
+            }
+        }
+        return true
+    }
+    if body.len() > 6 || !digits(body) { return false }
+    let whole = std.num.parse_u64(body) ?? return false
+    whole <= 100
+}
+
+priv fn caption_valid_line_number(s: str) -> bool {
+    if s.is_empty() || s.len() > 16 { return false }
+    let body = if s.byte(0) == '-' { s[1..s.len()] } else { s[0..s.len()] }
+    if body.is_empty() { return false }
+    let dot = body.find(".") ?? body.len()
+    if dot < body.len() {
+        let whole = body[0..dot]
+        let frac = body[dot + 1..body.len()]
+        return whole.len() <= 6 && frac.len() <= 6 && digits(whole) && digits(frac)
+    }
+    body.len() <= 6 && digits(body)
+}
+
+priv fn caption_check_vtt_settings(line: str, at: u64, line_no: u64) fails { Invalid } {
+    let i = at
+    let count: u64 = 0
+    while i < line.len() {
+        i = caption_skip_ws(line, i)
+        if i >= line.len() { break }
+        count += 1
+        if count > CAPTION_MAX_VTT_SETTINGS {
+            fail Invalid { reason: "Line $line_no: WebVTT cue timing line exceeds the maximum of $CAPTION_MAX_VTT_SETTINGS settings." }
+        }
+        let tok_start = i
+        while i < line.len() && !caption_is_ws(line.byte(i)) { i += 1 }
+        let tok = line[tok_start..i]
+        if tok.contains("-->") {
+            fail Invalid { reason: "Line $line_no: WebVTT cue setting must not contain '-->'." }
+        }
+        let colon = tok.find(":") ?? fail Invalid { reason: "Line $line_no: invalid WebVTT cue setting (expected name:value)." }
+        let key = tok[0..colon]
+        let val = tok[colon + 1..tok.len()]
+        if key.is_empty() || val.is_empty() {
+            fail Invalid { reason: "Line $line_no: invalid WebVTT cue setting (empty name or value)." }
+        }
+        match key {
+            "vertical" => {
+                if val != "rl" && val != "lr" {
+                    fail Invalid { reason: "Line $line_no: invalid WebVTT 'vertical' cue setting." }
+                }
+            }
+            "align" => {
+                if !(val == "start" || val == "center" || val == "end" || val == "left" || val == "right") {
+                    fail Invalid { reason: "Line $line_no: invalid WebVTT 'align' cue setting." }
+                }
+            }
+            "size" => {
+                if !caption_valid_percent(val) {
+                    fail Invalid { reason: "Line $line_no: invalid WebVTT 'size' cue setting." }
+                }
+            }
+            "position" => {
+                let comma = val.find(",") ?? val.len()
+                if comma < val.len() {
+                    let pct = val[0..comma]
+                    let pos_align = val[comma + 1..val.len()]
+                    if !caption_valid_percent(pct) ||
+                       !(pos_align == "line-left" || pos_align == "center" || pos_align == "line-right") {
+                        fail Invalid { reason: "Line $line_no: invalid WebVTT 'position' cue setting." }
+                    }
+                } else if !caption_valid_percent(val) {
+                    fail Invalid { reason: "Line $line_no: invalid WebVTT 'position' cue setting." }
+                }
+            }
+            "line" => {
+                let comma = val.find(",") ?? val.len()
+                if comma < val.len() {
+                    let pos = val[0..comma]
+                    let line_align = val[comma + 1..val.len()]
+                    if !(caption_valid_percent(pos) || caption_valid_line_number(pos)) ||
+                       !(line_align == "start" || line_align == "center" || line_align == "end") {
+                        fail Invalid { reason: "Line $line_no: invalid WebVTT 'line' cue setting." }
+                    }
+                } else if !(caption_valid_percent(val) || caption_valid_line_number(val)) {
+                    fail Invalid { reason: "Line $line_no: invalid WebVTT 'line' cue setting." }
+                }
+            }
+            "region" => {
+                if val.len() > CAPTION_MAX_REGION_ID_BYTES {
+                    fail Invalid { reason: "Line $line_no: WebVTT 'region' cue setting exceeds maximum length." }
+                }
+            }
+            _ => {
+                fail Invalid { reason: "Line $line_no: unsupported WebVTT cue setting." }
+            }
+        }
+    }
+}
+
+priv fn caption_parse_srt_timing(line: str, line_no: u64) -> (i64, i64) fails { Invalid } {
+    let i = caption_skip_ws(line, 0)
+    let .Some((start_ms, p1)) = caption_parse_timestamp(line, i, false) else {
+        fail Invalid { reason: "Line $line_no: invalid SRT start timecode (expected HH:MM:SS,mmm)." }
+    }
+    let p2 = caption_skip_ws(line, p1)
+    if p2 + 3 > line.len() || !line[p2..line.len()].starts_with("-->") {
+        fail Invalid { reason: "Line $line_no: expected '-->' between SRT timecodes." }
+    }
+    let p3 = caption_skip_ws(line, p2 + 3)
+    let .Some((end_ms, p4)) = caption_parse_timestamp(line, p3, false) else {
+        fail Invalid { reason: "Line $line_no: invalid SRT end timecode (expected HH:MM:SS,mmm)." }
+    }
+    let p5 = caption_skip_ws(line, p4)
+    if p5 < line.len() {
+        fail Invalid { reason: "Line $line_no: unexpected text after SRT end timecode." }
+    }
+    (start_ms, end_ms)
+}
+
+priv fn caption_parse_vtt_timing(line: str, line_no: u64) -> (i64, i64) fails { Invalid } {
+    let i = caption_skip_ws(line, 0)
+    let .Some((start_ms, p1)) = caption_parse_timestamp(line, i, true) else {
+        fail Invalid { reason: "Line $line_no: invalid WebVTT start timecode (expected MM:SS.mmm or HH:MM:SS.mmm)." }
+    }
+    let p2 = caption_skip_ws(line, p1)
+    if p2 + 3 > line.len() || !line[p2..line.len()].starts_with("-->") {
+        fail Invalid { reason: "Line $line_no: expected '-->' between WebVTT timecodes." }
+    }
+    let p3 = caption_skip_ws(line, p2 + 3)
+    let .Some((end_ms, p4)) = caption_parse_timestamp(line, p3, true) else {
+        fail Invalid { reason: "Line $line_no: invalid WebVTT end timecode (expected MM:SS.mmm or HH:MM:SS.mmm)." }
+    }
+    if p4 < line.len() {
+        if !caption_is_ws(line.byte(p4)) {
+            fail Invalid { reason: "Line $line_no: expected whitespace before WebVTT cue settings." }
+        }
+        caption_check_vtt_settings(line, p4, line_no)?
+    }
+    (start_ms, end_ms)
+}
+
+priv fn caption_record_cue(mut stats: CaptionStats, start_ms: i64, end_ms: i64, line_no: u64) fails { Invalid } {
+    if end_ms <= start_ms {
+        fail Invalid { reason: "Line $line_no: cue end time must be strictly greater than start time." }
+    }
+    stats.cues += 1
+    if stats.cues.to_u64() > CAPTION_MAX_CUES {
+        fail Invalid { reason: "Line $line_no: caption file exceeds the maximum of $CAPTION_MAX_CUES cues." }
+    }
+    if stats.cues == 1 {
+        stats.first_ms = start_ms
+        stats.last_ms = end_ms
+    } else {
+        if start_ms < stats.first_ms { stats.first_ms = start_ms }
+        if end_ms > stats.last_ms { stats.last_ms = end_ms }
+    }
+}
+
+priv fn caption_read_cue_payload(text: str, mut cur: CaptionCursor, timing_line_no: u64, is_vtt: bool) fails { Invalid } {
+    let cue_lines: u64 = 0
+    let has_visible = false
+    while true {
+        let .Some(next) = caption_next_line(text, mut cur)? else { break }
+        if next.end == next.start { break }
+        cue_lines += 1
+        if cue_lines > CAPTION_MAX_CUE_LINES {
+            fail Invalid { reason: "Line ${next.line_no}: cue exceeds the maximum of $CAPTION_MAX_CUE_LINES text lines." }
+        }
+        let body = text[next.start..next.end]
+        if body.contains("-->") {
+            if is_vtt {
+                fail Invalid { reason: "Line ${next.line_no}: WebVTT cue text must not contain '-->'." }
+            }
+            fail Invalid { reason: "Line ${next.line_no}: unexpected timing arrow '-->' inside SRT cue text." }
+        }
+        if !has_visible && caption_has_visible_text(body) {
+            has_visible = true
+        }
+    }
+    if !has_visible {
+        if is_vtt {
+            fail Invalid { reason: "Line $timing_line_no: WebVTT cue must contain non-empty text." }
+        }
+        fail Invalid { reason: "Line $timing_line_no: SRT cue must contain non-empty text." }
+    }
+}
+
+priv fn caption_check_srt(text: str, mut cur: CaptionCursor) -> CaptionStats fails { Invalid } {
+    let stats = CaptionStats {}
+    while true {
+        let .Some(line) = caption_next_line(text, mut cur)? else { break }
+        let raw = text[line.start..line.end]
+        if caption_is_blank(raw) { continue }
+
+        let (lo, hi) = caption_trim_span(raw)
+        let seq = raw[lo..hi]
+        if seq.starts_with("WEBVTT") && (seq.len() == 6 || caption_is_ws(seq.byte(6))) {
+            fail Invalid { reason: "Line ${line.line_no}: expected SRT cue number, not a WebVTT header." }
+        }
+        if raw.contains("-->") {
+            fail Invalid { reason: "Line ${line.line_no}: expected SRT cue number before timing line." }
+        }
+        if !digits(seq) || seq.len() > 10 {
+            fail Invalid { reason: "Line ${line.line_no}: invalid SRT cue number." }
+        }
+
+        let .Some(t_line) = caption_next_line(text, mut cur)? else {
+            fail Invalid { reason: "Line ${line.line_no}: SRT cue number is missing a timing line." }
+        }
+        let t_raw = text[t_line.start..t_line.end]
+        if caption_is_blank(t_raw) {
+            fail Invalid { reason: "Line ${t_line.line_no}: expected SRT timing line after cue number." }
+        }
+        let (start_ms, end_ms) = caption_parse_srt_timing(t_raw, t_line.line_no)?
+        caption_record_cue(mut stats, start_ms, end_ms, t_line.line_no)?
+        caption_read_cue_payload(text, mut cur, t_line.line_no, false)?
+    }
+    if stats.cues == 0 {
+        fail Invalid { reason: "Caption file must contain at least one timed cue." }
+    }
+    stats
+}
+
+priv fn caption_check_vtt(text: str, mut cur: CaptionCursor) -> CaptionStats fails { Invalid } {
+    let .Some(first) = caption_next_line(text, mut cur)? else {
+        fail Invalid { reason: "Caption file is empty." }
+    }
+    let header = text[first.start..first.end]
+    if !header.starts_with("WEBVTT") {
+        fail Invalid { reason: "Line 1: WebVTT file must start with 'WEBVTT'." }
+    }
+    if header.len() > 6 && !caption_is_ws(header.byte(6)) {
+        fail Invalid { reason: "Line 1: WebVTT header must be 'WEBVTT' followed by end of line, space, or tab." }
+    }
+    if header.contains("-->") {
+        fail Invalid { reason: "Line 1: WebVTT header must not contain '-->'." }
+    }
+
+    // Consume optional header metadata lines until the first empty line.
+    let header_lines: u64 = 0
+    while true {
+        let .Some(line) = caption_next_line(text, mut cur)? else { break }
+        if line.end == line.start { break }
+        let raw = text[line.start..line.end]
+        if raw.contains("-->") {
+            fail Invalid { reason: "Line ${line.line_no}: missing blank line after WebVTT header." }
+        }
+        header_lines += 1
+        if header_lines > CAPTION_MAX_VTT_HEADER_LINES {
+            fail Invalid { reason: "Line ${line.line_no}: WebVTT header exceeds the maximum of $CAPTION_MAX_VTT_HEADER_LINES metadata lines." }
+        }
+    }
+
+    let stats = CaptionStats {}
+    while true {
+        let .Some(line) = caption_next_line(text, mut cur)? else { break }
+        if line.end == line.start { continue }
+        let raw = text[line.start..line.end]
+
+        if raw == "NOTE" || raw.starts_with("NOTE ") || raw.starts_with("NOTE\t") {
+            if raw.contains("-->") {
+                fail Invalid { reason: "Line ${line.line_no}: WebVTT NOTE block must not contain '-->'." }
+            }
+            let note_lines: u64 = 1
+            while true {
+                let .Some(next) = caption_next_line(text, mut cur)? else { break }
+                if next.end == next.start { break }
+                note_lines += 1
+                if note_lines > CAPTION_MAX_VTT_NOTE_LINES {
+                    fail Invalid { reason: "Line ${next.line_no}: WebVTT NOTE block exceeds the maximum of $CAPTION_MAX_VTT_NOTE_LINES lines." }
+                }
+                if text[next.start..next.end].contains("-->") {
+                    fail Invalid { reason: "Line ${next.line_no}: WebVTT NOTE block must not contain '-->'." }
+                }
+            }
+            continue
+        }
+
+        let (lo, hi) = caption_trim_span(raw)
+        let trimmed = raw[lo..hi]
+        if raw.starts_with("STYLE") && trimmed == "STYLE" {
+            fail Invalid { reason: "Line ${line.line_no}: WebVTT STYLE blocks are not supported." }
+        }
+        if raw.starts_with("REGION") && trimmed == "REGION" {
+            fail Invalid { reason: "Line ${line.line_no}: WebVTT REGION blocks are not supported." }
+        }
+
+        let timing_line = line
+        if !raw.contains("-->") {
+            let .Some(next) = caption_next_line(text, mut cur)? else {
+                fail Invalid { reason: "Line ${line.line_no}: WebVTT cue identifier is missing a timing line." }
+            }
+            if next.end == next.start {
+                fail Invalid { reason: "Line ${line.line_no}: WebVTT cue identifier is missing a timing line." }
+            }
+            if !text[next.start..next.end].contains("-->") {
+                fail Invalid { reason: "Line ${next.line_no}: expected WebVTT cue timing line after cue identifier." }
+            }
+            timing_line = next
+        }
+
+        let (start_ms, end_ms) = caption_parse_vtt_timing(text[timing_line.start..timing_line.end], timing_line.line_no)?
+        caption_record_cue(mut stats, start_ms, end_ms, timing_line.line_no)?
+        caption_read_cue_payload(text, mut cur, timing_line.line_no, true)?
+    }
+
+    if stats.cues == 0 {
+        fail Invalid { reason: "Caption file must contain at least one timed cue." }
+    }
+    stats
+}
+
+priv fn check_caption(text: str, format: str) -> CaptionCheck fails { Invalid } {
+    let fmt = caption_normalize_format(format)?
+    if text.len() > CAPTION_MAX_BYTES {
+        fail Invalid { reason: "Caption file exceeds the maximum size of $CAPTION_MAX_BYTES bytes." }
+    }
+    if text.is_empty() {
+        fail Invalid { reason: "Caption file is empty." }
+    }
+    let bom = text.starts_with("\u{feff}")
+    let start_pos: u64 = if bom { 3 } else { 0 }
+    if start_pos >= text.len() {
+        fail Invalid { reason: "Caption file is empty." }
+    }
+    let cur = CaptionCursor { pos: start_pos, line_no: 0 }
+    let stats = if fmt == "vtt" {
+        caption_check_vtt(text, mut cur)?
+    } else {
+        caption_check_srt(text, mut cur)?
+    }
+    CaptionCheck {
+        format: fmt,
+        cues: stats.cues,
+        first_ms: stats.first_ms,
+        last_ms: stats.last_ms,
+        bytes: text.len().to_i64(),
+        lines: cur.line_no.to_i64(),
+        bom,
+    }
+}
+
+priv fn check_caption_bytes(data: [u8], format: str) -> CaptionCheck fails { Invalid } {
+    let fmt = caption_normalize_format(format)?
+    if data.len() == 0 {
+        fail Invalid { reason: "Caption file is empty." }
+    }
+    if data.len() > CAPTION_MAX_BYTES {
+        fail Invalid { reason: "Caption file exceeds the maximum size of $CAPTION_MAX_BYTES bytes." }
+    }
+    if data.len() >= 4 && (std.bytes.starts_with(data, [0x00, 0x00, 0xfe, 0xff]) ||
+                           std.bytes.starts_with(data, [0xff, 0xfe, 0x00, 0x00])) {
+        fail Invalid { reason: "Caption file must be UTF-8 encoded (UTF-32 BOM is not supported)." }
+    }
+    if data.len() >= 2 && (std.bytes.starts_with(data, [0xff, 0xfe]) ||
+                           std.bytes.starts_with(data, [0xfe, 0xff])) {
+        fail Invalid { reason: "Caption file must be UTF-8 encoded (UTF-16 BOM is not supported)." }
+    }
+    let text = std.text.from_utf8_slice(data) ?? fail Invalid { reason: "Caption file must be valid UTF-8 text." }
+    check_caption(text, fmt)?
+}

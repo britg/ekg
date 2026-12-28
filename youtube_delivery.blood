@@ -1,0 +1,176 @@
+namespace ekg
+
+@derive(sql.Row,std.Json)
+priv struct YouTubeDelivery {
+    id:i64,project:str,account:str,channel:str,action:str,video_id:str,playlist_id:str,
+    asset:str,digest:str,language:str,name:str,is_draft:bool,created_ms:i64,checked_ms:i64,
+    state:str,remote_id:str,http_status:i64,note:str,
+}
+
+priv fn yt_history(project:str,id:str,video:str,limit:i64) -> Vec<YouTubeDelivery> needs {sql.Db} fails {sql.Error} {
+    sql"""
+        SELECT * FROM youtube_deliveries WHERE project=$project AND ($id='' OR account=$id) AND ($video='' OR video_id=$video)
+        ORDER BY id DESC LIMIT $limit
+        """.query_as<YouTubeDelivery>()?
+}
+
+priv fn yt_duplicate() -> Invalid {
+    Invalid {reason:"An earlier change already reserves this video and destination. Inspect YouTube deliveries and check the existing result first."}
+}
+
+// Consume every outstanding review for the same remote operation and reserve
+// its receipt before sending. A crash cannot authorize a second insert.
+priv fn yt_claim(s:YouTubeSelection,a:Account,hash:str,snapshot:str,t:i64) -> YouTubeDelivery
+    needs {sql.Db} fails {sql.Error,Invalid} {
+    let slot=yt_slot(s)
+    let key=yt_selection_key(s,a)
+    sql.tx_write({mut tx =>
+        let used=tx.exec(sql"""
+            DELETE FROM youtube_reviews WHERE token_hash=$hash AND slot=$slot AND selection=$key
+                AND snapshot=$snapshot AND expires_ms>$t
+            """)?
+        if used!=1 {fail yt_review_changed()}
+        let _=tx.exec(sql"DELETE FROM youtube_reviews WHERE slot=$slot")?
+        if a.managed && tx.scalar<i64>(sql"""
+            SELECT COUNT(*) FROM connections WHERE project=${s.project} AND id=${s.account} AND actor=${a.actor}
+                AND network='youtube' AND channel=${a.channel} AND enabled=1
+            """)?!=1 {fail yt_review_changed()}
+        if !s.asset.is_empty() && tx.scalar<i64>(sql"""
+            SELECT COUNT(*) FROM assets WHERE reference=${s.asset} AND retired=0 AND project=${s.project}
+            """)?!=1 {fail yt_review_changed()}
+        tx.returning_opt<YouTubeDelivery>(sql"""
+            INSERT OR IGNORE INTO youtube_deliveries(project,account,channel,slot,action,video_id,playlist_id,
+                asset,digest,language,name,is_draft,created_ms,checked_ms,state,note)
+            VALUES(${s.project},${s.account},${s.channel},$slot,${s.action},${s.video_id},${s.playlist_id},
+                ${s.asset},${s.digest},${s.language},${s.name},${s.is_draft},$t,$t,'sending','Check with YouTube after five minutes if this stays pending.')
+            RETURNING *
+            """)? ?? fail yt_duplicate()
+    })?
+}
+
+priv fn yt_record(d:YouTubeDelivery,from:str,t:i64) -> YouTubeDelivery needs {sql.Db} fails {sql.Error,Invalid} {
+    sql"""
+        UPDATE youtube_deliveries SET state=${d.state},note=${d.note},checked_ms=$t,http_status=${d.http_status},remote_id=${d.remote_id}
+        WHERE id=${d.id} AND project=${d.project} AND state=$from AND checked_ms=${d.checked_ms} RETURNING *
+        """.returning_opt<YouTubeDelivery>()? ?? fail Invalid {reason:"This receipt changed during the request. Reload YouTube deliveries before continuing."}
+}
+
+priv fn yt_track_matches(d:YouTubeDelivery,track:YouTubeTrack) -> bool {
+    d.video_id==track.video_id && lower(d.language)==lower(track.language) && track.kind=="standard" &&
+        d.name==track.name && d.is_draft==track.is_draft && (d.remote_id.is_empty() || d.remote_id==track.id)
+}
+
+priv fn yt_set_track(mut d:YouTubeDelivery,track:YouTubeTrack,observed:bool) {
+    d.remote_id=track.id.clone()
+    d.state=if track.status=="failed" {"failed"} else if track.status=="syncing" {"processing"} else {"sent"}
+    d.note=match track.status {
+        "failed" => "Processing failed. ${first(track.failure_reason,"Check the format in YouTube Studio.")}"
+        "syncing" => "YouTube is processing the track. Check again later."
+        _ => if track.is_draft {"Ready as a private draft in YouTube Studio."} else {"Ready for the video's audience."}
+    }
+    if observed {
+        d.note.push(" This track matches by metadata. The original upload and file bytes are unverified.")
+        if d.state=="sent" {d.state="observed"}
+    }
+}
+
+priv fn yt_insert_result(d:YouTubeDelivery,res:Reply) -> YouTubeDelivery {
+    let result=d.clone()
+    result.http_status=res.status
+    result.state="uncertain"
+    result.note="Delivery unknown. Check this receipt with YouTube before trying again."
+    if res.status>=400 && res.status<500 && res.status!=408 && res.status!=409 {
+        result.state="rejected"
+        result.note=match res.status {
+            401 | 403 => "YouTube rejected access. Check ownership, OAuth and quota before a new preview."
+            429 => "Quota or rate limit reached. Wait before a new preview."
+            _ => "YouTube rejected this change. Inspect the file, destination and metadata before a new preview."
+        }
+    }
+    if !accepted(res) || res.invalid_text || res.error!=0 {return result}
+    let row=response_data(res)
+    if d.action=="caption" {
+        let track=yt_track(row,d.video_id) ?? return result
+        if !yt_track_matches(d,track) {return result}
+        yt_set_track(mut result,track,false)
+    } else {
+        result.remote_id=yt_member_key(row,d.channel,d.playlist_id,d.video_id) ?? return result
+        result.state="sent"
+        result.note="YouTube confirmed the playlist item."
+    }
+    result
+}
+
+priv fn yt_change(cfg:Settings,project:str,v:std.json.Value,caption:bool,insert:bool,t:i64) -> str
+    needs {sql.Db,std.sys.Fs,Transport,std.sys.Random,std.sys.Clock} fails {sql.Error,Invalid} {
+    let original=yt_profile(cfg,project,get(v,"account"),true)?
+    let (s,bytes)=yt_selection(cfg,project,original,v,caption)?
+    let slot=yt_slot(s)
+    let key=yt_selection_key(s,original)
+    let hash=content_digest(get(v,"review_token"))
+    let expected=if insert {yt_expect_review(hash,key,t)?} else {""}
+    if sql"SELECT COUNT(*) FROM youtube_deliveries WHERE slot=$slot AND state NOT IN ('rejected','released')".scalar<i64>()?>0 {
+        fail yt_duplicate()
+    }
+    let a=yt_owner(cfg,project,original.id,true,t)?
+    if yt_channel(a)!=s.channel || launch_binding(original)!=launch_binding(a) {fail yt_review_changed()}
+    let review=yt_snapshot(cfg,a,s,t)?
+    let fresh=yt_profile(cfg,project,a.id,true)?
+    if fresh.secret!=a.secret || yt_channel(fresh)!=s.channel || launch_binding(fresh)!=launch_binding(a) {fail yt_review_changed()}
+    if !insert {
+        yt_save_review(mut review,key,slot,t)?
+        return std.json.encode(review)
+    }
+    if expected!=yt_snapshot_key(review) || field(v,"confirm").as_bool()!=.Some(true) {fail yt_review_changed()}
+    let request=yt_request(s,bytes.view_of(),a)?
+    let d=yt_claim(s,a,hash,expected,now())?
+    let res=Transport.send(request)
+    let result=yt_record(yt_insert_result(d,res),"sending",now())?
+    if res.status==401 {deactivate_key(cfg,project,a,t)?}
+    std.json.encode(result)
+}
+
+priv fn yt_reconcile(cfg:Settings,project:str,id:i64,release:bool,t:i64) -> YouTubeDelivery
+    needs {sql.Db,std.sys.Fs,Transport} fails {sql.Error,Invalid} {
+    let d=sql"SELECT * FROM youtube_deliveries WHERE project=$project AND id=$id".query_opt<YouTubeDelivery>()? ??
+        fail Invalid {reason:"Choose a YouTube delivery in this project."}
+    let old=d.state.clone()
+    if names("rejected released").contains(old) {fail Invalid {reason:"This attempt is closed. A new change needs a fresh preview."}}
+    if old=="sending" && t<d.created_ms+5*MINUTE {fail Invalid {reason:"This delivery can still be in progress. Wait five minutes before checking."}}
+    if release && t<d.created_ms+10*MINUTE {fail Invalid {reason:"Wait at least ten minutes and verify absence in YouTube Studio before releasing a reservation."}}
+    let a=yt_owner(cfg,project,d.account,d.action=="caption",t)?
+    if yt_channel(a)!=d.channel {fail Invalid {reason:"Reconnect the channel that made this change."}}
+    let _=yt_get_resource(cfg,project,a,d.video_id,true,t)?
+    let found=false
+    if d.action=="caption" {
+        let tracks=yt_tracks(cfg,project,a,d.video_id,t)?
+        for track in tracks {
+            if (lower(d.language)==lower(track.language) && lower(d.name)==lower(track.name.trim())) || d.remote_id==track.id {
+                if found || !yt_track_matches(d,track) {fail Invalid {reason:"A similar or changed track exists. Check the exact track in YouTube Studio."}}
+                yt_set_track(mut d,track,true)
+                found=true
+            }
+        }
+    } else {
+        let _=yt_get_resource(cfg,project,a,d.playlist_id,false,t)?
+        let matches=yt_memberships(cfg,project,a,d.playlist_id,d.video_id,t)?
+        if !matches.is_empty() {
+            if matches.len()!=1 || !d.remote_id.is_empty() && d.remote_id!=matches[0] {
+                fail Invalid {reason:"There are different or multiple matching playlist items. Review them in YouTube Studio."}
+            }
+            found=true
+            d.remote_id=matches[0].clone()
+            d.state="observed"
+            d.note="This video is on the selected playlist. The current item was verified without another insert."
+        }
+    }
+    if release {
+        if found {fail Invalid {reason:"A matching item still exists on YouTube. This reservation stays active."}}
+        d.state="released"
+        d.note="Released after a fresh absence check and owner confirmation. Nothing was sent or deleted on YouTube."
+    } else if !found {
+        d.state="uncertain"
+        d.note="No match found. Verify in YouTube Studio. If missing, explicitly release this reservation after ten minutes."
+    }
+    yt_record(d,old,t)?
+}

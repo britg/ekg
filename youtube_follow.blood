@@ -1,0 +1,140 @@
+namespace ekg
+
+@derive(std.Json)
+priv struct YouTubeSelection {
+    project:str,account:str,channel:str,action:str,video_id:str,
+    playlist_id:str="",asset:str="",filename:str="",digest:str="",language:str="",name:str="",
+    is_draft:bool=false,timing:Option<CaptionCheck>=.None,
+}
+
+@derive(std.Json)
+priv struct YouTubeReview {
+    selection:YouTubeSelection, video:YouTubeResource, playlist:Option<YouTubeResource>=.None,
+    effect:str, review_token:str="", expires_ms:i64=0,
+}
+
+priv fn yt_selection(cfg:Settings,project:str,a:Account,v:std.json.Value,caption:bool) -> (YouTubeSelection,Vec<u8>)
+    needs {sql.Db,std.sys.Fs} fails {sql.Error,Invalid} {
+    let video_id=get(v,"video_id")
+    if !analytics_video(video_id) {fail Invalid {reason:"Use the exact 11-character YouTube video ID."}}
+    let s=YouTubeSelection {project:project.clone(),account:a.id.clone(),channel:yt_channel(a),video_id,
+        action:if caption {"caption"} else {"playlist"}}
+    if !caption {
+        s.playlist_id=get(v,"playlist_id")
+        if !yt_playlist_id(s.playlist_id) {fail Invalid {reason:"Choose a standard playlist ID starting with PL. Use ekg youtube playlists."}}
+        return (s,[])
+    }
+    s.language=get(v,"language")
+    s.name=get(v,"name")
+    if !youtube_valid_bcp47(s.language) {fail Invalid {reason:"Use a BCP-47 caption language such as en or pt-BR."}}
+    if s.name.trim().is_empty() || s.name!=s.name.trim() || s.name.len()>150 || youtube_has_control_byte(s.name) {
+        fail Invalid {reason:"Use a visible track name up to 150 UTF-8 bytes, without line breaks or surrounding spaces."}
+    }
+    s.is_draft=!(field(v,"publish_caption").as_bool() ?? false)
+    let file=asset_named(project,get(v,"asset"))?
+    if !is_caption(file.mime) || file.total_bytes<1 || file.total_bytes>CAPTION_MAX_BYTES.to_i64() {
+        fail Invalid {reason:"Import a timed UTF-8 .srt or .vtt file up to 10 MB first."}
+    }
+    let bytes=file_payload(cfg,file)?
+    s.timing=.Some(check_caption_bytes(bytes.view_of(),media_suffix(file.mime))?)
+    s.asset=file.reference.clone()
+    s.filename=file.name.clone()
+    s.digest=std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    (s,bytes)
+}
+
+// Serialize the same remote operation even if two local profiles point at the
+// same channel. Visibility and file changes must not create a second track.
+priv fn yt_slot(s:YouTubeSelection) -> str {
+    content_digest(launch_tuple([s.channel.clone(),s.video_id.clone(),s.action.clone(),s.playlist_id.clone(),
+        lower(s.language),lower(s.name)]))
+}
+
+priv fn yt_selection_key(s:YouTubeSelection,a:Account) -> str {
+    content_digest(launch_tuple(["yt-v1",launch_binding(a),std.json.encode(s)]))
+}
+
+priv fn yt_snapshot(cfg:Settings,a:Account,s:YouTubeSelection,t:i64) -> YouTubeReview
+    needs {sql.Db,std.sys.Fs,Transport} fails {sql.Error,Invalid} {
+    let video=yt_get_resource(cfg,s.project,a,s.video_id,true,t)?
+    let review=YouTubeReview {selection:s.clone(),video,effect:""}
+    if s.action=="caption" {
+        for track in yt_tracks(cfg,s.project,a,s.video_id,t)? {
+            if lower(track.language)==lower(s.language) && lower(track.name.trim())==lower(s.name) {
+                fail Invalid {reason:"There is already a track with this language and name. Review it in YouTube Studio or choose another name."}
+            }
+        }
+        review.effect=if s.is_draft {"Upload a private draft. Viewers cannot select it. Review and publish it in YouTube Studio."}
+            else {"Make this caption track available to the video's audience once YouTube finishes processing it."}
+    } else {
+        let playlist=yt_get_resource(cfg,s.project,a,s.playlist_id,false,t)?
+        if !yt_memberships(cfg,s.project,a,s.playlist_id,s.video_id,t)?.is_empty() {
+            fail Invalid {reason:"This video is already on the playlist. Nothing to add."}
+        }
+        review.effect="Add this video to the ${playlist.privacy} playlist. The video stays ${review.video.privacy}."
+        if review.video.privacy=="unlisted" && playlist.privacy!="private" {
+            review.effect.push(" Anyone who can view this playlist may discover and share the unlisted video.")
+        }
+        if review.video.privacy=="private" {review.effect.push(" People without access may see a private video placeholder.")}
+        review.playlist=.Some(playlist)
+    }
+    review
+}
+
+priv fn yt_snapshot_key(review:YouTubeReview) -> str {
+    content_digest(launch_tuple([std.json.encode(review.video),std.json.encode(review.playlist),review.effect.clone()]))
+}
+
+priv fn yt_review_changed() -> Invalid {
+    Invalid {reason:"This review expired, was already used or no longer matches. Preview the exact change again before approval."}
+}
+
+priv fn yt_expect_review(hash:str,key:str,t:i64) -> str needs {sql.Db} fails {sql.Error,Invalid} {
+    sql"SELECT snapshot FROM youtube_reviews WHERE token_hash=$hash AND selection=$key AND expires_ms>$t".scalar_opt<str>()? ??
+        fail yt_review_changed()
+}
+
+priv fn yt_save_review(mut review:YouTubeReview,key:str,slot:str,t:i64) needs {sql.Db,std.sys.Random} fails {sql.Error,Invalid} {
+    review.review_token=token() ?? fail Invalid {reason:"Could not create a review."}
+    review.expires_ms=t+10*MINUTE
+    let hash=content_digest(review.review_token)
+    let s=review.selection
+    let snapshot=yt_snapshot_key(review)
+    sql.tx_write({mut tx =>
+        let _=tx.exec(sql"DELETE FROM youtube_reviews WHERE expires_ms<=$t")?
+        let _=tx.exec(sql"""
+            INSERT INTO youtube_reviews(token_hash,project,account,slot,selection,snapshot,expires_ms)
+            VALUES($hash,${s.project},${s.account},$slot,$key,$snapshot,${review.expires_ms})
+            """)?
+        let _=tx.exec(sql"""
+            DELETE FROM youtube_reviews WHERE rowid IN (SELECT rowid FROM youtube_reviews
+                WHERE project=${s.project} ORDER BY rowid DESC LIMIT -1 OFFSET 256)
+            """)?
+    })?
+}
+
+priv fn yt_request(s:YouTubeSelection,bytes:[u8],a:Account) -> Outgoing needs {std.sys.Random} fails {Invalid} {
+    let snippet=std.json.object()
+    if s.action=="playlist" {
+        let resource=std.json.object()
+        resource.push("kind",quoted("youtube#video"))
+        resource.push("videoId",quoted(s.video_id))
+        snippet.push("playlistId",quoted(s.playlist_id))
+        snippet.push("resourceId",resource.finish())
+        return json_post("${YT_DATA}playlistItems?part=snippet",bearer(a.secret),"{\"snippet\":${snippet.finish().encode()}}")
+    }
+    snippet.push("videoId",quoted(s.video_id))
+    snippet.push("language",quoted(s.language))
+    snippet.push("name",quoted(s.name))
+    snippet.push("isDraft",.Bool(s.is_draft))
+    let f=upload_form()?
+    f.body.push_str("--${f.boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{\"snippet\":${snippet.finish().encode()}}\r\n")
+    f.body.push_str("--${f.boundary}\r\nContent-Type: application/octet-stream\r\n\r\n")
+    f.body.push_bytes(bytes)
+    f.body.push_str("\r\n--${f.boundary}--\r\n")
+    let headers=bearer(a.secret)
+    headers.push("Content-Type: multipart/related; boundary=${f.boundary}")
+    let data=f.body
+    Outgoing {method:"POST",address:"https://youtube.googleapis.com/upload/youtube/v3/captions?part=snippet&uploadType=multipart",
+        headers,payload:std.bytes.Bytes.into_vec(move data),timeout_ms:90000}
+}
