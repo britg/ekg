@@ -745,6 +745,19 @@ Inspect `ekg alerts history` for failed or uncertain deliveries. Webhooks receiv
 
 ### Investigate an error and notify a route
 
+**Which errors share a cause?** Run `ekg issues --project shop --state all`. Each row shows a short fingerprint and the full `issue_key`. A stable link in the private dashboard opens that cause even when its latest sample changes.
+
+```sh
+ekg issue detail --project shop --issue-key KEY
+ekg search --project shop --issue-key KEY --limit 25
+```
+
+Use the full key from the list. The read-only MCP tools `ekg_issue_detail`, `ekg_search_signals` and `ekg_facets` take the same `issue_key`. A numeric issue ID still opens its current group. Exact source and name work when they identify one group. Use the current numeric ID to resolve, ignore or reopen a group.
+
+ekg keeps services and signal kinds separate. It uses the exception type and first application frame when available, then falls back to the normalized message or operation. Request IDs and line changes can vary across occurrences. Two exceptions on the same route can have different causes. Use the examples to check the grouping. Error counts and the original telemetry stay intact.
+
+On upgrade, the first start indexes retained errors. When a group splits, each cause inherits its old decision. When several names merge, the latest decision wins and an ignore breaks a tie. A new explicit decision overrides inherited state. Prior notification suppression carries forward for retained groups. The dashboard labels inherited triage.
+
 Use `ekg issue detail --project shop --id ID` to inspect recent occurrences, exceptions, sanitized stack details, affected sessions, deployment labels and state transitions. **Issues** links the corresponding trace when one exists. Resolving or ignoring a group stops pending error notifications for it.
 
 Error notifications are opt-in. Create an alert route with `--topics incidents,errors` and inspect `ekg error-policy get --project shop`. Once the destination is approved, set the policy with `ekg error-policy set --project shop --enabled --environments production --services 'api*' --route-ids ID --daily-cap 20 --confirm`. Choose the actual route ID, service pattern and environment. The policy can filter first occurrences and regressions separately. Raw stacks stay out of notification payloads.

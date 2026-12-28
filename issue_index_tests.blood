@@ -1,0 +1,146 @@
+namespace ekg
+
+test "cause drilldown splits mixed failures and follows changes of route and release across the same frame" {
+    let w=Window {start:100,end:1000}
+    let a=Signal {project:"shop",source:"api",kind:"span",name:"POST /checkout",level:"error",at_ms:150,
+        trace_id:"traceA",attrs:r#"{"service.version":"v1","exception.type":"Timeout","exception.stacktrace":"at pay (src/pay.ts:41:2)"}"#}
+    let b=Signal {at_ms:200,trace_id:"traceB",level:"fatal",name:"POST /renew",
+        attrs:r#"{"service.version":"v2","exception.type":"Timeout","exception.stacktrace":"at pay (src/pay.ts:65:4)"}"#,..a.clone()}
+    let c=Signal {at_ms:250,trace_id:"traceC",
+        attrs:r#"{"service.version":"v2","exception.type":"BadCard","exception.stacktrace":"at pay (src/pay.ts:65:4)"}"#,..a.clone()}
+    provide {std.sys.Host,sql.sqlite.Memory} {
+        migrate()?
+        record([a.clone(),b.clone(),c,Signal {kind:"log",..a.clone()},
+                Signal {level:"info",..a.clone()},Signal {project:"elsewhere",..a.clone()}])?
+        let groups=issues("shop",w)?
+        assert groups.len()==3 && groups[0].count==2
+        let head=groups[0]
+        assert head.exception_type=="Timeout" && head.kind=="span" && head.reason=="span_exception_frame"
+        assert head.issue_key.len()==64 && head.issue_key.starts_with(head.fingerprint) && head.fingerprint.len()==12
+        let key=head.issue_key
+        let args=std.json.Value.parse("{\"issue_key\":${j(key)}}")?
+        let d=ekg_issue_detail("shop",w,args)?
+        assert d.id==head.id && d.name=="POST /renew" && d.summary==head.name && d.fingerprint==head.fingerprint
+        assert d.occurrences==2 && d.fatal_count==1 && d.distinct_traces==2 && d.by_version.len()==2
+        let missing:Option<IssueDetail> = try ekg_issue_detail("unknown",w,args)
+        assert missing.is_none()
+        let ambig:Option<IssueDetail> = try ekg_issue_detail("shop",w,std.json.Value.parse(r#"{"source":"api","name":"POST /checkout"}"#)?)
+        assert ambig.is_none()
+        let by_name=ekg_issue_detail("shop",w,std.json.Value.parse(r#"{"source":"api","name":"POST /renew"}"#)?)?
+        assert by_name.issue_key==key
+        let f=Filter {project:"shop",issue_key:key.clone()}
+        assert search(f)?.len()==2 && search(Filter {version:"v2",..f.clone()})?.len()==1
+        assert search(Filter {project:"elsewhere",..f.clone()})?.len()==1
+        assert (try validate_filter(Filter {issue_key:head.fingerprint.clone(),..f.clone()})).is_err()
+        let _=change_issue("shop",head.id,"ignore",400)?
+        record([Signal {at_ms:450,..a.clone()}])?
+        assert issues("shop",w)?.len()==2 && issues("shop",w,"ignored")?[0].count==3
+        assert issues("elsewhere",w)?.len()==1
+        let versions=releases("shop",w,"api","","v2",10)?
+        assert versions.len()==1 && versions[0].issues==2 && versions[0].new_issues==1
+        let report=rollout("shop",w,versions[0],6)?
+        assert report.issues.len()==2
+        for x in report.issues {
+            assert x.id>0 && x.issue_key.starts_with(x.fingerprint)
+            if x.issue_key==key {assert x.state=="ignored"} else {assert x.state=="open"}
+        }
+        let _=sql"DELETE FROM signals WHERE project='shop'".exec()?
+        assert sql"SELECT count(*) FROM signal_issues WHERE project='shop'".scalar<i64>()?==0
+        let retained=ekg_issue_detail("shop",w,args)?
+        assert retained.id==0 && retained.occurrences==0 && retained.state=="ignored"
+        assert retained.history.len()==1 && retained.history[0].action=="ignore"
+        record([Signal {at_ms:500,..b.clone()}])?
+        assert issues("shop",w,"ignored")?[0].count==1
+    }
+}
+
+test "upgrading literal error groups preserves triage decisions, delivery suppression and raw telemetry exactly once" {
+    let older="failed request 66554433-bcda-4a6a-aabb-dd889911aaff"
+    let newer="failed request 99440566-89ab-4d21-bcfe-bbaa99887766"
+    let raw=Signal {project:"shop",kind:"log",source:"api",level:"error",name:older.clone(),at_ms:100}
+    let w=Window {start:1,end:2000}
+    provide {std.sys.Host,sql.sqlite.Memory} {
+        migrate()?
+        record([raw.clone(),Signal {name:newer.clone(),at_ms:200,..raw.clone()}])?
+        let before=issues("shop",w)?
+        assert before.len()==1 && before[0].count==2
+        let key=before[0].issue_key
+        let first_id=before[0].id-1
+        let last_id=before[0].id
+        let _=sql"""
+            INSERT INTO issue_states(project,source,name,state,changed_ms,through_id)
+            VALUES('shop','api',$older,'ignored',300,$first_id),('shop','api',$newer,'resolved',400,$last_id)
+            """.exec()?
+        let _=sql"""
+            INSERT INTO issue_history(project,source,name,kind,action,from_state,to_state,at_ms,signal_id,through_id)
+            VALUES('shop','api',$older,'action','ignore','open','ignored',300,$first_id,$first_id),
+                  ('shop','api',$newer,'action','resolve','open','resolved',400,$last_id,$last_id)
+            """.exec()?
+        let _=sql"""
+            INSERT INTO error_notice_groups(project,source,name,env_key,first_notified_ms,last_signal_id,last_seen_ms)
+            VALUES('shop',${content_digest("api")},${content_digest(older)},${content_digest("")},198,$first_id,220),
+                  ('shop',${content_digest("api")},${content_digest(newer)},${content_digest("")},0,$last_id,270)
+            """.exec()?
+        sql.exec_script("DELETE FROM signal_issues; DELETE FROM data_migrations WHERE name='issue-causes-v1';")?
+        migrate_issue_index()?
+        migrate_issue_index()?
+        assert sql"SELECT count(*) FROM signal_issues".scalar<i64>()?==2
+        assert sql"SELECT count(*) FROM signals WHERE name=$older".scalar<i64>()?==1
+        assert sql"SELECT first_notified_ms FROM error_notice_groups WHERE name=$key".scalar<i64>()?==198
+        let d=issue_detail("shop",w,first_id)?
+        assert d.inherited && d.state=="resolved" && d.history.len()==2 && d.occurrences==2
+        record([Signal {at_ms:380,..raw.clone()}])?
+        assert issues("shop",w)?.is_empty()
+        record([Signal {at_ms:500,..raw.clone()}])?
+        assert issues("shop",w,"regressed")?.len()==1
+        let _=change_issue("shop",first_id,"reopen",650)?
+        record([Signal {name:newer.clone(),at_ms:750,..raw.clone()}])?
+        let after=issue_detail("shop",w,last_id)?
+        assert !after.inherited && after.state=="open" && after.history.len()==4
+        assert after.history[2].kind=="regression" && after.history[3].action=="reopen"
+    }
+}
+
+test "release regression requires both arrival and timestamp to follow the same resolution" {
+    let w=Window {start:1,end:1000}
+    let s=Signal {project:"p",source:"web",kind:"log",at_ms:600,level:"error",name:"read failed",
+        attrs:r#"{"service.version":"abc","deployment.environment":"production"}"#}
+    provide {std.sys.Host,sql.sqlite.Memory} {
+        migrate()?
+        record([s.clone()])?
+        // The first sample has a clock ahead of the server. The next sample arrives late.
+        let _=change_issue("p",issues("p",w)?[0].id,"resolve",400)?
+        record([Signal {at_ms:370,..s.clone()}])?
+        let r=releases("p",w,"web","","abc",1)?[0]
+        assert r.errors==2 && r.issues==1 && r.regressed_issues==0
+        assert rollout("p",w,r,4)?.issues[0].state=="resolved"
+        record([Signal {at_ms:500,..s}])?
+        let again=releases("p",w,"web","","abc",1)?[0]
+        assert again.regressed_issues==1 && rollout("p",w,again,4)?.issues[0].state=="regressed"
+    }
+}
+
+test "notification thresholds and environment baselines use the same cause as the error list" {
+    let cfg=error_test_settings()
+    let t:i64=1_700_000_000_000
+    let a=Signal {project:"shop",source:"api",kind:"span",name:"POST /pay",level:"error",at_ms:t-1,
+        attrs:r#"{"deployment.environment.name":"prod","exception.type":"Declined","exception.stacktrace":"at charge (app.ts:10:1)"}"#}
+    let b=Signal {at_ms:t+3,attrs:r#"{"deployment.environment.name":"prod","exception.type":"Timeout","exception.stacktrace":"at charge (app.ts:10:1)"}"#,..a.clone()}
+    provide {std.sys.Host,sql.sqlite.Memory,ErrorNoticeTransport} {
+        migrate()?
+        record([a.clone()])?
+        let _=subscribe_errors_route(cfg,"shop","ops-hook",t)?
+        let _=error_policy_set(cfg,"shop",std.json.Value.parse(r#"{"enabled":true,"notify_first_seen":true,"min_occurrences":2,"confirm":true}"#)?,t)?
+        record([Signal {name:"POST /renew",at_ms:t+1,..a.clone()},Signal {at_ms:t+2,..a},b.clone()])?
+        assert evaluate_error_notices(t+4)?==0
+        record([Signal {name:"POST /renew",at_ms:t+5,..b}])?
+        assert evaluate_error_notices(t+6)?==1
+        let job=error_notice_history("shop",5)?[0]
+        let d=issue_detail("shop",Window {start:t-100,end:t+100},job.issue_id)?
+        assert job.occurrences==2 && job.fingerprint==d.fingerprint && d.exception_type=="Timeout"
+        let _=change_issue("shop",d.id,"ignore",t+7)?
+        assert error_notice_delivery(cfg,t+8)?
+        assert !error_notice_delivery(cfg,t+9)?
+        assert error_notice_history("shop",5)?[0].state=="cancelled"
+    }
+}

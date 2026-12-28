@@ -1,0 +1,965 @@
+namespace ekg
+
+// Helpers for test fixtures (strictly pure, no DB or external side effects).
+
+priv fn exk_assert_key_invariants(k: ExceptionKey) {
+    assert k.version == EXCEPTION_KEY_VERSION
+    assert k.key.len() == 64 && std.enc.is_lower_hex(k.key)
+    assert k.fingerprint.len() == 12 && k.key.starts_with(k.fingerprint)
+    assert !k.service.is_empty() && k.service.len() <= EXK_MAX_SERVICE_BYTES
+    assert !k.kind.is_empty() && k.kind.len() <= EXK_MAX_KIND_BYTES
+    assert !k.summary.is_empty() && k.summary.len() <= EXK_MAX_SUMMARY_BYTES
+    assert !k.summary.contains("\n") && !k.summary.contains("\r")
+    assert !k.reason.is_empty()
+}
+
+priv fn exk_assert_no_leak(k: ExceptionKey, forbidden: Vec<str>) {
+    let encoded = std.json.encode(k)
+    for bad in forbidden {
+        assert !k.key.contains(bad)
+        assert !k.fingerprint.contains(bad)
+        assert !k.summary.contains(bad)
+        assert !k.service.contains(bad)
+        assert !k.reason.contains(bad)
+        assert !k.exception_type.contains(bad)
+        assert !encoded.contains(bad)
+    }
+}
+
+priv fn exk_proto_kv_str(key: str, val: str) -> Vec<u8> {
+    let any = proto.Writer.new()
+    any.string(1, val)
+    let kv = proto.Writer.new()
+    kv.string(1, key)
+    kv.message(2, any.view_of())
+    kv.finish()
+}
+
+priv fn exk_build_otlp_proto_trace(
+    service: str,
+    span_name: str,
+    ex_type: str,
+    ex_msg: str,
+    ex_stack: str,
+) -> Vec<u8> {
+    let ev = proto.Writer.new()
+    ev.fixed64(1, 1800000000010000000)
+    ev.string(2, "exception")
+    let kv_t = exk_proto_kv_str("exception.type", ex_type)
+    let kv_m = exk_proto_kv_str("exception.message", ex_msg)
+    let kv_s = exk_proto_kv_str("exception.stacktrace", ex_stack)
+    ev.message(3, kv_t.view_of())
+    ev.message(3, kv_m.view_of())
+    ev.message(3, kv_s.view_of())
+
+    let st = proto.Writer.new()
+    st.string(2, "checkout failed")
+    st.uint32(3, 2)
+
+    let span = proto.Writer.new()
+    let trace_bytes: Vec<u8> = [
+        0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44,
+        0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0xaa, 0xbb,
+    ]
+    let span_bytes: Vec<u8> = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]
+    span.bytes(1, trace_bytes.view_of())
+    span.bytes(2, span_bytes.view_of())
+    span.string(5, span_name)
+    span.uint32(6, 2)
+    span.fixed64(7, 1800000000000000000)
+    span.fixed64(8, 1800000000050000000)
+    span.message(11, ev.view_of())
+    span.message(15, st.view_of())
+
+    let scope = proto.Writer.new()
+    scope.message(2, span.view_of())
+
+    let res_attr = exk_proto_kv_str("service.name", service)
+    let res = proto.Writer.new()
+    res.message(1, res_attr.view_of())
+
+    let rspan = proto.Writer.new()
+    rspan.message(1, res.view_of())
+    rspan.message(2, scope.view_of())
+
+    let req = proto.Writer.new()
+    req.message(1, rspan.view_of())
+    req.finish()
+}
+
+test "exception_key real OTLP JSON and protobuf trace/log ingest paths match deterministically" {
+    let otlp_json_trace = std.json.Value.parse(r#"{
+        "resourceSpans": [{
+            "resource": {
+                "attributes": [
+                    {"key": "service.name", "value": {"stringValue": "checkout-api"}},
+                    {"key": "deployment.environment.name", "value": {"stringValue": "production"}}
+                ]
+            },
+            "scopeSpans": [{
+                "scope": {"name": "otel.http", "version": "1.0"},
+                "spans": [{
+                    "traceId": "aabbccdd11223344556677889900aabb",
+                    "spanId": "1122334455667788",
+                    "name": "POST /checkout",
+                    "kind": 2,
+                    "startTimeUnixNano": "1800000000000000000",
+                    "endTimeUnixNano": "1800000000050000000",
+                    "status": {"code": 2, "message": "checkout failed"},
+                    "events": [{
+                        "name": "exception",
+                        "timeUnixNano": "1800000000010000000",
+                        "attributes": [
+                            {"key": "exception.type", "value": {"stringValue": "UpstreamTimeout"}},
+                            {"key": "exception.message", "value": {"stringValue": "Stripe gateway timed out on order ord_1b53a35f after 420ms"}},
+                            {"key": "exception.stacktrace", "value": {"stringValue": "UpstreamTimeout: Stripe gateway timed out\n    at Socket.emit (node:internal/events:514:28)\n    at StripeClient.post (/srv/app/node_modules/stripe/lib/client.js:91:12)\n    at async chargeCard (/srv/app/releases/20261228010203/dist/payments/stripe.a1b2c3d4.js:42:17)\n    at handleCheckout (/srv/app/releases/20261228010203/dist/routes/checkout.99887766.js:18:5)"}}
+                        ]
+                    }]
+                }]
+            }]
+        }]
+    }"#)?
+
+    let json_spans = otel_batch("traces", otlp_json_trace, "shop", 1)?
+    assert json_spans.len() == 1
+    assert exception_key_is_error_signal(json_spans[0])
+    let k_json = classify_exception(json_spans[0])
+    exk_assert_key_invariants(k_json)
+    assert k_json.service == "checkout-api"
+    assert k_json.kind == "span"
+    assert k_json.reason == "span_exception_frame"
+    assert k_json.exception_type == "UpstreamTimeout"
+    assert k_json.has_exception && !k_json.legacy_fallback
+    assert k_json.summary == "UpstreamTimeout in chargeCard"
+    exk_assert_no_leak(k_json, [
+        "/srv/app", "releases", "20261228010203", "a1b2c3d4", "stripe.js", ":42",
+        "ord_1b53a35f", "node_modules", "node:internal",
+    ])
+
+    // Equivalent OTLP/protobuf span from a different deployment root, build hash, line number & order ID
+    let proto_bytes = exk_build_otlp_proto_trace(
+        "checkout-api",
+        "POST /checkout",
+        "UpstreamTimeout",
+        "Stripe gateway timed out on order ord_99c2f10a after 980ms",
+        "UpstreamTimeout: timeout\n    at chargeCard (/Users/alice/dev/shop/src/payments/stripe.ff00ee11.js:88:9)\n    at handleCheckout (/Users/alice/dev/shop/src/routes/checkout.11223344.js:31:2)",
+    )
+    let proto_root = protobuf("traces", proto_bytes.view_of())?
+    let proto_spans = otel_batch("traces", proto_root, "shop", 1)?
+    assert proto_spans.len() == 1
+    let k_proto = classify_exception(proto_spans[0])
+    exk_assert_key_invariants(k_proto)
+    assert k_proto == k_json
+    exk_assert_no_leak(k_proto, ["/Users/alice", "ff00ee11", ":88", "ord_99c2f10a"])
+
+    // Real OTLP/JSON log record with structured exception attributes
+    let otlp_log = std.json.Value.parse(r#"{
+        "resourceLogs": [{
+            "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "checkout-api"}}]},
+            "scopeLogs": [{
+                "logRecords": [{
+                    "timeUnixNano": "1800000000050000000",
+                    "severityNumber": 17,
+                    "body": {"stringValue": "Payment failed for order ord_1b53a35f"},
+                    "attributes": [
+                        {"key": "exception.type", "value": {"stringValue": "UpstreamTimeout"}},
+                        {"key": "exception.stacktrace", "value": {"stringValue": "    at chargeCard (/var/task/payments/stripe-Bf3k9XzQ.js:12:3)"}}
+                    ]
+                }]
+            }]
+        }]
+    }"#)?
+    let logs = otel_batch("logs", otlp_log, "shop", 500)?
+    assert logs.len() == 1
+    let k_log = classify_exception(logs[0])
+    exk_assert_key_invariants(k_log)
+    assert k_log.kind == "log" && k_log.reason == "log_exception_frame"
+    assert k_log.summary == "UpstreamTimeout in chargeCard"
+    // Must stay distinct from the span even with the same service, exception type, and frame!
+    assert k_log.key != k_json.key
+}
+
+test "exception_key groups multi-language app frames across roots, build hashes, and line shifts while splitting distinct exceptions" {
+    // 1. JS/V8 & SpiderMonkey across Linux, macOS, Windows, CDN, webpack, build hashes & line numbers
+    let js_stacks: Vec<str> = [
+        "    at chargeCard (/srv/app/releases/20261228/dist/payments/stripe.a1b2c3d4.js:42:17)",
+        "    at async chargeCard (/Users/dev/my-checkout/src/payments/stripe.js:109:4)",
+        "    at chargeCard (C:\\Users\\bob\\work\\build\\payments\\stripe-Bf3k9XzQ.chunk.js:14:9)",
+        "chargeCard@https://cdn.shop.example.com/assets/js/payments/stripe.99887766.min.js?v=9:51:2",
+        "    at Object.chargeCard (webpack:///./src/payments/stripe.js:7:1)",
+    ]
+    let base_js = classify_exception(Signal {
+        kind: "span", source: "api", name: "POST /checkout", level: "error",
+        attrs: r#"{"exception.type":"TypeError","exception.stacktrace":"    at chargeCard (/var/task/payments/stripe.js:1:1)"}"#,
+    })
+    exk_assert_key_invariants(base_js)
+    assert base_js.reason == "span_exception_frame"
+    for st in js_stacks {
+        let obj = std.json.object()
+        obj.push("exception.type", quoted("TypeError"))
+        obj.push("exception.stacktrace", quoted(st))
+        let k = classify_exception(Signal {
+            kind: "span", source: "api", name: "POST /checkout", level: "error",
+            attrs: obj.finish().encode(),
+        })
+        assert k.key == base_js.key
+        assert k.summary == "TypeError in chargeCard"
+    }
+
+    // Different exception type at the same frame -> distinct key
+    let diff_type = classify_exception(Signal {
+        kind: "span", source: "api", name: "POST /checkout", level: "error",
+        attrs: r#"{"exception.type":"ValidationError","exception.stacktrace":"    at chargeCard (/var/task/payments/stripe.js:1:1)"}"#,
+    })
+    assert diff_type.key != base_js.key
+
+    // Same exception type at a different app frame -> distinct key
+    let diff_frame = classify_exception(Signal {
+        kind: "span", source: "api", name: "POST /checkout", level: "error",
+        attrs: r#"{"exception.type":"TypeError","exception.stacktrace":"    at calculateTax (/var/task/tax/avalara.js:18:2)"}"#,
+    })
+    assert diff_frame.key != base_js.key
+
+    // 2. Python bottom-up traceback: picks innermost app frame, skipping site-packages & stdlib
+    let py1 = Signal {
+        kind: "span", source: "billing", name: "charge", level: "error",
+        attrs: r#"{"exception.type":"ValueError","exception.stacktrace":"Traceback (most recent call last):\n  File \"/srv/app/routes/checkout.py\", line 12, in handle\n    return charge_card(order)\n  File \"/srv/app/payments/stripe.py\", line 44, in charge_card\n    return requests.post(url)\n  File \"/usr/local/lib/python3.11/site-packages/requests/api.py\", line 59, in post\n    raise ValueError('bad')\nValueError: bad"}"#,
+    }
+    let py2 = Signal {
+        kind: "span", source: "billing", name: "charge", level: "error",
+        attrs: r#"{"exception.type":"ValueError","exception.stacktrace":"Traceback (most recent call last):\n  File \"/Users/alice/code/shop/payments/stripe.py\", line 99, in charge_card\n    raise ValueError('different line')\nValueError: different line"}"#,
+    }
+    let kpy1 = classify_exception(py1)
+    let kpy2 = classify_exception(py2)
+    assert kpy1.reason == "span_exception_frame" && kpy1.summary == "ValueError in charge_card"
+    assert kpy1.key == kpy2.key
+
+    // 3. Java stacktrace: skips java.base & Spring framework, strips CGLIB proxy hash
+    let java1 = Signal {
+        kind: "span", source: "orders", name: "POST /orders", level: "error",
+        attrs: r#"{"exception.type":"java.lang.NullPointerException","exception.stacktrace":"java.lang.NullPointerException: null\n\tat java.base/java.util.Objects.requireNonNull(Objects.java:208)\n\tat org.springframework.web.servlet.FrameworkServlet.service(FrameworkServlet.java:897)\n\tat com.acme.shop.OrderController$$EnhancerBySpringCGLIB$$a1b2c3d4.create(OrderController.java:42)"}"#,
+    }
+    let java2 = Signal {
+        kind: "span", source: "orders", name: "POST /orders", level: "error",
+        attrs: r#"{"exception.type":"java.lang.NullPointerException","exception.stacktrace":"java.lang.NullPointerException: null\n\tat com.acme.shop.OrderController$$EnhancerBySpringCGLIB$$99887766.create(OrderController.java:71)"}"#,
+    }
+    let kj1 = classify_exception(java1)
+    let kj2 = classify_exception(java2)
+    assert kj1.reason == "span_exception_frame"
+    assert kj1.summary == "java.lang.NullPointerException in com.acme.shop.OrderController.create"
+    assert kj1.key == kj2.key
+
+    // 4. Go two-line stacktrace: skips runtime, strips pointer arguments and /go/src root
+    let go1 = Signal {
+        kind: "span", source: "worker", name: "sync", level: "error",
+        attrs: r#"{"exception.type":"ErrTimeout","exception.stacktrace":"runtime.gopark(0xc0001a2000)\n\t/usr/local/go/src/runtime/proc.go:381 +0xd6\ngithub.com/acme/shop/internal/payments.(*Client).Charge(0xc0001a2000, 0x10)\n\t/go/src/github.com/acme/shop/internal/payments/client.go:42 +0x1a4"}"#,
+    }
+    let go2 = Signal {
+        kind: "span", source: "worker", name: "sync", level: "error",
+        attrs: r#"{"exception.type":"ErrTimeout","exception.stacktrace":"github.com/acme/shop/internal/payments.(*Client).Charge(0xc0009f8800, 0x22)\n\t/workspace/internal/payments/client.go:79 +0x2b0"}"#,
+    }
+    let kg1 = classify_exception(go1)
+    let kg2 = classify_exception(go2)
+    assert kg1.reason == "span_exception_frame"
+    assert kg1.summary == "ErrTimeout in payments.Client.Charge"
+    assert kg1.key == kg2.key
+
+    // 5. Rust stacktrace: skips tokio/std, strips ::h<16hex> hash
+    let rs1 = Signal {
+        kind: "span", source: "ingestor", name: "write", level: "error",
+        attrs: r#"{"exception.type":"Panic","exception.stacktrace":"   0: std::panicking::begin_panic::h0123456789abcdef\n   1: tokio::runtime::task::raw::poll::hfedcba9876543210\n   2: shop::payments::charge_card::h1a2b3c4d5e6f7890\n             at /builds/acme/shop/src/payments/mod.rs:42:13"}"#,
+    }
+    let rs2 = Signal {
+        kind: "span", source: "ingestor", name: "write", level: "error",
+        attrs: r#"{"exception.type":"Panic","exception.stacktrace":"   0: shop::payments::charge_card::haabbccddeeff0011\n             at ./src/payments/mod.rs:88:5"}"#,
+    }
+    let kr1 = classify_exception(rs1)
+    let kr2 = classify_exception(rs2)
+    assert kr1.reason == "span_exception_frame"
+    assert kr1.summary == "Panic in shop::payments::charge_card"
+    assert kr1.key == kr2.key
+
+    // 6. Multiple OTLP exception events on one span: prefers escaped exception
+    let multi = Signal {
+        kind: "span", source: "api", name: "POST /checkout", level: "error",
+        attrs: r#"{"otel.events":[{"name":"exception","attributes":[{"key":"exception.type","value":{"stringValue":"RetryableError"}},{"key":"exception.escaped","value":{"boolValue":false}},{"key":"exception.stacktrace","value":{"stringValue":"at retryOnce (/app/src/retry.js:10:2)"}}]},{"name":"exception","attributes":[{"key":"exception.type","value":{"stringValue":"FatalChargeError"}},{"key":"exception.escaped","value":{"boolValue":true}},{"key":"exception.stacktrace","value":{"stringValue":"at chargeCard (/app/src/payments/stripe.js:42:5)"}}]}]}"#,
+    }
+    let kmulti = classify_exception(multi)
+    assert kmulti.exception_type == "FatalChargeError"
+    assert kmulti.summary == "FatalChargeError in chargeCard"
+}
+
+test "exception_key falls back cleanly when no useful application frame exists" {
+    // Only vendor/runtime frames -> falls back to normalized exception message
+    let s1 = Signal {
+        kind: "span", source: "api", name: "POST /checkout", level: "error",
+        attrs: r#"{"exception.type":"UpstreamTimeout","exception.message":"Gateway timed out for order ord_1b53a35f after 420ms","exception.stacktrace":"    at Socket.emit (node:internal/events:514:28)\n    at Client.req (/app/node_modules/undici/lib/client.js:90:5)"}"#,
+    }
+    let s2 = Signal {
+        kind: "span", source: "api", name: "POST /checkout", level: "error",
+        attrs: r#"{"exception.type":"UpstreamTimeout","exception.message":"Gateway timed out for order ord_99c2f10a after 1850ms","exception.stacktrace":"    at <anonymous>:1:1"}"#,
+    }
+    let s_diff = Signal {
+        kind: "span", source: "api", name: "POST /checkout", level: "error",
+        attrs: r#"{"exception.type":"UpstreamTimeout","exception.message":"DNS lookup failed for gateway host","exception.stacktrace":"    at <anonymous>:1:1"}"#,
+    }
+    let k1 = classify_exception(s1)
+    let k2 = classify_exception(s2)
+    let kd = classify_exception(s_diff)
+    exk_assert_key_invariants(k1)
+    assert k1.reason == "span_exception_message" && k1.has_exception && !k1.legacy_fallback
+    assert k1.key == k2.key
+    assert k1.key != kd.key
+    exk_assert_no_leak(k1, ["ord_1b53a35f", "420ms", "node_modules", "undici"])
+
+    // Exception type only, no frame, placeholder-only message -> span_exception_fallback via route
+    let fb1 = Signal {
+        kind: "span", source: "api", name: "GET /orders/550e8400-e29b-41d4-a716-446655440000", level: "error",
+        attrs: r#"{"error.type":"503","exception.message":"550e8400-e29b-41d4-a716-446655440000","http.request.method":"GET","http.route":"/orders/:id"}"#,
+    }
+    let fb2 = Signal {
+        kind: "span", source: "api", name: "GET /orders/11111111-2222-3333-4444-555555555555", level: "error",
+        attrs: r#"{"error.type":"503","exception.message":"987654321","http.request.method":"GET","http.route":"/orders/:id"}"#,
+    }
+    let kfb1 = classify_exception(fb1)
+    let kfb2 = classify_exception(fb2)
+    assert kfb1.reason == "span_exception_fallback"
+    assert kfb1.exception_type == "HTTP_503"
+    assert kfb1.key == kfb2.key
+
+    // Span with otel.status.message only (no exception attrs) -> span_status_message
+    let st1 = Signal {
+        kind: "span", source: "api", name: "GET /orders/12345", level: "error",
+        attrs: r#"{"otel.status":{"code":"STATUS_CODE_ERROR","message":"Downstream 502 for req_1a2b3c4d"}}"#,
+    }
+    let st2 = Signal {
+        kind: "span", source: "api", name: "GET /orders/67890", level: "error",
+        attrs: r#"{"otel.status":{"code":2,"message":"Downstream 502 for req_9f8e7d6c"}}"#,
+    }
+    let st_503 = Signal {
+        kind: "span", source: "api", name: "GET /orders/67890", level: "error",
+        attrs: r#"{"otel.status":{"code":2,"message":"Downstream 503 for req_9f8e7d6c"}}"#,
+    }
+    let kst1 = classify_exception(st1)
+    let kst2 = classify_exception(st2)
+    let kst503 = classify_exception(st_503)
+    assert kst1.reason == "span_status_message"
+    assert kst1.key == kst2.key
+    assert kst1.key != kst503.key
+
+    // Span with OTel code.function / code.filepath secondary fallback when stacktrace is absent
+    let code_sig = Signal {
+        kind: "span", source: "api", name: "POST /checkout", level: "error",
+        attrs: r#"{"exception.type":"TimeoutError","code.namespace":"payments","code.function":"chargeCard","code.filepath":"/srv/app/src/payments/stripe.ts"}"#,
+    }
+    let kcode = classify_exception(code_sig)
+    assert kcode.reason == "span_exception_frame"
+    assert kcode.summary == "TimeoutError in payments.chargeCard"
+    exk_assert_no_leak(kcode, ["/srv/app", "stripe.ts"])
+}
+
+test "exception_key groups noisy log errors conservatively and preserves meaningful distinctions" {
+    // Similar noisy logs with timestamps, UUIDs, prefixed IDs, durations, IPs, emails, k8s pod names
+    let l1 = Signal {
+        kind: "log", source: "payments", level: "error",
+        name: "2026-12-28T05:50:19.123Z Failed charge ord_1b53a35f for user 550e8400-e29b-41d4-a716-446655440000 from 10.22.41.44 (alice@example.com) on pod-web-7d8f9c6b5-x9k2m after 420ms",
+    }
+    let l2 = Signal {
+        kind: "log", source: "payments", level: "error",
+        name: "2026-12-28 06:15:00 Failed charge ord_99c2f10a for user 11111111-2222-3333-4444-555555555555 from 192.168.0.9 (bob@corp.org) on pod-web-1a2b3c4d5-z8m1p after 1.5s",
+    }
+    let kl1 = classify_exception(l1)
+    let kl2 = classify_exception(l2)
+    exk_assert_key_invariants(kl1)
+    assert kl1.reason == "log_normalized_message" && !kl1.legacy_fallback
+    assert kl1.key == kl2.key
+    exk_assert_no_leak(kl1, [
+        "2026-12-28", "ord_1b53a35f", "550e8400", "10.22.41.44", "alice@example.com",
+        "7d8f9c6b5", "420ms",
+    ])
+
+    // Dissimilar log errors MUST NOT collapse together
+    let card_declined = classify_exception(Signal {
+        kind: "log", source: "payments", level: "error",
+        name: "Failed charge ord_1b53a35f: card declined",
+    })
+    let gw_timeout = classify_exception(Signal {
+        kind: "log", source: "payments", level: "error",
+        name: "Failed charge ord_99c2f10a: gateway timeout",
+    })
+    assert card_declined.key != gw_timeout.key
+
+    // HTTP status codes stay distinct in HTTP context
+    let h502 = classify_exception(Signal { kind: "log", source: "api", level: "error", name: "Upstream returned HTTP 502" })
+    let h503 = classify_exception(Signal { kind: "log", source: "api", level: "error", name: "Upstream returned HTTP 503" })
+    let h429 = classify_exception(Signal { kind: "log", source: "api", level: "error", name: "Upstream returned HTTP 429" })
+    assert h502.key != h503.key && h502.key != h429.key && h503.key != h429.key
+
+    // Static quoted identifiers stay distinct while dynamic quoted IDs merge
+    let col_a = classify_exception(Signal { kind: "log", source: "db", level: "error", name: "Unknown column 'email' in table 'users'" })
+    let col_b = classify_exception(Signal { kind: "log", source: "db", level: "error", name: "Unknown column 'total' in table 'users'" })
+    assert col_a.key != col_b.key
+    let qid_a = classify_exception(Signal { kind: "log", source: "db", level: "error", name: "Missing record 'ord_1b53a35f' in cache" })
+    let qid_b = classify_exception(Signal { kind: "log", source: "db", level: "error", name: "Missing record 'ord_99c2f10a' in cache" })
+    assert qid_a.key == qid_b.key
+
+    // Distinct errno codes stay distinct while IPs normalize
+    let e_ref = classify_exception(Signal { kind: "log", source: "db", level: "error", name: "dial tcp 10.0.0.1:5432: ECONNREFUSED" })
+    let e_tmo = classify_exception(Signal { kind: "log", source: "db", level: "error", name: "dial tcp 10.0.0.2:5432: ETIMEDOUT" })
+    assert e_ref.key != e_tmo.key
+
+    // Structured JSON log body & inline stacktrace log body
+    let jlog1 = classify_exception(Signal {
+        kind: "log", source: "worker", level: "error",
+        name: r#"{"ts":"2026-12-28T05:00:00Z","msg":"Queue job job_11223344 failed after 90ms"}"#,
+    })
+    let jlog2 = classify_exception(Signal {
+        kind: "log", source: "worker", level: "error",
+        name: r#"{"ts":"2026-12-28T06:00:00Z","msg":"Queue job job_99887766 failed after 310ms"}"#,
+    })
+    assert jlog1.key == jlog2.key
+
+    let inline_stack_log = classify_exception(Signal {
+        kind: "log", source: "worker", level: "error",
+        name: "RangeError: Invalid array length\n    at buildBatch (/srv/app/dist/jobs/batch.a1b2c3d4.js:24:11)",
+    })
+    assert inline_stack_log.reason == "log_exception_frame"
+    assert inline_stack_log.exception_type == "RangeError"
+    assert inline_stack_log.summary == "RangeError in buildBatch"
+    exk_assert_no_leak(inline_stack_log, ["/srv/app", "batch.a1b2c3d4.js", ":24"])
+}
+
+test "exception_key keeps service and kind distinctions and preserves backward compatibility" {
+    let base = Signal {
+        kind: "span", source: "api", name: "POST /checkout", level: "error",
+        attrs: r#"{"exception.type":"TimeoutError","exception.stacktrace":"at chargeCard (/app/src/pay.js:10:2)"}"#,
+    }
+    let diff_service = Signal { source: "worker", ..base.clone() }
+    let diff_kind_log = Signal { kind: "log", ..base.clone() }
+    let diff_kind_event = Signal { kind: "event", ..base.clone() }
+
+    let k_base = classify_exception(base)
+    let k_svc = classify_exception(diff_service)
+    let k_log = classify_exception(diff_kind_log)
+    let k_ev = classify_exception(diff_kind_event)
+
+    assert k_base.key != k_svc.key
+    assert k_base.key != k_log.key
+    assert k_base.key != k_ev.key
+    assert k_log.key != k_ev.key
+
+    // Backward compatibility for legacy signals with no exception evidence
+    let legacy_log = Signal { kind: "log", source: "worker", name: "timeout", level: "error", attrs: "{}" }
+    let kl = classify_exception(legacy_log)
+    exk_assert_key_invariants(kl)
+    assert kl.legacy_fallback && !kl.has_exception && kl.reason == "legacy_fallback"
+    assert kl.summary == "timeout"
+    assert kl == exception_legacy_key("worker", "log", "timeout")
+
+    let legacy_span = Signal { kind: "span", source: "api", name: "POST /checkout", level: "error", attrs: "{}" }
+    let ks = classify_exception(legacy_span)
+    assert ks.legacy_fallback && !ks.has_exception && ks.reason == "legacy_fallback"
+    assert ks.summary == "POST /checkout"
+    assert ks == exception_legacy_key("api", "span", "POST /checkout")
+
+    // Span vs log with identical source and name still stay distinct
+    let log_same_name = exception_legacy_key("api", "log", "POST /checkout")
+    assert ks.key != log_same_name.key
+
+    // Browser error compatibility
+    let browser_sig = Signal { kind: "log", source: "browser.shop", name: "Browser TypeError", level: "error", attrs: "{}" }
+    let kb = classify_exception(browser_sig)
+    assert kb.legacy_fallback && kb.summary == "Browser TypeError"
+    assert kb == exception_legacy_key("browser.shop", "log", "Browser TypeError")
+
+    // Dynamic span name normalization aligns with literal template
+    let dyn_span_1 = classify_exception(Signal { kind: "span", source: "api", name: "GET /orders/12345", level: "error" })
+    let dyn_span_2 = classify_exception(Signal { kind: "span", source: "api", name: "GET /orders/67890", level: "error" })
+    let lit_span = classify_exception(Signal { kind: "span", source: "api", name: "GET /orders/:id", level: "error" })
+    assert dyn_span_1.reason == "span_normalized_name"
+    assert dyn_span_1.key == dyn_span_2.key
+    assert dyn_span_1.key == lit_span.key
+}
+
+test "exception_key enforces strict secret, PII, path, and stack hygiene in keys and public summaries" {
+    let jwt = "eyJhbGci_test.invalid_example.SflKxwRJ_dummy"
+    let stripe_key = "sk_live_51Nx_test_only"
+    let gh_tok = "ghp_123456_not_a_key"
+    let aws_key = "AKIAIOSFODNN7-fake"
+    let pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADAN!!!fixture!!!\n-----END PRIVATE KEY-----"
+
+    let hostile_logs: Vec<Signal> = [
+        Signal {
+            kind: "log", source: "api-alice@example.com", level: "error",
+            name: "Authorization: Bearer $jwt failed calling https://admin:supersecret@api.partner.test/v1/pay?token=leak_query",
+        },
+        Signal {
+            kind: "log", source: "payments", level: "error",
+            name: "Stripe error with $stripe_key and $gh_tok and $aws_key api_key=\"leak_api_val\" password=hunter2_leak Cookie: sid=leak_cookie; csrf=leak_csrf",
+        },
+        Signal {
+            kind: "log", source: "db", level: "error",
+            name: "Connect failed postgres://dbadmin:p4ssw0rdSecret@db.prod.internal:5432/shop?sslmode=require from 2001:db8::8a2e:370:7334",
+        },
+        Signal {
+            kind: "log", source: "auth", level: "error",
+            name: "Key parse error $pem on /Users/alice/.ssh/id_rsa and C:\\Users\\bob\\keys\\prod.env for alice.smith@example.com ssn=123-45-6789 phone=+1-555-867-5309",
+        },
+        Signal {
+            kind: "span", source: "api", name: "GET /users/reset/secret-magic-token-99999", level: "error",
+            attrs: r#"{"exception.type":"ENOENT","exception.message":"open '/home/deploy/secrets/prod.env' failed for bob@example.org"}"#,
+        },
+        Signal {
+            kind: "span", source: "api", name: "POST /checkout", level: "error",
+            attrs: r#"{"exception.type":"AuthError","exception.message":"Rejected secret","exception.stacktrace":"AuthError: Rejected\n    at /Users/alice/private-repo/src/secret_auth.a1b2c3d4.js:42:5"}"#,
+        },
+        Signal {
+            kind: "log", source: "api", level: "error",
+            name: "open:/etc/passwd path:/Users/alice/.ssh/id_rsa user:alice.smith@example.com req:550e8400-e29b-41d4-a716-446655440000",
+        },
+    ]
+
+    let forbidden: Vec<str> = [
+        "eyJhbGci", "SflKxwRJ", "sk_live_51Nx", "ghp_123456", "AKIAIOSFODNN7",
+        "supersecret", "leak_query", "leak_api_val", "hunter2_leak", "leak_cookie", "leak_csrf",
+        "p4ssw0rdSecret", "db.prod.internal", "MIIEvQIBADAN", "BEGIN PRIVATE KEY",
+        "/Users/alice", "id_rsa", "C:\\Users\\bob", "prod.env", "/home/deploy", "/etc/passwd",
+        "alice@example.com", "alice.smith@example.com", "bob@example.org",
+        "123-45-6789", "555-867-5309", "2001:db8::8a2e", "550e8400-e29b",
+        "secret-magic-token-99999", "private-repo", "secret_auth.a1b2c3d4.js", ":42",
+    ]
+
+    for sig in hostile_logs {
+        let k = classify_exception(sig)
+        exk_assert_key_invariants(k)
+        exk_assert_no_leak(k, forbidden)
+    }
+
+    // Generic ingest batch with secrets also stays spotless
+    let batch = generic_batch(
+        std.json.Value.parse(r#"[{"kind":"log","source":"api","level":"error","name":"Failed auth Bearer sk_live_51Nx_test_only for alice@example.com"}]"#)?,
+        "shop", 1000,
+    )?
+    let kgen = classify_exception(batch[0])
+    exk_assert_key_invariants(kgen)
+    exk_assert_no_leak(kgen, ["sk_live_51Nx", "alice@example.com"])
+}
+
+test "exception_key bounds untrusted oversized, malformed, control-byte, and UTF-8 inputs safely" {
+    // Oversized attrs (> 65KB) and malformed JSON attrs never panic and stay bounded
+    let huge = ""
+    for _ in 0..700 { huge.push("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghij01234567890123456789") }
+    let k_huge_attrs = classify_exception(Signal {
+        kind: "span", source: "api", name: "POST /upload", level: "error", attrs: huge.clone(),
+    })
+    exk_assert_key_invariants(k_huge_attrs)
+
+    let k_bad_json = classify_exception(Signal {
+        kind: "span", source: "api", name: "POST /upload", level: "error", attrs: "{broken json!!!",
+    })
+    exk_assert_key_invariants(k_bad_json)
+    assert k_bad_json.legacy_fallback
+
+    // Huge stacktrace (300 frames, > 40KB) stays bounded and picks the top app frame
+    let big_stack = "TypeError: boom\n    at handleTop (/srv/app/dist/top.a1b2c3d4.js:10:2)\n"
+    for _ in 0..300 {
+        big_stack.push("    at deepHelper (/srv/app/dist/deep/helper_module_name_padding_for_size.a1b2c3d4.js:123:45)\n")
+    }
+    let st_obj = std.json.object()
+    st_obj.push("exception.type", quoted("TypeError"))
+    st_obj.push("exception.stacktrace", quoted(big_stack))
+    let k_big_stack = classify_exception(Signal {
+        kind: "span", source: "api", name: "POST /big", level: "error",
+        attrs: st_obj.finish().encode(),
+    })
+    exk_assert_key_invariants(k_big_stack)
+    assert k_big_stack.reason == "span_exception_frame"
+    assert k_big_stack.summary == "TypeError in handleTop"
+
+    // Multi-byte UTF-8 and control bytes around truncation boundaries
+    let utf8_msg = "更新エラー café 🚀 "
+    for _ in 0..40 { utf8_msg.push("éclair日本語🔥 ") }
+    let k_utf8 = classify_exception(Signal {
+        kind: "log", source: "svc\u{0000}\n\t", name: utf8_msg, level: "error",
+    })
+    exk_assert_key_invariants(k_utf8)
+    assert !k_utf8.service.contains("\n") && !k_utf8.service.contains("\t")
+}
+
+test "exception_key documents and verifies expected conservative grouping limitations" {
+    // Limitation 1: Unmapped minified JS frames with different mangled symbols split until sourcemaps resolve them.
+    let min_a = classify_exception(Signal {
+        kind: "span", source: "web", name: "click", level: "error",
+        attrs: r#"{"exception.type":"TypeError","exception.stacktrace":"    at a (https://cdn.example.com/assets/app.a1b2c3d4.js:1:4201)"}"#,
+    })
+    let min_b = classify_exception(Signal {
+        kind: "span", source: "web", name: "click", level: "error",
+        attrs: r#"{"exception.type":"TypeError","exception.stacktrace":"    at b (https://cdn.example.com/assets/app.99887766.js:1:4201)"}"#,
+    })
+    assert min_a.reason == "span_exception_frame" && min_b.reason == "span_exception_frame"
+    assert min_a.key != min_b.key
+
+    // Limitation 2: Free-form variable English/localized prose stays conservatively distinct (no fuzzy clustering).
+    let prose_en = classify_exception(Signal { kind: "log", source: "billing", level: "error", name: "Card declined: insufficient funds" })
+    let prose_fr = classify_exception(Signal { kind: "log", source: "billing", level: "error", name: "Carte refusée: fonds insuffisants" })
+    assert prose_en.key != prose_fr.key
+
+    // Limitation 3: Stateless deterministic hashing splits when an application function is renamed.
+    let before_rename = classify_exception(Signal {
+        kind: "span", source: "api", name: "POST /checkout", level: "error",
+        attrs: r#"{"exception.type":"UpstreamTimeout","exception.stacktrace":"    at chargeCard (/app/src/payments/stripe.js:42:5)"}"#,
+    })
+    let after_rename = classify_exception(Signal {
+        kind: "span", source: "api", name: "POST /checkout", level: "error",
+        attrs: r#"{"exception.type":"UpstreamTimeout","exception.stacktrace":"    at processCardCharge (/app/src/payments/stripe.js:42:5)"}"#,
+    })
+    assert before_rename.key != after_rename.key
+
+    // Limitation 4: Placeholder-only exception message without an app frame falls back coarsely to exception type + span op.
+    let coarse_a = classify_exception(Signal {
+        kind: "span", source: "api", name: "POST /checkout", level: "error",
+        attrs: r#"{"exception.type":"RuntimeError","exception.message":"550e8400-e29b-41d4-a716-446655440000 12345"}"#,
+    })
+    let coarse_b = classify_exception(Signal {
+        kind: "span", source: "api", name: "POST /checkout", level: "error",
+        attrs: r#"{"exception.type":"RuntimeError","exception.message":"99999999"}"#,
+    })
+    assert coarse_a.reason == "span_exception_fallback"
+    assert coarse_a.key == coarse_b.key
+}
+
+test "exception_key keeps services distinct across ID suffixes, case, and 256B while redacting secrets, emails, URLs, queries, and control bytes" {
+    let base = Signal { kind: "log", source: "worker-1", name: "queue timeout", level: "error" }
+
+    // Numeric / ID suffixes stay distinct
+    let k_w1 = classify_exception(Signal { source: "worker-1", ..base.clone() })
+    let k_w2 = classify_exception(Signal { source: "worker-2", ..base.clone() })
+    let k_a1 = classify_exception(Signal { source: "api_01", ..base.clone() })
+    let k_a2 = classify_exception(Signal { source: "api_02", ..base.clone() })
+    exk_assert_key_invariants(k_w1)
+    exk_assert_key_invariants(k_w2)
+    exk_assert_key_invariants(k_a1)
+    exk_assert_key_invariants(k_a2)
+    assert k_w1.service == "worker-1" && k_w2.service == "worker-2"
+    assert k_a1.service == "api_01" && k_a2.service == "api_02"
+    assert k_w1.key != k_w2.key
+    assert k_a1.key != k_a2.key
+
+    // Service case distinctions are preserved in both k.service and k.key
+    let k_upper = classify_exception(Signal { source: "BillingAPI", ..base.clone() })
+    let k_lower = classify_exception(Signal { source: "billingapi", ..base.clone() })
+    let k_mixed = classify_exception(Signal { source: "billingApi", ..base.clone() })
+    assert k_upper.service == "BillingAPI"
+    assert k_lower.service == "billingapi"
+    assert k_mixed.service == "billingApi"
+    assert k_upper.key != k_lower.key && k_upper.key != k_mixed.key && k_lower.key != k_mixed.key
+
+    // Long structured service names up to 256B stay intact and distinct (no 128B truncation or false secret redaction)
+    let long_prefix = "CheckoutPaymentGatewayService-us-east-1-shard-2026-"
+    while long_prefix.len() < 190 {
+        long_prefix.push("cluster-node-01-")
+    }
+    let long_a = "${long_prefix}alpha-01"
+    let long_b = "${long_prefix}alpha-02"
+    assert long_a.len() > 128 && long_a.len() <= 256
+    let k_la = classify_exception(Signal { source: long_a.clone(), ..base.clone() })
+    let k_lb = classify_exception(Signal { source: long_b.clone(), ..base.clone() })
+    exk_assert_key_invariants(k_la)
+    exk_assert_key_invariants(k_lb)
+    assert k_la.service == long_a
+    assert k_lb.service == long_b
+    assert k_la.key != k_lb.key
+
+    // Services > 256B are bounded safely at EXK_MAX_SERVICE_BYTES (256B)
+    let over_256 = ""
+    for _ in 0..40 { over_256.push("service-café-") }
+    let k_over = classify_exception(Signal { source: over_256, ..base.clone() })
+    exk_assert_key_invariants(k_over)
+    assert k_over.service.len() <= 256
+
+    // Privacy redaction inside service names: emails, secrets, URLs, query/fragment secrets, and control bytes
+    let hostile_services: Vec<str> = [
+        "api-alice@example.com",
+        "api/bob@corp.org",
+        "prod:carol@example.net",
+        "https://admin:supersecret@svc.internal:8443/v1?token=leak_url_q",
+        "checkout-api?token=leak_query_val&env=prod",
+        "checkout-api#token=leak_frag_val",
+        "svc-sk_live_51Nx_test_only",
+        "Bearer ghp_123456_not_a_key",
+        "api_key=leak_svc_apikey",
+        "Authorization: Bearer leak_svc_auth",
+        "Cookie: sid=leak_svc_cookie; csrf=leak_svc_csrf",
+        "svc\u{0000}\r\n\t-prod",
+    ]
+    let forbidden_svc: Vec<str> = [
+        "alice@example.com", "bob@corp.org", "carol@example.net",
+        "supersecret", "svc.internal", "leak_url_q", "leak_query_val", "leak_frag_val",
+        "sk_live_51Nx", "ghp_123456", "leak_svc_apikey", "leak_svc_auth",
+        "leak_svc_cookie", "leak_svc_csrf", "\n", "\r", "\t", "\u{0000}",
+    ]
+    for svc in hostile_services {
+        let k = classify_exception(Signal { source: svc.clone(), ..base.clone() })
+        exk_assert_key_invariants(k)
+        exk_assert_no_leak(k, forbidden_svc)
+    }
+}
+
+test "exception_key normalizes HTTP routes and templates without conflating /users, /app, /data or leaking filesystem paths" {
+    // Distinct HTTP routes under /users/, /app/, /data/, /home/ must NOT conflate to <path>
+    let u_prof_1 = classify_exception(Signal { kind: "span", source: "api", name: "GET /users/42/profile", level: "error" })
+    let u_prof_2 = classify_exception(Signal { kind: "span", source: "api", name: "GET /users/99/profile", level: "error" })
+    let u_sett = classify_exception(Signal { kind: "span", source: "api", name: "GET /users/99/settings", level: "error" })
+    exk_assert_key_invariants(u_prof_1)
+    exk_assert_key_invariants(u_sett)
+    assert u_prof_1.summary == "GET /users/:id/profile"
+    assert u_sett.summary == "GET /users/:id/settings"
+    assert u_prof_1.key == u_prof_2.key
+    assert u_prof_1.key != u_sett.key
+
+    // Explicit HTTP route templates align with concrete request paths across template syntaxes
+    let tmpl_colon = classify_exception(Signal { kind: "span", source: "api", name: "GET /users/:userId/profile", level: "error" })
+    let tmpl_brace = classify_exception(Signal { kind: "span", source: "api", name: "GET /users/{user_id}/profile", level: "error" })
+    let tmpl_angle = classify_exception(Signal { kind: "span", source: "api", name: "GET /users/<int:user_id>/profile", level: "error" })
+    let tmpl_brack = classify_exception(Signal { kind: "span", source: "api", name: "GET /users/[id]/profile", level: "error" })
+    let tmpl_attr = classify_exception(Signal {
+        kind: "span", source: "api", name: "HTTP GET", level: "error",
+        attrs: r#"{"http.request.method":"GET","http.route":"/users/{userId}/profile"}"#,
+    })
+    let tmpl_attr_sett = classify_exception(Signal {
+        kind: "span", source: "api", name: "HTTP GET", level: "error",
+        attrs: r#"{"http.request.method":"GET","http.route":"/users/{userId}/settings"}"#,
+    })
+    assert tmpl_colon.key == u_prof_1.key
+    assert tmpl_brace.key == u_prof_1.key
+    assert tmpl_angle.key == u_prof_1.key
+    assert tmpl_brack.key == u_prof_1.key
+    assert tmpl_attr.key == u_prof_1.key
+    assert tmpl_attr.key != tmpl_attr_sett.key
+
+    // /app/, /data/, /home/, /auth/ sub-routes remain distinct
+    let app_dash = classify_exception(Signal { kind: "span", source: "api", name: "GET /app/42/dashboard", level: "error" })
+    let app_bill = classify_exception(Signal { kind: "span", source: "api", name: "GET /app/99/billing", level: "error" })
+    assert app_dash.summary == "GET /app/:id/dashboard"
+    assert app_bill.summary == "GET /app/:id/billing"
+    assert app_dash.key != app_bill.key
+
+    let data_rep = classify_exception(Signal { kind: "span", source: "api", name: "GET /data/42/reports", level: "error" })
+    let data_exp = classify_exception(Signal { kind: "span", source: "api", name: "GET /data/99/exports", level: "error" })
+    assert data_rep.summary == "GET /data/:id/reports"
+    assert data_exp.summary == "GET /data/:id/exports"
+    assert data_rep.key != data_exp.key
+
+    let home_feed = classify_exception(Signal { kind: "span", source: "api", name: "GET /home/feed", level: "error" })
+    let home_noti = classify_exception(Signal { kind: "span", source: "api", name: "GET /home/notifications", level: "error" })
+    assert home_feed.key != home_noti.key
+
+    let auth_login = classify_exception(Signal { kind: "span", source: "api", name: "POST /auth/login", level: "error" })
+    let auth_logout = classify_exception(Signal { kind: "span", source: "api", name: "POST /auth/logout", level: "error" })
+    assert auth_login.key != auth_logout.key
+
+    // Sensitive components in routes and real filesystem paths still redact with zero leaks
+    let sensitive_routes: Vec<Signal> = [
+        Signal { kind: "span", source: "api", name: "GET /users/reset/my-secret-reset-slug", level: "error" },
+        Signal { kind: "span", source: "api", name: "GET /auth/my-secret-auth-slug", level: "error" },
+        Signal { kind: "span", source: "api", name: "GET /auth/callback/oauth-secret-code", level: "error" },
+        Signal { kind: "span", source: "api", name: "GET /users/alice@example.com/profile?token=leak_q#secret=leak_h", level: "error" },
+        Signal { kind: "span", source: "api", name: "GET /users/alice%40example.com/profile", level: "error" },
+        Signal { kind: "span", source: "api", name: "GET /users/123-45-6789/profile", level: "error" },
+        Signal { kind: "span", source: "api", name: "GET /hosts/10.22.41.44/status", level: "error" },
+        Signal { kind: "span", source: "api", name: "GET /etc/passwd", level: "error" },
+        Signal { kind: "span", source: "api", name: "GET /Users/alice/.ssh/id_rsa", level: "error" },
+        Signal { kind: "span", source: "api", name: "GET /home/deploy/secrets/prod.env", level: "error" },
+        Signal { kind: "span", source: "api", name: "GET /../../etc/passwd", level: "error" },
+        Signal { kind: "span", source: "api", name: "GET /%2e%2e/%2e%2e/etc/passwd", level: "error" },
+        Signal { kind: "span", source: "api", name: "GET /Users/alice/private-repo/src/secret.js", level: "error" },
+        Signal { kind: "span", source: "api", name: "GET /Users/alice/Documents/tax_return", level: "error" },
+        Signal { kind: "span", source: "api", name: "/Users/alice/.ssh/id_rsa", level: "error" },
+        Signal { kind: "span", source: "api", name: "/app/src/payments/stripe.js", level: "error" },
+        Signal { kind: "span", source: "api", name: "/data/postgres/wal.db", level: "error" },
+    ]
+    let forbidden_routes: Vec<str> = [
+        "my-secret-reset-slug", "my-secret-auth-slug", "oauth-secret-code",
+        "alice@example.com", "alice%40example.com", "leak_q", "leak_h",
+        "123-45-6789", "10.22.41.44", "/etc/passwd", "passwd", "id_rsa", ".ssh",
+        "prod.env", "private-repo", "secret.js", "tax_return", "stripe.js", "wal.db",
+    ]
+    for sig in sensitive_routes {
+        let k = classify_exception(sig)
+        exk_assert_key_invariants(k)
+        exk_assert_no_leak(k, forbidden_routes)
+    }
+}
+
+test "exception_key falls back from placeholder error.type (_OTHER, [redacted], unknown) to status message or span/log name" {
+    // 1. Span with placeholder error.type + otel.status.message falls back to span_status_message
+    let plain_status = classify_exception(Signal {
+        kind: "span", source: "api", name: "GET /users/42/profile", level: "error",
+        attrs: r#"{"otel.status":{"code":2,"message":"Downstream 502 for req_1a2b3c4d"}}"#,
+    })
+    let other_status = classify_exception(Signal {
+        kind: "span", source: "api", name: "GET /users/99/profile", level: "error",
+        attrs: r#"{"error.type":"_OTHER","otel.status":{"code":2,"message":"Downstream 502 for req_9f8e7d6c"}}"#,
+    })
+    let redacted_status = classify_exception(Signal {
+        kind: "span", source: "api", name: "GET /users/99/profile", level: "error",
+        attrs: r#"{"error.type":"[redacted]","otel.status":{"code":2,"message":"Downstream 502 for req_9f8e7d6c"}}"#,
+    })
+    let unknown_status = classify_exception(Signal {
+        kind: "span", source: "api", name: "GET /users/99/profile", level: "error",
+        attrs: r#"{"error.type":"unknown","otel.status":{"code":2,"message":"Downstream 502 for req_9f8e7d6c"}}"#,
+    })
+    let diff_route_status = classify_exception(Signal {
+        kind: "span", source: "api", name: "GET /users/99/settings", level: "error",
+        attrs: r#"{"error.type":"_OTHER","otel.status":{"code":2,"message":"Downstream 502 for req_9f8e7d6c"}}"#,
+    })
+    assert plain_status.reason == "span_status_message" && !plain_status.has_exception
+    assert other_status.reason == "span_status_message" && !other_status.has_exception && other_status.exception_type.is_empty()
+    assert other_status.key == plain_status.key
+    assert redacted_status.key == plain_status.key
+    assert unknown_status.key == plain_status.key
+    assert diff_route_status.key != other_status.key
+
+    // 2. Span with placeholder error.type and no status message falls back to normalized span name / legacy fallback
+    let plain_route = classify_exception(Signal { kind: "span", source: "api", name: "GET /users/42/profile", level: "error" })
+    let other_route = classify_exception(Signal {
+        kind: "span", source: "api", name: "GET /users/99/profile", level: "error",
+        attrs: r#"{"error.type":"_OTHER"}"#,
+    })
+    let redacted_route = classify_exception(Signal {
+        kind: "span", source: "api", name: "GET /users/99/profile", level: "error",
+        attrs: r#"{"error.type":"[redacted]"}"#,
+    })
+    let unknown_legacy = classify_exception(Signal {
+        kind: "span", source: "api", name: "POST /checkout", level: "error",
+        attrs: r#"{"error.type":"unknown"}"#,
+    })
+    assert other_route.reason == "span_normalized_name" && !other_route.has_exception
+    assert other_route.key == plain_route.key
+    assert redacted_route.key == plain_route.key
+    assert unknown_legacy.reason == "legacy_fallback" && unknown_legacy.legacy_fallback && !unknown_legacy.has_exception
+    assert unknown_legacy.key == exception_legacy_key("api", "span", "POST /checkout").key
+
+    // 3. OTLP exception event with only placeholder _OTHER type still falls back to status message
+    let other_ev = classify_exception(Signal {
+        kind: "span", source: "api", name: "GET /users/42/profile", level: "error",
+        attrs: r#"{"otel.events":[{"name":"exception","attributes":[{"key":"exception.type","value":{"stringValue":"_OTHER"}}]}],"otel.status":{"code":2,"message":"Downstream 502 for req_1a2b3c4d"}}"#,
+    })
+    assert other_ev.reason == "span_status_message" && !other_ev.has_exception
+    assert other_ev.key == plain_status.key
+
+    // 4. Placeholder exception.type does not shadow real error.type, real stacktrace, or real exception.message
+    let fallback_to_503 = classify_exception(Signal {
+        kind: "span", source: "api", name: "GET /users/42/profile", level: "error",
+        attrs: r#"{"exception.type":"_OTHER","error.type":"503"}"#,
+    })
+    assert fallback_to_503.has_exception && fallback_to_503.exception_type == "HTTP_503"
+
+    let other_with_stack = classify_exception(Signal {
+        kind: "span", source: "api", name: "POST /checkout", level: "error",
+        attrs: r#"{"error.type":"_OTHER","exception.stacktrace":"    at chargeCard (/app/src/pay.js:10:2)"}"#,
+    })
+    assert other_with_stack.has_exception && other_with_stack.reason == "span_exception_frame"
+
+    let other_with_msg = classify_exception(Signal {
+        kind: "span", source: "api", name: "POST /checkout", level: "error",
+        attrs: r#"{"error.type":"_OTHER","exception.message":"Stripe gateway timed out"}"#,
+    })
+    assert other_with_msg.has_exception && other_with_msg.reason == "span_exception_message"
+
+    // 5. Log with placeholder error.type (attrs or JSON body) falls back to normalized log message
+    let plain_log = classify_exception(Signal {
+        kind: "log", source: "worker", level: "error", name: "Queue job job_11223344 failed",
+    })
+    let other_log = classify_exception(Signal {
+        kind: "log", source: "worker", level: "error", name: "Queue job job_99887766 failed",
+        attrs: r#"{"error.type":"_OTHER"}"#,
+    })
+    let json_other_log = classify_exception(Signal {
+        kind: "log", source: "worker", level: "error",
+        name: r#"{"error.type":"_OTHER","msg":"Queue job job_55667788 failed"}"#,
+    })
+    assert other_log.reason == "log_normalized_message" && !other_log.has_exception
+    assert other_log.key == plain_log.key
+    assert json_other_log.key == plain_log.key
+}
+
+test "exception_key handles 8K colon-heavy inputs without quadratic work and redacts ambiguous Authorization, Cookie, and secret patterns" {
+    // 1. 8K colon-heavy adversarial messages stay bounded and fast
+    let colons_8k = "a"
+    for _ in 0..8191 { colons_8k.push(":") }
+    let alt_digits_8k = ""
+    for _ in 0..2048 { alt_digits_8k.push("a:1:") }
+    let ipv6_like_8k = ""
+    for _ in 0..910 { ipv6_like_8k.push("2001:db8:") }
+    let double_colon_8k = ""
+    for _ in 0..1365 { double_colon_8k.push("a::b::") }
+    let hex_colon_8k = ""
+    for _ in 0..1638 { hex_colon_8k.push("cafe:") }
+
+    for msg in [colons_8k, alt_digits_8k, ipv6_like_8k, double_colon_8k, hex_colon_8k] {
+        let k = classify_exception(Signal { kind: "log", source: "api", name: msg.clone(), level: "error" })
+        exk_assert_key_invariants(k)
+    }
+
+    // 2. Ambiguous Authorization, Cookie, dotted/quoted KV, and hex-prefixed secret patterns
+    let ambiguous_secrets: Vec<str> = [
+        "Authorization: Bearer leak_bearer_1",
+        "Authorization: CustomScheme leak_custom_1 extra_leak_2",
+        "Authorization:leak_nospace_1",
+        "Authorization : leak_spaced_colon_1",
+        "Authorization:\tBearer\tleak_tab_1",
+        "Authorization=Bearer leak_eq_1",
+        "Proxy-Authorization: Custom leak_proxy_1",
+        "X-Authorization: leak_xauth_1",
+        "req.headers.authorization: Custom leak_dotted_auth_1",
+        "Cookie: sid=leak_c1; csrf=leak_c2; prefs=leak_c3",
+        "Set-Cookie: sid=leak_sc1; Path=/; HttpOnly",
+        "http.request.header.cookie: sid=leak_hc1; csrf=leak_hc2",
+        "Cookie:sid=leak_cnospace_1; csrf=leak_cnospace_2",
+        "\"Authorization\": Bearer leak_json_unq_1",
+        "\"Cookie\": sid=leak_json_cookie_1; csrf=leak_json_csrf_1",
+        "header=\"Authorization: Bearer leak_in_quotes_1\"",
+        "header=\"Cookie: sid=leak_qcookie_1; csrf=leak_qcsrf_1\"",
+        "header=\"Bearer leak_qbearer_1\"",
+        "cfg=\"api_key=leak_qapikey_1\"",
+        "cafe:cookie: sid=leak_hex_cookie_1; csrf=leak_hex_cookie_2",
+        "dead:Authorization: Custom leak_hex_auth_1",
+        "db.password=leak_dotted_pwd_1",
+        "user:10.22.41.44 failed",
+    ]
+    let forbidden_ambig: Vec<str> = [
+        "leak_bearer_1", "leak_custom_1", "extra_leak_2", "leak_nospace_1",
+        "leak_spaced_colon_1", "leak_tab_1", "leak_eq_1", "leak_proxy_1",
+        "leak_xauth_1", "leak_dotted_auth_1", "leak_c1", "leak_c2", "leak_c3",
+        "leak_sc1", "leak_hc1", "leak_hc2", "leak_cnospace_1", "leak_cnospace_2",
+        "leak_json_unq_1", "leak_json_cookie_1", "leak_json_csrf_1",
+        "leak_in_quotes_1", "leak_qcookie_1", "leak_qcsrf_1",
+        "leak_qbearer_1", "leak_qapikey_1", "leak_hex_cookie_1", "leak_hex_cookie_2",
+        "leak_hex_auth_1", "leak_dotted_pwd_1", "10.22.41.44",
+    ]
+    for msg in ambiguous_secrets {
+        let k = classify_exception(Signal { kind: "log", source: "api", name: msg.clone(), level: "error" })
+        exk_assert_key_invariants(k)
+        exk_assert_no_leak(k, forbidden_ambig)
+    }
+
+    // 3. Deep Python traceback (> 45 lines) still extracts real exception type, ignoring "During handling..." prose
+    let deep_py = "Traceback (most recent call last):\n"
+    for _ in 0..25 {
+        deep_py.push("  File \"/srv/app/middleware/wrap.py\", line 10, in wrap\n    return nxt()\n")
+    }
+    deep_py.push("  File \"/srv/app/payments/charge.py\", line 42, in charge_card\n    raise PaymentDeclinedError('bad')\n")
+    deep_py.push("PaymentDeclinedError: card declined\n")
+    deep_py.push("\nDuring handling of the above exception, another exception occurred:\n")
+    let obj = std.json.object()
+    obj.push("exception.stacktrace", quoted(deep_py))
+    let k_py = classify_exception(Signal {
+        kind: "span", source: "billing", name: "charge", level: "error",
+        attrs: obj.finish().encode(),
+    })
+    exk_assert_key_invariants(k_py)
+    assert k_py.reason == "span_exception_frame"
+    assert k_py.exception_type == "PaymentDeclinedError"
+    assert k_py.summary == "PaymentDeclinedError in charge_card"
+}

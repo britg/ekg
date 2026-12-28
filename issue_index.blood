@@ -1,0 +1,117 @@
+namespace ekg
+
+// Retention removes the occurrence and its derived dimensions together.
+// Decisions outlive the sample on which the operator made them.
+priv fn migrate_issue_index() needs {sql.Db} fails {sql.Error} {
+    sql.exec_script("""
+        CREATE TABLE IF NOT EXISTS signal_issues (
+            id INTEGER PRIMARY KEY REFERENCES signals(id) ON DELETE CASCADE,
+            project TEXT NOT NULL, source TEXT NOT NULL, at_ms INTEGER NOT NULL,
+            kind TEXT NOT NULL, trace_id TEXT NOT NULL, env_key TEXT NOT NULL,
+            issue_key TEXT NOT NULL, summary TEXT NOT NULL, reason TEXT NOT NULL, exception_type TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS issues_window ON signal_issues(project,at_ms DESC,id DESC);
+        CREATE INDEX IF NOT EXISTS issues_service ON signal_issues(project,source,at_ms DESC,id DESC);
+        CREATE INDEX IF NOT EXISTS issues_cause ON signal_issues(project,issue_key,at_ms DESC,id DESC);
+        CREATE INDEX IF NOT EXISTS issues_arrival ON signal_issues(project,issue_key,id);
+        CREATE TABLE IF NOT EXISTS issue_decisions (
+            project TEXT NOT NULL, source TEXT NOT NULL, issue_key TEXT NOT NULL,
+            state TEXT NOT NULL, changed_ms INTEGER NOT NULL, through_id INTEGER NOT NULL,
+            inherited INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(project,source,issue_key)
+        );
+        CREATE TABLE IF NOT EXISTS issue_actions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, source TEXT NOT NULL, issue_key TEXT NOT NULL,
+            kind TEXT NOT NULL, action TEXT NOT NULL, from_state TEXT NOT NULL, to_state TEXT NOT NULL,
+            at_ms INTEGER NOT NULL, signal_id INTEGER NOT NULL, through_id INTEGER NOT NULL,
+            legacy_id INTEGER, UNIQUE(legacy_id,issue_key)
+        );
+        CREATE INDEX IF NOT EXISTS issue_action_order ON issue_actions(project,source,issue_key,at_ms DESC,id DESC);
+        """)?
+    if sql"SELECT count(*) FROM data_migrations WHERE name='issue-causes-v1'".scalar<i64>()?>0 {return}
+    sql.tx_write({mut tx =>
+        let fresh=tx.exec(sql"INSERT OR IGNORE INTO data_migrations(name) VALUES('issue-causes-v1')")?
+        if fresh==0 {return}
+        let after:i64=0
+        let alerts=tx.scalar_opt<i64>(sql"SELECT 1 FROM error_notice_groups LIMIT 1")?.is_some()
+        while true {
+            let rows=tx.query_as<Signal>(sql"""
+                SELECT * FROM signals WHERE id>$after AND level IN ('error','fatal') ORDER BY id LIMIT 256
+                """)?
+            for row in rows {
+                after=row.id
+                save_issue_signal(tx,row.id,row,alerts)?
+            }
+            if rows.len()<256 {break}
+        }
+    })?
+}
+
+// Several old literal messages may belong to one cause. The newest prior
+// action wins, with an ignore breaking a tie. A new explicit decision always
+// takes precedence over legacy state, including on a late or replayed span.
+priv fn inherit_issue_state(tx:sql.Tx,s:Signal,key:str) needs {sql.Db} fails {sql.Error} {
+    let old=tx.query_opt<IssueStateRow>(sql"""
+        SELECT state,changed_ms,through_id FROM issue_states
+        WHERE project=${s.project} AND source=${s.source} AND name=${s.name}
+        """)? ?? return
+    let _=tx.exec(sql"""
+        INSERT INTO issue_decisions(project,source,issue_key,state,changed_ms,through_id,inherited)
+        VALUES(${s.project},${s.source},$key,${old.state},${old.changed_ms},${old.through_id},1)
+        ON CONFLICT(project,source,issue_key) DO UPDATE SET state=excluded.state,
+            changed_ms=excluded.changed_ms,through_id=excluded.through_id
+        WHERE inherited=1 AND (excluded.changed_ms>issue_decisions.changed_ms OR
+            (excluded.changed_ms=issue_decisions.changed_ms AND excluded.state='ignored' AND issue_decisions.state<>'ignored'))
+        """)?
+    let _=tx.exec(sql"""
+        INSERT OR IGNORE INTO issue_actions(project,source,issue_key,kind,action,from_state,to_state,at_ms,signal_id,through_id,legacy_id)
+        SELECT project,source,$key,kind,action,from_state,to_state,at_ms,signal_id,through_id,id FROM issue_history
+        WHERE project=${s.project} AND source=${s.source} AND name=${s.name}
+        """)?
+}
+
+// Existing deliveries and daily caps remain intact. A split inherits its
+// predecessor's suppression, while a merge keeps the highest known counters.
+// The old rows are retained so no alert or receipt history is rewritten.
+priv fn inherit_issue_notices(tx:sql.Tx,s:Signal,key:str) needs {sql.Db} fails {sql.Error} {
+    let service=content_digest(s.source)
+    let legacy=content_digest(s.name)
+    let _=tx.exec(sql"""
+        INSERT INTO error_notice_groups(project,source,name,env_key,seen_count,first_seen_ms,first_notified_ms,
+            first_capped,reg_epoch,reg_through_id,reg_count,reg_first_ms,reg_notified_ms,reg_capped,last_signal_id,last_seen_ms)
+        SELECT project,source,$key,env_key,seen_count,first_seen_ms,first_notified_ms,first_capped,
+            reg_epoch,reg_through_id,reg_count,reg_first_ms,reg_notified_ms,reg_capped,last_signal_id,last_seen_ms
+        FROM error_notice_groups WHERE project=${s.project} AND source=$service AND name=$legacy
+        ON CONFLICT(project,source,name,env_key) DO UPDATE SET
+          seen_count=max(seen_count,excluded.seen_count),first_seen_ms=min(first_seen_ms,excluded.first_seen_ms),
+          first_notified_ms=CASE WHEN first_notified_ms<>0 THEN first_notified_ms ELSE excluded.first_notified_ms END,
+          first_capped=max(first_capped,excluded.first_capped),
+          reg_count=CASE WHEN excluded.reg_epoch>reg_epoch THEN excluded.reg_count ELSE reg_count END,
+          reg_first_ms=CASE WHEN excluded.reg_epoch>reg_epoch THEN excluded.reg_first_ms ELSE reg_first_ms END,
+          reg_notified_ms=CASE WHEN excluded.reg_epoch>reg_epoch THEN excluded.reg_notified_ms
+             WHEN excluded.reg_epoch=reg_epoch THEN max(reg_notified_ms,excluded.reg_notified_ms) ELSE reg_notified_ms END,
+          reg_capped=CASE WHEN excluded.reg_epoch>reg_epoch THEN excluded.reg_capped
+             WHEN excluded.reg_epoch=reg_epoch THEN max(reg_capped,excluded.reg_capped) ELSE reg_capped END,
+          reg_through_id=CASE WHEN excluded.reg_epoch>reg_epoch THEN excluded.reg_through_id ELSE reg_through_id END,
+          reg_epoch=max(reg_epoch,excluded.reg_epoch),last_signal_id=max(last_signal_id,excluded.last_signal_id),
+          last_seen_ms=max(last_seen_ms,excluded.last_seen_ms)
+        """)?
+}
+
+priv fn save_issue_signal(tx:sql.Tx,id:i64,s:Signal,upgrade_alerts:bool=false) needs {sql.Db} fails {sql.Error} {
+    let group=classify_exception(s)
+    // Classification sanitizes service names for display. Preserve the original
+    // source boundary even when two private service names sanitize identically.
+    let key=if group.service==s.source {group.key.clone()} else {content_digest("${content_digest(s.source)}:${group.key}")}
+    let env=content_digest(normalize_error_env_key(error_signal_env(s.attrs)))
+    let _=tx.exec(sql"""
+        INSERT OR IGNORE INTO signal_issues(id,project,source,at_ms,kind,trace_id,env_key,issue_key,summary,reason,exception_type)
+        VALUES($id,${s.project},${s.source},${s.at_ms},${s.kind},${s.trace_id},$env,$key,${group.summary},${group.reason},${group.exception_type})
+        """)?
+    inherit_issue_state(tx,s,key)?
+    if upgrade_alerts {inherit_issue_notices(tx,s,key)?}
+}
+
+priv fn cause_ids(project:str,key:str) -> sql.Query {
+    sql"SELECT id FROM signal_issues WHERE project=$project AND issue_key=$key"
+}

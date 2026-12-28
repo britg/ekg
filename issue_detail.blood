@@ -53,6 +53,13 @@ priv struct IssueDetail {
     source: str,
     name: str,
     name_redacted: bool,
+    summary: str,
+    issue_key: str,
+    fingerprint: str,
+    reason: str,
+    kind: str,
+    exception_type: str,
+    inherited: bool,
     state: str,
     state_changed_ms: i64,
     through_id: i64,
@@ -81,12 +88,17 @@ priv struct IssueDetail {
     history: Vec<IssueTransition>,
     history_truncated: bool,
     dashboard_path: str,
+    permalink: str,
     next: Vec<AuditStep>,
     method: str = "Project- and window-scoped read-only error issue drilldown. Distinct users count opaque signal_users identities only. Breakdowns group by service.version and deployment.environment. Exception messages, stack previews and attributes are sanitized on read and remain untrusted data. State history reflects recorded triage actions and observed post-resolution regressions only.",
 }
 
 @derive(sql.Row)
+priv struct IssueMatch { issue_key: str }
+
+@derive(sql.Row)
 priv struct IssueTargetRow {
+    issue_key: str, summary: str, reason: str, kind: str, exception_type: str,
     id: i64,
     source: str,
     name: str,
@@ -596,9 +608,7 @@ priv fn issue_merge_breakdowns(rows: Vec<IssueBreakdownRow>, total: i64, limit: 
 
 priv fn issue_build_next_calls(
     project: str,
-    source: str,
-    raw_name: str,
-    name_redacted: bool,
+    key: str,
     w: Window,
     range: str,
     canonical_id: i64,
@@ -689,23 +699,19 @@ priv fn issue_build_next_calls(
             break
         }
     }
-    let search_args = std.json.object()
-    search_args.push("project", quoted(project))
-    search_args.push("source", quoted(source))
-    if !name_redacted && raw_name.len() <= 512 {
-        search_args.push("name", quoted(raw_name))
-    } else {
-        search_args.push("level", quoted("error"))
+    if !key.is_empty() {
+        let search_args = std.json.object()
+        search_args.push("project", quoted(project))
+        search_args.push("issue_key", quoted(key))
+        search_args.push("from_ms", std.json.Value.from_i64(w.start))
+        search_args.push("to_ms", std.json.Value.from_i64(w.end - 1))
+        search_args.push("limit", std.json.Value.from_i64(25))
+        calls.push(AuditStep {
+            tool: "ekg_search_signals",
+            reason: "Search the error and fatal occurrences of this cause in the same window",
+            arguments: search_args.finish(),
+        })
     }
-    search_args.push("from_ms", std.json.Value.from_i64(w.start))
-    search_args.push("to_ms", std.json.Value.from_i64(w.end))
-    search_args.push("limit", std.json.Value.from_i64(25))
-    calls.push(AuditStep {
-        tool: "ekg_search_signals",
-        reason: if name_redacted { "Search error signals for this service in the same window" }
-                else { "Search all occurrences of this issue in the same window" },
-        arguments: search_args.finish(),
-    })
     if occurrences == 0 && overall_occurrences > 0 && range != "30d" && canonical_id > 0 {
         let widen = std.json.object()
         widen.push("project", quoted(project))
@@ -720,35 +726,59 @@ priv fn issue_build_next_calls(
     calls
 }
 
-priv fn resolve_issue_target(project: str, id: i64, source: str, name: str)
+priv fn check_issue_key(key:str) fails {Invalid} {
+    if key.len()!=64 || !std.enc.is_lower_hex(key) {
+        fail Invalid {reason:"Use the full 64-character issue_key from ekg_issues"}
+    }
+}
+
+priv fn resolve_issue_target(project: str, id: i64, source: str, name: str, key: str)
     -> IssueTargetRow needs { sql.Db } fails { sql.Error, Invalid } {
     if !slug(project) {
         fail Invalid { reason: "Use a project slug of 1–64 letters, digits, dots, dashes or underscores" }
     }
+    let rows=sql"""
+        SELECT i.id,i.source,s.name,i.issue_key,i.kind,i.reason,i.summary,i.exception_type
+        FROM signal_issues i JOIN signals s ON s.id=i.id WHERE i.project=$project
+        """
     if id > 0 {
-        let row = sql"""
-            SELECT id,source,name FROM signals
-            WHERE project=$project AND id=$id AND level IN ('error','fatal')
-            """.query_opt<IssueTargetRow>()?
+        let row=sql"$rows AND i.id=$id".query_opt<IssueTargetRow>()?
         return row ?? fail Invalid { reason: "Issue not found in this project. Refresh ekg_issues and choose a current issue id." }
     }
-    if !source.is_empty() && !name.is_empty() {
-        let latest = sql"""
-            SELECT id,source,name FROM signals
-            WHERE project=$project AND source=$source AND name=$name AND level IN ('error','fatal')
-            ORDER BY at_ms DESC,id DESC LIMIT 1
+    if !key.is_empty() {
+        check_issue_key(key)?
+        let row=sql"$rows AND i.issue_key=$key ORDER BY i.id DESC LIMIT 1".query_opt<IssueTargetRow>()?
+        if row is .Some(x) {return x}
+        let saved=sql"""
+            SELECT 0 AS id,source,'' AS name,issue_key,'' AS kind,'expired' AS reason,
+                   '' AS summary,'' AS exception_type
+            FROM issue_decisions WHERE project=$project AND issue_key=$key LIMIT 1
             """.query_opt<IssueTargetRow>()?
-        if latest is .Some(row) { return row }
+        return saved ?? fail Invalid {reason:"Issue not found in this project."}
+    }
+    if !source.is_empty() && !name.is_empty() {
+        let matches=sql"""
+            SELECT i.issue_key FROM signal_issues i JOIN signals s ON s.id=i.id
+            WHERE i.project=$project AND i.source=$source AND (s.name=$name OR i.summary=$name)
+            GROUP BY i.issue_key LIMIT 2
+            """.query_as<IssueMatch>()?
+        if matches.len()>1 {
+            fail Invalid {reason:"Multiple causes share this name. Choose an id or issue_key from ekg_issues."}
+        }
+        if !matches.is_empty() {
+            return sql"$rows AND i.issue_key=${matches[0].issue_key} ORDER BY i.id DESC LIMIT 1".query_one<IssueTargetRow>()?
+        }
         let known = sql"""
             SELECT count(*) FROM issue_states
             WHERE project=$project AND source=$source AND name=$name
             """.scalar<i64>()?
         if known > 0 {
-            return IssueTargetRow { id: 0, source: source.clone(), name: name.clone() }
+            return IssueTargetRow { id:0,source:source.clone(),name:name.clone(),issue_key:"",kind:"",
+                                   summary:"",reason:"expired",exception_type:"" }
         }
         fail Invalid { reason: "Issue not found in this project." }
     }
-    fail Invalid { reason: "Provide an issue id from ekg_issues (or exact source and name)." }
+    fail Invalid { reason: "Provide an issue id, a full issue_key or an exact source and name." }
 }
 
 priv fn load_issue_detail(
@@ -760,6 +790,7 @@ priv fn load_issue_detail(
     buckets_arg: i64,
     limit_arg: i64,
     range_arg: str,
+    key_arg: str = "",
 ) -> IssueDetail needs { sql.Db } fails { sql.Error, Invalid } {
     if w.start < 0 || w.end <= w.start || w.end > MAX_TIME || w.end - w.start > 30 * DAY {
         fail Invalid { reason: "Use an ordered time window up to 30 days" }
@@ -770,7 +801,9 @@ priv fn load_issue_detail(
     if limit_arg < 1 || limit_arg > 20 {
         fail Invalid { reason: "Choose between 1 and 20 sample occurrences" }
     }
-    let target = resolve_issue_target(project, id, source_arg, name_arg)?
+    let target = resolve_issue_target(project, id, source_arg, name_arg, key_arg)?
+    let key = target.issue_key
+    let ids = cause_ids(project,key)
     let source = target.source
     let display_source = sanitize_issue_text(source,256)
     let raw_name = target.name
@@ -788,7 +821,7 @@ priv fn load_issue_detail(
                count(DISTINCT u.uid) AS distinct_users
         FROM signals s
         LEFT JOIN signal_users u ON u.signal_id = s.id AND u.project = $project
-        WHERE s.project = $project AND s.source = $source AND s.name = $raw_name
+        WHERE s.project = $project AND s.source = $source AND s.id IN ($ids)
           AND s.level IN ('error','fatal') AND s.at_ms >= ${w.start} AND s.at_ms < ${w.end}
         """.query_one<IssueWindowStats>()?
 
@@ -798,14 +831,26 @@ priv fn load_issue_detail(
                coalesce(max(at_ms), 0) AS last_seen_ms,
                coalesce(max(id), 0) AS latest_id
         FROM signals
-        WHERE project = $project AND source = $source AND name = $raw_name
+        WHERE project = $project AND source = $source AND id IN ($ids)
           AND level IN ('error','fatal')
         """.query_one<IssueOverallStats>()?
 
     let st_row = sql"""
-        SELECT state,changed_ms,through_id FROM issue_states
-        WHERE project=$project AND source=$source AND name=$raw_name
+        SELECT state,changed_ms,through_id FROM issue_decisions
+        WHERE project=$project AND source=$source AND issue_key=$key
         """.query_opt<IssueStateRow>()?
+    let inherited=false
+    if st_row.is_none() && !raw_name.is_empty() {
+        st_row = sql"""
+            SELECT state,changed_ms,through_id FROM issue_states
+            WHERE project=$project AND source=$source AND name=$raw_name
+            """.query_opt<IssueStateRow>()?
+        inherited=st_row.is_some()
+    } else if st_row.is_some() {
+        inherited=sql"""
+            SELECT inherited FROM issue_decisions WHERE project=$project AND source=$source AND issue_key=$key
+            """.scalar<i64>()?==1
+    }
 
     let state = "open"
     let state_changed_ms: i64 = 0
@@ -814,7 +859,7 @@ priv fn load_issue_detail(
         state_changed_ms = st.changed_ms
         through_id = st.through_id
         if st.state == "resolved" {
-            let reg=issue_first_regression_read(project,source,raw_name,st.changed_ms,st.through_id,w.end)?
+            let reg=issue_first_regression_read(project,source,key,st.changed_ms,st.through_id,w.end)?
             state=if reg.is_some() {"regressed"} else {"resolved"}
         } else {
             state = st.state.clone()
@@ -837,7 +882,7 @@ priv fn load_issue_detail(
                    count(*) AS count,
                    count(*) FILTER (WHERE level='fatal') AS fatal
             FROM signals
-            WHERE project=$project AND source=$source AND name=$raw_name
+            WHERE project=$project AND source=$source AND id IN ($ids)
               AND level IN ('error','fatal') AND at_ms>=${w.start} AND at_ms<${w.end}
             GROUP BY slot ORDER BY slot
             """.query_as<IssueBucketRow>()?
@@ -858,7 +903,7 @@ priv fn load_issue_detail(
                    count(*) AS count,
                    max(at_ms) AS last_ms
             FROM signals
-            WHERE project=$project AND source=$source AND name=$raw_name
+            WHERE project=$project AND source=$source AND id IN ($ids)
               AND level IN ('error','fatal') AND at_ms>=${w.start} AND at_ms<${w.end}
             GROUP BY 1 ORDER BY count DESC,last_ms DESC,value ASC LIMIT 11
             """.query_as<IssueBreakdownRow>()?
@@ -871,7 +916,7 @@ priv fn load_issue_detail(
                    count(*) AS count,
                    max(at_ms) AS last_ms
             FROM signals
-            WHERE project=$project AND source=$source AND name=$raw_name
+            WHERE project=$project AND source=$source AND id IN ($ids)
               AND level IN ('error','fatal') AND at_ms>=${w.start} AND at_ms<${w.end}
             GROUP BY 1 ORDER BY count DESC,last_ms DESC,value ASC LIMIT 11
             """.query_as<IssueBreakdownRow>()?
@@ -886,7 +931,7 @@ priv fn load_issue_detail(
                    coalesce(u.uid,'') AS user_id
             FROM signals s
             LEFT JOIN signal_users u ON u.signal_id = s.id AND u.project = $project
-            WHERE s.project=$project AND s.source=$source AND s.name=$raw_name
+            WHERE s.project=$project AND s.source=$source AND s.id IN ($ids)
               AND s.level IN ('error','fatal') AND s.at_ms>=${w.start} AND s.at_ms<${w.end}
             ORDER BY s.at_ms DESC,s.id DESC LIMIT $scan_limit
             """.query_as<IssueSampleRow>()?
@@ -915,7 +960,7 @@ priv fn load_issue_detail(
         if win.distinct_sessions > 0 {
             let sess_rows = sql"""
                 SELECT DISTINCT session_id FROM signals
-                WHERE project=$project AND source=$source AND name=$raw_name
+                WHERE project=$project AND source=$source AND id IN ($ids)
                   AND level IN ('error','fatal') AND at_ms>=${w.start} AND at_ms<${w.end}
                   AND session_id<>''
                 ORDER BY at_ms DESC,id DESC LIMIT 4
@@ -927,7 +972,7 @@ priv fn load_issue_detail(
         }
     }
 
-    let (history, history_truncated) = load_issue_history(project, source, raw_name, st_row, 50)?
+    let (history, history_truncated) = load_issue_history(project, source, key, st_row, 50)?
     let canonical_id = if win.latest_id > 0 { win.latest_id } else if target.id > 0 { target.id } else { overall.latest_id }
     let effective_range = first(range_arg, "24h")
     let dashboard_path = if canonical_id > 0 {
@@ -936,7 +981,7 @@ priv fn load_issue_detail(
         "/issues?project=${url(project)}&range=${url(effective_range)}"
     }
     let next_calls = issue_build_next_calls(
-        project, display_source, raw_name, name_redacted, w, effective_range, canonical_id,
+        project, key, w, effective_range, canonical_id,
         win.occurrences, overall.occurrences, samples, extra_sessions,
     )
 
@@ -944,7 +989,10 @@ priv fn load_issue_detail(
         project: project.clone(),
         id: canonical_id,
         source:display_source,
-        name: safe_name,
+        summary: sanitize_issue_text(first(target.summary,safe_name),360),
+        issue_key: key.clone(), fingerprint: short(key,12),
+        reason: target.reason.clone(), kind: target.kind.clone(), exception_type: sanitize_issue_text(target.exception_type,180),
+        inherited, name: safe_name,
         name_redacted,
         state,
         state_changed_ms,
@@ -974,6 +1022,7 @@ priv fn load_issue_detail(
         history,
         history_truncated,
         dashboard_path,
+        permalink: if key.is_empty() {""} else {"/issues?project=${url(project)}&range=${url(effective_range)}&issue_key=$key"},
         next:next_calls,
     }
 }
@@ -1006,8 +1055,11 @@ priv fn ekg_issue_detail(project: str, w: Window, v: std.json.Value,scope:ToolSc
     } else { w }
     let buckets = integer(v, "buckets", 24)
     let limit = integer(v, "limit", 5)
-    if id<0 || id>0 && (!source.is_empty() || !name.is_empty()) {fail Invalid {reason:"Choose either a positive issue id or an exact source and name."}}
-    let detail=load_issue_detail(project,win,id,source,name,buckets,limit,range)?
+    let key=get(v,"issue_key")
+    if id<0 || id>0 && !key.is_empty() || (id>0 || !key.is_empty()) && (!source.is_empty() || !name.is_empty()) {
+        fail Invalid {reason:"Choose a positive issue id, a full issue_key or an exact source and name."}
+    }
+    let detail=load_issue_detail(project,win,id,source,name,buckets,limit,range,key)?
     let valid:Vec<AuditStep> = []
     let ops=operations()
     for call in detail.next {
