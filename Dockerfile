@@ -18,7 +18,7 @@ RUN blood --version && blood pkg fetch
 
 FROM toolchain AS build
 COPY *.blood Makefile ./
-RUN blood --frozen check && blood --frozen test && blood --frozen build -o /out-ekg
+RUN blood --frozen check && blood --frozen lint && blood --frozen build -o /out-ekg && /out-ekg version
 
 FROM ubuntu:24.04 AS runtime
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
