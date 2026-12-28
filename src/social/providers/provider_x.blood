@@ -1,5 +1,193 @@
 namespace ekg
 
+priv fn x_api_root(a: Account) -> str {
+    // Keep remote and managed X profiles pinned to official api.x.com.
+    // Host-configured accounts may supply an explicit loopback HTTP origin for local testing.
+    if !a.managed && a.base.starts_with("http://") && allowed_address(a.base) {
+        exact_origin(a.base) ?? "https://api.x.com"
+    } else {
+        "https://api.x.com"
+    }
+}
+
+priv fn x_me_request(a: Account) -> Outgoing {
+    Outgoing {
+        address: "${x_api_root(a)}/2/users/me",
+        headers: bearer(a.secret),
+        timeout_ms: 10000,
+    }
+}
+
+priv fn x_expected_metrics() -> Vec<str> {
+    names("impressions likes replies reposts quotes saves")
+}
+
+priv fn x_tweet_title(row: std.json.Value) -> str {
+    let text = first(get(field(row, "note_tweet"), "text"), get(row, "text"))
+    short(text.replace("\u{0}", "").trim(), 240)
+}
+
+priv fn x_verify_owner(a: Account, data: std.json.Value) -> str fails { Invalid } {
+    let who = field(data, "data")
+    let id = get(who, "id").trim()
+    let handle = get(who, "username").trim()
+    if !digits(id) {
+        fail Invalid { reason: "Could not verify the connected X user profile." }
+    }
+    if !a.subject_id.is_empty() && id != a.subject_id {
+        fail Invalid { reason: "Connected X user does not match this account's verified identity. Reconnect the account." }
+    }
+    let configured = a.actor.trim()
+    if !configured.is_empty() {
+        if digits(configured) {
+            if configured != id {
+                fail Invalid { reason: "Connected X user does not match the configured account actor." }
+            }
+        } else {
+            let expected = lower(configured)
+            let match_handle = !handle.is_empty() && (expected == lower(handle) || expected == "@${lower(handle)}")
+            if !match_handle {
+                fail Invalid { reason: "Connected X user does not match the configured account actor." }
+            }
+        }
+    }
+    id
+}
+
+priv fn x_error_text(data: std.json.Value) -> (str, str, str, str, str) {
+    let kind = lower(get(data, "type"))
+    let title = lower(get(data, "title"))
+    let detail = lower(get(data, "detail"))
+    let reason = lower(get(data, "reason"))
+    let enrollment = lower(get(data, "required_enrollment"))
+    if kind.is_empty() && title.is_empty() && detail.is_empty() {
+        let first_err = items(field(data, "errors")).get(0) ?? .Null
+        if first_err.is_object() {
+            kind = lower(get(first_err, "type"))
+            title = lower(get(first_err, "title"))
+            detail = lower(get(first_err, "detail"))
+            reason = lower(get(first_err, "reason"))
+            enrollment = lower(get(first_err, "required_enrollment"))
+        }
+    }
+    (kind, title, detail, reason, enrollment)
+}
+
+priv fn x_is_usage_capped(res: Reply) -> bool {
+    if res.status != 429 { return false }
+    let data = response_data(res)
+    let (kind, title, detail, reason, _) = x_error_text(data)
+    let period = lower(get(data, "period"))
+    kind.contains("usage-capped") || title.contains("usagecap") || title.contains("usage cap") ||
+        reason.contains("usage-capped") || detail.contains("usage cap") || detail.contains("cap exceeded") ||
+        detail.contains("monthly") || period == "monthly"
+}
+
+// Honor Retry-After first and X's x-rate-limit-reset epoch timestamp second.
+// Returns 0 when neither header provides a valid future delay.
+priv fn x_retry_delay_s(res: Reply, t: i64) -> i64 {
+    if res.retry_after > 0 {
+        return std.num.clamp<i64>(res.retry_after, 1, 86400)
+    }
+    let now_s = t / 1000
+    if res.rate_limit_reset > now_s {
+        return std.num.clamp<i64>(res.rate_limit_reset - now_s, 1, 86400)
+    }
+    0
+}
+
+priv fn x_retry_wait_ms(res: Reply, t: i64, fallback_ms: i64) -> i64 {
+    let delay_s = x_retry_delay_s(res, t)
+    if delay_s > 0 { delay_s * 1000 } else { fallback_ms }
+}
+
+// Classify X API v2 RFC 7807 Problem Details without reflecting untrusted provider text.
+priv fn x_api_error(res: Reply, empty: bool) -> str {
+    let (kind, title, detail, reason, enrollment) = x_error_text(response_data(res))
+    if res.status == 401 {
+        return "X rejected the access token (HTTP 401). Reconnect this account with users.read and tweet.read scopes."
+    }
+    if res.status == 402 || (!accepted(res) && (kind.contains("credits") || title.contains("credits") || detail.contains("credits"))) {
+        return "X API credits or billing access are unavailable for this app (HTTP ${res.status}). Check your X developer portal plan and billing."
+    }
+    if res.status == 403 {
+        if kind.contains("unsupported-authentication") || detail.contains("application-only") || detail.contains("user context") {
+            return "X requires OAuth 2.0 user-context authentication (not an app-only bearer token) with users.read and tweet.read scopes."
+        }
+        if !enrollment.is_empty() || kind.contains("client-forbidden") || kind.contains("client-not-enrolled") ||
+           reason == "client-not-enrolled" || detail.contains("access level") || detail.contains("subset of") ||
+           detail.contains("enrolled") || detail.contains("attached to a project") || detail.contains("plan") || detail.contains("tier") {
+            return "X denied access due to your X API plan or project enrollment (HTTP 403). Reading user posts requires an X API tier with post-read access and an app attached to a Project."
+        }
+        if kind.contains("scope") || detail.contains("scope") || detail.contains("tweet.read") || detail.contains("users.read") || detail.contains("permission") {
+            return "X denied access due to missing OAuth 2.0 scopes (HTTP 403). Reconnect with users.read and tweet.read scopes."
+        }
+        return "X denied access (HTTP 403). Check OAuth 2.0 scopes (users.read, tweet.read), Project attachment and X API plan access."
+    }
+    if res.status == 429 {
+        if x_is_usage_capped(res) {
+            return "X monthly API read cap reached (HTTP 429). Check your X API plan limits before retrying."
+        }
+        return "X rate limited this request (HTTP 429). Wait for the cooldown before retrying."
+    }
+    if res.status == 404 || (accepted(res) && kind.contains("resource-not-found")) {
+        return "X post was not found or is no longer available."
+    }
+    if accepted(res) && (kind.contains("not-authorized") || kind.contains("disallowed-resource")) {
+        return "X denied access to this post or its metrics. Verify post ownership, visibility and read scopes (users.read, tweet.read)."
+    }
+    if res.status == 0 {
+        return "Network error ${res.error}. Check connectivity and X API availability."
+    }
+    if !accepted(res) {
+        return "X API returned HTTP ${res.status}. Check the profile, scopes and X API plan."
+    }
+    if empty {
+        return "X returned no supported public_metrics counters. Missing counters stay unknown rather than zero."
+    }
+    ""
+}
+
+priv fn x_import_rows(data: std.json.Value) -> Vec<std.json.Value> fails { Invalid } {
+    if !data.is_object() {
+        fail Invalid { reason: "X returned an unreadable post list response." }
+    }
+    let rows = field(data, "data")
+    if rows.is_array() { return items(rows) }
+    let errs = field(data, "errors")
+    if errs.is_array() && !items(errs).is_empty() {
+        fail Invalid { reason: x_api_error(Reply { status: 200, body: data.encode() }, true) }
+    }
+    let meta = field(data, "meta")
+    if rows.is_null() && meta.is_object() && integer(meta, "result_count", -1) == 0 {
+        return []
+    }
+    fail Invalid { reason: "X did not return a post list. Check users.read and tweet.read scopes and X API plan access." }
+}
+
+priv fn x_read_import(a: Account, row: std.json.Value, t: i64, owner_id: str) -> Option<ImportedPost> {
+    if !row.is_object() || !digits(owner_id) { return .None }
+    let author_id = get(row, "author_id").trim()
+    if !digits(author_id) || author_id != owner_id { return .None }
+    if !get(row, "in_reply_to_user_id").trim().is_empty() { return .None }
+    for ref_item in items(field(row, "referenced_tweets")) {
+        let kind = get(ref_item, "type")
+        if kind == "retweeted" || kind == "replied_to" { return .None }
+    }
+    let id = post_identifier(a, get(row, "id")) ?? return .None
+    let published = post_time("x", row)
+    if published > t { return .None }
+    let counters = row_counters(a, row)
+    .Some(ImportedPost {
+        remote_id: id.clone(),
+        title: x_tweet_title(row),
+        url: post_url(a, id),
+        published_ms: published,
+        captured_ms: t,
+        counters,
+    })
+}
+
 priv fn x_media_state(data: std.json.Value, id: str) -> Delivery {
     if !slug(id) { return failed("X did not return a media id") }
     let progress = field(data,"processing_info")
