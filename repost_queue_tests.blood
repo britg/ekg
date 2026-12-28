@@ -1,0 +1,156 @@
+namespace ekg
+
+priv fn repost_test_config() -> Settings {
+    Settings {home:"/vault",project:"site",accounts:[Account {id:"fed",network:"mastodon",base:"https://social.example",
+        subject_id:"42",secret:"masto-token"},Account {id:"sky",network:"bluesky",actor:"alice.test",secret:"social-token"}]}
+}
+
+priv fn approve_repost(v:std.json.Value,review:RepostReview,key:str="repost-one") -> std.json.Value {
+    let obj=std.json.object()
+    if v is .Object {keys,values} {for i in 0..keys.len() {obj.push(keys[i].clone(),values[i].clone())}}
+    obj.push("confirm",.Bool(true))
+    obj.push("review_token",quoted(review.review_token))
+    obj.push("idempotency_key",quoted(key))
+    obj.finish()
+}
+
+test "native reposts are review-bound, idempotent, queue-aware and never reported as original posts" {
+    provide {std.sys.Host,sql.sqlite.Memory,RepostContracts} {
+        provide {std.sys.MemFs()} {
+            migrate()?
+            let cfg=repost_test_config()
+            let t=now()
+            let due=t+HOUR
+            let v=std.json.Value.parse("""
+                {"account":"fed","visibility":"unlisted","remote_id":"1001","due_ms":$due}
+                """)?
+            let review=preview_repost(cfg,"site",v,t)?
+            assert review.ready && review.due_ms==due && review.permission=="write:statuses"
+            assert list_posts("site","",5)?.is_empty() && !std.json.encode(review).contains("masto-token")
+            let missing:Option<Post> = try enqueue_repost(cfg,"site",v,t)
+            assert missing.is_none()
+            let changed=std.json.Value.parse(r#"{"account":"fed","remote_id":"1001"}"#)?
+            let wrong:Option<Post> = try enqueue_repost(cfg,"site",approve_repost(changed,review),t)
+            assert wrong.is_none()
+            let args=approve_repost(v,review)
+            let p=enqueue_repost(cfg,"site",args,t)?
+            assert !editable(p) && p.state=="queued" && p.due_ms==due
+            assert enqueue_repost(cfg,"site",args,t+1)?.id==p.id
+            let dup:Option<Post> = try enqueue_repost(cfg,"site",approve_repost(v,review,"second"),t)
+            assert dup.is_none() && !preview_repost(cfg,"site",v,t)?.ready
+            let redraft:Option<Post> = try edit_post(cfg,"site",p.id,changed,t)
+            assert redraft.is_none()
+            assert !deliver_one(cfg,due-1)?
+            let _=queue_pause(cfg,"site","fed","pause for review",t)?
+            assert !deliver_one(cfg,due)?
+            let _=queue_resume(cfg,"site","fed","keep",15,true,due+1)?
+            assert deliver_one(cfg,due+2)?
+            let sent=list_posts("site","sent",5)?
+            assert sent.len()==1 && sent[0].remote_id=="9002" && sent[0].url=="https://other.example/@author/1001"
+            assert sql"SELECT count(*) FROM post_origins".scalar<i64>()?==0
+            assert sql"SELECT count(*) FROM tracked_posts".scalar<i64>()?==0
+            assert sql"SELECT count(*) FROM delivery_receipts WHERE post_id=${p.id}".scalar<i64>()?==1
+            assert enqueue_repost(cfg,"site",args,due+3)?.state=="sent"
+            assert !deliver_one(cfg,due+MINUTE)?
+        }
+    }
+}
+
+test "a repost cannot switch identity, silently occupy another slot, duplicate a restored job or fall through to text" {
+    provide {std.sys.Host,sql.sqlite.Memory,NoNetworkAllowed} {
+        provide {std.sys.MemFs()} {
+            migrate()?
+            let cfg=repost_test_config()
+            let t=now()
+            let raw=std.json.Value.parse(r#"{"account":"fed","remote_id":"1001"}"#)?
+            let review=preview_repost(cfg,"site",raw,t)?
+            let args=approve_repost(raw,review)
+            let next=Settings {home:"/vault",project:"site",accounts:[Account {subject_id:"999",..cfg.accounts[0].clone()}]}
+            let rebound:Option<Post> = try enqueue_repost(next,"site",args,t)
+            assert rebound.is_none()
+            let p=enqueue_repost(cfg,"site",args,t)?
+            let _=change_post(cfg,"site",p.id,"cancel",0,t)?
+            let other=enqueue_repost(cfg,"site",approve_repost(raw,review,"second"),t)?
+            let old:Option<Post> = try change_post(cfg,"site",p.id,"publish",0,t)
+            assert old.is_none()
+            let corrupt=Post {media:r#"{"media_type":"repost"}"#,..other.clone()}
+            assert publish_as(cfg,cfg.accounts[0],corrupt,t).state=="failed"
+            assert deliver_one(next,t)?
+            let failed=list_posts("site","failed",5)?
+            assert failed.len()==1 && failed[0].note.contains("account changed")
+            let slot=std.json.Value.parse(r#"{"account":"fed","days":"daily","local_time":"15:00","timezone":"UTC"}"#)?
+            let _=add_slot(cfg,"site",slot)?
+            let v=std.json.Value.parse(r#"{"account":"fed","remote_id":"1002","next_slot":true}"#)?
+            let r=preview_repost(cfg,"site",v,t)?
+            let taken=qp_insert_post("site","fed","queued",r.due_ms,r.due_ms,"another","")?
+            let occupied:Option<Post> = try enqueue_repost(cfg,"site",approve_repost(v,r,"slot"),t)
+            assert occupied.is_none()
+            assert change_post(cfg,"site",taken.id,"cancel",0,t)?.state=="cancelled"
+            let booked=enqueue_repost(cfg,"site",approve_repost(v,r,"slot"),t)?
+            assert booked.due_ms==r.due_ms
+            assert enqueue_repost(cfg,"site",approve_repost(v,r,"slot"),t)?.id==booked.id
+        }
+    }
+}
+
+test "delayed reposts are scoped to their native originals and stop if edited or untracked" {
+    provide {std.sys.Host,sql.sqlite.Memory,NoNetworkAllowed} {
+        provide {std.sys.MemFs()} {
+            migrate()?
+            let cfg=repost_test_config()
+            let t=now()
+            let posted=qp_insert_post("site","fed","sending",t,t,"First publication","")?
+            complete(cfg,posted,sent("1001","https://social.example/@studio/1001"),t)?
+            let own=std.json.Value.parse("""
+                {"account":"fed","post_id":${posted.id},"delay_minutes":60}
+                """)?
+            let r=preview_repost(cfg,"site",own,t+4)?
+            assert r.ready && r.original=="First publication" && r.due_ms==t+HOUR && r.remote_id=="1001"
+            let cross:Option<RepostReview> = try preview_repost(cfg,"other",own,t)
+            assert cross.is_none()
+            let late:Option<RepostReview> = try preview_repost(cfg,"site",own,t+HOUR+1)
+            assert late.is_none()
+            let saved=enqueue_repost(cfg,"site",approve_repost(own,r),t)?
+            assert saved.due_ms==r.due_ms
+            let _=sql"UPDATE posts SET body='Changed after review' WHERE id=${posted.id}".exec()?
+            assert deliver_one(cfg,t+HOUR)?
+            assert list_posts("site","failed",5)?[0].note.contains("original changed")
+            let track=sql"""
+                INSERT INTO tracked_posts(project,account,network,platform,remote_id,title,created_ms)
+                VALUES('site','fed','mastodon','mastodon','1003','Another original',$t) RETURNING *
+                """.returning_one<Tracked>()?
+            let tracked=std.json.Value.parse("""
+                {"account":"fed","track_id":${track.id},"delay_minutes":120}
+                """)?
+            let review=preview_repost(cfg,"site",tracked,t)?
+            assert review.ready && review.original=="Another original" && review.due_ms==t+2*HOUR
+            let _=enqueue_repost(cfg,"site",approve_repost(tracked,review,"track-review"),t)?
+            let _=stop_tracking("site",track.id)?
+            assert deliver_one(cfg,t+2*HOUR)?
+            assert list_posts("site","failed",10)?.len()==2
+        }
+    }
+}
+
+test "unconfirmed reposts require reconciliation and never turn into authored content or ordinary retries" {
+    provide {std.sys.Host,sql.sqlite.Memory,RepostContracts} {
+        provide {std.sys.MemFs()} {
+            migrate()?
+            let cfg=repost_test_config()
+            let t=now()
+            let args=std.json.Value.parse(r#"{"account":"fed","remote_id":"1006"}"#)?
+            let r=preview_repost(cfg,"site",args,t)?
+            let p=enqueue_repost(cfg,"site",approve_repost(args,r),t)?
+            assert deliver_one(cfg,t)?
+            assert list_posts("site","uncertain",1)?[0].id==p.id
+            assert !deliver_one(cfg,t+3*HOUR)?
+            let retry:Option<Post> = try change_post(cfg,"site",p.id,"retry",0,t)
+            assert retry.is_none()
+            let v=std.json.Value.parse(r#"{"state":"sent","remote_id":"9006"}"#)?
+            let confirmed=reconcile(cfg,"site",p.id,v,t+MINUTE)?
+            assert confirmed.state=="sent" && confirmed.remote_id=="9006" && !editable(confirmed)
+            assert sql"SELECT count(*) FROM tracked_posts".scalar<i64>()?==0
+            assert !preview_repost(cfg,"site",args,t+HOUR)?.ready
+        }
+    }
+}

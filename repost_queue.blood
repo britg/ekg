@@ -1,0 +1,206 @@
+namespace ekg
+
+@derive(std.Json)
+priv struct RepostJob {
+    network:str,remote:str,binding:str,source_key:str,post_id:i64=0,track_id:i64=0,request_key:str,review_token:str,
+}
+
+@derive(std.Json)
+priv struct RepostReview {
+    project:str,account:str,actor:str,network:str,remote_id:str,post_id:i64,track_id:i64,
+    original:str,link:str,visibility:str,permission:str,due_ms:i64,scheduled_at:str,
+    effect:str,ready:bool,paused:bool,warnings:Vec<str>,review_token:str,
+}
+
+priv struct RepostInput {
+    post_id:i64=0,track_id:i64=0,remote:str="",account:str,visibility:str="",due_ms:i64=0,
+    next_slot:bool=false,delay_minutes:i64=0,
+}
+
+priv struct RepostOriginal {remote:str,text:str="",link:str="",at_ms:i64=0}
+priv struct RepostPlan {review:RepostReview,job:RepostJob}
+
+priv fn read_repost(v:std.json.Value) -> RepostInput needs {std.sys.Fs} fails {Invalid} {
+    let source=integer(v,"post_id",0)
+    let track=integer(v,"track_id",0)
+    let remote=get(v,"remote_id").trim()
+    let paths:i64=0
+    if source>0 {paths+=1}
+    if track>0 {paths+=1}
+    if !remote.is_empty() {paths+=1}
+    if paths!=1 || source<0 || track<0 || remote.len()>512 {
+        fail Invalid {reason:"Choose one original using a sent post_id, an active track_id or a native remote_id."}
+    }
+    let scheduled=get(v,"scheduled_at").trim()
+    let slot=field(v,"next_slot").as_bool() ?? false
+    let minutes=integer(v,"delay_minutes",0)
+    let ms=integer(v,"due_ms",0)
+    if minutes<0 || minutes>525600 || minutes>0 && !remote.is_empty() {
+        fail Invalid {reason:"For a delay of 1–525600 minutes from publication, use a sent or tracked post with a known time."}
+    }
+    if ms<0 || ms>MAX_TIME || ms>0 && !scheduled.is_empty() || (ms>0 || !scheduled.is_empty()) && (slot || minutes>0) || slot && minutes>0 {
+        fail Invalid {reason:"Choose one delivery time using scheduled_at, due_ms, delay_minutes or next_slot."}
+    }
+    let due=if !scheduled.is_empty() {local_schedule(scheduled,get(v,"timezone"))?} else {ms}
+    if !scheduled.is_empty() && due<=0 {fail Invalid {reason:"Use a valid future delivery time."}}
+    RepostInput {post_id:source,track_id:track,remote,account:get(v,"account"),visibility:get(v,"visibility").trim(),
+        due_ms:due,delay_minutes:minutes,next_slot:slot}
+}
+
+priv fn repost_request_key(project:str,input:RepostInput) -> str {
+    content_digest(launch_tuple(["repost-v1",project.clone(),input.account.clone(),"${input.post_id}","${input.track_id}",
+        input.remote.clone(),input.visibility.clone(),"${input.due_ms}","${input.next_slot}","${input.delay_minutes}"]))
+}
+
+priv fn repost_source_key(original:RepostOriginal) -> str {
+    content_digest(launch_tuple([original.remote.clone(),original.text.clone(),original.link.clone(),"${original.at_ms}"]))
+}
+
+priv fn repost_kind(m:Attachments) -> bool {
+    m.repost.is_some() || m.media_type=="repost"
+}
+
+priv fn original_repost(tx:sql.Tx,cfg:Settings,project:str,a:Account,input:RepostInput) -> RepostOriginal
+    needs {sql.Db} fails {sql.Error,Invalid} {
+    if input.post_id>0 {
+        let id=input.post_id
+        let p=tx.query_opt<Post>(sql"SELECT * FROM posts WHERE project=$project AND id=$id AND state='sent'")? ??
+            fail Invalid {reason:"Choose a sent post from this project."}
+        let origin=tx.query_opt<PostOrigin>(sql"SELECT * FROM post_origins WHERE post_id=$id")? ??
+            fail Invalid {reason:"The original needs a native delivery receipt. Use a verified native ID to repost an imported post."}
+        if origin.network!=a.network || origin.remote_id!=p.remote_id || post_copy(p)?.media.repost.is_some() {
+            fail Invalid {reason:"Repost the original on its own network."}
+        }
+        if a.network=="mastodon" {
+            let from=account(cfg,project,p.target) ?? fail Invalid {reason:"Reconnect the original Mastodon account."}
+            if from.base!=a.base || live_binding(from)!=origin.binding {
+                fail Invalid {reason:"Mastodon boost IDs are local to one server. Choose a status on this account’s server."}
+            }
+        }
+        return RepostOriginal {remote:p.remote_id,text:short(p.body,300),link:repost_https_link(p.url),at_ms:p.sent_ms}
+    }
+    if input.track_id>0 {
+        let tr=tx.query_opt<Tracked>(sql"SELECT * FROM tracked_posts WHERE project=$project AND id=${input.track_id} AND active=1")? ??
+            fail Invalid {reason:"Choose an active tracked post from this project."}
+        if tr.network!=a.network || a.network=="mastodon" && tr.account!=a.id {
+            fail Invalid {reason:"Choose the original network. For a Mastodon status use its tracking account."}
+        }
+        return RepostOriginal {remote:tr.remote_id,text:short(tr.title,300),link:repost_https_link(tr.url),at_ms:tr.created_ms}
+    }
+    RepostOriginal {remote:input.remote.clone()}
+}
+
+priv fn another_repost(tx:sql.Tx,project:str,a:Account,remote:str,except_id:i64) -> bool needs {sql.Db} fails {sql.Error} {
+    tx.scalar_opt<i64>(sql"""
+        SELECT id FROM posts WHERE project=$project AND target=${a.id} AND id<>$except_id
+          AND state IN ('queued','retry','processing','sending','sent','uncertain')
+          AND CASE WHEN json_valid(media) THEN json_extract(media,'$$.repost.remote') END=$remote
+          AND CASE WHEN json_valid(media) THEN json_extract(media,'$$.repost.network') END=${a.network}
+        LIMIT 1
+        """)?.is_some()
+}
+
+priv fn plan_repost(tx:sql.Tx,cfg:Settings,project:str,input:RepostInput,t:i64) -> RepostPlan
+    needs {sql.Db,std.sys.Fs} fails {Invalid,sql.Error} {
+    let a=account(cfg,project,input.account) ?? fail Invalid {reason:"Select a connected account from this project."}
+    let original=original_repost(tx,cfg,project,a,input)?
+    let remote=validate_repost(a,original.remote,input.visibility)?
+    let due=input.due_ms
+    if input.next_slot {due=next_opening(tx,project,a.id,t)?.due_ms}
+    if input.delay_minutes>0 {
+        if original.at_ms<=0 || original.at_ms>MAX_TIME {fail Invalid {reason:"No publication timestamp. Choose scheduled_at."}}
+        due=original.at_ms+input.delay_minutes*MINUTE
+    }
+    if due<0 || due>MAX_TIME || due>0 && due<=t {fail Invalid {reason:"Choose a future time or omit the time for an immediate repost."}}
+    let paused=queue_pause_in(tx,project,a.id)?.is_some()
+    let ready=cfg.demo || repost_capable(a)
+    let warnings:Vec<str> = []
+    if !ready {warnings.push(publishing_hint(a))}
+    if cfg.jobs_paused || paused {warnings.push("The queue is paused. Delivery waits for it to resume.")}
+    if another_repost(tx,project,a,remote,0)? {
+        ready=false
+        warnings.push("This account already has a pending, uncertain or completed repost for this original. Check Calendar.")
+    }
+    if original.text.is_empty() {warnings.push("Verify the native ID and original content at the destination. This preview did not fetch it.")}
+    if a.network=="mastodon" {warnings.push("Status IDs belong to one server. Confirm the original is visible from this account.")}
+    if a.network=="bluesky" {warnings.push("Bluesky resolves the original and its current content identifier at delivery.")}
+    if a.network=="x" {warnings.push("X may charge for account verification and repost requests.")}
+    let request_key=repost_request_key(project,input)
+    let binding=live_binding(a)
+    let when=if due==0 {"now"} else {stamp(due)}
+    let review_token=content_digest(launch_tuple([request_key.clone(),binding.clone(),remote.clone(),when.clone(),
+        original.text.clone(),original.link.clone(),"${original.at_ms}"]))
+    let job=RepostJob {network:a.network.clone(),remote:remote.clone(),binding,source_key:if input.remote.is_empty() {repost_source_key(original)} else {""},request_key,review_token:review_token.clone(),
+        post_id:input.post_id,track_id:input.track_id}
+    let review=RepostReview {project:project.clone(),account:a.id.clone(),actor:first(a.subject_handle,a.actor),network:a.network.clone(),
+        remote_id:remote,post_id:input.post_id,track_id:input.track_id,original:original.text,link:original.link,
+        permission:repost_scopes(a.network),visibility:input.visibility.clone(),due_ms:due,scheduled_at:when,
+        effect:"Reshare the original from this account. No new caption, copied media or first comment will be posted.",
+        ready,paused:paused || cfg.jobs_paused,warnings,review_token}
+    RepostPlan {review,job}
+}
+
+priv fn preview_repost(cfg:Settings,project:str,v:std.json.Value,t:i64) -> RepostReview
+    needs {sql.Db,std.sys.Fs} fails {Invalid,sql.Error} {
+    let input=read_repost(v)?
+    sql.tx({mut tx => plan_repost(tx,cfg,project,input,t)?.review})?
+}
+
+priv fn enqueue_repost(cfg:Settings,project:str,v:std.json.Value,t:i64) -> Post
+    needs {sql.Db,std.sys.Fs} fails {Invalid,sql.Error} {
+    let key=get(v,"idempotency_key")
+    let review=get(v,"review_token")
+    if !(field(v,"confirm").as_bool() is .Some(true)) || key.trim().is_empty() || key.len()>128 || !no_lines(key) || review.is_empty() {
+        fail Invalid {reason:"Review the repost, obtain approval and send its review_token with confirm=true and a stable idempotency_key."}
+    }
+    let input=read_repost(v)?
+    let target=input.account
+    sql.tx_write({mut tx =>
+        let existing=tx.query_opt<Post>(sql"SELECT * FROM posts WHERE project=$project AND target=$target AND dedupe=$key")?
+        if existing is .Some(saved) {
+            let job=post_copy(saved)?.media.repost ?? fail Invalid {reason:"That key belongs to another post."}
+            if job.request_key!=repost_request_key(project,input) || job.review_token!=review {
+                fail Invalid {reason:"That idempotency key belongs to a different repost."}
+            }
+            return saved
+        }
+        let plan=plan_repost(tx,cfg,project,input,t)?
+        if plan.review.review_token!=review {fail Invalid {reason:"The account, original or delivery time changed. Preview the repost again."}}
+        if !plan.review.ready {fail Invalid {reason:std.text.join(plan.review.warnings," ")}}
+        let due=if plan.review.due_ms==0 {t} else {plan.review.due_ms}
+        // Legacy workers must stop before dispatch rather than send a caption.
+        let payload=std.json.encode(Attachments {media_type:"repost",parent_required:true,repost:.Some(plan.job),visibility:input.visibility.clone()})
+        let body="Repost · ${plan.review.network} · ${plan.review.remote_id}"
+        tx.returning_one<Post>(sql"""
+            INSERT INTO posts(project,created_ms,due_ms,target,body,media,campaign,state,next_ms,note,dedupe)
+            VALUES($project,$t,$due,$target,$body,$payload,'','queued',$due,'',$key) RETURNING *
+            """)?
+    })?
+}
+
+priv fn checked_repost(tx:sql.Tx,cfg:Settings,p:Post,a:Account,m:Attachments) -> RepostJob
+    needs {sql.Db} fails {sql.Error,Invalid} {
+    let job=m.repost ?? fail Invalid {reason:"Missing repost details."}
+    if m.media_type!="repost" || !m.parent_required || !m.reply_to.is_empty() || m.thread_id!=0 || m.inbox_id!=0 ||
+       !m.urls.is_empty() || !m.first_comment.is_empty() || !m.link.is_empty() || !p.remote_id.is_empty() {
+        fail Invalid {reason:"Check this repost receipt and its original before retrying."}
+    }
+    if job.network!=a.network || job.binding!=live_binding(a) || a.id!=p.target {
+        fail Invalid {reason:"The account changed after approval. Reconnect the approved account or create a new repost."}
+    }
+    let source=original_repost(tx,cfg,p.project,a,RepostInput {account:a.id.clone(),remote:job.remote.clone(),post_id:job.post_id,track_id:job.track_id})?
+    if !job.source_key.is_empty() && repost_source_key(source)!=job.source_key ||
+       validate_repost(a,source.remote,m.visibility)?!=job.remote || another_repost(tx,p.project,a,job.remote,p.id)? {
+        fail Invalid {reason:"The original changed or was already reposted. Review this destination first."}
+    }
+    job.clone()
+}
+
+priv fn deliver_repost(cfg:Settings,a:Account,p:Post,m:Attachments,t:i64) -> Delivery
+    needs {sql.Db,Transport} fails {sql.Error} {
+    let job=sql.tx({mut tx => checked_repost(tx,cfg,p,a,m)?}) catch {
+        Invalid {reason} => return failed(reason)
+        _ => ?
+    }
+    publish_repost(a,p,job.remote,t)
+}

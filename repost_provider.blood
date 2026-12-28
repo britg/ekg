@@ -1,0 +1,422 @@
+namespace ekg
+
+// Native repost (boost / reshare) delivery adapters and validation helpers.
+//
+// Supported providers and verified official API contracts:
+// - Mastodon: POST {base}/api/v1/statuses/{id}/reblog (scope: write:statuses;
+//   optional form param visibility: public | unlisted | private).
+// - Bluesky: GET https://public.api.bsky.app/xrpc/com.atproto.identity.resolveHandle
+//   (when target uses a handle), GET https://public.api.bsky.app/xrpc/app.bsky.feed.getPosts
+//   to resolve and verify the current CID for the exact post AT-URI, then
+//   POST {pds}/xrpc/com.atproto.server.createSession and
+//   POST {pds}/xrpc/com.atproto.repo.createRecord (collection: app.bsky.feed.repost).
+// - X: GET https://api.x.com/2/users/me to verify the authenticated user id,
+//   then POST https://api.x.com/2/users/{id}/retweets with {"tweet_id":"..."}
+//   (OAuth 2.0 scopes: users.read tweet.read tweet.write).
+// - Threads: POST https://graph.threads.com/{version}/{media_id}/repost using
+//   Authorization: Bearer header (scopes: threads_basic threads_content_publish).
+
+priv fn repost_supported(network: str) -> bool {
+    names("mastodon bluesky x threads").contains(network)
+}
+
+priv fn repost_scopes(network: str) -> str {
+    match network {
+        "mastodon" => "write:statuses"
+        "bluesky" => "com.atproto.repo.createRecord (app.bsky.feed.repost)"
+        "x" => "users.read tweet.read tweet.write"
+        "threads" => "threads_basic threads_content_publish"
+        _ => ""
+    }
+}
+
+priv fn repost_https_origin(origin: str) -> bool {
+    allowed_address(origin) && origin.starts_with("https://") && origin.split("/").len() == 3 &&
+        !origin.contains("?") && !origin.contains("#")
+}
+
+priv fn repost_numeric_id(raw: str, max_len: u64) -> bool {
+    !raw.is_empty() && raw.len() <= max_len && digits(raw) && raw.byte(0) != '0'
+}
+
+priv fn repost_valid_did(s: str) -> bool {
+    if !can_address(s) || s.len() > 256 || !s.starts_with("did:") { return false }
+    let parts = s.split(":")
+    if parts.len() < 3 || parts[1].is_empty() || parts[2].is_empty() { return false }
+    for i in 0..parts[1].len() {
+        let c = parts[1].byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9') { return false }
+    }
+    for j in 2..parts.len() {
+        let seg = parts[j]
+        if seg.is_empty() { return false }
+        for i in 0..seg.len() {
+            let c = seg.byte(i)
+            if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+                 c == '.' || c == '-' || c == '_' || c == '%') { return false }
+        }
+    }
+    true
+}
+
+priv fn repost_valid_handle(s: str) -> bool {
+    if !can_address(s) || s.len() > 253 || !s.contains(".") || s.starts_with(".") || s.ends_with(".") || s.contains("..") {
+        return false
+    }
+    for label in s.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..label.len() {
+            let c = label.byte(i)
+            if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') { return false }
+        }
+    }
+    true
+}
+
+priv fn repost_valid_cid(s: str) -> bool {
+    if !can_address(s) || s.len() > 256 || s.starts_with("-") { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn repost_https_link(link: str) -> str {
+    if link.starts_with("https://") && link.len() <= 2048 && allowed_address(link) { link.clone() } else { "" }
+}
+
+priv fn repost_origin_check(a: Account) fails { Invalid } {
+    if !repost_supported(a.network) {
+        fail Invalid { reason: "Native repost is supported on Mastodon, Bluesky, X and Threads" }
+    }
+    if a.network == "mastodon" && !repost_https_origin(a.base) {
+        fail Invalid { reason: "Mastodon repost requires an exact HTTPS instance origin in base" }
+    }
+    if a.network == "bluesky" {
+        if a.actor.trim().is_empty() || !no_lines(a.actor) {
+            fail Invalid { reason: "Bluesky repost requires the connected handle or DID in actor" }
+        }
+        if !a.base.is_empty() && !repost_https_origin(a.base) {
+            fail Invalid { reason: "Bluesky custom PDS base must be an exact HTTPS origin" }
+        }
+    }
+    if a.network == "threads" && !a.version.is_empty() && !slug(a.version) {
+        fail Invalid { reason: "Threads API version must be a valid version slug" }
+    }
+}
+
+priv fn repost_capable(a: Account) -> bool {
+    if !repost_supported(a.network) || !publish_capable(a) { return false }
+    (try repost_origin_check(a)).is_ok()
+}
+
+priv fn repost_target(a: Account, raw: str) -> str fails { Invalid } {
+    if !repost_supported(a.network) {
+        fail Invalid { reason: "Native repost is supported on Mastodon, Bluesky, X and Threads" }
+    }
+    if !no_lines(raw) {
+        fail Invalid { reason: "Supply a single native post id" }
+    }
+    let id = raw.trim()
+    if !can_address(id) || id.contains("\\") || id.contains("\t") {
+        fail Invalid { reason: "Supply a single native post id" }
+    }
+    if a.network == "bluesky" {
+        if id.contains("#") { fail Invalid { reason: "Bluesky post reference cannot contain a fragment" } }
+        if id.starts_with("https://bsky.app/profile/") {
+            let base = id.split("?")[0]
+            let parts = base.split("/")
+            if parts.len() != 7 || parts[5] != "post" {
+                fail Invalid { reason: "Use a Bluesky post URL or at://did:…/app.bsky.feed.post/record-key" }
+            }
+            id = "at://${parts[4]}/app.bsky.feed.post/${parts[6]}"
+        }
+        if id.contains("?") {
+            fail Invalid { reason: "Use a Bluesky post URL or at://did:…/app.bsky.feed.post/record-key" }
+        }
+        let parts = id.split("/")
+        if parts.len() != 5 || !id.starts_with("at://") || parts[3] != "app.bsky.feed.post" || !slug(parts[4]) {
+            fail Invalid { reason: "Use a Bluesky post URL or at://did:…/app.bsky.feed.post/record-key" }
+        }
+        let repo = parts[2]
+        if !(repost_valid_did(repo) || repost_valid_handle(repo)) {
+            fail Invalid { reason: "Bluesky post URI must identify a valid DID or handle" }
+        }
+        return id
+    }
+    let max_len: u64 = match a.network {
+        "x" => 32
+        "threads" => 64
+        _ => 128
+    }
+    if !repost_numeric_id(id, max_len) {
+        fail Invalid { reason: "Enter the numeric ${a.network} post id" }
+    }
+    id
+}
+
+priv fn repost_visibility(network: str, raw: str) -> str fails { Invalid } {
+    let vis = raw.trim()
+    if vis.is_empty() { return "" }
+    if network != "mastodon" {
+        fail Invalid { reason: "Visibility overrides are only supported for Mastodon reposts" }
+    }
+    if !names("public unlisted private").contains(vis) {
+        fail Invalid { reason: "Mastodon repost visibility must be public, unlisted or private" }
+    }
+    vis
+}
+
+priv fn repost_media_visibility(network: str, media_json: str) -> str fails { Invalid } {
+    let raw = media_json.trim()
+    if raw.is_empty() { return "" }
+    let data = std.json.Value.parse(raw) ?? fail Invalid { reason: "Invalid repost options" }
+    if !data.is_object() { fail Invalid { reason: "Invalid repost options" } }
+    if data.get_view("visibility") is .Some(item) {
+        if item.is_null() { return "" }
+        let value = item.as_str() ?? fail Invalid { reason: "Use a string for visibility" }
+        return repost_visibility(network, value)?
+    }
+    ""
+}
+
+priv fn validate_repost(a: Account, remote: str, visibility: str = "") -> str fails { Invalid } {
+    repost_origin_check(a)?
+    let _ = repost_visibility(a.network, visibility)?
+    repost_target(a, remote)?
+}
+
+priv fn sanitize_repost_id(network: str, raw: str, expected_did: str = "") -> Option<str> {
+    if !no_lines(raw) || raw != raw.trim() || !can_address(raw) { return .None }
+    let id = raw.clone()
+    match network {
+        "mastodon" => if repost_numeric_id(id, 128) { .Some(id) } else { .None }
+        "threads" => if repost_numeric_id(id, 64) { .Some(id) } else { .None }
+        "x" => {
+            if repost_numeric_id(id, 32) { return .Some(id) }
+            if id.starts_with("x-repost:") {
+                let parts = id.split(":")
+                if parts.len() == 3 && repost_numeric_id(parts[1], 32) && repost_numeric_id(parts[2], 32) {
+                    return .Some(id)
+                }
+            }
+            .None
+        }
+        "bluesky" => {
+            let parts = id.split("/")
+            if parts.len() != 5 || !id.starts_with("at://") || !repost_valid_did(parts[2]) ||
+               parts[3] != "app.bsky.feed.repost" || !slug(parts[4]) {
+                return .None
+            }
+            if !expected_did.is_empty() && parts[2] != expected_did { return .None }
+            .Some(id)
+        }
+        _ => .None
+    }
+}
+
+priv fn repost_mastodon(a: Account, target: str, visibility: str) -> Delivery needs { Transport } {
+    let fields: Vec<(str, str)> = []
+    if !visibility.is_empty() { fields.push(("visibility", visibility.clone())) }
+    let endpoint = "${a.base}/api/v1/statuses/${url(target)}/reblog"
+    let res = Transport.send(form_post(endpoint, bearer(a.secret), fields))
+    if !accepted(res) { return rejection(res, false) }
+    let data = response_data(res)
+    if !data.is_object() { return uncertain("Mastodon accepted the repost without a status payload") }
+    let rid = sanitize_repost_id("mastodon", field(data, "id").as_str() ?? "") ??
+        return uncertain("Mastodon accepted the repost without a valid reblog id")
+    let boosted = field(data, "reblog")
+    if boosted.is_object() {
+        let orig = field(boosted, "id").as_str() ?? ""
+        if orig != target { return uncertain("Mastodon returned a reblog for a different status", rid) }
+        if field(boosted, "reblogged").as_bool() is .Some(false) {
+            return uncertain("Mastodon did not confirm the repost", rid)
+        }
+        if field(boosted, "reblogged").as_bool().is_none() && (field(data, "reblogged").as_bool() is .Some(false)) {
+            return uncertain("Mastodon did not confirm the repost", rid)
+        }
+    } else if !(field(data, "reblogged").as_bool() is .Some(true)) {
+        return uncertain("Mastodon did not confirm the repost", rid)
+    }
+    let link = repost_https_link(first(get(data, "url"), get(boosted, "url")))
+    sent(rid, link)
+}
+
+priv fn bsky_resolve_post(target: str) -> (str, str, str, str) needs { Transport } fails { Invalid, Delivery } {
+    let parts = target.split("/")
+    let repo = parts[2].clone()
+    let rkey = parts[4].clone()
+    if !repo.starts_with("did:") {
+        let lookup = Transport.send(Outgoing {
+            address: "https://public.api.bsky.app/xrpc/com.atproto.identity.resolveHandle?handle=${url(repo)}",
+            timeout_ms: 10000,
+        })
+        if !accepted(lookup) { fail rejection(lookup, true) }
+        let did = field(response_data(lookup), "did").as_str() ?? ""
+        if !repost_valid_did(did) { fail Invalid { reason: "Could not resolve Bluesky post author DID" } }
+        repo = did
+    }
+    let resolved = "at://$repo/app.bsky.feed.post/$rkey"
+    let lookup = Transport.send(Outgoing {
+        address: "https://public.api.bsky.app/xrpc/app.bsky.feed.getPosts?uris=${url(resolved)}",
+        timeout_ms: 10000,
+    })
+    if !accepted(lookup) { fail rejection(lookup, true) }
+    let matched = std.json.Value.Null
+    for item in items(field(response_data(lookup), "posts")) {
+        if (field(item, "uri").as_str() ?? "") == resolved {
+            matched = item.clone()
+            break
+        }
+    }
+    if !matched.is_object() { fail Invalid { reason: "Bluesky target post not found or unavailable" } }
+    let rec = field(matched, "record")
+    if rec.is_object() {
+        let kind = field(rec, "$$type").as_str() ?? ""
+        if !kind.is_empty() && kind != "app.bsky.feed.post" {
+            fail Invalid { reason: "Bluesky target record is not a post" }
+        }
+    }
+    let cid = field(matched, "cid").as_str() ?? ""
+    if !repost_valid_cid(cid) { fail Invalid { reason: "Bluesky did not return a valid CID for the target post" } }
+    (resolved, cid, repo, rkey)
+}
+
+priv fn repost_bluesky(a: Account, target: str, t: i64) -> Delivery needs { Transport } {
+    let created = stamp(t)
+    if created.is_empty() { return failed("Invalid repost timestamp") }
+    let (resolved, cid, target_did, target_rkey) = bsky_resolve_post(target) catch {
+        Invalid { reason } => return failed(reason)
+        d => return d
+    }
+    let session = bsky_session(a)
+    if !accepted(session) { return rejection(session, true) }
+    let user = response_data(session)
+    let did = field(user, "did").as_str() ?? ""
+    let jwt = field(user, "accessJwt").as_str() ?? ""
+    let handle = field(user, "handle").as_str() ?? ""
+    if !repost_valid_did(did) || jwt.is_empty() || !no_lines(jwt) || jwt.contains(" ") {
+        return failed("Bluesky session could not be established")
+    }
+    if !a.subject_id.is_empty() && a.subject_id != did {
+        return failed("Bluesky session DID does not match the connected account")
+    }
+    let actor = a.actor.trim()
+    if actor.starts_with("did:") && actor != did {
+        return failed("Bluesky session DID does not match the configured actor")
+    }
+    if !handle.is_empty() && actor != did && lower(actor) != lower(handle) {
+        return failed("Bluesky session handle does not match the configured actor")
+    }
+    let subject = std.json.object()
+    subject.push("uri", quoted(resolved))
+    subject.push("cid", quoted(cid))
+    let record = std.json.object()
+    record.push("$$type", quoted("app.bsky.feed.repost"))
+    record.push("subject", subject.finish())
+    record.push("createdAt", quoted(created))
+    let body = """
+        {"repo":${j(did)},"collection":"app.bsky.feed.repost","record":${record.finish().encode()}}
+        """
+    let root = first(a.base, BSKY_HOST)
+    let res = Transport.send(json_post("$root/xrpc/com.atproto.repo.createRecord", bearer(jwt), body))
+    if !accepted(res) { return rejection(res, false) }
+    let data = response_data(res)
+    let uri = sanitize_repost_id("bluesky", field(data, "uri").as_str() ?? "", did) ??
+        return uncertain("Missing or mismatched Bluesky repost record URI")
+    let repost_cid = field(data, "cid").as_str() ?? ""
+    if !field(data, "cid").is_null() && !repost_valid_cid(repost_cid) {
+        return uncertain("Bluesky returned an invalid repost CID", uri)
+    }
+    let link = repost_https_link("https://bsky.app/profile/${url(target_did)}/post/${url(target_rkey)}")
+    let delivery = sent(uri, link)
+    delivery.cid = repost_cid
+    delivery
+}
+
+priv fn repost_x(a: Account, target: str) -> Delivery needs { Transport } {
+    let me = Transport.send(Outgoing {
+        address: "https://api.x.com/2/users/me",
+        headers: bearer(a.secret),
+        timeout_ms: 10000,
+    })
+    if !accepted(me) { return rejection(me, true) }
+    let who = field(response_data(me), "data")
+    let uid = field(who, "id").as_str() ?? ""
+    let username = field(who, "username").as_str() ?? ""
+    if !repost_numeric_id(uid, 32) {
+        return failed("X did not return a valid authenticated user id")
+    }
+    if !a.subject_id.is_empty() && a.subject_id != uid {
+        return failed("The authenticated X account does not match the connected identity")
+    }
+    let actor = a.actor.trim()
+    if !actor.is_empty() {
+        if digits(actor) {
+            if actor != uid { return failed("The authenticated X account does not match the configured actor") }
+        } else {
+            let expected = lower(actor)
+            let actual = lower(username)
+            if actual.is_empty() || expected != actual && expected != "@$actual" {
+                return failed("The authenticated X account does not match the configured actor")
+            }
+        }
+    }
+    let body = """
+        {"tweet_id":${j(target)}}
+        """
+    let res = Transport.send(json_post("https://api.x.com/2/users/$uid/retweets", bearer(a.secret), body))
+    if !accepted(res) { return rejection(res, false) }
+    let data = field(response_data(res), "data")
+    if !(field(data, "retweeted").as_bool() is .Some(true)) {
+        return uncertain("X accepted the request without confirming the repost")
+    }
+    let raw_id = first(field(data, "rest_id").as_str() ?? "", field(data, "id").as_str() ?? "")
+    if !raw_id.is_empty() || !field(data, "rest_id").is_null() || !field(data, "id").is_null() {
+        let rid = sanitize_repost_id("x", raw_id) ?? return uncertain("X returned an invalid repost id")
+        if rid != target && !rid.starts_with("x-repost:") {
+            return sent(rid, repost_https_link("https://x.com/i/status/${url(rid)}"))
+        }
+    }
+    sent("x-repost:$uid:$target", repost_https_link("https://x.com/i/status/${url(target)}"))
+}
+
+priv fn repost_threads(a: Account, target: str) -> Delivery needs { Transport } {
+    let res = graph_post(a, "${url(target)}/repost", [])
+    if !accepted(res) {
+        if res.status == 400 && integer(field(response_data(res), "error"), "code", 0) == 190 {
+            return Delivery { state: "failed", note: "HTTP 400 · token expired, reconnect the account", unauthorized: true }
+        }
+        return rejection(res, false)
+    }
+    let data = response_data(res)
+    if !data.is_object() || field(data, "error").is_object() {
+        return uncertain("Threads accepted the repost with an unexpected payload")
+    }
+    let rid = sanitize_repost_id("threads", field(data, "id").as_str() ?? "") ??
+        return uncertain("Threads accepted the repost without a valid repost id")
+    sent(rid, repost_https_link(get(data, "permalink")))
+}
+
+priv fn publish_repost(a: Account, p: Post, remote: str, t: i64) -> Delivery needs { Transport } {
+    if !no_lines(p.remote_id) || !p.remote_id.trim().is_empty() {
+        let existing = p.remote_id.trim()
+        let saved = if no_lines(p.remote_id) && can_address(existing) { existing } else { "" }
+        return uncertain("Verify the existing repost receipt before retrying.", saved)
+    }
+    if !repost_supported(a.network) { return failed("Native repost is unsupported on ${a.network}") }
+    if !publish_capable(a) { return failed("Publishing credential missing or account is read-only") }
+    repost_origin_check(a) catch { Invalid { reason } => return failed(reason) }
+    let target = repost_target(a, remote) catch { Invalid { reason } => return failed(reason) }
+    let vis = repost_media_visibility(a.network, p.media) catch { Invalid { reason } => return failed(reason) }
+    match a.network {
+        "mastodon" => repost_mastodon(a, target, vis)
+        "bluesky" => repost_bluesky(a, target, t)
+        "x" => repost_x(a, target)
+        "threads" => repost_threads(a, target)
+        _ => failed("Native repost is unsupported on ${a.network}")
+    }
+}
