@@ -2,6 +2,8 @@
 
 [Build ekg](../.github/workflows/build.yml) builds, packages and verifies Linux x86-64 and arm64 on pull requests. A manual run also builds Apple Silicon and uploads the requested archives. Each job checks the pinned Blood download before compiling. The [hosted runner list](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) identifies native arm64 labels.
 
+After publishing, [verify the public setup prompt](agent-setup.md) in a clean directory. Check the installed skill, both MCP transports, a real request, a public audience baseline and a second setup run with the same credentials.
+
 ## Pin the release revision
 
 Start with a clean checkout of the merged release commit. Compare the version in [`src/runtime/common.blood`](../src/runtime/common.blood), `package.blood` and `site/install.sh`.
