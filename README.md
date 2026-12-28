@@ -786,7 +786,11 @@ Each row represents one standalone link or a confirmed launch delivery. The repo
 
 Follow `next` to inspect a linked failure or fetch another page. To repeat a measurement, use the returned window as `--from-ms` (inclusive) and `--to-ms` (exclusive) without `--range`. Tags can be copied, and consent or sampling can hide activity. These observations cannot establish causation.
 
+For a tracked launch delivery, `ekg post stats --goal signup` returns its local post ID and a read-only follow-up for the same observation window. A provider post without a matching local delivery has no launch link. Shared campaign names alone cannot identify a post.
+
 ## What changed after launch?
+
+Choose a launch or a local post ID to see `selected_links` for its after window. For example, `ekg compare --post-id 42 --goal signup --minutes 60` shows tagged visits for that post separately from project-wide before and after totals. A missing rate means there were no qualifying visits. Use the returned `next` call to inspect links and errors.
 
 Open **Before and after** or use the read-only `compare` MCP prompt in the observe or social profile. With no timestamp, ekg uses the latest deployment. Choose one boundary per request. A launch starts at its earliest confirmed delivery. Use `--post-id` to isolate the time a specific copy went out.
 
