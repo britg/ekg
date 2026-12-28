@@ -1,0 +1,70 @@
+namespace ekg
+
+// OTLP allows a resource and a data point, span or log to use the same
+// label. The record is more specific and keeps the unqualified key. Keep
+// earlier values under a distinct key so the resource still identifies a
+// series. Always do this *after* redaction with the original attribute names.
+priv fn distinct_otel_fields(cleaned:std.json.Value) -> Option<std.json.Value> {
+    let .Object {keys,values}=cleaned else {return .None}
+    if keys.len()<2 {return .None}
+    let last:Map<str,u64> = Map.new()
+    for i in 0..keys.len() {last.insert(keys[i].clone(),i)}
+    if last.len()==keys.len() {return .None}
+    let next:Map<str,u64> = Map.new()
+    let out=std.json.object()
+    for i in 0..keys.len() {
+        let k=keys[i]
+        if (last.get(k) ?? i)==i {
+            out.push(k,values[i])
+            continue
+        }
+        let index:u64=next.get(k) ?? 1
+        let alias=if index==1 {"resource.$k"} else {"resource.$index.$k"}
+        while last.get_view(alias).is_some() {
+            index+=1
+            alias="resource.$index.$k"
+        }
+        next.insert(k.clone(),index+1)
+        last.insert(alias.clone(),i)
+        out.push(alias,values[i])
+    }
+    .Some(out.finish())
+}
+
+priv fn encoded_otel_attrs(raw:std.json.Value) -> str {
+    let safe=clean_value("",raw,0)
+    if distinct_otel_fields(safe) is .Some(unique) {return unique.encode()}
+    safe.encode()
+}
+
+// Existing versions flattened these keys. SQLite's path lookup selected
+// the first occurrence, and the JSON reader selected the last. Touch only
+// conflicting records and rebuild affected metric identities atomically.
+priv fn migrate_otel_fields() needs {sql.Db} fails {sql.Error} {
+    if sql"SELECT count(*) FROM data_migrations WHERE name='distinct-otel-fields-v1'".scalar<i64>()?>0 {return}
+    sql.tx_write({mut tx =>
+        let added=tx.exec(sql"INSERT OR IGNORE INTO data_migrations(name) VALUES('distinct-otel-fields-v1')")?
+        if added==1 {
+            let after:i64=0
+            while true {
+                let page=tx.query_as<Signal>(sql"""
+                    SELECT * FROM signals WHERE id>$after AND kind IN ('metric','span','log')
+                      AND attrs!='{}' ORDER BY id LIMIT 128
+                    """)?
+                for s in page {
+                    after=s.id
+                    let attrs=std.json.Value.parse(s.attrs) ?? continue
+                    let .Some(updated)=distinct_otel_fields(attrs) else {continue}
+                    let text=updated.encode()
+                    if text.len()>65536 {continue}
+                    let _=tx.exec(sql"UPDATE signals SET attrs=$text WHERE id=${s.id}")?
+                    if s.kind=="metric" {
+                        let _=tx.exec(sql"DELETE FROM metric_keys WHERE signal_id=${s.id}")?
+                        save_metric_key(tx,s.id,Signal {attrs:text,..s.clone()})?
+                    }
+                }
+                if page.len()<128 {break}
+            }
+        }
+    })?
+}
