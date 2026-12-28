@@ -86,7 +86,54 @@ Use a fresh shell for the production deployment so the rehearsal variables do no
 
 ## Cold backups and recovery
 
-Store archives privately outside the source tree and encrypt them in your backup system. They contain account credentials, active session data, media, messages and telemetry. Quiesce external writers and stop the collector before copying. Avoid the Docker option that removes volumes. In the `deploy` directory, this example restarts the original instance even if archiving fails.
+Store backups privately outside the source tree (`0700` directory, `0600` files) and encrypt them in your backup system. They contain account credentials, active session data, media, messages and telemetry. Quiesce external writers and stop the collector before copying. Backup, preflight, restore and cutover are owner-only local commands and are never exposed over HTTP or MCP.
+
+### Cold backup, preflight and paused restore rehearsal
+
+Stop the collector first (`ekg down --json`, `systemctl --user stop ekg.service` or `docker compose stop ekg`), then capture a cold backup covering the database, media, configuration and credentials without printing secret contents.
+
+```sh
+ekg backup create --to "$HOME/ekg-backups/pre-upgrade" \
+  --config "$HOME/.config/ekg/service.env" --json
+ekg backup preflight --from "$HOME/ekg-backups/pre-upgrade" --json
+```
+
+`ekg backup create` refuses to run while a collector holds the database lock, checkpoints the SQLite WAL, verifies database integrity and records per-file SHA-256 digests in a private `backup.json` manifest. Pass `--accounts-file FILE` (or keep `EKG_ACCOUNTS_FILE` set) to include host-configured accounts.
+
+`ekg backup preflight` checks the database, referenced media, configuration and credentials (instance keys, managed secrets, OAuth clients and heartbeat headers) against the backup directory without mutating the backup, touching `~/.ekg` or printing secret contents. It rejects symlinks, path escapes, group- or world-accessible permissions, checksum mismatches and missing components.
+
+Rehearse the restore into a **new, empty private directory** before an upgrade. `ekg backup restore` runs preflight first, refuses non-empty targets, symlinks, `~/.ekg` and overlapping paths, clears stale collector runtime records, re-keys heartbeat header filenames for the target database path and writes a `.restore-paused` hold marker.
+
+```sh
+ekg backup restore --from "$HOME/ekg-backups/pre-upgrade" \
+  --to /path/to/fresh-rehearsal --port 17331 --json
+```
+
+Start the restored copy on a separate loopback port using the `rehearsal` commands returned by `ekg backup restore` (which set `EKG_PAUSE_JOBS=1`). Even if `EKG_PAUSE_JOBS` is unset, the `.restore-paused` hold keeps background delivery, sync, monitoring, alerts and cleanup paused, and refuses `EKG_PAUSE_JOBS=0` until explicit cutover.
+
+```sh
+export EKG_HOME=/path/to/fresh-rehearsal
+export EKG_DB=/path/to/fresh-rehearsal/ekg.sqlite
+export EKG_PORT=17331
+export EKG_PAUSE_JOBS=1
+ekg up --json
+ekg doctor --json
+ekg storage stats
+ekg posts
+ekg post receipts
+ekg accounts
+```
+
+### Cutover and rollback
+
+Review all relevant projects while the rehearsal copy is paused. Reconcile any deliveries made since the snapshot with remote destinations and cancel stale queued copies. Keep one live scheduler. Never enable both the original and restored deployments against the same accounts. Recheck account credentials, especially rotating OAuth grants.
+
+- **Cut over explicitly**: confirm the original collector is stopped, stop the paused rehearsal collector (`ekg down --json`), preview with `ekg backup cutover --json`, release the hold with `ekg backup cutover --confirm --json`, then start the restored collector with `EKG_PAUSE_JOBS=0`. Due jobs become eligible immediately.
+- **Roll back**: stop the rehearsal collector (`ekg down --json`), keep the rehearsal directory paused or delete it, and restart the untouched original deployment (`ekg up --json`, `systemctl --user start ekg.service` or `docker compose up --no-build --wait -d ekg`).
+
+### Docker Compose volume archives
+
+Avoid the Docker option that removes volumes. In the `deploy` directory, this example stops the container, writes a private tar archive of `/data` and restarts the original instance even if archiving fails.
 
 ```sh
 (
@@ -131,4 +178,4 @@ systemctl --user enable --now ekg.service
 "$HOME/.local/bin/ekg" doctor --json
 ```
 
-For unattended operation, configure the host to keep the user service running after logout. Stop it before making a cold copy of `EKG_HOME` and any separate `EKG_DB` path. Keep those settings consistent across the service, MCP and CLI processes.
+For unattended operation, configure the host to keep the user service running after logout. Stop it before running `ekg backup create` or making a cold copy of `EKG_HOME` and any separate `EKG_DB` path. Keep those settings consistent across the service, MCP and CLI processes.
