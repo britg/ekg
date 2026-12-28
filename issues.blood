@@ -1,0 +1,119 @@
+namespace ekg
+
+@derive(sql.Row, std.Json)
+priv struct Issue {
+    id: i64, source: str, name: str, count: i64, first_ms: i64, last_ms: i64,
+    traces: i64, trace_id: str, state: str, changed_ms: i64,
+}
+
+priv fn issue_filter(state: str) -> str fails { Invalid } {
+    if state.is_empty() { return "active" }
+    if !names("active open resolved ignored regressed all").contains(state) {
+        fail Invalid { reason: "Use active, all, open, resolved, ignored or regressed" }
+    }
+    state.clone()
+}
+
+priv fn issues(project: str, w: Window, state: str = "active") -> Vec<Issue> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        WITH groups AS (
+            SELECT max(id) AS id,source,name,count(*) AS n,min(at_ms) AS first_ms,max(at_ms) AS last_ms,
+                count(DISTINCT nullif(trace_id,'')) AS traces
+            FROM signals WHERE project=$project AND at_ms>=${w.start} AND at_ms<${w.end} AND level IN ('error','fatal')
+            GROUP BY source,name
+        ), classified AS (
+            SELECT g.id,g.source,g.name,g.n AS count,g.first_ms,g.last_ms,g.traces,s.trace_id,
+              CASE WHEN x.state='resolved' AND g.last_ms>x.changed_ms AND g.id>x.through_id THEN 'regressed'
+                   ELSE coalesce(x.state,'open') END AS state,coalesce(x.changed_ms,0) AS changed_ms
+            FROM groups g JOIN signals s ON g.id=s.id
+            LEFT JOIN issue_states x ON x.project=$project AND x.source=g.source AND x.name=g.name
+        )
+        SELECT * FROM classified WHERE $state='all' OR state=$state OR ($state='active' AND state IN ('open','regressed'))
+        ORDER BY state='regressed' DESC,count DESC,last_ms DESC,id DESC LIMIT 200
+        """.query_as<Issue>()?
+}
+
+priv fn change_issue(project: str, id: i64, action: str, t: i64) -> str needs { sql.Db } fails { sql.Error, Invalid } {
+    let state = match action {
+        "ignore" => "ignored"
+        "resolve" => "resolved"
+        "reopen" => "open"
+        _ => fail Invalid { reason: "Use resolve, ignore or reopen" }
+    }
+    sql.tx_write({ mut tx =>
+        let sample = tx.query_opt<Signal>(sql"SELECT * FROM signals WHERE project=$project AND id=$id AND level IN ('error','fatal')")?
+        let row = sample ?? fail Invalid { reason: "Refresh the error list and choose a current issue id" }
+        let through = tx.scalar<i64>(sql"""
+            SELECT max(id) FROM signals WHERE project=$project AND source=${row.source} AND name=${row.name} AND level IN ('error','fatal')
+            """)?
+        let _ = tx.exec(sql"""
+            INSERT INTO issue_states(project,source,name,state,changed_ms,through_id)
+            VALUES($project,${row.source},${row.name},$state,$t,$through)
+            ON CONFLICT(project,source,name) DO UPDATE SET state=$state,changed_ms=$t,through_id=$through
+            """)?
+    })?
+    """
+    {"id":$id,"state":${j(state)},"changed_ms":$t}
+    """
+}
+
+priv fn issues_view(c: Panel) -> str needs { sql.Db } fails { sql.Error, Invalid } {
+    let filter = issue_filter(param(c.pairs,"state"))?
+    let tabs = ""
+    for state in names("active regressed resolved ignored all") {
+        let current = if state == filter { " aria-current=\"page\"" } else { "" }
+        tabs.push("<a href=\"${attr(filtered(c,"issues","state",state))}\"$current>$state</a>")
+    }
+    let rows = ""
+    for issue in issues(c.project, c.w,filter)? {
+        let href = "${filtered(c, "explore", "source", issue.source)}&name=${url(issue.name)}"
+        let actions = ""
+        for action in names("resolve ignore reopen") {
+            if action == "resolve" && issue.state == "resolved" || action == "ignore" && issue.state == "ignored" ||
+               action == "reopen" && names("open regressed").contains(issue.state) { continue }
+            actions.push(action_form(c,"issue_change",issue.id,action,hidden("action",action)))
+        }
+        let trace = if issue.trace_id.is_empty() { "${issue.traces}" } else {
+            anchor(filtered(c,"trace","trace_id",issue.trace_id),"${issue.traces} ↗")
+        }
+        rows.push("""
+            <tr><td>${badge(issue.state)}</td><td>${esc(issue.source)}</td><td class="event">${anchor(href,short(issue.name,180))}</td>
+            <td>${issue.count}</td><td>$trace</td><td>${date_time(issue.first_ms)}</td><td>${ago(c.t,issue.last_ms)}</td>
+            <td><div class="row">$actions</div></td></tr>
+            """)
+    }
+    let list = table("Status|Service|Message|Count|Traces|First seen|Latest|Triage",rows,"No matching errors in this window.")
+    """
+        <div class="tabs">$tabs</div>${box("Error groups",list)}
+        <p>Resolved groups reopen when a new error occurs. Ignored groups stay quiet until reopened. Both remain in the raw error counts.</p>
+        """
+}
+
+test "issue resolution reopens on fresh failures while late spans and ignored groups stay quiet" {
+    let symptom = Signal { project: "team", source: "worker", name: "timeout", kind: "log", level: "error", at_ms: 400, trace_id: "t" }
+    let w = Window { start: 1, end: 1000 }
+    let cfg = Settings { accounts: demo_accounts() }
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        record([symptom.clone(),Signal { project: "another", ..symptom.clone() }])?
+        let first = issues("team",w)?[0]
+        assert first.state == "open" && first.trace_id == "t"
+        let foreign: Option<str> = try change_issue("another",first.id,"ignore",501)
+        assert foreign.is_none()
+        let _ = change_issue("team",first.id,"resolve",501)?
+        record([Signal { at_ms: 470, ..symptom.clone() }])?
+        assert issues("team",w)?.is_empty()
+        assert issues("team",w,"resolved")?[0].count == 2
+        assert !diagnose(cfg,"team",w)?.next_actions.contains("ekg_issues")
+        record([Signal { at_ms: 510, ..symptom.clone() }])?
+        let reopened = issues("team",w)?[0]
+        assert reopened.state == "regressed" && reopened.count == 3
+        assert diagnose(cfg,"team",w)?.next_actions.contains("ekg_issues")
+        let _ = change_issue("team",reopened.id,"ignore",600)?
+        record([Signal { at_ms: 750, ..symptom }])?
+        assert issues("team",w)?.is_empty() && issues("another",w)?.len() == 1
+        assert totals("team",w)?.errors == 4
+        let _ = change_issue("team",reopened.id,"reopen",800)?
+        assert issues("team",w)?[0].state == "open"
+    }
+}
