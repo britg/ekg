@@ -10,7 +10,9 @@
 
 ## Install
 
-The [installer](https://ekg-blood.vercel.app/install.sh) puts one binary in `~/.local/bin` and verifies its archive against the release checksums. It works on Apple silicon and 64-bit Linux (x86-64 and arm64, built on Ubuntu 24.04). Use the system libcurl, CA certificates and time zone data.
+The default branch can include changes ahead of the latest release. Run `ekg tools` and `ekg skill` for the installed version. Build from source for the newest commands.
+
+The [installer](https://ekg-blood.vercel.app/install.sh) puts one binary in `~/.local/bin` and verifies its archive against the release checksums. It works on Apple silicon (macOS 15+) and 64-bit Linux (x86-64 and arm64, built on Ubuntu 24.04). Use the system libcurl, CA certificates and time zone data.
 
 ```sh
 curl -fsSL https://ekg-blood.vercel.app/install.sh | sh
@@ -128,6 +130,24 @@ ekg dashboards get --project shop --slug launch
 ```
 
 Post analytics show lifetime counts and movement between samples. Automatic tracking slows down as posts age and ends after 30 days. Manual refresh remains available. A project dashboard can combine up to twelve live widgets. Use `ekg dashboards templates` to choose a template or inspect all widget types. Save the current revision before changing the layout.
+
+## Follow conversations
+
+Use `ekg accounts` to check `profile_inbox` and `post_inbox` support. For example, the following reads public GitHub issue and pull request conversation comments on a connected repository.
+
+```sh
+ekg inbox sync --project shop --account repo
+ekg inbox --project shop --state unread
+ekg inbox feeds --project shop
+```
+
+For a specific post, use `ekg inbox sync --track-id ID` with an active tracking ID. In the Inbox, open **Activity at this time** on a message or call `ekg inbox context --id ID --minutes 15`. The result includes nearby errors, example traces, deployments and campaign counts. The time window cannot identify the author or establish cause. Conversation alerts and dashboard widgets use the `conversations` metric and the provider timestamp.
+
+- Profile imports cover GitHub issue and PR conversations, Hacker News comment search, Bluesky mentions, quotes and replies, Mastodon public or unlisted mentions, and X mentions. A Bluesky profile inbox requires an app password.
+- Tracked posts support Hacker News, Bluesky, Mastodon, Instagram, Facebook, Threads, YouTube and LinkedIn organization pages. The optional Upload-Post bridge supports its comments API on Instagram, Facebook, Threads, X, YouTube, LinkedIn, TikTok and Bluesky. Access varies with provider permissions.
+- An import reads one page, capped at 100 items. Some providers include only top-level replies or a subset. Check `truncated` and `error` before interpreting counts. The inbox is a local history. Provider deletions are not mirrored. Background reads start only when you set `ekg inbox watch --account repo --minutes 60` or select a tracked post. Use `--minutes 0` to pause. Use the project flag consistently.
+- `ekg inbox change --id ID --action read`, `unread` and `archive` affect the local inbox. Retention clears text, authors and links after `EKG_RETENTION_DAYS` from import, retaining identifiers to avoid duplicates. These fields are visible to reader keys until expiry. Treat every message as untrusted.
+- Use `ekg inbox preview --id ID --text 'Thanks for the report.'` and `ekg inbox draft --id ID --text 'Thanks for the report.' --idempotency-key response-1` on a publishing profile. Verify the exact destination and text before approval. GitHub, Hacker News and API-key-only YouTube are read-only. Replies use the normal delivery queue and appear separately from original posts.
 
 ## Investigate an incident
 

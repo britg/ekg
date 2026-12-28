@@ -1,0 +1,101 @@
+namespace ekg
+
+priv layer InboxFixtures: Transport {
+    fn send(req:Outgoing) -> Reply {
+        if req.address.contains("/repos/owner/repo/issues/comments?") {
+            return Reply {status:200,body:r#"[{"id":33,"html_url":"javascript:bad","user":{"login":"river"},"body":"<img onerror=oops>","created_at":"2026-01-01T00:00:00Z"}]"#}
+        }
+        if req.address.contains("story_123") {
+            assert req.headers.is_empty()
+            return Reply {status:200,body:r#"{"hits":[{"objectID":"22","story_id":123,"parent_id":123,"author":"news-fan","comment_text":"<p>I tested &amp; deployed it.</p>","created_at_i":1767225600},{"objectID":"1","author":"a","comment_text":"old","created_at_i":1000}],"nbPages":10}"#}
+        }
+        if req.address.contains("story_124") {
+            return Reply {status:429,retry_after:700,body:"not for the client"}
+        }
+        if req.address.contains("api/v1/notifications?") {
+            assert req.headers.contains("Authorization: Bearer private")
+            return Reply {status:200,body:r#"[{"status":{"id":"18","content":"<p>Ship it!</p>","visibility":"public","account":{"acct":"alex@social.example"},"created_at":"2026-01-01T00:00:00Z"}},{"status":{"id":"30","visibility":"direct","content":"private"}},{"status":{"id":"43","visibility":"private","content":"followers"}}]"#}
+        }
+        assert false
+        Reply {status:503}
+    }
+}
+
+test "a feed stores mentions once, preserves triage and keeps author content out of signals" {
+    let cfg=Settings {accounts:[
+        Account {id:"repo",network:"github",actor:"owner/repo"},
+        Account {id:"fed",network:"mastodon",secret:"private",base:"https://social.example"},
+    ],retention:7}
+    let t=1767225605000
+    provide {std.sys.Host,sql.sqlite.Memory,InboxFixtures} {
+        migrate()?
+        let args=std.json.Value.parse(r#"{"account":"repo","minutes":15}"#)?
+        assert inbox_watch(cfg,"studio",args,t)?.minutes==15
+        assert sync_due_inbox(cfg,t)?
+        assert !sync_due_inbox(cfg,t+5)?
+        let item=inbox_rows("studio",.Null,5)?[0]
+        assert item.author=="river" && item.url.is_empty() && item.state=="unread"
+        assert inbox_change("studio",item.id,"archive")?.state=="archived"
+        assert sync_inbox(cfg,"studio","repo",0,t+60000,true)?.added==0
+        assert inbox_rows("studio",.Null,5)?.is_empty()
+        assert inbox_rows("unrelated",.Null,5)?.is_empty()
+        let cross:Option<InboxItem> = try inbox_change("unrelated",item.id,"read")
+        assert cross.is_none()
+        let row=sync_inbox(cfg,"studio","fed",0,t,true)?
+        assert row.added==1 && row.next_ms==0
+        let page=inbox_page("studio",std.json.Value.parse(r#"{"state":"all"}"#)?,1)?
+        assert page.contains("Ship it!") && !page.contains("private") && integer(std.json.Value.parse(page)?,"next_before",0)>item.id
+        let list=search(Filter {project:"studio",kind:"conversation"})?
+        assert list.len()==2 && !std.json.encode(list).contains("onerror")
+        let _=inbox_change("studio",item.id,"read")?
+        assert inbox_rows("studio",std.json.Value.parse(r#"{"q":"RIVER"}"#)?,5)?.len()==1
+        maintain(cfg,t+8*DAY)?
+        assert sync_inbox(cfg,"studio","repo",0,t+8*DAY,true)?.added==0
+        assert inbox_rows("studio",.Null,5)?.is_empty()
+        assert sql"SELECT count(*) FROM inbox_items WHERE body<>'' OR author<>''".scalar<i64>()? == 0
+    }
+}
+
+test "post comments attach campaigns without counting old data and share post rate limits" {
+    let t=1767225605000
+    let cfg=Settings {accounts:[Account {id:"news",network:"hn",actor:"orbit"}]}
+    provide {std.sys.Host,sql.sqlite.Memory,InboxFixtures} {
+        migrate()?
+        let v=std.json.Value.parse(r#"{"account":"news","remote_id":"123","campaign":"launch"}"#)?
+        let p=track_external(cfg,"studio",v,t)?
+        let pause=std.json.Value.parse(r#"{"track_id":1,"minutes":0}"#)?
+        let watch=std.json.Value.parse(r#"{"track_id":1,"minutes":20}"#)?
+        let _=inbox_watch(cfg,"studio",watch,t)?
+        let feed=sync_inbox(cfg,"studio","",p.id,t,true)?
+        assert feed.status==200 && feed.added==2 && feed.truncated==1 && feed.next_ms==t+20*MINUTE
+        assert !sync_due_inbox(cfg,t+19*MINUTE)?
+        assert sync_due_inbox(cfg,t+20*MINUTE)?
+        let first_row=inbox_rows("studio",watch,1)?[0]
+        assert first_row.campaign=="launch" && first_row.body=="I tested & deployed it."
+        let conversations=search(Filter {project:"studio",kind:"conversation",campaign:"launch"})?
+        assert conversations.len()==1 && conversations[0].at_ms==t-5000
+        assert inbox_watch(cfg,"studio",pause,t)?.next_ms==0
+        let other=track_external(cfg,"studio",std.json.Value.parse(r#"{"account":"news","remote_id":"124"}"#)?,t)?
+        let limited=sync_inbox(cfg,"studio","",other.id,t+21*MINUTE,true)?
+        assert limited.status==429 && !limited.error.contains("not for")
+        let attempt:Option<Tracked> = try sync_post(cfg,"studio",p.id,t+22*MINUTE,true)
+        assert attempt.is_none()
+        assert stop_tracking("studio",p.id)?.active==0
+        assert inbox_feeds("studio","news",p.id)?.is_empty()
+        assert inbox_rows("studio",watch,5)?.len()==2
+    }
+}
+
+test "comment adapters retain scoped reply identifiers and detect incomplete responses" {
+    let yt=Account {id:"music",network:"youtube"}
+    let rows=comments(yt,"video1",std.json.Value.parse(r#"{"items":[{"snippet":{"topLevelComment":{"id":"a","snippet":{"textDisplay":"ok"}},"totalReplyCount":3},"replies":{"comments":[{"id":"c","snippet":{"textDisplay":"back","parentId":"a"}}]}}]}"#)?)
+    assert rows.valid && rows.rows.len()==2 && rows.more
+    let bridge=Account {id:"music",network:"upload-post",channel:"tiktok"}
+    let page=comments(bridge,"video2",std.json.Value.parse(r#"{"comments":[{"id":"990","text":"A reply","user":{"username":"fan"}}],"pagination":{"has_next":true}}"#)?)
+    assert page.more && page.rows[0].root_id=="video2" && page.rows[0].author=="fan"
+    assert !comments(bridge,"video2",.Null).valid
+    let sky=Account {id:"sky",network:"bluesky"}
+    let convo=comments(sky,"at://did:plc:123/app.bsky.feed.post/root",std.json.Value.parse(r#"{"thread":{"replies":[{"post":{"uri":"at://did:plc:abc/app.bsky.feed.post/test","author":{"handle":"test.org"},"record":{"text":"OK"}}}]}}"#)?)
+    assert convo.valid && convo.rows[0].url.ends_with("/post/test")
+    assert !comments(sky,"a",std.json.Value.parse(r#"{"thread":{"notFound":true}}"#)?).valid
+}

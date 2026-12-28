@@ -1,0 +1,95 @@
+namespace ekg
+
+priv fn validate_inbox_copy(a:Account,d:Draft) fails { Invalid } {
+    let m=d.media
+    if m.inbox_id<=0 || !m.parent_required || !can_address(m.reply_to) || m.inbox_network!=a.network ||
+       m.inbox_platform!=post_platform(a) || !draft_capable(a) || !(listens(a,false) || listens(a,true)) {
+        fail Invalid { reason:"Use the original connected profile and comment" }
+    }
+    if d.text.trim().is_empty() || d.text.len()>8192 || !m.urls.is_empty() || !m.link.is_empty() || !m.title.is_empty() ||
+       !m.first_comment.is_empty() || !m.alt.is_empty() || !m.media_type.is_empty() || !m.visibility.is_empty() {
+        fail Invalid { reason:"Inbox replies use plain text up to 8192 bytes" }
+    }
+    if a.network=="bluesky" { let _=post_identifier(a,m.reply_to)? }
+    if a.network=="linkedin" && (!m.reply_to.starts_with("urn:li:comment:") || !m.inbox_root.starts_with("urn:li:")) {
+        fail Invalid { reason:"Missing LinkedIn activity or comment URN" }
+    }
+    if names("instagram mastodon x threads").contains(a.network) && !digits(m.reply_to) {
+        fail Invalid { reason:"This reply requires a numeric comment ID" }
+    }
+    if a.network=="upload-post" && bridge_platform(a)=="tiktok" && !can_address(m.inbox_root) {
+        fail Invalid { reason:"Missing the original TikTok video id" }
+    }
+}
+
+priv fn inbox_copy(cfg:Settings,project:str,v:std.json.Value) -> Draft needs { sql.Db,std.sys.Fs } fails { sql.Error,Invalid } {
+    let id=integer(v,"id",0)
+    let found=sql"""
+        SELECT * FROM inbox_items WHERE project=$project AND id=$id AND state<>'expired'
+        """.query_opt<InboxItem>()?
+    let row=found ?? fail Invalid { reason:"Choose an inbox item from this project" }
+    let a=account(cfg,project,row.account) ?? fail Invalid { reason:"Account disconnected" }
+    if !draft_capable(a) { fail Invalid { reason:"Read-only profile. Open this conversation on the provider to reply." } }
+    let parent=if a.network=="youtube" { first(row.parent_id,row.remote_id) } else { row.remote_id.clone() }
+    let media=Attachments {reply_to:parent,parent_required:true,inbox_id:id,inbox_root:row.root_id,
+        inbox_network:row.network,inbox_platform:row.platform}
+    let due=local_schedule(get(v,"scheduled_at"),get(v,"timezone"))?
+    let key=get(v,"idempotency_key").trim()
+    Draft { text:get(v,"text"),campaign:row.campaign,media,targets:[row.account],due_ms:due,dedupe:key }
+}
+
+priv fn inbox_compose(cfg:Settings,project:str,action:str,v:std.json.Value,t:i64) -> str
+    needs { sql.Db,std.sys.Fs } fails { sql.Error,Invalid } {
+    let d=inbox_copy(cfg,project,v)?
+    if action=="inbox_preview" { return rows_json(previews(cfg,project,d,t)?) }
+    if d.dedupe.is_empty() { fail Invalid { reason:"Set a stable reply idempotency key" } }
+    d.draft=action=="inbox_draft"
+    if !d.draft && !(field(v,"confirm").as_bool() is .Some(true)) {
+        fail Invalid { reason:"Only queue a reply approved by the account owner" }
+    }
+    std.json.encode(enqueue(cfg,project,d,t)?[0])
+}
+
+priv fn youtube_reply(a:Account,p:Post,m:Attachments) -> Delivery needs { Transport } {
+    let body="""
+        {"snippet":{"parentId":${j(m.reply_to)},"textOriginal":${j(p.body)}}}
+        """
+    let res=Transport.send(json_post("https://youtube.googleapis.com/youtube/v3/comments?part=snippet",bearer(a.secret),body))
+    if !accepted(res) { return rejection(res,false) }
+    let id=get(response_data(res),"id")
+    if id.is_empty() { return uncertain("Missing YouTube comment ID") }
+    sent(id,"https://www.youtube.com/watch?v=${url(m.inbox_root)}&lc=${url(id)}")
+}
+
+priv fn linkedin_reply(a:Account,p:Post,m:Attachments) -> Delivery needs { Transport } {
+    let body="""
+        {"actor":${j(a.actor)},"object":${j(m.inbox_root)},"parentComment":${j(m.reply_to)},"message":{"text":${j(p.body)}}}
+        """
+    let res=Transport.send(json_post("https://api.linkedin.com/rest/socialActions/${url(m.reply_to)}/comments",linkedin_auth(a),body))
+    if !accepted(res) { return rejection(res,false) }
+    let data=response_data(res)
+    let id=first(get(data,"commentUrn"),first(get(data,"id"),res.created_id))
+    if id.is_empty() { return uncertain("Missing LinkedIn comment ID") }
+    sent(id,"")
+}
+
+priv fn bridge_reply(a:Account,p:Post,m:Attachments) -> Delivery needs { Transport } {
+    let fields=std.json.object()
+    let platform=bridge_platform(a)
+    fields.push("platform",quoted(platform))
+    fields.push("user",quoted(a.actor))
+    fields.push("comment_id",quoted(m.reply_to))
+    fields.push("message",quoted(p.body))
+    if platform=="tiktok" { fields.push("post_id",quoted(m.inbox_root)) }
+    if platform=="linkedin" && !bridge_extra(a).is_empty() {
+        let id=bridge_extra(a).replace("urn:li:organization:","")
+        fields.push("target_linkedin_page_id",quoted(id))
+    }
+    let res=Transport.send(json_post("https://api.upload-post.com/api/uploadposts/comments/create",bridge_auth(a),fields.finish().encode()))
+    if !accepted(res) { return rejection(res,false) }
+    let obj=response_data(res)
+    if field(obj,"success").as_bool() is .Some(false) { return failed("Upload-Post declined this reply") }
+    let id=first(get(obj,"id"),get(field(obj,"result"),"comment_id"))
+    if id.is_empty() { return uncertain("Missing provider comment ID") }
+    sent(id,get(obj,"url"))
+}
