@@ -135,12 +135,17 @@ For links, set `EKG_ORIGIN` to your public HTTPS origin. Run `ekg links add --he
 ekg tracks successful sends on supported networks. You can also import an existing public post or release. Substitute a release tag from your connected repository.
 
 ```sh
+ekg post import --project shop --account repo --limit 20
 ekg post track --project shop --account repo --remote-id v0.1.0 --campaign v2
 ekg post stats --project shop --campaign v2 --range 7d
 ekg campaigns --project shop --range 7d
 ekg dashboards create --project shop --slug launch --title 'Launch day' --template launch
 ekg dashboards get --project shop --slug launch
 ```
+
+Use `ekg accounts` to check `can_import`. Import reads one recent page on Bluesky, Mastodon, GitHub releases, Instagram, Facebook, YouTube and TikTok. It also accepts cached Upload-Post measurements for the connected profile and platform. These keep their capture times. Expired snapshots are skipped. Repeating the import refreshes active counters and preserves campaign labels and stopped items.
+
+For individual posts, `--published-at` takes the original RFC 3339 timestamp or a local date and time with `--timezone`. When the provider supplies a publication time, it takes precedence. A missing time remains unknown.
 
 Post analytics show lifetime counts and movement between samples. Automatic tracking slows down as posts age and ends after 30 days. Manual refresh remains available. A project dashboard can combine up to twelve live widgets. Use `ekg dashboards templates` to choose a template or inspect all widget types. Save the current revision before changing the layout.
 
