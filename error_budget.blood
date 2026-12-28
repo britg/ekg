@@ -1,0 +1,118 @@
+namespace ekg
+
+// Each row covers both a day and an exact burn window boundary. A single scan
+// serves the rolling budget, the chart and all six lookbacks, including late spans.
+@derive(sql.Row,Copy)
+priv struct SloSlice { day:i64, band:i64, total:i64, good:i64, first_ms:i64, last_ms:i64 }
+
+@derive(std.Json,Copy)
+priv struct SloPoint {
+    at_ms:i64, total:i64, good:i64, sli_pct:Option<f64>, burn_rate:Option<f64>,
+}
+
+@derive(std.Json)
+priv struct BurnPair {
+    severity:str, long_minutes:i64, short_minutes:i64, threshold:f64,
+    long:SloPoint, recent:SloPoint, status:str,
+}
+
+@derive(std.Json)
+priv struct Budget {
+    objective:Objective, window:Window, status:str, reason:str,
+    total:i64, good:i64, bad:i64, first_ms:i64, last_ms:i64,
+    sli_pct:Option<f64>, allowed_bad:f64, budget_remaining_pct:Option<f64>, burn_rate:Option<f64>,
+    burns:Vec<BurnPair>, daily:Vec<SloPoint>,
+}
+
+priv fn objective_slices(s:Objective,w:Window) -> Vec<SloSlice> needs { sql.Db } fails { sql.Error } {
+    let where=objective_condition(s,w)
+    let good=good_condition(s)
+    sql"""
+        SELECT (at_ms-${w.start})/$DAY AS day,
+            CASE WHEN at_ms>=${w.end-5*MINUTE} THEN 0 WHEN at_ms>=${w.end-30*MINUTE} THEN 1
+            WHEN at_ms>=${w.end-HOUR} THEN 2 WHEN at_ms>=${w.end-2*HOUR} THEN 3
+            WHEN at_ms>=${w.end-6*HOUR} THEN 4 WHEN at_ms>=${w.end-DAY} THEN 5 ELSE 6 END AS band,
+            count(*) AS total, count(*) FILTER (WHERE $good) AS good,min(at_ms) AS first_ms,max(at_ms) AS last_ms
+        FROM signals WHERE $where GROUP BY 1,2 ORDER BY 1,2
+        """.query_as<SloSlice>()?
+}
+
+priv fn slo_value(n:f64) -> f64 {
+    std.num.parse_f64(fmt(n,6)) ?? n
+}
+
+priv fn raw_burn(s:Objective,total:i64,good:i64) -> f64 {
+    if total==0 { return 0.0 }
+    percentage(total-good,total)/(100.0-s.target_pct)
+}
+
+priv fn slo_point(s:Objective,parts:Vec<SloSlice>,start:i64,band:i64,day:i64 = -1) -> SloPoint {
+    let total:i64=0
+    let good:i64=0
+    for row in parts {
+        if row.band<=band && (day<0 || row.day==day) { total+=row.total;good+=row.good }
+    }
+    let rate:Option<f64> = if total==0 { .None } else { .Some(slo_value(raw_burn(s,total,good))) }
+    SloPoint {at_ms:start,total,good,burn_rate:rate,sli_pct:if total==0 { .None } else { .Some(slo_value(percentage(good,total))) }}
+}
+
+priv fn burn_pair(s:Objective,rows:Vec<SloSlice>,end:i64,period:i64,band:i64,short_band:i64,share:f64,priority:str) -> BurnPair {
+    let short=period/12
+    let wide=slo_point(s,rows,end-period*MINUTE,band)
+    let recent=slo_point(s,rows,end-short*MINUTE,short_band)
+    // Scale each threshold with the budget period. A lower target must still
+    // be able to trigger when every request fails.
+    let rate=share*(s.days*1440).to_f64()/period.to_f64()
+    let limit=std.num.min<f64>(90.0/(100.0-s.target_pct),std.num.max<f64>(1.0,rate))
+    let status=if wide.total<s.min_events || recent.total==0 { "hold" }
+        else if raw_burn(s,wide.total,wide.good)+0.0000000001>=limit && raw_burn(s,recent.total,recent.good)+0.0000000001>=limit { "firing" }
+        else { "clear" }
+    BurnPair {severity:priority.clone(),long_minutes:period,short_minutes:short,threshold:slo_value(limit),long:wide,recent,status}
+}
+
+priv fn objective_budget(s:Objective,t:i64,chart:bool=true) -> Budget needs { sql.Db } fails { sql.Error } {
+    let w=Window {start:t+1-s.days*DAY,end:t+1}
+    let parts=objective_slices(s,w)?
+    let point=slo_point(s,parts,w.start,6)
+    let hours=burn_pair(s,parts,w.end,60,2,0,0.02,"critical")
+    let shift=burn_pair(s,parts,w.end,360,4,1,0.05,"critical")
+    let day=burn_pair(s,parts,w.end,1440,5,3,0.10,"warning")
+    let daily:Vec<SloPoint> = []
+    if chart {
+        for i in 0..s.days.to_u64() {
+            daily.push(slo_point(s,parts,w.start+i.to_i64()*DAY,6,i.to_i64()))
+        }
+    }
+    let bad=point.total-point.good
+    let allowed=slo_value(point.total.to_f64()*(100.0-s.target_pct)/100.0)
+    let remaining:Option<f64> = if point.total>0 {
+        let left=100.0*(1.0-raw_burn(s,point.total,point.good))
+        .Some(slo_value(left))
+    } else { .None }
+    let first_ms:i64=0
+    let last_ms:i64=0
+    for part in parts {
+        if first_ms==0 || part.first_ms<first_ms { first_ms=part.first_ms }
+        if last_ms<part.last_ms { last_ms=part.last_ms }
+    }
+    let (status,reason)=if s.active==0 { ("paused","Evaluation is paused") }
+        else if point.total==0 { ("waiting","No matching observations") }
+        else if point.total<s.min_events { ("hold","Waiting for ${s.min_events} observations") }
+        else if hours.status=="firing" { ("critical","Fast burn in both 1h and 5m") }
+        else if shift.status=="firing" { ("critical","Fast burn in both 6h and 30m") }
+        else if day.status=="firing" { ("warning","Elevated burn in both 24h and 2h") }
+        else if raw_burn(s,point.total,point.good)+0.0000000001>=1.0 { ("warning","Rolling budget exhausted") }
+        else if day.recent.total==0 { ("hold","No observations in the last two hours") }
+        else { ("healthy","Within the rolling budget") }
+    Budget {objective:s.clone(),window:w,status,reason,total:point.total,good:point.good,bad,first_ms,last_ms,
+        sli_pct:point.sli_pct,allowed_bad:allowed,budget_remaining_pct:remaining,burn_rate:point.burn_rate,burns:[hours,shift,day],daily}
+}
+
+priv fn slo_detail(report:Budget) -> str {
+    let s=report.objective
+    let label=if report.status=="critical" { "Critical" } else { "Warning" }
+    let metric=if s.metric=="latency" { "latency ≤ ${number(s.threshold_ms)} ms" } else { s.metric.clone() }
+    let left=report.budget_remaining_pct ?? 0.0
+    let effect=if left<=0.0 { "budget exhausted (${number(report.burn_rate ?? 0.0)}× burn)" } else { "${fmt(left,1)}% budget left" }
+    "$label · ${s.source} $metric · ${report.reason}. ${report.good}/${report.total} good over ${s.days}d, target ${s.target_pct}%, $effect."
+}

@@ -95,9 +95,16 @@ priv fn notice_muted(i: Incident,t: i64) -> bool needs { sql.Db } fails { sql.Er
 
 priv fn queue_change(tx: sql.Tx, project: str, id: i64, label: str, t: i64, notify: bool)
     needs { sql.Db } fails { sql.Error } {
-    let _ = tx.exec(sql"""
+    let priority=tx.scalar_opt<str>(sql"SELECT priority FROM incident_priorities WHERE incident_id=$id")? ?? "general"
+    let dest=if label=="resolved" {
+        sql"r.account IN (SELECT account FROM routed_notices WHERE incident_id=$id AND state<>'cancelled')"
+    } else {
+        sql"coalesce(f.priority,'all') IN ('all',$priority)"
+    }
+    let _=tx.exec(sql"""
         INSERT OR IGNORE INTO routed_notices(project,account,network,incident_id,transition,created_ms,next_ms)
-        SELECT project,account,network,$id,$label,$t,$t FROM alert_routes WHERE project=$project
+        SELECT r.project,r.account,r.network,$id,$label,$t,$t FROM alert_routes r
+        LEFT JOIN alert_filters f ON f.route_id=r.id WHERE r.project=$project AND $dest
         """)?
     if notify {
         let _ = tx.exec(sql"INSERT OR IGNORE INTO notices(incident_id,transition,next_ms) VALUES($id,$label,$t)")?
@@ -105,8 +112,8 @@ priv fn queue_change(tx: sql.Tx, project: str, id: i64, label: str, t: i64, noti
 }
 
 priv fn transition(tx: sql.Tx, project: str, name: str, detail: str, firing: bool, t: i64, notify: bool,
-    target: WatchScope = WatchScope {}) needs { sql.Db } fails { sql.Error } {
-    let current = tx.query_opt<Incident>(sql"SELECT * FROM incidents WHERE project=$project AND name=$name AND closed_ms=0 LIMIT 1")?
+    target: WatchScope = WatchScope {},priority:str="") needs { sql.Db } fails { sql.Error } {
+    let current = tx.query_opt<Incident>(sql"${incident_query()} WHERE i.project=$project AND i.name=$name AND i.closed_ms=0 LIMIT 1")?
     if !firing && current.is_none() { return }
     let id: i64 = 0
     let scope = target.clone()
@@ -117,7 +124,18 @@ priv fn transition(tx: sql.Tx, project: str, name: str, detail: str, firing: boo
             SELECT count(*) FROM muted_transitions WHERE incident_id=$id AND transition='opened' AND resumed_ms=0
             """)? > 0
         if firing {
-            if !waiting || event.ack_ms>0 || active_silence(tx,project,scope,t)?.is_some() { return }
+            let muted=active_silence(tx,project,scope,t)?.is_some()
+            if !priority.is_empty() && (waiting || !muted) {
+                if waiting || priority=="critical" && event.priority=="warning" {
+                    let _=tx.exec(sql"UPDATE incident_priorities SET priority=$priority WHERE incident_id=$id")?
+                    let _=tx.exec(sql"UPDATE incidents SET detail=$detail WHERE id=$id")?
+                    if !waiting {
+                        let _=tx.exec(sql"UPDATE incidents SET ack_ms=0 WHERE id=$id")?
+                        queue_change(tx,project,id,"escalated",t,notify)?
+                    }
+                }
+            }
+            if !waiting || event.ack_ms>0 || muted { return }
             let _ = tx.exec(sql"UPDATE muted_transitions SET resumed_ms=$t WHERE incident_id=$id AND transition='opened'")?
             queue_change(tx,project,id,"opened",t,notify)?
             return
@@ -134,6 +152,9 @@ priv fn transition(tx: sql.Tx, project: str, name: str, detail: str, firing: boo
         id = tx.returning_one<Id>(sql"""
             INSERT INTO incidents(project,name,detail,opened_ms) VALUES($project,$name,$detail,$t) RETURNING id
             """)?.id
+        if !priority.is_empty() {
+            let _=tx.exec(sql"INSERT INTO incident_priorities(incident_id,priority) VALUES($id,$priority)")?
+        }
         let _ = tx.exec(sql"""
             INSERT INTO incident_scopes(incident_id,source,rule_id,monitor_id)
             VALUES($id,${scope.source},${scope.rule_id},${scope.monitor_id})

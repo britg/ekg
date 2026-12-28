@@ -1,0 +1,94 @@
+namespace ekg
+
+@derive(sql.Row,std.Json)
+priv struct Objective {
+    id:i64=0, project:str, name:str, source:str, signal_name:str="", attr_key:str="", attr_val:str="",
+    metric:str, span_scope:str="root", target_pct:f64, threshold_ms:f64=0.0, days:i64=30, min_events:i64=100,
+    active:i64=1, next_ms:i64=0, checked_ms:i64=0, status:str="waiting",total:i64=0,good:i64=0,
+}
+
+priv fn slo_filter(s:Objective,w:Window) -> Filter {
+    Filter { project:s.project.clone(),source:s.source.clone(),name:s.signal_name.clone(),
+        scope:if s.metric=="uptime" { "" } else { s.span_scope.clone() },
+        kind:if s.metric=="uptime" { "check" } else { "span" },start:w.start,end:w.end-1,
+        attr_key:s.attr_key.clone(),attr_val:s.attr_val.clone() }
+}
+
+priv fn define_slo(cfg:Settings,project:str,v:std.json.Value,t:i64) -> Objective fails { Invalid } {
+    let s=Objective {
+        project:project.clone(),name:get(v,"name").trim(),metric:get(v,"metric"),source:get(v,"source").trim(),
+        signal_name:get(v,"signal_name").trim(),attr_key:get(v,"attr_key").trim(),attr_val:get(v,"attr_val"),
+        span_scope:first(get(v,"span_scope"),"root"),days:integer(v,"window_days",30),min_events:integer(v,"min_events",100),
+        target_pct:decimal(v,"target_pct",0.0),threshold_ms:decimal(v,"threshold_ms",0.0),next_ms:t,
+    }
+    if s.name.is_empty() || s.name.len()>80 || !no_lines(s.name) { fail Invalid { reason:"Give the objective a short name" } }
+    if s.source.is_empty() || s.source.len()>256 || !no_lines(s.source) || s.signal_name.len()>512 ||
+       !no_lines(s.signal_name) || !no_lines(s.attr_val) {
+        fail Invalid { reason:"Choose a service or monitor name and short, single-line filters" }
+    }
+    if !names("availability latency uptime").contains(s.metric) { fail Invalid { reason:"Choose availability, latency or uptime" } }
+    if !(s.target_pct>=50.0 && s.target_pct<=99.9999) { fail Invalid { reason:"Use a target from 50 through 99.9999 percent" } }
+    if s.days!=7 && s.days!=28 && s.days!=30 { fail Invalid { reason:"Choose a 7, 28 or 30 day rolling window" } }
+    if s.days>cfg.retention { fail Invalid { reason:"This window exceeds EKG_RETENTION_DAYS (${cfg.retention}). Increase retention or choose a shorter window." } }
+    if s.min_events<10 || s.min_events>10000000 { fail Invalid { reason:"Use a minimum of 10 to 10000000 observations" } }
+    if s.metric=="latency" {
+        if !(s.threshold_ms>0.0 && s.threshold_ms<=86400000.0) { fail Invalid { reason:"Set a positive latency threshold in milliseconds up to one day" } }
+    } else if s.threshold_ms!=0.0 { fail Invalid { reason:"Set threshold_ms only for a latency objective" } }
+    if !names("root server").contains(s.span_scope) {
+        fail Invalid { reason:"Choose root for root spans or server for OTLP server spans, including nested services" }
+    }
+    if s.metric=="uptime" && (s.span_scope!="root" || !s.signal_name.is_empty()) {
+        fail Invalid { reason:"Monitor uptime uses all probe results. Omit signal_name and span_scope." }
+    }
+    validate_filter(slo_filter(s,Window {start:0,end:t+1}))?
+    s
+}
+
+priv fn create_slo(cfg:Settings,project:str,v:std.json.Value,t:i64) -> Objective needs { sql.Db } fails { sql.Error,Invalid } {
+    let s=define_slo(cfg,project,v,t)?
+    // The worker still evaluates immediately so a new breach reaches alert routes.
+    let r=objective_budget(s,t,false)?
+    let row=sql"""
+        INSERT OR IGNORE INTO objectives(project,name,metric,source,signal_name,attr_key,attr_val,span_scope,target_pct,threshold_ms,days,min_events,next_ms,checked_ms,status,total,good)
+        VALUES($project,${s.name},${s.metric},${s.source},${s.signal_name},${s.attr_key},${s.attr_val},${s.span_scope},
+            ${s.target_pct},${s.threshold_ms},${s.days},${s.min_events},$t,$t,${r.status},${r.total},${r.good})
+        RETURNING *
+        """.returning_opt<Objective>()?
+    row ?? fail Invalid { reason:"An objective with that name already exists in this project" }
+}
+
+priv fn slo_select(project:str,id:i64) -> Objective needs { sql.Db } fails { sql.Error,Invalid } {
+    let row=sql"SELECT * FROM objectives WHERE project=$project AND id=$id".query_opt<Objective>()?
+    row ?? fail Invalid { reason:"Choose an objective from ekg_slos_list" }
+}
+
+priv fn slos(project:str,source:str,limit:i64) -> Vec<Objective> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT * FROM objectives WHERE project=$project AND ($source='' OR source=$source)
+        ORDER BY active DESC,CASE status WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END,name LIMIT $limit
+        """.query_as<Objective>()?
+}
+
+priv fn objective_condition(s:Objective,w:Window) -> sql.Query {
+    let where=signal_where(slo_filter(s,w))
+    sql"$where AND kind IN ('span','check')"
+}
+
+priv fn good_condition(s:Objective) -> sql.Query {
+    if s.metric=="latency" { return sql"value>=0 AND value<=${s.threshold_ms}" }
+    sql"level NOT IN ('error','fatal')"
+}
+
+priv fn objective_change(project:str,id:i64,action:str,t:i64,notify:bool) needs { sql.Db } fails { sql.Error,Invalid } {
+    if !names("resume pause delete").contains(action) { fail Invalid { reason:"Choose pause, resume or delete" } }
+    let active:i64=if action=="resume" { 1 } else { 0 }
+    let status=if active==0 { "paused" } else { "waiting" }
+    sql.tx_write({ mut tx =>
+        let row=tx.returning_opt<Objective>(sql"""
+            UPDATE objectives SET active=$active,status=$status,next_ms=$t WHERE project=$project AND id=$id RETURNING *
+            """)?
+        let s=row ?? fail Invalid { reason:"Unknown objective" }
+        if active==0 { transition(tx,project,"SLO · ${s.name}","",false,t,notify)? }
+        if action=="delete" { let _=tx.exec(sql"DELETE FROM objectives WHERE project=$project AND id=$id")? }
+    })?
+}
