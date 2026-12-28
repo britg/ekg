@@ -1,0 +1,173 @@
+namespace ekg
+
+@derive(sql.Row)
+priv struct AuditSpan {
+    trace_id:str,span_id:str,parent_id:str,source:str,version_missing:i64,environment_missing:i64,
+    probe_name:str,remote_entry:i64,
+}
+
+priv struct Coverage {
+    service:str,total:i64=0,version:i64=0,environment:i64=0,unlinked:i64=0,
+    missing:i64=0,parents:i64=0,probes:i64=0,example:str="",
+}
+
+priv fn audit_spans(mut report:SetupAudit) needs { sql.Db } fails { sql.Error } {
+    let rows=sql"""
+        WITH sample AS (
+            SELECT s.id,s.source,s.trace_id,s.span_id,s.parent_id,
+                CASE WHEN ${release_version()}='' THEN 1 ELSE 0 END AS version_missing,
+                CASE WHEN ${release_environment()}='(unspecified)' THEN 1 ELSE 0 END AS environment_missing,
+                CASE WHEN lower(s.name) IN ('get /health','get /healthz','get /livez','get /ready','get /readyz','get /ping',
+                    '/health','/healthz','/livez','/ready','/readyz','/ping') THEN s.name ELSE '' END AS probe_name,
+                CASE WHEN s.parent_id<>'' AND s.parent_id<>s.span_id AND ${is_server_span_sql("s")} THEN 1 ELSE 0 END AS server_candidate
+            FROM signals s WHERE s.project=${report.project} AND s.kind='span' AND s.at_ms>=${report.window.start} AND s.at_ms<${report.window.end}
+            ORDER BY s.at_ms DESC LIMIT 10001
+        ), local_server_children AS (
+            SELECT DISTINCT c.id AS child_id FROM sample c
+            JOIN signals p
+              ON p.project=${report.project} AND p.kind='span'
+             AND p.trace_id=c.trace_id AND p.span_id=c.parent_id
+             AND p.trace_id<>'' AND p.span_id<>''
+            WHERE c.server_candidate=1 AND c.trace_id<>''
+        )
+        SELECT sample.source,sample.trace_id,sample.span_id,sample.parent_id,
+            sample.version_missing,sample.environment_missing,sample.probe_name,
+            CASE WHEN sample.server_candidate=1 AND lc.child_id IS NULL THEN 1 ELSE 0 END AS remote_entry
+        FROM sample LEFT JOIN local_server_children lc ON lc.child_id=sample.id
+        """.query_as<AuditSpan>()?
+    report.span_sample_limited=rows.len()>10000
+    let n=std.num.min<u64>(rows.len(),10000)
+    report.span_sample=n.to_i64()
+    if n==0 {
+        finding(mut report,CheckSite {code:"spans_absent", severity:"warning", page:"setup", subject:"Requests"},"No request spans in this window.",
+            "Check the exporter and project header. Send a real request and verify a span before analyzing latency.","otel_snippet")
+        return
+    }
+    let seen=std.Set.new<str>()
+    for i in 0..n {
+        let row=rows[i]
+        if !row.trace_id.is_empty() && !row.span_id.is_empty() {
+            seen.insert("${row.trace_id.len()}:${row.trace_id}${row.span_id}")
+        }
+    }
+    let services:Vec<Coverage> = []
+    let positions=std.Map.new<str,u64>()
+    for i in 0..n {
+        let s=rows[i]
+        let k=positions.get(s.source) ?? services.len()
+        if k==services.len() {
+            positions.insert(s.source.clone(),k)
+            services.push(Coverage {service:s.source.clone()})
+        }
+        services[k].total+=1
+        services[k].version+=s.version_missing
+        services[k].environment+=s.environment_missing
+        if !s.probe_name.is_empty() { services[k].probes+=1;services[k].example=s.probe_name.clone() }
+        if s.span_id.is_empty() || s.trace_id.is_empty() { services[k].unlinked+=1 }
+        else if !s.parent_id.is_empty() && s.remote_entry==0 {
+            services[k].parents+=1
+            if s.parent_id==s.span_id || !seen.contains("${s.trace_id.len()}:${s.trace_id}${s.parent_id}") { services[k].missing+=1 }
+        }
+    }
+    services.sort_by { a,b => b.total.cmp(a.total) }
+    if services.len()>16 { report.span_sample_limited=true }
+    for i in 0..std.num.min<u64>(services.len(),16) {
+        let s=services[i]
+        if s.service=="unknown_service" || s.service.starts_with("unknown_service:") {
+            finding(mut report,CheckSite {code:"service_unnamed", severity:"warning", page:"services", subject:s.service.clone()},"Spans lack a stable service name.",
+                "Set OTEL_SERVICE_NAME on this exporter and verify the next request.","otel_snippet",s.total)
+        }
+        if s.version>0 {
+            finding(mut report,CheckSite {code:"version_missing", severity:"warning", page:"releases", subject:s.service.clone()},"Spans lack service.version.",
+                "Add a build version or commit to OTEL_RESOURCE_ATTRIBUTES so release comparisons include these spans.","releases",s.version,s.total)
+        }
+        if s.environment>0 {
+            finding(mut report,CheckSite {code:"environment_missing", severity:"info", page:"releases", subject:s.service.clone()},"Spans have no deployment environment.",
+                "Set deployment.environment.name to distinguish production from development.","releases",s.environment,s.total)
+        }
+        if s.unlinked>0 {
+            finding(mut report,CheckSite {code:"span_ids_missing", severity:"warning", page:"traces", subject:s.service.clone()},"Spans lack trace or span identifiers.",
+                "Send both IDs from the active span. Look for custom event exporters that omit tracing context.","services",s.unlinked,s.total)
+        }
+        if s.missing>0 {
+            finding(mut report,CheckSite {code:"parent_outside_sample", severity:"info", page:"traces", subject:s.service.clone()},"A parent span is absent from the sample.",
+                "Check the full trace and sampling boundaries. A remote parent can be outside this collector or time range.","services",s.missing,s.parents)
+        }
+        if s.probes>=10 && s.probes*4>=s.total {
+            let sample=std.json.object()
+            sample.push("action",quoted("drop"))
+            sample.push("kind",quoted("span"))
+            sample.push("signal_name",quoted(s.example))
+            if no_lines(s.service) && s.service.trim()==s.service { sample.push("source",quoted(s.service)) }
+            finding(mut report,CheckSite {code:"probe_volume", severity:"info", page:"ingest", subject:s.service.clone()},"Health probes make up at least a quarter of spans.",
+                "Review operations and preview a filter for one exact probe name. Keep failures for diagnosis.","ingest_rule_preview",s.probes,s.total,sample.finish())
+        }
+    }
+}
+
+@derive(sql.Row)
+priv struct AuditAttributes {attrs:str}
+
+priv fn audit_privacy(mut report:SetupAudit) needs { sql.Db } fails { sql.Error } {
+    let rows=sql"""
+        SELECT CASE WHEN length(attrs)<=8192 THEN attrs ELSE '' END AS attrs
+        FROM signals WHERE project=${report.project} AND at_ms>=${report.window.start} AND at_ms<${report.window.end}
+            AND kind IN ('span','log','metric','event','pageview','click') AND attrs<>'{}'
+        ORDER BY at_ms DESC LIMIT 2001
+        """.query_as<AuditAttributes>()?
+    let known=names("email user.email enduser.email user.name client.address http.client_ip ip_address gen_ai.input.messages gen_ai.output.messages gen_ai.prompt gen_ai.completion gen_ai.content gen_ai.tool.call.arguments gen_ai.tool.call.result gen_ai.system_instructions gen_ai.tool.definitions")
+    let counts:Vec<i64> = []
+    for _ in known { counts.push(0) }
+    report.attribute_sample_limited=rows.len()>2000
+    for i in 0..std.num.min<u64>(rows.len(),2000) {
+        let data=std.json.Value.parse(rows[i].attrs) ?? .Null
+        let .Object {keys,values}=data else { report.attribute_sample_limited=true; continue }
+        report.attribute_sample+=1
+        let seen=std.Set.new<str>()
+        for k in 0..keys.len() {
+            let key=lower(keys[k])
+            if seen.contains(key) || !known.contains(key) || values[k].is_null() || values[k].as_str_view() is .Some("[redacted]") { continue }
+            for j in 0..known.len() { if key==known[j] { counts[j]+=1 } }
+            seen.insert(key)
+        }
+    }
+    for i in 0..known.len() {
+        if counts[i]>0 {
+            let sample=std.json.object()
+            sample.push("action",quoted("redact"))
+            sample.push("attr_key",quoted(known[i]))
+            if ai_content(known[i]) {
+                finding(mut report,CheckSite {code:"ai_payload",severity:"warning",page:"ingest",subject:known[i].clone()},
+                    "Historical AI attributes may contain conversation or tool content.",
+                    "Disable content capture at the exporter and inspect retention. Future redaction leaves older data intact.",
+                    "ingest_rule_preview",counts[i],report.attribute_sample,sample.finish())
+                continue
+            }
+            finding(mut report,CheckSite {code:"identity_attribute", severity:"warning", page:"ingest", subject:known[i].clone()},"A potentially identifying attribute is present.",
+                "Review whether this key is needed. Prefer an opaque identifier and remove personal data at the source.","ingest_rule_preview",counts[i],report.attribute_sample,sample.finish())
+        }
+    }
+}
+
+priv fn audit_instrumentation(mut report:SetupAudit) needs { sql.Db } fails { sql.Error } {
+    audit_spans(mut report)?
+    audit_privacy(mut report)?
+    let project=report.project
+    let streams=stream_summary(project,"",report.as_of_ms,0)?
+    let (state,hint)=telemetry_state(streams)
+    if state!="receiving" && report.span_sample>0 {
+        finding(mut report,CheckSite {code:"collector_quiet", severity:"info", page:"collector", subject:"Freshness"},hint,
+            "Check the last receipt and timestamp per service. A quiet source can also be idle.","ingest_freshness")
+    }
+    let missing=sql"SELECT count(*) FROM browser_sites WHERE project=$project AND active=1 AND last_ms=0".scalar<i64>()?
+    if missing>0 {
+        finding(mut report,CheckSite {code:"browser_waiting", severity:"warning", page:"web", subject:"Browser capture"},"Registered sites have no accepted activity.",
+            "Check the exact origin, consent settings, verification URL and a real page view.","browser_list",missing)
+    }
+    let unmatched=clicks_without_views(project,report.window)?
+    if unmatched>0 {
+        finding(mut report,CheckSite {code:"clicks_without_views", severity:"info", page:"campaigns", subject:"Campaign attribution"},
+            "Some clicks have no page view for that link or imported campaign in this window.",
+            "Check UTM forwarding and website instrumentation. Consent, bots and blocked scripts also affect counts.","campaigns",unmatched)
+    }
+}
