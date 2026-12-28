@@ -1,7 +1,7 @@
 BLOOD ?= $(if $(wildcard $(HOME)/.blood/bin/blood),$(HOME)/.blood/bin/blood,blood)
 export BLOOD_CC ?= $(if $(wildcard /usr/bin/clang),/usr/bin/clang,clang)
 
-.PHONY: build dev test check demo
+.PHONY: build dev test test-built check demo
 
 build:
 	$(BLOOD) build -o ./ekg
@@ -13,8 +13,16 @@ check:
 	$(BLOOD) check
 	$(BLOOD) lint
 
-test:
-	$(BLOOD) test
+test: build
+	$(MAKE) test-built
+	sh tests/installer.sh
+
+test-built:
+	@set -eu; home=$$(mktemp -d); trap 'rm -rf "$$home"' EXIT; trap 'exit 1' HUP INT TERM; \
+	for journey in lifecycle status heartbeats reports; do \
+		env -i PATH="$$PATH" HOME="$$home" TMPDIR="$$home" sh tests/$$journey.sh; \
+	done; \
+	env -i PATH="$$PATH" HOME="$$home" TMPDIR="$$home" python3 tests/launch.py
 
 demo: dev
 	./ekg demo
