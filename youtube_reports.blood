@@ -1,0 +1,132 @@
+namespace ekg
+
+// A revoked credential invalidates both stored reports and outstanding reads.
+// A slow reply from an earlier login cannot repopulate the cache.
+priv fn clear_youtube_reports(tx:sql.Tx,id:str,project:str="") needs {sql.Db} fails {sql.Error} {
+    let _=tx.exec(sql"DELETE FROM youtube_reads WHERE account=$id AND ($project='' OR project=$project)")?
+    let _=tx.exec(sql"DELETE FROM youtube_reports WHERE account=$id AND ($project='' OR project=$project)")?
+}
+
+priv fn analytics_cache(q:YouTubeQuery,t:i64,retention:i64) -> Option<YouTubeReport> needs {sql.Db} fails {sql.Error} {
+    let raw=sql"""
+        SELECT summary FROM youtube_reports WHERE project=${q.project} AND account=${q.account} AND channel=${q.channel}
+        AND report=${q.report} AND video=${q.video} AND days=${q.days} AND expires_ms>$t AND checked_ms>${t-retention*DAY}
+        """.scalar_opt<str>()? ?? return .None
+    let saved=std.json.decode<YouTubeReport>(raw) ?? return .None
+    if saved.project!=q.project || saved.channel!=q.channel || saved.account!=q.account || saved.report!=q.report ||
+        saved.days!=q.days || saved.video_id!=q.video || saved.expires_ms<=t {return .None}
+    saved.cached=true
+    saved.expires_ms=std.num.min<i64>(saved.expires_ms,saved.checked_ms+retention*DAY)
+    .Some(saved)
+}
+
+priv fn claim_analytics(q:YouTubeQuery,t:i64,claim:str) needs {sql.Db} fails {sql.Error,Invalid} {
+    sql.tx_write({mut tx =>
+        let changed=tx.exec(sql"""
+            INSERT INTO youtube_reads(project,account,claim,until_ms) VALUES(${q.project},${q.account},$claim,${t+2*MINUTE})
+            ON CONFLICT(project,account) DO UPDATE SET claim=excluded.claim,until_ms=excluded.until_ms,status=-1
+            WHERE youtube_reads.until_ms<=$t
+            """)?
+        if changed!=1 {
+            let retry=tx.scalar<i64>(sql"SELECT until_ms FROM youtube_reads WHERE project=${q.project} AND account=${q.account}")?
+            let status=tx.scalar<i64>(sql"SELECT status FROM youtube_reads WHERE project=${q.project} AND account=${q.account}")?
+            let why=match status {
+                -1 => "A YouTube Analytics request is in progress."
+                429 => "YouTube Analytics rate limit reached (HTTP 429)."
+                403 => "YouTube Analytics permission denied (HTTP 403)."
+                _ => "YouTube Analytics could not refresh the last report."
+            }
+            fail Invalid {reason:"$why Retry after ${stamp(retry)}."}
+        }
+    })?
+}
+
+priv fn finish_analytics(q:YouTubeQuery,claim:str,until:i64,result:Option<YouTubeReport>,status:i64=0) -> bool needs {sql.Db} fails {sql.Error} {
+    sql.tx_write({mut tx =>
+        let updated=tx.exec(sql"""
+            UPDATE youtube_reads SET until_ms=$until,claim='',status=$status WHERE project=${q.project} AND account=${q.account} AND claim=$claim
+            """)?
+        if updated==1 && result is .Some(r) {
+            let _=tx.exec(sql"""
+                INSERT INTO youtube_reports(project,account,channel,report,video,days,checked_ms,expires_ms,summary)
+                VALUES(${q.project},${q.account},${q.channel},${q.report},${q.video},${q.days},${r.checked_ms},${r.expires_ms},${std.json.encode(r)})
+                ON CONFLICT(project,account,channel,report,video,days) DO UPDATE SET
+                checked_ms=excluded.checked_ms,expires_ms=excluded.expires_ms,summary=excluded.summary
+                """)?
+            // Bound the per-channel footprint even when exploring many individual videos.
+            let _=tx.exec(sql"""
+                DELETE FROM youtube_reports WHERE rowid IN
+                (SELECT rowid FROM youtube_reports WHERE project=${q.project} AND account=${q.account}
+                 ORDER BY checked_ms DESC,rowid DESC LIMIT -1 OFFSET 256)
+                """)?
+        }
+        updated==1
+    })?
+}
+
+priv fn analytics_access(cfg:Settings,project:str,id:str) -> Account needs {sql.Db,std.sys.Fs} fails {sql.Error,Invalid} {
+    let a=account(connected(cfg,project)?,project,id) ?? fail Invalid {reason:"Choose a connected YouTube channel in this project."}
+    if cfg.demo || !analytics_channel(a) || !a.analytics || a.secret.is_empty() || a.expired {
+        fail Invalid {reason:"Connect the channel owner with OAuth and YouTube Analytics access. Use channel analytics and an exact UC channel ID. API keys are unsupported."}
+    }
+    a
+}
+
+priv fn youtube_report(cfg:Settings,project:str,v:std.json.Value,t:i64,refresh:bool) -> YouTubeReport
+    needs {sql.Db,std.sys.Fs,std.sys.Random,Transport} fails {sql.Error,Invalid} {
+    let a=analytics_access(cfg,project,get(v,"account"))?
+    let q=youtube_query(project,a,v)?
+    if analytics_cache(q,t,cfg.retention)? is .Some(saved) && (!refresh || saved.refresh_after_ms>t) {return saved}
+    if !refresh {fail Invalid {reason:"No saved YouTube report for this selection. Ask the owner to run ekg_youtube_refresh first."}}
+    analytics_dates(mut q,load_zone(PACIFIC)?,t)
+    let claim=token() ?? fail Invalid {reason:"Cannot reserve an Analytics request."}
+    claim_analytics(q,t,claim)?
+    // Re-read after claiming. A disconnect or credential replacement before
+    // the reservation must not send the previous token to Google.
+    let current=account(connected(cfg,project)?,project,q.account)
+    if current is .None || !(current is .Some(fresh) && fresh.network==a.network && fresh.actor==a.actor &&
+        fresh.channel==a.channel && fresh.subject_id==a.subject_id && fresh.secret==a.secret && !fresh.expired) {
+        let _=finish_analytics(q,claim,0,.None)?
+        fail Invalid {reason:"The YouTube connection changed. Check the profile before refreshing."}
+    }
+    if analytics_cache(q,t,cfg.retention)? is .Some(latest) && latest.refresh_after_ms>t {
+        let _=finish_analytics(q,claim,0,.None)?
+        return latest
+    }
+    let raw=read_authorized(cfg,project,a,t) {profile =>
+        Transport.send(Outgoing {address:analytics_address(q),headers:bearer(profile.secret),timeout_ms:12000})
+    }?
+    let reply=google_reply(raw)
+    let ttl=std.num.min<i64>(7,cfg.retention)*DAY
+    let result:Option<YouTubeReport>=if accepted(reply) && !reply.invalid_text && reply.body.len()<=524288 {
+        decode_analytics(q,response_data(reply),t,ttl)
+    } else {.None}
+    let wait=if result.is_some() {0} else if reply.status==429 || reply.status==403 {
+        std.num.clamp<i64>(reply.retry_after,600,86400)
+    } else {std.num.clamp<i64>(reply.retry_after,30,86400)}
+    let until=t+wait*1000
+    let valid=finish_analytics(q,claim,until,result,reply.status)?
+    if reply.status==401 {fail Invalid {reason:"YouTube rejected the credentials (HTTP 401). ${reconnect_hint(a)}"}}
+    if !valid {fail Invalid {reason:"This YouTube read is no longer current. Its results were discarded."}}
+    if result is .Some(report) {return report}
+    let reason=match reply.status {
+        403 => "Access denied. Enable YouTube Analytics API and Data API v3, then reconnect the owner with youtube.readonly and yt-analytics.readonly."
+        429 => "YouTube Analytics quota or rate limit reached."
+        400 => "Check the video ID and confirm that this channel owns the video."
+        _ => if accepted(reply) {"The response had an unexpected format."} else {"The provider could not return this report."}
+    }
+    fail Invalid {reason:"YouTube Analytics (HTTP ${reply.status}). $reason Retry after ${stamp(until)}."}
+}
+
+priv fn forget_youtube(cfg:Settings,project:str,id:str) -> str needs {sql.Db,std.sys.Fs} fails {sql.Error,Invalid} {
+    let a=account(connected(cfg,project)?,project,id) ?? fail Invalid {reason:"Choose a YouTube account in this project."}
+    if a.network!="youtube" || cfg.demo {fail Invalid {reason:"Choose a connected YouTube account."}}
+    let removed=sql.tx_write({mut tx =>
+        // Cancel in-flight reads without dropping a provider's rate limit.
+        let _=tx.exec(sql"DELETE FROM youtube_reads WHERE project=$project AND account=$id AND status=-1")?
+        tx.exec(sql"DELETE FROM youtube_reports WHERE project=$project AND account=$id")?
+    })?
+    """
+    {"project":${j(project)},"account":${j(id)},"deleted_reports":$removed}
+    """
+}

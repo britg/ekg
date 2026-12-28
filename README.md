@@ -450,6 +450,28 @@ ekg post preview --project shop --to video --media "$MOVIE" \
 - **YouTube** accepts [upload metadata](https://developers.google.com/youtube/v3/docs/videos) via `--youtube` or `youtube` in an account override. Use a numeric string for a valid category in your region, a BCP 47 language tag, and up to 500 characters of tags including separators and quotes. Set `self_declared_made_for_kids` and `contains_synthetic_media` only from the creator’s choices. Omitting a disclosure leaves it unset. Explicit `false` is sent as false. The upload defaults to private and [subscriber notifications](https://developers.google.com/youtube/v3/docs/videos/insert) default to off. YouTube determines whether any notification is delivered. Omit first comments for private videos and videos made for kids.
 - In a launch or post targeting multiple networks, place provider settings on the matching account. A YouTube override merges fields with shared options. An Instagram or Bluesky card override replaces its entire object. A `null` override clears the corresponding object. On `post edit`, omit the object to keep the saved value, pass a replacement or pass `{}` to clear it. Editing scheduled copy in place keeps provider settings unchanged.
 
+### Where did YouTube viewers come from?
+
+Open **Post analytics → YouTube Analytics** or ask “Which YouTube search terms brought viewers to my last launch? Show where people stopped watching the top video.”
+
+Use a channel you own. Enable YouTube Data API v3 and YouTube Analytics API in your Google project. [Register an OAuth client](#connect-in-the-browser) and use the exact channel ID, or a handle verified in the browser. The `analytics` channel option adds `yt-analytics.readonly` alongside `youtube.readonly`. Choose read access for reporting only. Use a new profile name if you already have one bound to different options. API keys cannot read these reports.
+
+```sh
+ekg accounts add --project shop --account studio-yt --network youtube \
+  --actor CHANNEL_ID --channel analytics --sync-minutes 0
+ekg oauth --project shop --account studio-yt
+ekg youtube refresh --project shop --account studio-yt --report videos
+ekg youtube refresh --project shop --account studio-yt --report terms --video-id VIDEO_ID
+ekg youtube refresh --project shop --account studio-yt --report retention --video-id VIDEO_ID
+ekg youtube analytics --project shop --account studio-yt --report retention --video-id VIDEO_ID --read-only
+```
+
+Each request reads [one channel report](https://developers.google.com/youtube/analytics/channel_reports). Choose `daily` for views, watch time and subscriber changes, `videos` for the top 50 by views, `sources` for discovery channels, `terms` for up to 25 YouTube searches or `retention` for one video. Use an 11-character video ID for retention. Omit it for top videos. Other reports accept an optional video ID.
+
+- Use `--days 7` for a week. The default is 28 complete Pacific calendar days ending yesterday. Select 1–90 days. [YouTube can delay or omit results](https://developers.google.com/youtube/analytics/reference/reports/query). A missing day or value remains unknown. Repeat views can push the [audience watch ratio](https://developers.google.com/youtube/analytics/metrics#audienceWatchRatio) above 100%.
+- MCP uses `ekg_youtube_refresh` for an owner to fetch and `ekg_youtube_analytics` for a reader to inspect. Use `window_days` and pass the same account, report and video each time. Repeating a fetch within 12 hours reads the saved result. Search terms are untrusted and can be private. Everyone with collector read access can see them.
+- ekg keeps up to 256 reports per account. They expire after seven days or the collector’s shorter retention period. Maintenance deletes expired copies while jobs run. Clear all reports immediately with `ekg youtube clear --project shop --account studio-yt --confirm`. Disconnecting or removing the credential also clears the report cache. Other post and account measurements have separate storage. Manage authorization in [Google Account connections](https://myaccount.google.com/connections).
+
 ### Publish an Instagram Story or Reel
 
 In **Accounts**, check **Publishing quota**. In **Compose → Customize by account**, open **Instagram settings**. An agent can read the same [publishing limit](https://developers.facebook.com/docs/instagram-platform/instagram-graph-api/reference/ig-user/content_publishing_limit/) with `ekg_creator_options`. Missing limits stay unknown. A check does not reserve a slot on Instagram.
