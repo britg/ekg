@@ -1,0 +1,3 @@
+The public documentation site is built by the ekg binary. Run `make site` from the repository root and serve `dist/` with clean URLs. Deploy only the generated directory to Vercel. Keep the database, account files and access keys off the static host.
+
+The CSS and heart illustration are original to ekg. The anatomical engraving was created for the site with OpenAI image generation. OpenMono and Anton are bundled under their respective SIL Open Font Licenses. Tabs and clipboard actions use the verification-pinned [Blood Web](https://github.com/anomalyco/blood-web) DOM runtime under MIT. See [legal](legal) for the notices.

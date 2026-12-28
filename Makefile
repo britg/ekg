@@ -18,3 +18,18 @@ test:
 
 demo: dev
 	./ekg demo
+
+.PHONY: site site-assets
+BLOOD_WEB_COMMIT := 0cad9e775519704e4b986a0b8c9a15ffa6078bd4
+BLOOD_WEB_SHA := ee7a888f44edfa51099a4505876afb41029f27dbbcd28f45e6d875e64fe4b393
+site: dev site-assets
+	./ekg site
+	diff -u skills/ekg/SKILL.md dist/SKILL.md
+
+site-assets:
+	mkdir -p dist
+	cp -R site/fonts site/legal site/heart.webp site/site.css site/vercel.json dist/
+	@if ! echo "$(BLOOD_WEB_SHA)  dist/blood-dom.min.js" | shasum -a 256 -c - >/dev/null 2>&1; then \
+		curl -fsSL --retry 3 https://raw.githubusercontent.com/anomalyco/blood-web/$(BLOOD_WEB_COMMIT)/js/blood-dom.min.js -o dist/blood-dom.min.js; \
+	fi
+	echo "$(BLOOD_WEB_SHA)  dist/blood-dom.min.js" | shasum -a 256 -c -
