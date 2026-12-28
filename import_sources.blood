@@ -1,73 +1,344 @@
 namespace ekg
 
+@derive(std.Json)
+priv struct ProviderCursor {
+    kind:str="",
+    token:str="",
+    page:i64=0,
+    num:i64=0,
+    scope:str="",
+}
+
+priv struct NextCursor {
+    cursor:Option<ProviderCursor> = .None,
+    stop_reason:str="",
+    stop_detail:str="",
+}
+
 priv fn can_import(a:Account) -> bool {
     if a.network=="pinterest" {return post_source(a) && !a.channel.is_empty()}
     post_source(a) && names("github bluesky mastodon youtube tiktok instagram facebook upload-post wordpress devto").contains(a.network)
 }
 
-// Resolve the authenticated profile locally. Never follow remote next-page URLs with credentials.
-priv fn uploads_response(a:Account,limit:i64) -> Reply needs { Transport } fails { Invalid } {
-    let profile=profile_request(a)?
-    let base="https://www.googleapis.com/youtube/v3"
-    let channel=Transport.send(Outgoing {address:profile.address.replace("part=statistics","part=contentDetails"),headers:profile.headers.clone()})
-    if !accepted(channel) { return channel }
-    let info=items(field(response_data(channel),"items")).get(0) ?? .Null
-    let playlist=get(field(field(info,"contentDetails"),"relatedPlaylists"),"uploads")
-    if !slug(playlist) { fail Invalid { reason:"Could not find a YouTube uploads playlist. Check the channel ID or handle." } }
-    let list=Transport.send(Outgoing {address:"$base/playlistItems?part=contentDetails&playlistId=${url(playlist)}&maxResults=$limit",headers:profile.headers.clone()})
-    if !accepted(list) { return list }
-    let rows=field(response_data(list),"items")
-    if !rows.is_array() { fail Invalid {reason:"No uploads list returned"} }
-    let ids:Vec<str> = []
-    for item in items(rows) {
-        let id=get(field(item,"contentDetails"),"videoId")
-        if slug(id) && ids.len().to_i64()<limit { ids.push(id) }
-    }
-    if ids.is_empty() { return Reply {status:200,body:r#"{"items":[]}"#} }
-    Transport.send(Outgoing {address:"$base/videos?part=statistics,snippet,status&id=${std.text.join(ids,",")}",headers:profile.headers})
+priv fn supports_import_pagination(a:Account) -> bool {
+    can_import(a) && a.network!="upload-post"
 }
 
-priv fn import_response(a:Account,limit:i64) -> Reply needs { Transport } fails { Invalid } {
+priv fn bsky_public_root(a:Account) -> str {
+    first(a.base,"https://public.api.bsky.app")
+}
+
+priv fn origin_of(address:str) -> Option<str> {
+    if !allowed_address(address) { return .None }
+    let parts=address.split("/")
+    if parts.len()<3 { return .None }
+    let scheme=lower(parts[0])
+    if scheme!="https:" && scheme!="http:" { return .None }
+    let authority=lower(parts[2])
+    if authority.is_empty() || authority.len()>260 { return .None }
+    let host=""
+    let port:u64=0
+    if authority.starts_with("[") {
+        let close=authority.find("]") ?? return .None
+        let inner=authority[1..close]
+        if inner!="::1" { return .None }
+        host="[::1]"
+        if close+1<authority.len() {
+            if authority.byte(close+1)!=':' { return .None }
+            let raw_port=authority[close+2..authority.len()]
+            port=std.num.parse_u64(raw_port) ?? return .None
+            if port<1 || port>65535 || "$port"!=raw_port { return .None }
+        }
+    } else {
+        let hp=authority.split(":")
+        if hp.len()>2 || hp[0].is_empty() || hp[0].len()>253 { return .None }
+        host=hp[0].clone()
+        if hp.len()==2 {
+            port=std.num.parse_u64(hp[1]) ?? return .None
+            if port<1 || port>65535 || "$port"!=hp[1] { return .None }
+        }
+    }
+    let default_port:u64=if scheme=="https:" { 443 } else { 80 }
+    if port==0 || port==default_port { .Some("$scheme//$host") } else { .Some("$scheme//$host:$port") }
+}
+
+priv fn same_origin(expected:str,candidate:str) -> bool {
+    let .Some(a)=origin_of(expected) else { return false }
+    let .Some(b)=origin_of(candidate) else { return false }
+    a==b
+}
+
+priv fn exact_origin(raw:str) -> str fails { Invalid } {
+    let clean=raw.trim()
+    if clean.split("/").len()!=3 || clean.contains("?") || clean.contains("#") {
+        fail Invalid {reason:"Account base must be a single origin without a path"}
+    }
+    origin_of(clean) ?? fail Invalid {reason:"Invalid account origin"}
+}
+
+priv fn import_origin(a:Account) -> str fails { Invalid } {
+    match a.network {
+        "mastodon" | "wordpress" => exact_origin(a.base)?
+        "bluesky" => exact_origin(bsky_public_root(a))?
+        "github" => "https://api.github.com"
+        "youtube" => "https://www.googleapis.com"
+        "tiktok" => "https://open.tiktokapis.com"
+        "devto" => "https://dev.to"
+        "upload-post" => "https://api.upload-post.com"
+        "instagram" | "facebook" => origin_of(graph_root(a)) ?? fail Invalid {reason:"Invalid provider origin"}
+        "pinterest" => origin_of(pinterest_root(a)) ?? fail Invalid {reason:"Invalid provider origin"}
+        _ => fail Invalid {reason:"This profile does not support post import"}
+    }
+}
+
+priv fn opaque_cursor_ok(raw:str) -> bool {
+    !raw.is_empty() && raw.len()<=1024 && no_lines(raw) && raw==raw.trim() && !raw.contains(" ") && !raw.contains("://")
+}
+
+priv fn link_rel_matches(params:str,wanted:str) -> bool {
+    for part in params.split(";") {
+        let trimmed=part.trim()
+        let eq=trimmed.find("=") ?? continue
+        if lower(trimmed[0..eq].trim())!="rel" { continue }
+        let value=trimmed[eq+1..trimmed.len()].trim()
+        if value.len()>=2 && value.starts_with("\"") && value.ends_with("\"") {
+            value=value[1..value.len()-1].clone()
+        }
+        for token in lower(value).split(" ") {
+            if token==wanted { return true }
+        }
+    }
+    false
+}
+
+priv fn link_rel_url(header:str,wanted:str) -> Option<str> {
+    if header.is_empty() { return .None }
+    let i:u64=0
+    while i<header.len() {
+        while i<header.len() && (header.byte(i)==' ' || header.byte(i)=='\t' || header.byte(i)==',') { i+=1 }
+        if i>=header.len() { break }
+        if header.byte(i)!='<' {
+            while i<header.len() && header.byte(i)!=',' { i+=1 }
+            continue
+        }
+        i+=1
+        let url_start=i
+        while i<header.len() && header.byte(i)!='>' { i+=1 }
+        if i>=header.len() { break }
+        let href=header[url_start..i].trim().clone()
+        i+=1
+        let param_start=i
+        let quoted=false
+        while i<header.len() {
+            let b=header.byte(i)
+            if b=='"' { quoted=!quoted }
+            else if b==',' && !quoted { break }
+            i+=1
+        }
+        let params=header[param_start..i]
+        if !href.is_empty() && link_rel_matches(params,wanted) { return .Some(href) }
+    }
+    .None
+}
+
+priv fn query_param(address:str,key:str) -> Option<str> {
+    let q=address.find("?") ?? return .None
+    let end=address[q+1..address.len()].find("#") ?? (address.len()-q-1)
+    let query=address[q+1..q+1+end].clone()
+    for part in query.split("&") {
+        let eq=part.find("=") ?? continue
+        if part[0..eq]==key { return .Some(part[eq+1..part.len()].clone()) }
+    }
+    .None
+}
+
+// Resolve the authenticated profile locally. Never follow remote next-page URLs with credentials.
+priv fn youtube_channel_response(a:Account) -> Reply needs { Transport } fails { Invalid } {
+    let profile=profile_request(a)?
+    Transport.send(Outgoing {address:profile.address.replace("part=statistics","part=contentDetails"),headers:profile.headers})
+}
+
+priv fn youtube_uploads_playlist(data:std.json.Value) -> str fails { Invalid } {
+    let info=items(field(data,"items")).get(0) ?? .Null
+    let playlist=get(field(field(info,"contentDetails"),"relatedPlaylists"),"uploads")
+    if !slug(playlist) { fail Invalid { reason:"Could not find a YouTube uploads playlist. Check the channel ID or handle." } }
+    playlist
+}
+
+priv fn youtube_playlist_response(a:Account,limit:i64,playlist:str,page_token:str) -> Reply needs { Transport } fails { Invalid } {
+    if !slug(playlist) { fail Invalid { reason:"Invalid YouTube uploads playlist" } }
+    let profile=profile_request(a)?
+    let path="https://www.googleapis.com/youtube/v3/playlistItems?part=contentDetails&playlistId=${url(playlist)}&maxResults=$limit"
+    if !page_token.is_empty() {
+        if !yt_remote_key(page_token) { fail Invalid {reason:"Invalid YouTube pagination token"} }
+        path.push("&pageToken=${url(page_token)}")
+    }
+    Transport.send(Outgoing {address:path,headers:profile.headers})
+}
+
+priv fn youtube_videos_response(a:Account,ids:Vec<str>) -> Reply needs { Transport } fails { Invalid } {
+    if ids.is_empty() { return Reply {status:200,body:r#"{"items":[]}"#} }
+    let profile=profile_request(a)?
+    Transport.send(Outgoing {address:"https://www.googleapis.com/youtube/v3/videos?part=statistics,snippet,status&id=${std.text.join(ids,",")}",headers:profile.headers})
+}
+
+priv fn import_page_response(a:Account,limit:i64,cursor:ProviderCursor,scope:str) -> Reply needs { Transport } fails { Invalid } {
     if a.network=="facebook" {facebook_oauth_require_read(a)?}
-    if a.network=="pinterest" {return Transport.send(pinterest_import_request(a,limit)?)}
+    let origin=import_origin(a)?
+    if a.network=="pinterest" {return Transport.send(pinterest_import_request(a,limit,cursor.token)?)}
     let headers=bearer(a.secret)
     let address=match a.network {
         "devto" => {
             headers=dev_headers(a)
-            "https://dev.to/api/articles/me/published?page=1&per_page=$limit"
+            let page=if cursor.page>0 { cursor.page } else { 1 }
+            "$origin/api/articles/me/published?page=$page&per_page=$limit"
         }
         "wordpress" => {
             headers=wp_headers(a)
-            "${wp_root(a)}/posts?status=publish&per_page=$limit&_fields=id,title,link,date_gmt,status"
+            let page=if cursor.page>0 { cursor.page } else { 1 }
+            "$origin/wp-json/wp/v2/posts?status=publish&per_page=$limit&page=$page&_fields=id,title,link,date_gmt,status"
         }
-        "youtube" => return uploads_response(a,limit)?
         "bluesky" => {
             headers=[]
-            "https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=${url(a.actor)}&filter=posts_no_replies&limit=$limit"
+            let path="$origin/xrpc/app.bsky.feed.getAuthorFeed?actor=${url(a.actor)}&filter=posts_no_replies&limit=$limit"
+            if !cursor.token.is_empty() {
+                if !opaque_cursor_ok(cursor.token) { fail Invalid {reason:"Invalid Bluesky pagination cursor"} }
+                path.push("&cursor=${url(cursor.token)}")
+            }
+            path
         }
         "github" => {
             let repo=profile_request(a)?
             headers=repo.headers
-            "${repo.address}/releases?per_page=${std.num.min<i64>(20,limit)}"
+            let page=if cursor.page>0 { cursor.page } else { 1 }
+            "${repo.address}/releases?per_page=${std.num.min<i64>(20,limit)}&page=$page"
         }
         "mastodon" => {
-            let me=Transport.send(profile_request(a)?)
-            if !accepted(me) { return me }
-            let id=get(response_data(me),"id")
-            if !digits(id) { fail Invalid {reason:"Could not verify the Mastodon profile"} }
-            "${a.base}/api/v1/accounts/$id/statuses?exclude_reblogs=true&exclude_replies=true&limit=${std.num.min<i64>(40,limit)}"
+            if !digits(scope) { fail Invalid {reason:"Could not verify the Mastodon profile"} }
+            let path="$origin/api/v1/accounts/$scope/statuses?exclude_reblogs=true&exclude_replies=true&limit=${std.num.min<i64>(40,limit)}"
+            if !cursor.token.is_empty() {
+                if !digits(cursor.token) { fail Invalid {reason:"Invalid Mastodon pagination cursor"} }
+                path.push("&max_id=${cursor.token}")
+            }
+            path
         }
-        "instagram" => "${graph_root(a)}/${url(a.actor)}/media?fields=id,caption,permalink,timestamp,like_count,comments_count&limit=$limit"
-        "facebook" => "${graph_root(a)}/${url(a.actor)}/published_posts?fields=id,message,created_time,permalink_url,reactions.limit(0).summary(true),comments.limit(0).summary(true),shares&limit=$limit"
+        "instagram" => {
+            let path="${graph_root(a)}/${url(a.actor)}/media?fields=id,caption,permalink,timestamp,like_count,comments_count&limit=$limit"
+            if !cursor.token.is_empty() {
+                if !opaque_cursor_ok(cursor.token) { fail Invalid {reason:"Invalid Instagram pagination cursor"} }
+                path.push("&after=${url(cursor.token)}")
+            }
+            path
+        }
+        "facebook" => {
+            let path="${graph_root(a)}/${url(a.actor)}/published_posts?fields=id,message,created_time,permalink_url,reactions.limit(0).summary(true),comments.limit(0).summary(true),shares&limit=$limit"
+            if !cursor.token.is_empty() {
+                if !opaque_cursor_ok(cursor.token) { fail Invalid {reason:"Invalid Facebook pagination cursor"} }
+                path.push("&after=${url(cursor.token)}")
+            }
+            path
+        }
         "tiktok" => {
-            let endpoint="https://open.tiktokapis.com/v2/video/list/?fields=id,create_time,title,share_url,view_count,like_count,comment_count,share_count"
-            return Transport.send(json_post(endpoint,headers,"{\"max_count\":${std.num.min<i64>(20,limit)}}"))
+            let endpoint="$origin/v2/video/list/?fields=id,create_time,title,share_url,view_count,like_count,comment_count,share_count"
+            let extra=if cursor.num>0 { ",\"cursor\":${cursor.num}" } else { "" }
+            return Transport.send(json_post(endpoint,headers,"{\"max_count\":${std.num.min<i64>(20,limit)}$extra}"))
         }
         "upload-post" => {
             headers=bridge_auth(a)
-            "https://api.upload-post.com/api/uploadposts/post-analytics/cached?user=${url(a.actor)}&platform=${url(bridge_platform(a))}&limit=$limit"
+            "$origin/api/uploadposts/post-analytics/cached?user=${url(a.actor)}&platform=${url(bridge_platform(a))}&limit=$limit"
         }
         _ => fail Invalid {reason:"This profile does not support post import"}
     }
     Transport.send(Outgoing {address,headers})
+}
+
+priv fn next_import_cursor(a:Account,origin:str,res:Reply,data:std.json.Value,row_count:i64,limit:i64,current:ProviderCursor,scope:str) -> NextCursor fails { Invalid } {
+    if a.network=="upload-post" {
+        return NextCursor {
+            stop_reason:"provider_unsupported",
+            stop_detail:"Upload-Post cached snapshots return one page and do not support historical pagination.",
+        }
+    }
+    match a.network {
+        "mastodon" => {
+            let .Some(href)=link_rel_url(res.link,"next") else { return NextCursor {} }
+            if !same_origin(origin,href) {
+                fail Invalid {reason:"Provider returned a cross-origin pagination URL."}
+            }
+            let max_id=query_param(href,"max_id") ?? ""
+            if !digits(max_id) {
+                fail Invalid {reason:"Provider returned an invalid Mastodon pagination cursor."}
+            }
+            NextCursor { cursor:.Some(ProviderCursor {kind:"mastodon",token:max_id,scope:scope.clone()}) }
+        }
+        "bluesky" => {
+            let token=get(data,"cursor").trim()
+            if token.is_empty() { return NextCursor {} }
+            if !opaque_cursor_ok(token) {
+                fail Invalid {reason:"Bluesky returned an invalid pagination cursor."}
+            }
+            NextCursor { cursor:.Some(ProviderCursor {kind:"bluesky",token}) }
+        }
+        "pinterest" => {
+            let token=get(data,"bookmark").trim()
+            if token.is_empty() { return NextCursor {} }
+            if !opaque_cursor_ok(token) {
+                fail Invalid {reason:"Pinterest returned an invalid pagination bookmark."}
+            }
+            NextCursor { cursor:.Some(ProviderCursor {kind:"pinterest",token}) }
+        }
+        "instagram" | "facebook" => {
+            let paging=field(data,"paging")
+            let next_url=get(paging,"next").trim()
+            if next_url.is_empty() { return NextCursor {} }
+            if !same_origin(origin,next_url) {
+                fail Invalid {reason:"Provider returned a cross-origin pagination URL."}
+            }
+            let after=get(field(paging,"cursors"),"after").trim()
+            if !opaque_cursor_ok(after) {
+                fail Invalid {reason:"Provider returned an unusable pagination cursor."}
+            }
+            NextCursor { cursor:.Some(ProviderCursor {kind:a.network.clone(),token:after}) }
+        }
+        "tiktok" => {
+            let block=field(data,"data")
+            let more=field(block,"has_more").as_bool() ?? false
+            let next_num=integer(block,"cursor",0)
+            if !more || next_num<=0 { return NextCursor {} }
+            NextCursor { cursor:.Some(ProviderCursor {kind:"tiktok",num:next_num}) }
+        }
+        "github" => {
+            let .Some(href)=link_rel_url(res.link,"next") else { return NextCursor {} }
+            if !same_origin(origin,href) {
+                fail Invalid {reason:"Provider returned a cross-origin pagination URL."}
+            }
+            let raw_page=query_param(href,"page") ?? ""
+            if !digits(raw_page) {
+                fail Invalid {reason:"GitHub returned an invalid pagination page."}
+            }
+            let current_page=if current.page>0 { current.page } else { 1 }
+            let next_page=std.num.parse_i64(raw_page) ?? 0
+            if next_page<=current_page || next_page>1000 {
+                return NextCursor {stop_reason:"cursor_loop",stop_detail:"GitHub returned a non-advancing pagination page."}
+            }
+            NextCursor { cursor:.Some(ProviderCursor {kind:"github",page:next_page}) }
+        }
+        "wordpress" => {
+            let current_page=if current.page>0 { current.page } else { 1 }
+            if res.wp_total_pages<=0 {
+                return NextCursor {
+                    stop_reason:"provider_unsupported",
+                    stop_detail:"WordPress did not report X-WP-TotalPages; stopped after this page.",
+                }
+            }
+            if current_page>=res.wp_total_pages { return NextCursor {} }
+            NextCursor { cursor:.Some(ProviderCursor {kind:"wordpress",page:current_page+1}) }
+        }
+        "devto" => {
+            let current_page=if current.page>0 { current.page } else { 1 }
+            if row_count<limit { return NextCursor {} }
+            NextCursor { cursor:.Some(ProviderCursor {kind:"devto",page:current_page+1}) }
+        }
+        _ => NextCursor {}
+    }
 }
