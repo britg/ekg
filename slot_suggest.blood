@@ -1,0 +1,496 @@
+namespace ekg
+
+priv const SLOT_SUGGEST_MIN_POSTS: u64 = 10
+priv const SLOT_SUGGEST_MIN_PER_HOUR: u64 = 3
+priv const SLOT_SUGGEST_MIN_HOURS: u64 = 2
+priv const SLOT_SUGGEST_MIN_DAYS: u64 = 2
+priv const SLOT_SUGGEST_MIN_COVERAGE: f64 = 0.5
+priv const SLOT_SUGGEST_LIMIT: u64 = 3
+
+@derive(std.Json)
+priv struct SlotCoverage {
+    measured_posts: u64,
+    min_posts_required: u64 = 10,
+    hours_observed: u64,
+    qualified_hours: u64,
+    min_qualified_hours: u64 = 2,
+    min_posts_per_hour: u64 = 3,
+    distinct_days_observed: u64,
+    qualified_post_share: f64,
+    truncated: bool = false,
+}
+
+@derive(std.Json)
+priv struct SlotSuggestion {
+    id: str,
+    account: str,
+    days: str,
+    local_time: str,
+    timezone: str,
+    sample_size: u64,
+    sample_share: f64,
+    median: f64,
+    baseline_median: f64,
+    lift_pct: f64,
+    median_age_hours: f64,
+    score: f64,
+    next_utc: str = "",
+    next_local: str = "",
+    evidence: str = "",
+}
+
+@derive(std.Json)
+priv struct SkippedSuggestion {
+    local_time: str,
+    reason: str,
+    detail: str,
+    existing_slot_id: i64 = 0,
+    sample_size: u64 = 0,
+    median: f64 = 0.0,
+}
+
+@derive(std.Json)
+priv struct SlotSuggestions {
+    project: str,
+    account: str,
+    metric: str,
+    timezone: str,
+    confidence: str = "none",
+    can_apply: bool = false,
+    paused: bool = false,
+    existing_slot_count: u64 = 0,
+    remaining_capacity: u64 = 64,
+    coverage: SlotCoverage,
+    baseline_median: Option<f64> = .None,
+    reason: str = "",
+    review_token: str = "",
+    suggestions: Vec<SlotSuggestion> = [],
+    skipped: Vec<SkippedSuggestion> = [],
+    method: str = "Preview-only slot suggestions derived from post_times evidence over the last 180 days (posts measured >=24h after publication). Requires >=10 measured posts, >=2 distinct dates, >=2 local hours with >=3 posts each and >=50% coverage in repeated hours. Excludes DST-ambiguous/skipped hours and duplicate existing slots. Historical observations do not guarantee future results.",
+}
+
+@derive(std.Json)
+priv struct SlotApplyResult {
+    project: str,
+    account: str,
+    timezone: str,
+    metric: str,
+    review_token: str,
+    idempotent_replay: bool = false,
+    added: Vec<Slot> = [],
+    already_existing: Vec<Slot> = [],
+}
+
+@derive(sql.Row, Copy)
+priv struct PublishedTime {
+    published_ms: i64,
+}
+
+priv struct EvaluatedSuggestions {
+    report: SlotSuggestions,
+    all_candidates: Vec<SlotSuggestion>,
+    token: str,
+}
+
+priv fn round_2(v: f64) -> f64 {
+    if !std.f64.is_finite(v) { return 0.0 }
+    if v >= 0.0 {
+        ((v * 100.0 + 0.5).to_i64()).to_f64() / 100.0
+    } else {
+        -(((-v) * 100.0 + 0.5).to_i64()).to_f64() / 100.0
+    }
+}
+
+priv fn suggestion_score(hour_median: f64, baseline: f64, sample_size: u64) -> f64 {
+    if hour_median <= baseline || sample_size < SLOT_SUGGEST_MIN_PER_HOUR { return 0.0 }
+    let raw_lift = if baseline > 0.0 {
+        (hour_median - baseline) / baseline
+    } else if hour_median > 0.0 {
+        1.0
+    } else {
+        0.0
+    }
+    if raw_lift <= 0.0 { return 0.0 }
+    let n = sample_size.to_f64()
+    let damped = raw_lift * (n / (n + 5.0))
+    round_2(std.num.clamp<f64>(100.0 * (1.0 - 1.0 / (1.0 + damped)), 0.0, 100.0))
+}
+
+priv fn suggestion_review_token(report:SlotSuggestions,candidates:Vec<SlotSuggestion>) -> str {
+    let parts: Vec<str> = ["slot-suggest-v1",report.project.clone(),report.account.clone(),report.timezone.clone(),report.metric.clone()]
+    for item in candidates {
+        parts.push("${item.local_time}|${item.days}|${item.timezone}|${item.sample_size}|${fmt(item.median,2)}")
+    }
+    content_digest(launch_tuple(parts))
+}
+
+// Bind an approval to the visible choices. Replays may see a different
+// ranking once those slots have been created, so retain the reviewed times.
+priv fn reviewed_slot_times(evidence:str,choices:Vec<SlotSuggestion>) -> str {
+    let times:Vec<str> = []
+    for s in choices {times.push(s.local_time.clone())}
+    let approved=std.text.join(times,",")
+    "${content_digest("$evidence|$approved")}.$approved"
+}
+
+priv fn eligible_published_times(project: str, a: Account, metric: str, t: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let platform = post_platform(a)
+    let id = a.id
+    let rows = sql"""
+        SELECT coalesce(d.published_ms,q.sent_ms,0) AS published_ms
+        FROM tracked_posts p
+        JOIN post_metrics m ON m.track_id=p.id AND m.at_ms=p.success_ms AND m.name=$metric
+        LEFT JOIN post_publications d ON d.track_id=p.id
+        LEFT JOIN posts q ON p.post_id=q.id AND p.project=q.project AND q.state='sent'
+        WHERE p.project=$project AND p.account=$id AND p.network=${a.network} AND p.platform=$platform AND p.active=1
+            AND coalesce(d.published_ms,q.sent_ms,0)>0 AND coalesce(d.published_ms,q.sent_ms,0)>=${t-180*DAY}
+            AND m.at_ms>=coalesce(d.published_ms,q.sent_ms,0)+$DAY AND m.at_ms<=$t
+        ORDER BY published_ms DESC,p.id DESC LIMIT 2000
+        """.query_as<PublishedTime>()?
+    let out: Vec<i64> = []
+    for row in rows { out.push(row.published_ms) }
+    out
+}
+
+priv fn inferred_slot_days(timestamps: Vec<i64>, zone: Zone) -> (str, u64) {
+    let distinct_dates = std.Set.new<i64>()
+    let has_weekday = false
+    let has_weekend = false
+    for ts in timestamps {
+        let local_day = wall_time(zone, ts) / DAY
+        let _ = distinct_dates.insert(local_day)
+        let wd = weekday_number(local_day)
+        if wd == 0 || wd == 6 { has_weekend = true } else { has_weekday = true }
+    }
+    let days = if has_weekday && !has_weekend {
+        "mon,tue,wed,thu,fri"
+    } else if has_weekend && !has_weekday {
+        "sun,sat"
+    } else {
+        "sun,mon,tue,wed,thu,fri,sat"
+    }
+    (days, distinct_dates.len())
+}
+
+priv fn evaluate_slot_suggestions(cfg: Settings, project: str,t:i64, account_id: str, timezone_raw: str, metric_raw: str)
+    -> EvaluatedSuggestions needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    let report = post_times(cfg, project, TimeRequest { account: account_id.clone(), metric: metric_raw.clone(), timezone: timezone_raw.clone() }, t)?
+    let a = account(cfg, project, account_id) ?? fail Invalid { reason: "Choose an account from ekg_accounts_list" }
+    let zone = load_zone(report.timezone)?
+    let timestamps = eligible_published_times(project, a, report.metric, t)?
+    let (days, distinct_days_observed) = inferred_slot_days(timestamps, zone)
+
+    let qualified_hours: u64 = 0
+    let qualified_posts: u64 = 0
+    for h in report.by_hour {
+        if h.sample_size >= SLOT_SUGGEST_MIN_PER_HOUR {
+            qualified_hours += 1
+            qualified_posts += h.sample_size
+        }
+    }
+    let measured = report.sample_size
+    let share = if measured > 0 { round_2(qualified_posts.to_f64() / measured.to_f64()) } else { 0.0 }
+    let coverage = SlotCoverage {
+        measured_posts: measured,
+        min_posts_required: SLOT_SUGGEST_MIN_POSTS,
+        hours_observed: report.by_hour.len(),
+        qualified_hours,
+        min_qualified_hours: SLOT_SUGGEST_MIN_HOURS,
+        min_posts_per_hour: SLOT_SUGGEST_MIN_PER_HOUR,
+        distinct_days_observed,
+        qualified_post_share: share,
+        truncated: report.truncated,
+    }
+
+    let (existing_slots, paused, busy) = sql.tx({ mut tx =>
+        let existing = slots_for_account(tx, project, account_id)?
+        let is_paused = queue_pause_in(tx, project, account_id)?.is_some()
+        let taken = taken_minutes(tx, project, account_id, t)?
+        (existing, is_paused, taken)
+    })?
+    let existing_count = existing_slots.len()
+    let remaining_capacity = if existing_count >= 64 { 0 } else { 64 - existing_count }
+    let can_apply = publish_capable(a) && remaining_capacity > 0
+
+    let out = SlotSuggestions {
+        project: project.clone(),
+        account: account_id.clone(),
+        metric: report.metric.clone(),
+        timezone: report.timezone.clone(),
+        confidence: "none",
+        can_apply,
+        paused,
+        existing_slot_count: existing_count,
+        remaining_capacity,
+        coverage,
+        baseline_median: report.median,
+    }
+
+    if measured < SLOT_SUGGEST_MIN_POSTS {
+        out.reason = first(report.reason, "Need at least 10 eligible measured posts (${measured} available for ${report.metric}).")
+        return EvaluatedSuggestions { report: out, all_candidates: [], token: "" }
+    }
+    if distinct_days_observed < SLOT_SUGGEST_MIN_DAYS {
+        out.reason = "Poor temporal coverage: measured posts span fewer than 2 distinct local dates."
+        return EvaluatedSuggestions { report: out, all_candidates: [], token: "" }
+    }
+    if qualified_hours < SLOT_SUGGEST_MIN_HOURS {
+        out.reason = "Poor hourly coverage: need at least 2 distinct local hours with 3 or more measured posts each."
+        return EvaluatedSuggestions { report: out, all_candidates: [], token: "" }
+    }
+    if share < SLOT_SUGGEST_MIN_COVERAGE {
+        let pct = fmt(share * 100.0, 0)
+        out.reason = "Poor hourly coverage: only $pct% of measured posts fall in hours with at least 3 posts (need at least 50%)."
+        return EvaluatedSuggestions { report: out, all_candidates: [], token: "" }
+    }
+    let .Some(baseline) = report.median else {
+        out.reason = first(report.reason, "No baseline median available for ${report.metric}.")
+        return EvaluatedSuggestions { report: out, all_candidates: [], token: "" }
+    }
+
+    // Collect all qualifying above-baseline hours (not just top 3, so DST or duplicate
+    // filtering can promote the next valid evidence-backed hour cleanly).
+    let ranked: Vec<HourPerformance> = []
+    let all_qualified_medians: Vec<f64> = []
+    for h in report.by_hour {
+        if h.sample_size >= SLOT_SUGGEST_MIN_PER_HOUR {
+            all_qualified_medians.push(h.median)
+            if h.median > baseline { ranked.push(h.clone()) }
+        }
+    }
+    let all_tied = !all_qualified_medians.is_empty()
+    for m in all_qualified_medians {
+        if m != all_qualified_medians[0] { all_tied = false; break }
+    }
+    if all_tied || ranked.is_empty() {
+        out.reason = first(report.reason, "No repeated posting hour stands out above the typical result.")
+        return EvaluatedSuggestions { report: out, all_candidates: [], token: "" }
+    }
+
+    let empty_taken = std.Set.new<i64>()
+    let safe_candidates: Vec<SlotSuggestion> = []
+    for h in ranked {
+        let dst = slot_dst_check(zone, h.local_time, t)?
+        if dst.skipped_days > 0 {
+            out.skipped.push(SkippedSuggestion {
+                local_time: h.local_time.clone(),
+                reason: "dst_nonexistent",
+                detail: "${h.local_time} in ${report.timezone} is skipped on ${dst.skipped_days} spring-forward DST day(s) in the next year.",
+                sample_size: h.sample_size,
+                median: h.median,
+            })
+            continue
+        }
+        if dst.ambiguous_days > 0 {
+            out.skipped.push(SkippedSuggestion {
+                local_time: h.local_time.clone(),
+                reason: "dst_ambiguous",
+                detail: "${h.local_time} in ${report.timezone} occurs twice on ${dst.ambiguous_days} fall-back DST day(s) in the next year.",
+                sample_size: h.sample_size,
+                median: h.median,
+            })
+            continue
+        }
+        let probe = Slot {
+            id: 0, project: project.clone(), account: account_id.clone(),
+            days: days.clone(), local_time: h.local_time.clone(), timezone: report.timezone.clone(),
+        }
+        let next_free = slot_candidate(probe, busy, t)?
+        if next_free == 0 {
+            out.skipped.push(SkippedSuggestion {
+                local_time: h.local_time.clone(),
+                reason: "no_future_occurrence",
+                detail: "No free future occurrence for ${h.local_time} in ${report.timezone} over the next year.",
+                sample_size: h.sample_size,
+                median: h.median,
+            })
+            continue
+        }
+        let score = suggestion_score(h.median, baseline, h.sample_size)
+        let lift_pct = if baseline > 0.0 { round_2((h.median - baseline) / baseline * 100.0) } else { 0.0 }
+        let sample_share = round_2(h.sample_size.to_f64() / measured.to_f64())
+        let lift_label = if baseline > 0.0 { " (+${fmt(lift_pct,1)}%)" } else { "" }
+        let evidence = "${h.sample_size}/${measured} posts · median ${fmt(h.median,1)} vs ${fmt(baseline,1)} ${report.metric}$lift_label"
+        safe_candidates.push(SlotSuggestion {
+            id: h.local_time.clone(),
+            account: account_id.clone(),
+            days: days.clone(),
+            local_time: h.local_time.clone(),
+            timezone: report.timezone.clone(),
+            sample_size: h.sample_size,
+            sample_share,
+            median: h.median,
+            baseline_median: baseline,
+            lift_pct,
+            median_age_hours: round_2(h.median_age_hours),
+            score,
+            next_utc: stamp(next_free),
+            next_local: short(stamp(wall_time(zone, next_free)), 16),
+            evidence,
+        })
+    }
+
+    safe_candidates.sort_by { a, b =>
+        if a.score != b.score { descending(a.score, b.score) }
+        else if a.median != b.median { descending(a.median, b.median) }
+        else if a.sample_size != b.sample_size { b.sample_size.cmp(a.sample_size) }
+        else { a.local_time.cmp(b.local_time) }
+    }
+
+    let token = if safe_candidates.is_empty() {
+        ""
+    } else {
+        suggestion_review_token(out,safe_candidates)
+    }
+
+    for cand in safe_candidates {
+        let probe = Slot {
+            id: 0, project: project.clone(), account: account_id.clone(),
+            days: cand.days.clone(), local_time: cand.local_time.clone(), timezone: cand.timezone.clone(),
+        }
+        let cand_next = slot_candidate(probe, empty_taken, t)?
+        let dup = slot_conflict(existing_slots, cand.days, cand.local_time, cand.timezone, cand_next, t)?
+        if dup is .Some(existing) {
+            out.skipped.push(SkippedSuggestion {
+                local_time: cand.local_time.clone(),
+                reason: "duplicate_slot",
+                detail: "Already covered by slot #${existing.id} (${existing.days} ${existing.local_time} ${existing.timezone}).",
+                existing_slot_id: existing.id,
+                sample_size: cand.sample_size,
+                median: cand.median,
+            })
+            continue
+        }
+        if out.suggestions.len() < SLOT_SUGGEST_LIMIT {
+            out.suggestions.push(cand.clone())
+        }
+    }
+
+    if out.suggestions.is_empty() {
+        if safe_candidates.is_empty() {
+            out.reason = "All qualifying hours were skipped because of DST transitions or unavailable occurrences."
+        } else {
+            out.reason = "All qualifying time slots are already configured for this account."
+        }
+        return EvaluatedSuggestions { report: out, all_candidates: safe_candidates, token }
+    }
+
+    out.confidence = if measured >= 30 && out.suggestions[0].sample_size >= 5 { "medium" } else { "low" }
+    out.review_token = reviewed_slot_times(token,out.suggestions)
+    if !publish_capable(a) {
+        out.reason = "Preview only: ${publishing_hint(a)}"
+    } else if remaining_capacity == 0 {
+        out.reason = "Preview only: this account already has the maximum 64 recurring slots."
+    }
+    EvaluatedSuggestions { report: out, all_candidates: safe_candidates, token }
+}
+
+// Preview-only recurring slot suggestions grounded in post_times.blood evidence.
+// Performs zero writes and zero network calls.
+priv fn slot_suggest(cfg: Settings, project: str,t:i64, account_id: str, timezone: str, metric: str) -> SlotSuggestions
+    needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    evaluate_slot_suggestions(cfg,project,t,account_id,timezone,metric)?.report
+}
+
+priv fn slot_suggest_request(cfg: Settings, project: str, v: std.json.Value, t: i64) -> SlotSuggestions
+    needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    slot_suggest(cfg,project,t,get(v, "account"), get(v, "timezone"), get(v, "metric"))?
+}
+
+// Owner-confirmed, idempotent guarded application of previewed slot suggestions.
+// Validates confirm=true and review_token against the current evidence-backed candidates,
+// prevents duplicate/overlapping slots, enforces the 64-slot cap atomically, and replays
+// cleanly when retried with identical inputs.
+priv fn slot_apply_suggestions(cfg: Settings, project: str, v: std.json.Value, t: i64) -> SlotApplyResult
+    needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    if !(field(v, "confirm").as_bool() is .Some(true)) {
+        fail Invalid { reason: "Preview suggested slots with slot_suggest and set confirm=true after owner approval" }
+    }
+    let supplied = get(v, "review_token").trim()
+    if supplied.is_empty() {
+        fail Invalid { reason: "Supply the review_token from slot_suggest before applying slots" }
+    }
+    let account_id = get(v, "account")
+    let a = account(cfg, project, account_id) ?? fail Invalid { reason: "Unknown slot destination" }
+    if !publish_capable(a) { fail Invalid { reason: "Choose a profile with publishing access" } }
+
+    let eval = evaluate_slot_suggestions(cfg,project,t,account_id,get(v, "timezone"), get(v, "metric"))?
+    if eval.all_candidates.is_empty() || eval.token.is_empty() {
+        fail Invalid { reason: first(eval.report.reason, "No qualifying slot suggestions available for this account") }
+    }
+    let proof=supplied.split(".")
+    let times=(proof.get(1) ?? "").split(",")
+    let approved:Vec<SlotSuggestion> = []
+    for cand in eval.all_candidates {
+        if times.contains(cand.local_time) {approved.push(cand.clone())}
+    }
+    if approved.is_empty() || approved.len()>SLOT_SUGGEST_LIMIT || supplied!=reviewed_slot_times(eval.token,approved) {
+        fail Invalid { reason: "Suggested slots changed. Run slot_suggest again before applying." }
+    }
+
+    let chosen: Vec<SlotSuggestion> = []
+    if v.get_view("selected").is_some() {
+        let raw_selected = items(field(v, "selected"))
+        if raw_selected.is_empty() {
+            fail Invalid { reason: "Select at least one suggested slot time to apply" }
+        }
+        let seen_times: Vec<str> = []
+        for item in raw_selected {
+            let time = (item.as_str() ?? fail Invalid { reason: "Each selected item must be a local_time string such as 09:00" }).trim()
+            if seen_times.contains(time) { continue }
+            seen_times.push(time.clone())
+            let found: Option<SlotSuggestion> = .None
+            for cand in approved {
+                if cand.local_time == time || cand.id == time {
+                    found = .Some(cand.clone())
+                    break
+                }
+            }
+            let picked = found ?? fail Invalid { reason: "Selected slot $time is not in the current suggestions. Preview again." }
+            chosen.push(picked)
+        }
+    } else {
+        for cand in approved {
+            chosen.push(cand.clone())
+        }
+    }
+
+    sql.tx_write({ mut tx =>
+        let existing = slots_for_account(tx, project, account_id)?
+        let empty_taken = std.Set.new<i64>()
+        let to_create: Vec<SlotSuggestion> = []
+        let already_existing: Vec<Slot> = []
+        for cand in chosen {
+            let probe = Slot {
+                id: 0, project: project.clone(), account: account_id.clone(),
+                days: cand.days.clone(), local_time: cand.local_time.clone(), timezone: cand.timezone.clone(),
+            }
+            let cand_next = slot_candidate(probe, empty_taken, t)?
+            let dup = slot_conflict(existing, cand.days, cand.local_time, cand.timezone, cand_next, t)?
+            if dup is .Some(prev) {
+                already_existing.push(prev)
+            } else {
+                to_create.push(cand.clone())
+            }
+        }
+        if existing.len() + to_create.len() > 64 {
+            fail Invalid { reason: "A destination can have up to 64 slots" }
+        }
+        let added: Vec<Slot> = []
+        for cand in to_create {
+            let slot_spec=Slot {id:0,project:project.clone(),account:account_id.clone(),days:cand.days.clone(),local_time:cand.local_time.clone(),timezone:cand.timezone.clone()}
+            let (slot, created) = add_slot_in(mut tx,cfg,slot_spec)?
+            if created { added.push(slot) } else { already_existing.push(slot) }
+        }
+        SlotApplyResult {
+            project: project.clone(),
+            account: account_id.clone(),
+            timezone: eval.report.timezone.clone(),
+            metric: eval.report.metric.clone(),
+            review_token: supplied.clone(),
+            idempotent_replay: added.is_empty() && !already_existing.is_empty(),
+            added,
+            already_existing,
+        }
+    })?
+}

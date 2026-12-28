@@ -1,0 +1,206 @@
+namespace ekg
+
+priv fn qp_insert_post(project: str, target: str, state: str, due_ms: i64, next_ms: i64, body: str, remote_id: str = "")
+    -> Post needs { sql.Db } fails { sql.Error } {
+    sql"""
+        INSERT INTO posts(project,created_ms,due_ms,target,body,media,campaign,state,next_ms,remote_id)
+        VALUES($project,$due_ms,$due_ms,$target,$body,'{}','',$state,$next_ms,$remote_id)
+        RETURNING *
+        """.returning_one<Post>()?
+}
+
+test "queue pause holds queued and retry posts, preserves slots, leaves polls and in-flight receipts untouched, and marks next_opening paused" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        migrate_queue_pauses()?
+        let cfg = Settings { accounts: demo_accounts(), demo: true }
+        let input = std.json.Value.parse(r#"{"account":"community","days":"mon,wed,fri","local_time":"09:30","timezone":"America/Chicago"}"#)?
+        let slot = add_slot(cfg, "p", input)?
+        let t = scheduled_at("2026-03-06T13:00:00Z")?
+        let open_before = available_slot("p", "community", t)?
+        assert !open_before.paused && open_before.paused_since_ms == 0 && open_before.note.is_empty()
+
+        let q = qp_insert_post("p", "community", "queued", t + 10 * MINUTE, t + 10 * MINUTE, "queued post")?
+        let r = qp_insert_post("p", "community", "retry", t + 20 * MINUTE, t + 20 * MINUTE, "retry post")?
+        let proc = qp_insert_post("p", "community", "processing", t + 5 * MINUTE, t + 5 * MINUTE, "video processing", "bsky-video:job-1")?
+        let creator = qp_insert_post("p", "community", "awaiting_creator", t + 6 * MINUTE, t + 6 * MINUTE, "tiktok draft", "tiktok:pub-1")?
+        let inflight = qp_insert_post("p", "community", "sending", t, t, "already sending")?
+
+        let status = queue_pause(cfg, "p", "community", "Incident hold", t)?
+        assert status.paused && status.paused_ms == t && status.reason == "Incident hold"
+        assert status.slot_count == 1 && status.queued_posts == 1 && status.retrying_posts == 1
+        assert status.in_flight_posts == 1 && status.polling_posts == 1 && status.preparing_posts==1
+
+        // Recurring slot config remains intact, and next-slot clearly indicates pause.
+        assert slots("p")?.len() == 1 && slots("p")?[0].id == slot.id
+        let open_paused = available_slot("p", "community", t)?
+        assert open_paused.paused && open_paused.paused_since_ms == t
+        assert open_paused.pause_reason == "Incident hold"
+        assert open_paused.note.contains("paused")
+        assert open_paused.due_ms == open_before.due_ms
+
+        // A prepared video might still result in a public create call. Hold it.
+        // Only already-submitted jobs and creator draft receipts can be polled.
+        let uploaded=qp_insert_post("p","community","processing",t,t,"posted video","youtube:uploaded")?
+        let claimed_proc=claim_post(t+HOUR)? ?? fail Invalid {reason:"Expected a pending video receipt"}
+        assert claimed_proc.id==uploaded.id
+        assert sql"SELECT state FROM posts WHERE id=${proc.id}".scalar<str>()?=="processing"
+        let claimed_creator = claim_post(t + HOUR)? ?? fail Invalid { reason: "Expected awaiting_creator poll to claim" }
+        assert claimed_creator.id == creator.id
+
+        // Outgoing queued and retry posts are held while paused.
+        assert claim_post(t + DAY)?.is_none()
+
+        // In-flight receipt remains untouched in sending state, and queued/retry remain intact.
+        assert sql"SELECT state FROM posts WHERE id=${inflight.id}".scalar<str>()? == "sending"
+        assert sql"SELECT state FROM posts WHERE id=${q.id}".scalar<str>()? == "queued"
+        assert sql"SELECT state FROM posts WHERE id=${r.id}".scalar<str>()? == "retry"
+    }
+}
+
+test "queue pause isolates projects and accounts, validates boundaries, handles duplicate requests and account removal cleanup" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        migrate_queue_pauses()?
+        let cfg = Settings { accounts: demo_accounts(), demo: true }
+        let t = scheduled_at("2026-03-06T12:00:00Z")?
+        let _ = add_slot(cfg, "p1", std.json.Value.parse(r#"{"account":"community","days":"daily","local_time":"10:00","timezone":"UTC"}"#)?)?
+        let _ = add_slot(cfg, "p2", std.json.Value.parse(r#"{"account":"community","days":"daily","local_time":"10:00","timezone":"UTC"}"#)?)?
+
+        let p1_comm = qp_insert_post("p1", "community", "queued", t + MINUTE, t + MINUTE, "p1 community")?
+        let p2_comm = qp_insert_post("p2", "community", "queued", t + 2 * MINUTE, t + 2 * MINUTE, "p2 community")?
+        let p1_change = qp_insert_post("p1", "changelog", "queued", t + 3 * MINUTE, t + 3 * MINUTE, "p1 changelog")?
+
+        let paused = queue_pause(cfg, "p1", "community", "Launch hold", t)?
+        assert paused.paused && paused.paused_ms == t
+
+        // Duplicate pause preserves paused_ms (idempotent); new reason updates reason only.
+        let dup = queue_pause(cfg, "p1", "community", "Launch hold", t + 5 * MINUTE)?
+        assert dup.paused && dup.paused_ms == t && dup.reason == "Launch hold"
+        let updated = queue_pause(cfg, "p1", "community", "Extended hold", t + 10 * MINUTE)?
+        assert updated.paused_ms == t && updated.reason == "Extended hold"
+
+        // Other project and other account are completely unaffected.
+        assert !queue_is_paused("p2", "community")?
+        assert !queue_is_paused("p1", "changelog")?
+        assert !available_slot("p2", "community", t)?.paused
+        let c1 = claim_post(t + HOUR)? ?? fail Invalid { reason: "Expected p2 community to claim" }
+        assert c1.id == p2_comm.id
+        let c2 = claim_post(t + HOUR)? ?? fail Invalid { reason: "Expected p1 changelog to claim" }
+        assert c2.id == p1_change.id
+        assert claim_post(t + HOUR)?.is_none()
+        assert sql"SELECT state FROM posts WHERE id=${p1_comm.id}".scalar<str>()? == "queued"
+
+        // Boundary validations.
+        let bad_missing: Option<QueuePauseStatus> = try queue_pause(cfg, "p1", "missing", "", t)
+        assert bad_missing.is_none()
+        let bad_readonly_profile: Option<QueuePauseStatus> = try queue_pause(cfg, "orbit", "organic", "", t)
+        assert bad_readonly_profile.is_none()
+        let bad_multiline: Option<QueuePauseStatus> = try queue_pause(cfg, "p1", "community", "line1\nline2", t)
+        assert bad_multiline.is_none()
+        let bad_recovery: Option<QueueResumeResult> = try queue_resume(cfg, "p1", "community", "bogus", 15, false, t)
+        assert bad_recovery.is_none()
+        let bad_spacing_low: Option<QueueResumeResult> = try queue_resume(cfg, "p1", "community", "stagger", 0, false, t)
+        assert bad_spacing_low.is_none()
+        let bad_spacing_high: Option<QueueResumeResult> = try queue_resume(cfg, "p1", "community", "stagger", 1441, false, t)
+        assert bad_spacing_high.is_none()
+
+        // Idempotent resume on unpaused account.
+        let noop = queue_resume(cfg, "p2", "community", "reflow", 15, false, t)?
+        assert !noop.was_paused && noop.overdue_found == 0 && noop.rescheduled == 0
+
+        // Account removal cleanup clears pause state only for that (project, account).
+        let removed = sql.tx_write({ mut tx => clear_queue_pause(tx, "p1", "community")? })?
+        assert removed && !queue_is_paused("p1", "community")?
+        let removed_again = sql.tx_write({ mut tx => clear_queue_pause(tx, "p1", "community")? })?
+        assert !removed_again
+    }
+}
+
+test "queue resume reflows overdue posts into recurring slots across DST without a burst and preserves future posts" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        migrate_queue_pauses()?
+        let cfg = Settings { accounts: demo_accounts(), demo: true }
+        let _ = add_slot(cfg, "p", std.json.Value.parse(r#"{"account":"community","days":"daily","local_time":"09:30","timezone":"America/Chicago"}"#)?)?
+        let pause_t = scheduled_at("2026-03-06T12:00:00Z")?
+        let _ = queue_pause(cfg, "p", "community", "Weekend pause", pause_t)?
+
+        // 3 overdue posts (2 queued, 1 retry) + 1 future post occupying 2026-03-10 09:30 CDT (14:30Z).
+        let o1 = qp_insert_post("p", "community", "queued", scheduled_at("2026-03-06T15:30:00Z")?, scheduled_at("2026-03-06T15:30:00Z")?, "overdue 1")?
+        let o2 = qp_insert_post("p", "community", "retry", scheduled_at("2026-03-07T15:30:00Z")?, scheduled_at("2026-03-07T15:35:00Z")?, "overdue 2")?
+        let o3 = qp_insert_post("p", "community", "queued", scheduled_at("2026-03-07T15:45:00Z")?, scheduled_at("2026-03-07T15:45:00Z")?, "overdue 3")?
+        let future_ms = scheduled_at("2026-03-10T14:30:00Z")?
+        let fut = qp_insert_post("p", "community", "queued", future_ms, future_ms, "future post")?
+
+        let resume_t = scheduled_at("2026-03-07T16:00:00Z")?
+        let res = queue_resume(cfg, "p", "community", "reflow", 15, false, resume_t)?
+        assert res.was_paused && res.effective_recovery == "slots"
+        assert res.overdue_found == 3 && res.rescheduled == 3 && res.kept == 0
+        assert !queue_is_paused("p", "community")?
+        assert !available_slot("p", "community", resume_t)?.paused
+
+        // Zero burst at resume time!
+        assert claim_post(resume_t)?.is_none()
+
+        // Across 2026-03-08 spring-forward DST, 09:30 America/Chicago is 14:30Z.
+        // Slot 2026-03-10T14:30:00Z is already occupied by fut, so o3 moves to 2026-03-11T14:30:00Z.
+        let d1 = sql"SELECT due_ms FROM posts WHERE id=${o1.id}".scalar<i64>()?
+        let d2 = sql"SELECT due_ms FROM posts WHERE id=${o2.id}".scalar<i64>()?
+        let d3 = sql"SELECT due_ms FROM posts WHERE id=${o3.id}".scalar<i64>()?
+        let df = sql"SELECT due_ms FROM posts WHERE id=${fut.id}".scalar<i64>()?
+        assert stamp(d1) == "2026-03-08T14:30:00Z"
+        assert stamp(d2) == "2026-03-09T14:30:00Z"
+        assert stamp(d3) == "2026-03-11T14:30:00Z"
+        assert df == future_ms
+
+        // Duplicate resume is a safe no-op.
+        let replay = queue_resume(cfg, "p", "community", "reflow", 15, false, resume_t + MINUTE)?
+        assert !replay.was_paused && replay.rescheduled == 0
+    }
+}
+
+test "queue resume falls back to staggered spacing without slots, guards recovery=keep bursts, respects retry limits and renders panel" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        migrate_queue_pauses()?
+        let cfg = Settings { accounts: demo_accounts(), demo: true }
+        let t = scheduled_at("2026-03-06T12:00:00Z")?
+        let _ = queue_pause(cfg, "p", "changelog", "Check <copy> & links", t)?
+
+        let p1 = qp_insert_post("p", "changelog", "queued", t - 2 * HOUR, t - 2 * HOUR, "first overdue")?
+        let p2 = qp_insert_post("p", "changelog", "queued", t - HOUR, t - HOUR, "second overdue")?
+        let guarded = qp_insert_post("p", "changelog", "retry", t - 30 * MINUTE, t - 30 * MINUTE, "guarded retry")?
+        let _ = sql"INSERT INTO post_retry_limits(post_id,until_ms) VALUES(${guarded.id},${t - MINUTE})".exec()?
+        let occupied = qp_insert_post("p", "changelog", "queued", t + 15 * MINUTE, t + 15 * MINUTE, "existing future")?
+
+        // Panel renders cleanly with escaped reason and resume controls.
+        let panel = Panel { page: "calendar", project: "p", range: "24h", w: window("24h", t + 1), t, csrf: "tok", demo: true }
+        let html = queue_pause_panel(cfg, panel)?
+        assert html.contains("Queue pauses") && html.contains("Check &lt;copy&gt; &amp; links") && html.contains("queue_resume")
+
+        // recovery=keep with >1 overdue post requires confirm=true.
+        let blocked_keep: Option<QueueResumeResult> = try queue_resume(cfg, "p", "changelog", "keep", 15, false, t)
+        assert blocked_keep.is_none()
+        assert queue_is_paused("p", "changelog")?
+
+        // Default reflow without slots falls back to stagger, skipping occupied minute and keeping retry-guarded post.
+        let res = queue_resume(cfg, "p", "changelog", "reflow", 15, false, t)?
+        assert res.was_paused && res.effective_recovery == "stagger"
+        assert res.overdue_found == 3 && res.rescheduled == 2 && res.kept == 1
+        let n1 = sql"SELECT next_ms FROM posts WHERE id=${p1.id}".scalar<i64>()?
+        let n2 = sql"SELECT next_ms FROM posts WHERE id=${p2.id}".scalar<i64>()?
+        let ng = sql"SELECT next_ms FROM posts WHERE id=${guarded.id}".scalar<i64>()?
+        assert n1 == t + 16 * MINUTE && n2 == t + 31 * MINUTE
+        assert ng == t
+        assert sql"SELECT next_ms FROM posts WHERE id=${occupied.id}".scalar<i64>()? == t + 15 * MINUTE
+
+        // recovery=keep with confirm=true preserves overdue timestamps when explicitly approved (via JSON wrapper).
+        let _ = queue_pause_request(cfg, "p", std.json.Value.parse(r#"{"account":"community","reason":"Short hold"}"#)?, t)?
+        let _ = qp_insert_post("p", "community", "queued", t - 10 * MINUTE, t - 10 * MINUTE, "keep 1")?
+        let _ = qp_insert_post("p", "community", "queued", t - 5 * MINUTE, t - 5 * MINUTE, "keep 2")?
+        let kept = queue_resume_request(cfg, "p", std.json.Value.parse(r#"{"account":"community","recovery":"keep","confirm":true}"#)?, t)?
+        assert kept.was_paused && kept.effective_recovery == "keep" && kept.kept == 2 && kept.rescheduled == 0
+        assert claim_post(t)?.is_some()
+    }
+}

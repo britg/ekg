@@ -1,0 +1,325 @@
+namespace ekg
+
+@derive(sql.Row, std.Json)
+priv struct QueuePause {
+    project: str,
+    account: str,
+    paused_ms: i64,
+    reason: str,
+    updated_ms: i64,
+}
+
+@derive(std.Json)
+priv struct QueuePauseStatus {
+    project: str,
+    account: str,
+    paused: bool,
+    paused_ms: i64 = 0,
+    paused_at: str = "",
+    reason: str = "",
+    slot_count: i64 = 0,
+    queued_posts: i64 = 0,
+    retrying_posts: i64 = 0,
+    preparing_posts:i64=0,
+    overdue_posts: i64 = 0,
+    in_flight_posts: i64 = 0,
+    polling_posts: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct QueueResumeItem {
+    post_id: i64,
+    state: str,
+    previous_due_ms: i64,
+    due_ms: i64,
+    scheduled_at: str,
+    local: str = "",
+    timezone: str = "",
+    action: str,
+}
+
+@derive(std.Json)
+priv struct QueueResumeResult {
+    project: str,
+    account: str,
+    was_paused: bool,
+    resumed_ms: i64,
+    recovery: str,
+    effective_recovery: str,
+    spacing_minutes: i64,
+    slot_count: i64,
+    overdue_found: i64,
+    rescheduled: i64,
+    kept: i64,
+    items: Vec<QueueResumeItem> = [],
+}
+
+@derive(sql.Row, Copy)
+priv struct QueueCounts {
+    slot_count: i64,
+    queued_posts: i64,
+    retrying_posts: i64,
+    preparing_posts:i64,
+    overdue_posts: i64,
+    in_flight_posts: i64,
+    polling_posts: i64,
+}
+
+priv fn migrate_queue_pauses() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+        CREATE TABLE IF NOT EXISTS queue_pauses (
+            project TEXT NOT NULL,
+            account TEXT NOT NULL,
+            paused_ms INTEGER NOT NULL,
+            reason TEXT NOT NULL DEFAULT '',
+            updated_ms INTEGER NOT NULL,
+            PRIMARY KEY(project, account)
+        );
+        CREATE INDEX IF NOT EXISTS queue_pauses_project ON queue_pauses(project, paused_ms DESC);
+        """)?
+}
+
+// Some providers create the public post only after processing media. Only
+// already-submitted TikTok and YouTube jobs are safe to poll while paused.
+priv fn queue_publishable() -> sql.Query {
+    sql"""
+        (state IN ('queued','retry') OR (state='processing' AND substr(remote_id,1,7)<>'tiktok:' AND substr(remote_id,1,8)<>'youtube:'))
+        """
+}
+
+priv fn queue_pause_in(tx: sql.Tx, project: str, id: str) -> Option<QueuePause> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<QueuePause>(sql"SELECT * FROM queue_pauses WHERE project=$project AND account=$id")?
+}
+
+priv fn queue_is_paused(project: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM queue_pauses WHERE project=$project AND account=$id".scalar<i64>()?>0
+}
+
+priv fn clear_queue_pause(tx: sql.Tx, project: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.exec(sql"DELETE FROM queue_pauses WHERE project=$project AND account=$id")? > 0
+}
+
+priv fn queue_pauses(project:str) -> Vec<QueuePause> needs {sql.Db} fails {sql.Error} {
+    sql"SELECT * FROM queue_pauses WHERE project=$project ORDER BY paused_ms DESC, account".query_as<QueuePause>()?
+}
+
+priv fn queue_counts_in(tx:sql.Tx,project:str,id:str,t:i64) -> QueueCounts needs {sql.Db} fails {sql.Error} {
+    tx.query_one<QueueCounts>(sql"""
+        SELECT (SELECT count(*) FROM slots WHERE project=$project AND account=$id) AS slot_count,
+          count(*) FILTER (WHERE state='queued') AS queued_posts,
+          count(*) FILTER (WHERE state='retry') AS retrying_posts,
+          count(*) FILTER (WHERE state='processing' AND ${queue_publishable()}) AS preparing_posts,
+          count(*) FILTER (WHERE ${queue_publishable()} AND next_ms<=$t) AS overdue_posts,
+          count(*) FILTER (WHERE state='sending') AS in_flight_posts,
+          count(*) FILTER (WHERE state IN ('processing','awaiting_creator') AND NOT ${queue_publishable()}) AS polling_posts
+        FROM posts WHERE project=$project AND target=$id AND state IN ('queued','retry','processing','sending','awaiting_creator')
+        """)?
+}
+
+priv fn build_pause_status(tx: sql.Tx, project: str, id: str, t: i64) -> QueuePauseStatus needs { sql.Db } fails { sql.Error } {
+    let pause = queue_pause_in(tx, project, id)?
+    let counts = queue_counts_in(tx, project, id, t)?
+    let paused = pause.is_some()
+    let paused_ms = if pause is .Some(p) { p.paused_ms } else { 0 }
+    let paused_at = if paused_ms > 0 { stamp(paused_ms) } else { "" }
+    let reason = if pause is .Some(p) { p.reason.clone() } else { "" }
+    QueuePauseStatus {
+        project: project.clone(), account: id.clone(), paused, paused_ms, paused_at, reason,
+        slot_count: counts.slot_count, queued_posts: counts.queued_posts, retrying_posts: counts.retrying_posts, preparing_posts:counts.preparing_posts,
+        overdue_posts: counts.overdue_posts, in_flight_posts: counts.in_flight_posts, polling_posts: counts.polling_posts,
+    }
+}
+
+priv fn queue_pause_statuses(cfg: Settings, project: str, t: i64) -> Vec<QueuePauseStatus> needs { sql.Db } fails { sql.Error } {
+    sql.tx({ mut tx =>
+        let result: Vec<QueuePauseStatus> = []
+        let seen: Vec<str> = []
+        for a in accounts_for(cfg, project) {
+            if !a.can_draft { continue }
+            seen.push(a.id.clone())
+            result.push(build_pause_status(tx, project, a.id, t)?)
+        }
+        {
+            let paused_rows = tx.query_as<QueuePause>(sql"SELECT * FROM queue_pauses WHERE project=$project ORDER BY account")?
+            for row in paused_rows {
+                if !seen.contains(row.account) {
+                    result.push(build_pause_status(tx, project, row.account, t)?)
+                }
+            }
+        }
+        result
+    })?
+}
+
+priv fn queue_pause_status(cfg: Settings, project: str, id: str, t: i64) -> QueuePauseStatus
+    needs { sql.Db } fails { sql.Error, Invalid } {
+    let a = account(cfg, project, id) ?? fail Invalid { reason: "Unknown account for this project" }
+    if !draft_capable(a) { fail Invalid { reason: "This profile does not have a publishing queue" } }
+    sql.tx({ mut tx => build_pause_status(tx, project, id, t)? })?
+}
+
+priv fn validate_pause_reason(raw: str) -> str fails { Invalid } {
+    let reason = raw.trim()
+    if reason.len() > 256 || !no_lines(reason) {
+        fail Invalid { reason: "Use a single-line pause reason up to 256 bytes" }
+    }
+    reason
+}
+
+priv fn queue_pause(cfg: Settings, project: str, id: str, reason_raw: str, t: i64) -> QueuePauseStatus
+    needs { sql.Db } fails { sql.Error, Invalid } {
+    let a = account(cfg, project, id) ?? fail Invalid { reason: "Unknown account for this project" }
+    if !draft_capable(a) { fail Invalid { reason: "This profile does not have a publishing queue" } }
+    let reason = validate_pause_reason(reason_raw)?
+    sql.tx_write({ mut tx =>
+        let existing = tx.query_opt<QueuePause>(sql"SELECT * FROM queue_pauses WHERE project=$project AND account=$id")?
+        if existing is .Some(prev) {
+            if !reason.is_empty() && reason != prev.reason {
+                let _ = tx.exec(sql"""
+                    UPDATE queue_pauses SET reason=$reason, updated_ms=$t WHERE project=$project AND account=$id
+                    """)?
+            }
+        } else {
+            let _ = tx.exec(sql"""
+                INSERT INTO queue_pauses(project, account, paused_ms, reason, updated_ms)
+                VALUES($project, $id, $t, $reason, $t)
+                """)?
+        }
+        build_pause_status(tx, project, id, t)?
+    })?
+}
+
+priv fn queue_pause_request(cfg: Settings, project: str, v: std.json.Value, t: i64) -> QueuePauseStatus
+    needs { sql.Db } fails { sql.Error, Invalid } {
+    queue_pause(cfg, project, get(v, "account"), get(v, "reason"), t)?
+}
+
+priv fn pick_reflow_slot(windows: Vec<Slot>, taken: std.Set<i64>, t: i64) -> (i64, Slot)
+    needs { std.sys.Fs } fails { Invalid } {
+    let next: i64 = 0
+    let best = windows[0].clone()
+    for s in windows {
+        let at = slot_candidate(s, taken, t)?
+        if at > 0 && (next == 0 || at < next) { next = at; best = s.clone() }
+    }
+    (next, best)
+}
+
+// Resume a paused account queue with overdue-burst protection.
+// recovery:
+//   - "reflow" (default): reschedules overdue queued/retry posts into the account's next
+//     free recurring slots, falling back to staggered spacing when no slots exist.
+//   - "stagger": spaces overdue queued/retry posts by spacing_minutes (1..1440, default 15).
+//   - "keep": leaves overdue timestamps untouched (requires confirm=true if >1 overdue post).
+// Future posts, provider status polls (processing/awaiting_creator) and in-flight sending
+// receipts are left untouched. Idempotent when already active.
+priv fn queue_resume(cfg: Settings, project: str, id: str, recovery_raw: str, spacing_minutes: i64, confirm: bool, t: i64)
+    -> QueueResumeResult needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    let a = account(cfg, project, id) ?? fail Invalid { reason: "Unknown account for this project" }
+    if !draft_capable(a) { fail Invalid { reason: "This profile does not have a publishing queue" } }
+    let recovery = lower(first(recovery_raw.trim(), "reflow"))
+    if !names("reflow stagger keep").contains(recovery) {
+        fail Invalid { reason: "Choose recovery reflow, stagger or keep" }
+    }
+    if spacing_minutes < 1 || spacing_minutes > 1440 {
+        fail Invalid { reason: "Choose spacing_minutes between 1 and 1440" }
+    }
+    sql.tx_write({ mut tx =>
+        let existing = tx.query_opt<QueuePause>(sql"SELECT * FROM queue_pauses WHERE project=$project AND account=$id")?
+        let windows = slots_for_account(tx, project, id)?
+        let slot_count = windows.len().to_i64()
+        let use_slots = recovery == "reflow" && !windows.is_empty()
+        let effective_recovery = if recovery == "keep" { "keep" } else if use_slots { "slots" } else { "stagger" }
+        if existing.is_none() {
+            return QueueResumeResult {
+                project: project.clone(), account: id.clone(), was_paused: false, resumed_ms: t,
+                recovery, effective_recovery, spacing_minutes, slot_count,
+                overdue_found: 0, rescheduled: 0, kept: 0, items: [],
+            }
+        }
+        let overdue = tx.query_as<Post>(sql"""
+            SELECT * FROM posts
+            WHERE project=$project AND target=$id AND ${queue_publishable()} AND next_ms<=$t
+            ORDER BY due_ms, next_ms, id
+            """)?
+        let overdue_found = overdue.len().to_i64()
+        if recovery == "keep" && overdue_found > 1 && !confirm {
+            fail Invalid { reason: "Resuming with recovery=keep would dispatch $overdue_found overdue posts immediately. Use recovery=reflow or stagger, or set confirm=true." }
+        }
+        let items: Vec<QueueResumeItem> = []
+        let rescheduled: i64 = 0
+        let kept: i64 = 0
+        if recovery == "keep" {
+            for p in overdue {
+                kept += 1
+                items.push(QueueResumeItem {
+                    post_id: p.id, state: p.state.clone(), previous_due_ms: p.due_ms,
+                    due_ms: p.due_ms, scheduled_at: stamp(p.due_ms), action: "kept",
+                })
+            }
+        } else {
+            let taken = taken_minutes(tx, project, id, t)?
+            let cursor = t
+            for p in overdue {
+                let guard = tx.scalar_opt<i64>(sql"SELECT until_ms FROM post_retry_limits WHERE post_id=${p.id}")? ?? 0
+                let at: i64 = 0
+                let local = ""
+                let timezone = ""
+                if use_slots {
+                    let (picked_ms, picked_slot) = pick_reflow_slot(windows, taken, t)?
+                    if picked_ms == 0 {
+                        fail Invalid { reason: "No free slot for $id in the next year to reflow overdue posts. Add slots or resume with recovery=stagger." }
+                    }
+                    at = picked_ms
+                    timezone = picked_slot.timezone.clone()
+                    let zone = load_zone(timezone)?
+                    local = short(stamp(wall_time(zone, at)), 16)
+                } else {
+                    at = cursor + spacing_minutes * MINUTE
+                    while taken.contains(at / MINUTE) { at += MINUTE }
+                    if at > MAX_TIME { fail Invalid { reason: "Reflow schedule exceeds supported time range" } }
+                    timezone = "UTC"
+                    local = short(stamp(at), 16)
+                }
+                if guard > 0 && at >= guard {
+                    // Never dispatch an overdue ambiguous retry immediately just because
+                    // its new slot exceeds the provider's deduplication window.
+                    let _=tx.exec(sql"""
+                        UPDATE posts SET next_ms=${std.num.max<i64>(t,guard)} WHERE project=$project AND id=${p.id}
+                        """)?
+                    kept += 1
+                    items.push(QueueResumeItem {
+                        post_id:p.id,state:p.state.clone(),previous_due_ms:p.due_ms,
+                        due_ms:p.due_ms,scheduled_at:stamp(p.due_ms),action:"awaiting_retry_expiry",
+                    })
+                    continue
+                }
+                let _ = taken.insert(at / MINUTE)
+                if !use_slots { cursor = at }
+                let _ = tx.exec(sql"""
+                    UPDATE posts SET due_ms=$at, next_ms=$at
+                    WHERE id=${p.id} AND project=$project AND ${queue_publishable()}
+                    """)?
+                rescheduled += 1
+                items.push(QueueResumeItem {
+                    post_id: p.id, state: p.state.clone(), previous_due_ms: p.due_ms,
+                    due_ms: at, scheduled_at: stamp(at), local, timezone,
+                    action: if use_slots { "reflowed_to_slot" } else { "staggered" },
+                })
+            }
+        }
+        let _ = tx.exec(sql"DELETE FROM queue_pauses WHERE project=$project AND account=$id")?
+        QueueResumeResult {
+            project: project.clone(), account: id.clone(), was_paused: true, resumed_ms: t,
+            recovery, effective_recovery, spacing_minutes, slot_count,
+            overdue_found, rescheduled, kept, items,
+        }
+    })?
+}
+
+priv fn queue_resume_request(cfg: Settings, project: str, v: std.json.Value, t: i64) -> QueueResumeResult
+    needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    let spacing = integer(v, "spacing_minutes", 15)
+    let confirm = field(v, "confirm").as_bool() ?? false
+    queue_resume(cfg, project, get(v, "account"), get(v, "recovery"), spacing, confirm, t)?
+}

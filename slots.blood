@@ -8,6 +8,13 @@ priv struct Slot {
 @derive(std.Json)
 priv struct Opening {
     account: str, slot_id: i64, due_ms: i64, scheduled_at: str, local: str, timezone: str,
+    paused: bool = false, paused_since_ms: i64 = 0, pause_reason: str = "", note: str = "",
+}
+
+@derive(Copy)
+priv struct DstCheck {
+    skipped_days: u64 = 0,
+    ambiguous_days: u64 = 0,
 }
 
 @derive(sql.Row, Copy)
@@ -46,28 +53,89 @@ priv fn slots(project: str) -> Vec<Slot> needs { sql.Db } fails { sql.Error } {
     sql"SELECT * FROM slots WHERE project=$project ORDER BY account,local_time,id".query_as<Slot>()?
 }
 
+priv fn slots_for_account(tx: sql.Tx, project: str, id: str) -> Vec<Slot> needs { sql.Db } fails { sql.Error } {
+    tx.query_as<Slot>(sql"SELECT * FROM slots WHERE project=$project AND account=$id ORDER BY id")?
+}
+
+priv fn canonical_zone(name: str) -> str {
+    if name.is_empty() || name == "UTC" || name == "Etc/UTC" { "UTC" } else { name.clone() }
+}
+
+priv fn slot_days_overlap(a: str, b: str) -> bool {
+    for day in day_names() {
+        if a.contains(day) && b.contains(day) { return true }
+    }
+    false
+}
+
+priv fn slot_dst_check(zone: Zone, local_time: str, t: i64) -> DstCheck fails { Invalid } {
+    let minute = clock_minute(local_time)?
+    let start = wall_time(zone, t) / DAY
+    let skipped: u64 = 0
+    let ambiguous: u64 = 0
+    for offset in 0..370 {
+        let day = start + offset.to_i64()
+        let options = local_matches(zone, day * DAY + minute * MINUTE)
+        if options.is_empty() { skipped += 1 }
+        else if options.len() > 1 { ambiguous += 1 }
+    }
+    DstCheck { skipped_days: skipped, ambiguous_days: ambiguous }
+}
+
+priv fn slot_conflict(existing: Vec<Slot>, days: str, local_time: str, timezone: str, candidate_ms: i64, t: i64)
+    -> Option<Slot> needs { std.sys.Fs } fails { Invalid } {
+    let target_zone = canonical_zone(timezone)
+    let empty = std.Set.new<i64>()
+    for s in existing {
+        if canonical_zone(s.timezone) == target_zone && s.local_time == local_time && slot_days_overlap(s.days, days) {
+            return .Some(s.clone())
+        }
+        if candidate_ms > 0 {
+            let existing_next = slot_candidate(s, empty, t)?
+            if existing_next > 0 && existing_next / MINUTE == candidate_ms / MINUTE {
+                return .Some(s.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn add_slot_in(mut tx:sql.Tx,cfg:Settings,spec:Slot)
+    -> (Slot, bool) needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    let project=spec.project
+    let id=spec.account
+    let days_raw=spec.days
+    let tz_raw=spec.timezone
+    let time=spec.local_time
+    let destination = account(cfg,project,id) ?? fail Invalid { reason: "Unknown slot destination" }
+    if !publish_capable(destination) { fail Invalid { reason: "Choose a profile with publishing access" } }
+    let _ = clock_minute(time)?
+    let days = standard_days(days_raw)?
+    let timezone = first(tz_raw,"UTC")
+    let _ = load_zone(timezone)?
+    let duplicate = tx.query_opt<Slot>(sql"""
+        SELECT * FROM slots WHERE project=$project AND account=$id AND days=$days AND local_time=$time AND timezone=$timezone
+        """)?
+    if duplicate is .Some(existing) { return (existing, false) }
+    let count = tx.scalar<i64>(sql"SELECT count(*) FROM slots WHERE project=$project AND account=$id")?
+    if count >= 64 { fail Invalid { reason: "A destination can have up to 64 slots" } }
+    let created = tx.returning_one<Slot>(sql"""
+        INSERT INTO slots(project,account,days,local_time,timezone)
+        VALUES($project,$id,$days,$time,$timezone) RETURNING *
+        """)?
+    (created, true)
+}
+
 priv fn add_slot(cfg: Settings, project: str, v: std.json.Value) -> Slot
     needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
     let id = get(v,"account")
-    let destination = account(cfg,project,id) ?? fail Invalid { reason: "Unknown slot destination" }
-    if !publish_capable(destination) { fail Invalid { reason: "Choose a profile with publishing access" } }
     let time = get(v,"local_time")
-    let _ = clock_minute(time)?
-    let days = standard_days(get(v,"days"))?
-    let timezone = first(get(v,"timezone"),"UTC")
-    let _ = load_zone(timezone)?
+    let days = get(v,"days")
+    let timezone = get(v,"timezone")
     sql.tx_write({ mut tx =>
-        let duplicate = tx.query_opt<Slot>(sql"""
-            SELECT * FROM slots WHERE project=$project AND account=$id AND days=$days AND local_time=$time AND timezone=$timezone
-            """)?
-        if duplicate is .Some(existing) { existing } else {
-            let count = tx.scalar<i64>(sql"SELECT count(*) FROM slots WHERE project=$project AND account=$id")?
-            if count >= 64 { fail Invalid { reason: "A destination can have up to 64 slots" } }
-            tx.returning_one<Slot>(sql"""
-                INSERT INTO slots(project,account,days,local_time,timezone)
-                VALUES($project,$id,$days,$time,$timezone) RETURNING *
-                """)?
-        }
+        let spec=Slot {id:0,project:project.clone(),account:id.clone(),days:days.clone(),local_time:time.clone(),timezone:timezone.clone()}
+        let (slot, _) = add_slot_in(mut tx,cfg,spec)?
+        slot
     })?
 }
 
@@ -108,7 +176,7 @@ priv fn taken_minutes(tx:sql.Tx,project:str,id:str,t:i64) -> std.Set<i64> needs 
 
 priv fn next_opening(tx: sql.Tx, project: str, id: str, t: i64) -> Opening
     needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
-    let windows = tx.query_as<Slot>(sql"SELECT * FROM slots WHERE project=$project AND account=$id ORDER BY id")?
+    let windows = slots_for_account(tx,project,id)?
     if windows.is_empty() { fail Invalid { reason: "Add a publishing slot for $id first" } }
     let taken=taken_minutes(tx,project,id,t)?
     let next: i64 = 0
@@ -119,8 +187,20 @@ priv fn next_opening(tx: sql.Tx, project: str, id: str, t: i64) -> Opening
     }
     if next == 0 { fail Invalid { reason: "No free slot for $id in the next year" } }
     let offset = offset_at(load_zone(best.timezone)?,next / 1000)
+    let pause = queue_pause_in(tx,project,id)?
+    let paused = pause.is_some()
+    let paused_since_ms = if pause is .Some(p) { p.paused_ms } else { 0 }
+    let pause_reason = if pause is .Some(p) { p.reason.clone() } else { "" }
+    let note = if paused {
+        if pause_reason.is_empty() {
+            "Queue paused for $id. Posts queued for this slot will wait until the queue is resumed."
+        } else {
+            "Queue paused for $id ($pause_reason). Posts queued for this slot will wait until the queue is resumed."
+        }
+    } else { "" }
     Opening { account: id.clone(), slot_id: best.id, due_ms: next, scheduled_at: stamp(next),
-              local: short(stamp(next + offset * 1000),16), timezone: best.timezone }
+              local: short(stamp(next + offset * 1000),16), timezone: best.timezone,
+              paused, paused_since_ms, pause_reason, note }
 }
 
 priv fn available_slot(project: str, id: str, t: i64) -> Opening

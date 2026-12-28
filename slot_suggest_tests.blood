@@ -1,0 +1,242 @@
+namespace ekg
+
+priv fn ss_seed_post(project: str, account_id: str, remote_id: str, published_ms: i64, likes: i64)
+    needs { sql.Db } fails { sql.Error } {
+    let captured = published_ms + DAY + HOUR
+    let row = sql"""
+        INSERT INTO tracked_posts(project,account,network,platform,remote_id,title,created_ms,checked_ms,success_ms,status)
+        VALUES($project,$account_id,'bluesky','bluesky',$remote_id,'Sample',$published_ms,$captured,$captured,200)
+        RETURNING *
+        """.returning_one<Tracked>()?
+    sql.tx_write({ mut tx =>
+        save_publication(mut tx, row.id, published_ms, "provider")?
+        record_counters(mut tx, row.id, captured, [Counter { name: "likes", total: likes }])?
+    })?
+}
+
+test "slot_suggest rejects under 10 posts, single-day bursts, poor hourly coverage and ties, and isolates projects" {
+    let cfg = Settings { demo: true, project: "orbit", accounts: demo_accounts() }
+    let t = scheduled_at("2026-03-07T19:00:00Z")?
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        migrate_queue_pauses()?
+
+        // 0 posts -> no suggestions.
+        let empty = slot_suggest(cfg, "orbit",t,"orbit-social","UTC","likes")?
+        assert empty.suggestions.is_empty() && empty.coverage.measured_posts == 0 && empty.review_token.is_empty()
+
+        // 9 posts across 9 days (3 hours x 3 posts) -> still below 10-post minimum.
+        let base_day = scheduled_at("2026-02-01T00:00:00Z")?
+        for i in 0..9 {
+            let n = i.to_i64()
+            let hour = if n % 3 == 0 { 9 } else if n % 3 == 1 { 14 } else { 19 }
+            let likes = if hour == 9 { 100 + n } else { 20 + n }
+            ss_seed_post("orbit", "orbit-social", "p-$n", base_day + n * DAY + hour * HOUR, likes)?
+        }
+        let nine = slot_suggest(cfg, "orbit",t,"orbit-social","UTC","likes")?
+        assert nine.suggestions.is_empty() && nine.coverage.measured_posts == 9 && nine.reason.contains("ten")
+
+        // 10th post crosses threshold -> now 10 measured posts with 100% coverage across 10 days.
+        ss_seed_post("orbit", "orbit-social", "p-9", base_day + 9 * DAY + 9 * HOUR, 120)?
+        let ten = slot_suggest(cfg, "orbit",t,"orbit-social","UTC","likes")?
+        assert ten.coverage.measured_posts == 10 && ten.coverage.qualified_hours == 3
+        assert ten.coverage.distinct_days_observed == 10 && ten.coverage.qualified_post_share == 1.0
+        assert ten.suggestions.len() == 1 && ten.suggestions[0].local_time == "09:00"
+        assert ten.suggestions[0].score > 0.0 && ten.suggestions[0].lift_pct > 0.0
+        assert !ten.review_token.is_empty()
+        // Preview-only: zero slots created.
+        assert slots("orbit")?.is_empty()
+
+        // Project isolation.
+        let other = slot_suggest(cfg, "other",t,"orbit-social","UTC","likes")?
+        assert other.suggestions.is_empty() && other.coverage.measured_posts == 0
+    }
+
+    // Poor temporal coverage: 10 posts all on a single local date.
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        let day = scheduled_at("2026-02-10T00:00:00Z")?
+        for i in 0..10 {
+            let n = i.to_i64()
+            let hour = if n < 5 { 9 } else { 15 }
+            let likes = if hour == 9 { 100 } else { 20 }
+            ss_seed_post("orbit", "orbit-social", "burst-$n", day + hour * HOUR + n * MINUTE, likes)?
+        }
+        let burst = slot_suggest(cfg, "orbit",t,"orbit-social","UTC","likes")?
+        assert burst.suggestions.is_empty() && burst.coverage.distinct_days_observed == 1
+        assert burst.reason.contains("distinct local dates")
+    }
+
+    // Poor hourly coverage: 14 posts where only 6 (43% < 50%) fall in repeated hours (>=3/hour).
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        let base_day = scheduled_at("2026-02-01T00:00:00Z")?
+        for i in 0..3 {
+            let n = i.to_i64()
+            ss_seed_post("orbit", "orbit-social", "h9-$n", base_day + n * DAY + 9 * HOUR, 120)?
+            ss_seed_post("orbit", "orbit-social", "h15-$n", base_day + (n + 3) * DAY + 15 * HOUR, 20)?
+        }
+        for i in 0..8 {
+            let n = i.to_i64()
+            ss_seed_post("orbit", "orbit-social", "scatter-$n", base_day + (n + 6) * DAY + (n + 1) * HOUR, 30)?
+        }
+        let scattered = slot_suggest(cfg, "orbit",t,"orbit-social","UTC","likes")?
+        assert scattered.suggestions.is_empty() && scattered.coverage.measured_posts == 14
+        assert scattered.coverage.qualified_post_share < 0.5 && scattered.reason.contains("50%")
+    }
+}
+
+test "slot_suggest excludes DST spring-forward and fall-back hours while keeping DST-safe hours" {
+    let cfg = Settings { demo: true, project: "orbit", accounts: demo_accounts() }
+    let t = scheduled_at("2026-03-07T19:00:00Z")?
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        migrate_queue_pauses()?
+        let zone = load_zone("America/Chicago")?
+        assert slot_dst_check(zone, "02:00", t)?.skipped_days >= 1
+        assert slot_dst_check(zone, "01:00", t)?.ambiguous_days >= 1
+        let safe_check = slot_dst_check(zone, "10:00", t)?
+        assert safe_check.skipped_days == 0 && safe_check.ambiguous_days == 0
+        let utc_check = slot_dst_check(load_zone("UTC")?, "02:00", t)?
+        assert utc_check.skipped_days == 0 && utc_check.ambiguous_days == 0
+
+        // Seed 24 posts in February (CST = UTC-6) so local hours are:
+        // 02:00 (08:00Z, likes=150 - spring-forward gap),
+        // 01:00 (07:00Z, likes=130 - fall-back overlap),
+        // 10:00 (16:00Z, likes=95  - DST safe, above overall median 62.5),
+        // 16:00 (22:00Z, likes=20), 18:00 (00:00Z, likes=25), 20:00 (02:00Z, likes=30).
+        let base_day = scheduled_at("2026-02-01T00:00:00Z")?
+        for i in 0..4 {
+            let n = i.to_i64()
+            ss_seed_post("orbit", "orbit-social", "dst2-$n", base_day + (n * 6) * DAY + 8 * HOUR, 150)?
+            ss_seed_post("orbit", "orbit-social", "dst1-$n", base_day + (n * 6 + 1) * DAY + 7 * HOUR, 130)?
+            ss_seed_post("orbit", "orbit-social", "safe10-$n", base_day + (n * 6 + 2) * DAY + 16 * HOUR, 95)?
+            ss_seed_post("orbit", "orbit-social", "low16-$n", base_day + (n * 6 + 3) * DAY + 22 * HOUR, 20)?
+            ss_seed_post("orbit", "orbit-social", "low18-$n", base_day + (n * 6 + 4) * DAY + 24 * HOUR, 25)?
+            ss_seed_post("orbit", "orbit-social", "low20-$n", base_day + (n * 6 + 5) * DAY + 26 * HOUR, 30)?
+        }
+
+        let report = slot_suggest(cfg, "orbit",t,"orbit-social","America/Chicago","likes")?
+        assert report.suggestions.len() == 1
+        assert report.suggestions[0].local_time == "10:00"
+        // Next free occurrence on 2026-03-08 (after spring-forward) is 10:00 CDT = 15:00Z.
+        assert report.suggestions[0].next_local == "2026-03-08T10:00"
+        assert report.suggestions[0].next_utc == "2026-03-08T15:00:00Z"
+
+        let saw_gap = false
+        let saw_overlap = false
+        for sk in report.skipped {
+            if sk.local_time == "02:00" && sk.reason == "dst_nonexistent" { saw_gap = true }
+            if sk.local_time == "01:00" && sk.reason == "dst_ambiguous" { saw_overlap = true }
+        }
+        assert saw_gap && saw_overlap
+    }
+}
+
+test "slot_suggest avoids duplicate existing slots, infers weekday schedule, applies with confirmation idempotently and renders panel" {
+    let cfg = Settings { demo: true, project: "orbit", accounts: demo_accounts() }
+    let t = scheduled_at("2026-03-07T19:00:00Z")?
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        migrate_queue_pauses()?
+
+        // Seed 16 weekday-only posts (Mon-Fri in Feb 2026, starting Mon 2026-02-02) at CST:
+        // 09:00 (15Z, likes=120), 14:00 (20Z, likes=90), 16:00 (22Z, likes=25), 17:00 (23Z, likes=20).
+        // Overall median is 57.5 so both 09:00 and 14:00 stand out above baseline.
+        let mon1 = scheduled_at("2026-02-02T00:00:00Z")?
+        let offsets: Vec<i64> = [0, 1, 2, 3, 4, 7, 8, 9, 10, 11, 14, 15, 16, 17, 18, 21]
+        for i in 0..offsets.len() {
+            let n = i.to_i64()
+            let day = mon1 + offsets[i] * DAY
+            if n % 4 == 0 {
+                ss_seed_post("orbit", "orbit-social", "wd-$n", day + 15 * HOUR, 120)?
+            } else if n % 4 == 1 {
+                ss_seed_post("orbit", "orbit-social", "wd-$n", day + 20 * HOUR, 90)?
+            } else if n % 4 == 2 {
+                ss_seed_post("orbit", "orbit-social", "wd-$n", day + 22 * HOUR, 25)?
+            } else {
+                ss_seed_post("orbit", "orbit-social", "wd-$n", day + 23 * HOUR, 20)?
+            }
+        }
+
+        let preview = slot_suggest(cfg, "orbit",t,"orbit-social","America/Chicago","likes")?
+        assert preview.can_apply && !preview.review_token.is_empty()
+        assert preview.suggestions.len() == 2
+        assert preview.suggestions[0].local_time == "09:00" && preview.suggestions[0].days == "mon,tue,wed,thu,fri"
+        assert preview.suggestions[1].local_time == "14:00" && preview.suggestions[1].days == "mon,tue,wed,thu,fri"
+        assert preview.suggestions[0].score > preview.suggestions[1].score
+        let via_json = slot_suggest_request(cfg, "orbit", std.json.Value.parse(r#"{"account":"orbit-social","timezone":"America/Chicago","metric":"likes"}"#)?, t)?
+        assert via_json.review_token == preview.review_token && via_json.suggestions.len() == 2
+
+        // Guarded apply rejects missing confirm, bad token, empty selection, or un-suggested time.
+        let tok = preview.review_token
+        let bad_confirm: Option<SlotApplyResult> = try slot_apply_suggestions(cfg, "orbit", std.json.Value.parse("""
+            {"account":"orbit-social","timezone":"America/Chicago","metric":"likes","review_token":"$tok","confirm":false,"selected":["09:00"]}
+            """)?, t)
+        assert bad_confirm.is_none()
+        let bad_token: Option<SlotApplyResult> = try slot_apply_suggestions(cfg, "orbit", std.json.Value.parse(r#"{"account":"orbit-social","timezone":"America/Chicago","metric":"likes","review_token":"wrong","confirm":true,"selected":["09:00"]}"#)?, t)
+        assert bad_token.is_none()
+        let bad_empty: Option<SlotApplyResult> = try slot_apply_suggestions(cfg, "orbit", std.json.Value.parse("""
+            {"account":"orbit-social","timezone":"America/Chicago","metric":"likes","review_token":"$tok","confirm":true,"selected":[]}
+            """)?, t)
+        assert bad_empty.is_none()
+        let bad_time: Option<SlotApplyResult> = try slot_apply_suggestions(cfg, "orbit", std.json.Value.parse("""
+            {"account":"orbit-social","timezone":"America/Chicago","metric":"likes","review_token":"$tok","confirm":true,"selected":["17:00"]}
+            """)?, t)
+        assert bad_time.is_none()
+
+        // Apply only 09:00 with owner confirmation.
+        let apply_req = std.json.Value.parse("""
+            {"account":"orbit-social","timezone":"America/Chicago","metric":"likes","review_token":"$tok","confirm":true,"selected":["09:00"]}
+            """)?
+        let applied = slot_apply_suggestions(cfg, "orbit", apply_req, t)?
+        assert !applied.idempotent_replay && applied.added.len() == 1 && applied.already_existing.is_empty()
+        assert applied.added[0].local_time == "09:00" && applied.added[0].days == "mon,tue,wed,thu,fri"
+
+        // Exact duplicate apply request is idempotent and returns the same slot without creating a duplicate.
+        let replay = slot_apply_suggestions(cfg, "orbit", apply_req, t)?
+        assert replay.idempotent_replay && replay.added.is_empty() && replay.already_existing.len() == 1
+        assert replay.already_existing[0].id == applied.added[0].id
+        assert slots("orbit")?.len() == 1
+
+        // Re-running preview now skips 09:00 as duplicate_slot and only suggests 14:00.
+        let second_preview = slot_suggest(cfg, "orbit",t,"orbit-social","America/Chicago","likes")?
+        assert second_preview.suggestions.len() == 1 && second_preview.suggestions[0].local_time == "14:00"
+        assert second_preview.skipped.len() == 1 && second_preview.skipped[0].reason == "duplicate_slot"
+        assert second_preview.skipped[0].existing_slot_id == applied.added[0].id
+
+        assert second_preview.review_token!=tok
+        let unseen=std.json.Value.parse("""
+            {"account":"orbit-social","timezone":"America/Chicago","metric":"likes","review_token":"${second_preview.review_token}","confirm":true,"selected":["09:00"]}
+            """)?
+        let hidden:Option<SlotApplyResult> = try slot_apply_suggestions(cfg,"orbit",unseen,t)
+        assert hidden.is_none()
+
+        // Cross-timezone equivalent existing slot (19:00 UTC == 14:00 CDT on 2026-03-09) also blocks duplicate suggestion.
+        let _ = add_slot(cfg, "orbit", std.json.Value.parse(r#"{"account":"orbit-social","days":"weekdays","local_time":"19:00","timezone":"UTC"}"#)?)?
+        let all_dup = slot_suggest(cfg, "orbit",t,"orbit-social","America/Chicago","likes")?
+        assert all_dup.suggestions.is_empty() && all_dup.skipped.len() == 2
+
+        // Read-only account can preview but cannot apply.
+        let ro_accounts: Vec<Account> = [Account { id: "orbit-social", network: "bluesky", actor: "orbit.example", secret: "demo", read_only: true }]
+        let ro_cfg = Settings { demo: true, project: "orbit", accounts: ro_accounts }
+        let ro_preview = slot_suggest(ro_cfg, "orbit",t,"orbit-social","America/Chicago","likes")?
+        assert !ro_preview.can_apply
+        let ro_apply: Option<SlotApplyResult> = try slot_apply_suggestions(ro_cfg, "orbit", apply_req, t)
+        assert ro_apply.is_none()
+
+        // Dashboard panel renders both queue pauses and smart slot suggestions safely, including invalid timezone feedback.
+        let panel = Panel {
+            page: "calendar", project: "orbit", range: "24h", w: window("24h", t + 1), t, csrf: "tok", demo: true,
+            pairs: [("suggest_slots", "1"), ("suggest_account", "orbit-social"), ("suggest_timezone", "America/Chicago")],
+        }
+        let html = smart_queue_panel(cfg, panel)?
+        assert html.contains("Queue pauses") && html.contains("Suggested posting times") && html.contains("Skipped hours")
+        let bad_tz_panel = Panel {
+            page: "calendar", project: "orbit", range: "24h", w: window("24h", t + 1), t, csrf: "tok", demo: true,
+            pairs: [("suggest_slots", "1"), ("suggest_account", "orbit-social"), ("suggest_timezone", "Mars/Olympus")],
+        }
+        let bad_tz_html = slot_suggest_panel(cfg, bad_tz_panel)?
+        assert bad_tz_html.contains("role=\"alert\"")
+    }
+}
