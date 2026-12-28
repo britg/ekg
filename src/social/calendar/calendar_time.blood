@@ -1,0 +1,205 @@
+namespace ekg
+
+priv struct ResolvedTime {
+    due_ms: i64,
+    scheduled_at: str,
+    local_time: str,
+    timezone: str,
+    utc_offset: str,
+}
+
+priv fn format_utc_offset(offset_s: i64) -> str {
+    let sign = if offset_s < 0 { "-" } else { "+" }
+    let abs_s = if offset_s < 0 { -offset_s } else { offset_s }
+    let hours = abs_s / 3600
+    let mins = (abs_s % 3600) / 60
+    let secs = abs_s % 60
+    if secs > 0 { "$sign${two_digits(hours)}:${two_digits(mins)}:${two_digits(secs)}" }
+    else { "$sign${two_digits(hours)}:${two_digits(mins)}" }
+}
+
+priv fn parse_explicit_offset_seconds(text: str) -> Option<i64> {
+    if text.len() < 17 { return .None }
+    let last = text.byte(text.len() - 1)
+    if last == 'Z' || last == 'z' { return .Some(0) }
+    if text.len() < 22 { return .None }
+    let idx = text.len() - 6
+    let sign_b = text.byte(idx)
+    if (sign_b != '+' && sign_b != '-') || text.byte(idx + 3) != ':' { return .None }
+    let h_str = text[(idx + 1)..(idx + 3)]
+    let m_str = text[(idx + 4)..(idx + 6)]
+    if !digits(h_str) || !digits(m_str) { return .None }
+    let h = std.num.parse_i64(h_str) ?? return .None
+    let m = std.num.parse_i64(m_str) ?? return .None
+    if h > 23 || m > 59 { return .None }
+    let total = h * 3600 + m * 60
+    .Some(if sign_b == '-' { -total } else { total })
+}
+
+priv fn looks_like_offset_timestamp(s: str) -> bool {
+    if s.len() <= 10 { return false }
+    let tail = s[10..s.len()]
+    tail.contains("Z") || tail.contains("z") || tail.contains("+") || tail.contains("-")
+}
+
+priv fn normalize_timestamp_text(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() >= 16 && s.byte(10) == ' ' {
+        return "${s[0..10]}T${s[11..s.len()]}"
+    }
+    s
+}
+
+priv fn expand_short_offset_timestamp(s: str) -> str {
+    if s.len() == 17 && (s.byte(16) == 'Z' || s.byte(16) == 'z') {
+        return "${s[0..16]}:00Z"
+    }
+    if s.len() == 22 && (s.byte(16) == '+' || s.byte(16) == '-') && s.byte(19) == ':' {
+        return "${s[0..16]}:00${s[16..22]}"
+    }
+    s.clone()
+}
+
+priv fn combine_row_time(raw: CalendarRawRow) -> Result<str, CalendarFieldError> {
+    let has_local = !raw.local_time.is_empty()
+    let has_split = !raw.date.is_empty() || !raw.time.is_empty()
+    if has_local && has_split {
+        return .Err(CalendarFieldError {
+            field: "local_time", code: "ambiguous_time_columns",
+            message: "Supply either local_time/scheduled_at or date+time, not both.",
+        })
+    }
+    if has_local { return .Ok(normalize_timestamp_text(raw.local_time)) }
+    if has_split {
+        if raw.date.is_empty() || raw.time.is_empty() {
+            return .Err(CalendarFieldError {
+                field: "local_time", code: "missing_time",
+                message: "Supply both date (YYYY-MM-DD) and time (HH:MM) when using split columns.",
+            })
+        }
+        return .Ok("${raw.date}T${raw.time}")
+    }
+    .Err(CalendarFieldError {
+        field: "local_time", code: "missing_time",
+        message: "Missing local_time (YYYY-MM-DDTHH:MM) or RFC 3339 scheduled_at.",
+    })
+}
+
+priv fn resolve_explicit_offset_time(raw: CalendarRawRow, expanded: str, offset_s: i64)
+    -> Result<ResolvedTime, CalendarFieldError> needs { std.sys.Fs } {
+    let ts = std.time.parse_rfc3339(expanded) catch {
+        _ => return .Err(CalendarFieldError {
+            field: "local_time", code: "invalid_time",
+            message: "Invalid timestamp '${raw.local_time}'. Use YYYY-MM-DDTHH:MM with timezone or RFC 3339 with Z or an explicit offset.",
+        })
+    }
+    let due_ms = ts.ns / 1_000_000
+    if ts.ns < 1_000_000 || due_ms < 1 || due_ms > MAX_TIME {
+        return .Err(CalendarFieldError {
+            field: "local_time", code: "invalid_time",
+            message: "Timestamp is out of supported bounds.",
+        })
+    }
+    // Honor explicit RFC 3339 offsets directly; only validate a row-level timezone if explicitly supplied.
+    if !raw.timezone.is_empty() {
+        let zone = load_zone(raw.timezone) catch {
+            Invalid { reason } => return .Err(CalendarFieldError {
+                field: "timezone", code: "invalid_timezone",
+                message: "Invalid timezone '${raw.timezone}': $reason",
+            })
+        }
+        let actual_offset = offset_at(zone, due_ms / 1000)
+        if actual_offset != offset_s {
+            return .Err(CalendarFieldError {
+                field: "timezone", code: "timezone_offset_mismatch",
+                message: "Offset ${format_utc_offset(offset_s)} does not match ${raw.timezone} (${format_utc_offset(actual_offset)}) at ${stamp(due_ms)}.",
+            })
+        }
+        let local_str = short(stamp(wall_time(zone, due_ms)), 19)
+        return .Ok(ResolvedTime {
+            due_ms, scheduled_at: stamp(due_ms), local_time: local_str,
+            timezone: raw.timezone.clone(), utc_offset: format_utc_offset(actual_offset),
+        })
+    }
+    let local_str = short(stamp(due_ms + offset_s * 1000), 19)
+    let zone_label = if offset_s == 0 { "UTC" } else { format_utc_offset(offset_s) }
+    .Ok(ResolvedTime {
+        due_ms, scheduled_at: stamp(due_ms), local_time: local_str,
+        timezone: zone_label, utc_offset: format_utc_offset(offset_s),
+    })
+}
+
+priv fn resolve_calendar_time(raw: CalendarRawRow, default_tz: str)
+    -> Result<ResolvedTime, CalendarFieldError> needs { std.sys.Fs } {
+    let combined = match combine_row_time(raw) {
+        .Ok(s) => s
+        .Err(err) => return .Err(err)
+    }
+    let expanded = expand_short_offset_timestamp(combined)
+    if parse_explicit_offset_seconds(expanded) is .Some(offset_s) {
+        return resolve_explicit_offset_time(raw, expanded, offset_s)
+    }
+    if looks_like_offset_timestamp(combined) {
+        return .Err(CalendarFieldError {
+            field: "local_time", code: "invalid_time",
+            message: "Invalid timestamp '$combined'. Use YYYY-MM-DDTHH:MM with timezone or RFC 3339 with Z or an explicit offset.",
+        })
+    }
+
+    // Naive local wall-clock schedule: apply row timezone or fallback default timezone.
+    let tz = first(raw.timezone, default_tz)
+    if tz.is_empty() {
+        return .Err(CalendarFieldError {
+            field: "timezone", code: "missing_timezone",
+            message: "Missing timezone for local time '$combined'. Supply an IANA time zone such as America/Chicago or UTC, or use an RFC 3339 timestamp with an offset.",
+        })
+    }
+    let zone = load_zone(tz) catch {
+        Invalid { reason } => return .Err(CalendarFieldError {
+            field: "timezone", code: "invalid_timezone",
+            message: "Invalid timezone '$tz': $reason",
+        })
+    }
+    if combined.len() != 16 && combined.len() != 19 {
+        return .Err(CalendarFieldError {
+            field: "local_time", code: "invalid_time",
+            message: "Invalid local time '$combined'. Use YYYY-MM-DDTHH:MM (or YYYY-MM-DD HH:MM) with timezone, or an RFC 3339 timestamp with an offset.",
+        })
+    }
+    let wall_iso = if combined.len() == 16 { "$combined:00Z" } else { "${combined}Z" }
+    let wall_ts = std.time.parse_rfc3339(wall_iso) catch {
+        _ => return .Err(CalendarFieldError {
+            field: "local_time", code: "invalid_time",
+            message: "Invalid calendar date or time '$combined'.",
+        })
+    }
+    if wall_ts.ns < 1_000_000 {
+        return .Err(CalendarFieldError {
+            field: "local_time", code: "invalid_time",
+            message: "Local time '$combined' is out of bounds.",
+        })
+    }
+    let choices = local_matches(zone, wall_ts.ns / 1_000_000)
+    if choices.is_empty() {
+        return .Err(CalendarFieldError {
+            field: "local_time", code: "dst_nonexistent",
+            message: "Local time $combined does not exist in $tz (skipped by daylight saving time). Choose another time.",
+        })
+    }
+    if choices.len() > 1 {
+        choices.sort()
+        let first_off = format_utc_offset(offset_at(zone, choices[0] / 1000))
+        let second_off = format_utc_offset(offset_at(zone, choices[1] / 1000))
+        let base_hms = if combined.len() == 16 { "$combined:00" } else { combined.clone() }
+        return .Err(CalendarFieldError {
+            field: "local_time", code: "dst_ambiguous",
+            message: "Local time $combined occurs twice in $tz (daylight saving fall-back). Disambiguate with an explicit offset such as $base_hms$first_off or $base_hms$second_off.",
+        })
+    }
+    let due_ms = choices[0]
+    let offset_s = offset_at(zone, due_ms / 1000)
+    .Ok(ResolvedTime {
+        due_ms, scheduled_at: stamp(due_ms), local_time: combined,
+        timezone: tz, utc_offset: format_utc_offset(offset_s),
+    })
+}
