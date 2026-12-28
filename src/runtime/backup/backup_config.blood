@@ -1,0 +1,145 @@
+namespace ekg
+
+priv fn verify_heartbeat_header(path: str, expected_digest: str) -> bool needs { std.sys.Fs } {
+    let line = read_secret(path) ?? return false
+    if !line.starts_with("Authorization: Bearer ") { return false }
+    let secret = line[22..line.len()].clone()
+    !secret.is_empty() && std.crypto.ct_eq(content_digest(secret), expected_digest)
+}
+
+priv fn verify_key_file(path: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    let val = read_secret(path)?
+    if val.len() < 24 || !slug(val) { fail Invalid { reason: "Key file must contain a valid 24-64 character key." } }
+    val
+}
+
+priv fn read_private_config_text(path: str, label: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    let stat = std.sys.Fs.lstat(path) ?? fail Invalid { reason: "$label is unavailable." }
+    if stat.kind != .File { fail Invalid { reason: "$label must be a regular file, not a symbolic link." } }
+    if stat.mode & 63 != 0 { fail Invalid { reason: "$label must be owner-only (0600)." } }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, BACKUP_CONFIG_MAX) ??
+        fail Invalid { reason: "$label is unreadable or exceeds 1 MiB." }
+    let text = bytes.to_str() ?? fail Invalid { reason: "$label must be UTF-8." }
+    if text.contains("\u{0}") { fail Invalid { reason: "$label must not contain NUL bytes." } }
+    text
+}
+
+priv fn verify_accounts_json_file(path: str) -> (Vec<str>, Vec<str>) needs { std.sys.Env, std.sys.Fs } fails { Invalid } {
+    let text = read_private_config_text(path, "Accounts configuration file")?
+    let (accounts, missing_envs) = read_accounts_checked(text, true)?
+    let ids: Vec<str> = []
+    for a in accounts { push_unique(mut ids, a.id) }
+    (ids, missing_envs)
+}
+
+priv fn verify_client_file(path: str) needs { std.sys.Fs } fails { Invalid } {
+    let _ = std.json.decode<ClientRegistration>(read_secret(path)?) ?? fail Invalid { reason: "OAuth client file is not valid JSON." }
+}
+
+priv fn scan_tree_rec(root_canon: str, current_dir: str, prefix: str, depth: u64, mut out: ScannedTree) needs { std.sys.Fs } {
+    if depth > 4 { out.has_unsafe = true; out.issues.push("Backup directory nesting exceeds expected layout depth: $prefix"); return }
+    let entries = std.sys.Fs.list(current_dir) catch {
+        std.sys.IoError { .. } => { out.has_unsafe = true; out.issues.push("Cannot list directory inside backup: ${first(prefix, ".")}"); return }
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for entry in entries {
+        let rel = if prefix.is_empty() { entry.name.clone() } else { "$prefix/${entry.name}" }
+        if !safe_rel_path(rel) { out.has_unsafe = true; out.issues.push("Unsafe path inside backup: $rel"); continue }
+        let full = std.path.join(current_dir, entry.name)
+        let stat = std.sys.Fs.lstat(full) catch {
+            std.sys.IoError { .. } => { out.has_unsafe = true; out.issues.push("Cannot inspect backup entry: $rel"); continue }
+        }
+        if stat.kind == .Symlink || stat.kind == .Other {
+            out.has_unsafe = true; out.issues.push("Symbolic link or special file refused inside backup: $rel"); continue
+        }
+        let resolved = std.sys.Fs.resolve(full) catch {
+            std.sys.IoError { .. } => { out.has_unsafe = true; out.issues.push("Cannot resolve backup entry: $rel"); continue }
+        }
+        if !path_within(resolved, root_canon) || resolved == root_canon {
+            out.has_unsafe = true; out.issues.push("Path escapes backup directory: $rel"); continue
+        }
+        if stat.mode & 63 != 0 { out.has_unsafe = true; out.issues.push("Backup entry is not owner-only (0600/0700): $rel") }
+        if stat.kind == .Dir {
+            if !names("media secrets heartbeats config .ekg .ekg/media .ekg/secrets").contains(rel) {
+                out.has_unsafe = true; out.issues.push("Unexpected directory inside backup: $rel"); continue
+            }
+            scan_tree_rec(root_canon, full, rel, depth + 1, mut out)
+        } else {
+            out.files.push(rel)
+        }
+    }
+}
+
+priv fn backup_runtime_config(source_home: str, source_db: str, has_config_file: bool, has_accounts_file: bool, managed_keys: bool) -> BackupConfig
+    needs { std.sys.Env } fails { Invalid } {
+    let port = std.num.parse_u64(first(env("EKG_PORT"), "7331")) ?? 0
+    if port == 0 || port > 65535 { fail Invalid { reason: "EKG_PORT must be 1–65535" } }
+    let grpc_port = std.num.parse_u64(first(env("EKG_GRPC_PORT"), "0")) ?? 65536
+    if grpc_port > 65535 || grpc_port == port {
+        fail Invalid { reason: "Set EKG_GRPC_PORT to a different port from EKG_PORT (1–65535) or 0 to disable." }
+    }
+    let grpc_origin = env("EKG_GRPC_ORIGIN")
+    if !grpc_origin.is_empty() && (grpc_port == 0 || !grpc_origin_valid(grpc_origin)) {
+        fail Invalid { reason: "EKG_GRPC_ORIGIN needs EKG_GRPC_PORT and a lowercase HTTPS origin without a trailing slash." }
+    }
+    let project = first(option(std.os.args(), "--project"), first(env("EKG_PROJECT"), "default"))
+    if !slug(project) { fail Invalid { reason: "Invalid EKG_PROJECT" } }
+    let retention = std.num.parse_i64(first(env("EKG_RETENTION_DAYS"), "30")) ?? -1
+    if retention < 1 || retention > 3650 { fail Invalid { reason: "EKG_RETENTION_DAYS must be 1–3650" } }
+    let listen = first(env("EKG_LISTEN"), "127.0.0.1")
+    if listen != "127.0.0.1" && listen != "0.0.0.0" { fail Invalid { reason: "EKG_LISTEN must be 127.0.0.1 or 0.0.0.0" } }
+    let origin = env("EKG_ORIGIN")
+    if !origin.is_empty() && (!origin.starts_with("https://") || !allowed_address(origin) || origin.contains("'") || origin.split("/").len() != 3) {
+        fail Invalid { reason: "EKG_ORIGIN must be an HTTPS origin without a trailing slash" }
+    }
+    let mode = first(env("EKG_PUBLIC_STATUS"), "pages")
+    if mode != "0" && mode != "pages" && mode != "1" { fail Invalid { reason: "EKG_PUBLIC_STATUS must be 0, pages or 1" } }
+    let host_env_set = !env("EKG_ACCOUNTS").is_empty() && !has_accounts_file
+    let host_count: i64 = 0
+    if host_env_set {
+        let (parsed, _) = read_accounts_checked(env("EKG_ACCOUNTS"), true)?
+        host_count = parsed.len().to_i64()
+    }
+    BackupConfig {
+        project, port: port.to_u16(), grpc_port: grpc_port.to_u16(), grpc_origin, origin,
+        retention_days: retention, public_status: mode, external: listen == "0.0.0.0",
+        privacy_url: env("EKG_PRIVACY_URL"), mcp_telemetry_project: env("EKG_MCP_TELEMETRY_PROJECT"),
+        managed_keys, alert_webhook_configured: !env("EKG_ALERT_WEBHOOK").is_empty(),
+        host_accounts_env_configured: host_env_set, host_accounts_count: host_count,
+        host_accounts_file_included: has_accounts_file, config_file_included: has_config_file,
+        source_db_separate: source_db != std.path.join(source_home, "ekg.sqlite"),
+    }
+}
+
+priv fn parse_backup_args(args: Vec<str>, allowed_value: str, allowed_flags: str) -> Map<str, str> fails { Invalid } {
+    let values = Map.new<str, str>()
+    let i: u64 = 2
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if !arg.starts_with("--") { fail Invalid { reason: "Use named flags for ekg backup commands." } }
+        let name = arg[2..arg.len()].clone()
+        if names(allowed_flags).contains(name) { values.insert(name, "true"); continue }
+        if !names(allowed_value).contains(name) { fail Invalid { reason: "Unknown flag --$name for ekg backup." } }
+        if i >= args.len() { fail Invalid { reason: "Missing value for --$name." } }
+        let val = args[i]
+        i += 1
+        if val.is_empty() || val.starts_with("--") { fail Invalid { reason: "Missing value for --$name." } }
+        values.insert(name, val.clone())
+    }
+    values
+}
+
+priv fn verify_source_unchanged(source_db: str, before: std.sys.Stat, expected_len: u64, expected_sha: str, check_times: bool)
+    needs { std.sys.Fs } fails { Invalid } {
+    let after = std.sys.Fs.lstat(source_db) ?? fail Invalid { reason: "Source database disappeared during backup." }
+    if after.kind != .File || after.file_id() != before.file_id() || after.len != expected_len ||
+       (check_times && (after.modified != before.modified || after.changed != before.changed)) {
+        fail Invalid { reason: "Source database changed during cold backup. Stop all writers and retry." }
+    }
+    let _ = check_no_uncheckpointed_sidecars(source_db, true)?
+    let (cur_len, cur_sha) = stream_hash_nofollow(source_db, false)?
+    if cur_len != expected_len || !std.crypto.ct_eq(cur_sha, expected_sha) {
+        fail Invalid { reason: "Source database contents changed during cold backup. Stop all writers and retry." }
+    }
+}
