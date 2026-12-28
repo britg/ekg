@@ -1,0 +1,285 @@
+namespace ekg
+
+priv fn up_parse_accounts(v: std.json.Value) -> Vec<(str, str)> fails { Invalid } {
+    let raw = field(v, "accounts")
+    if raw.is_null() { return [] }
+    let .Object { keys, values } = raw else { fail Invalid { reason: "Set accounts to an object mapping platform or profile:platform to an ekg account id." } }
+    let out: Vec<(str, str)> = []
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        let k = keys[i].trim()
+        let target = values[i].as_str() ?? fail Invalid { reason: "Each accounts value must be an ekg account id string." }
+        if k.is_empty() || k.len() > 160 || !no_lines(k) || !slug(target) {
+            fail Invalid { reason: "Invalid accounts mapping entry for '$k'." }
+        }
+        let norm_key = if k.contains(":") {
+            let split = k.split(":")
+            if split.len() != 2 || split[0].trim().is_empty() || split[1].trim().is_empty() {
+                fail Invalid { reason: "Use platform or profile_username:platform keys in accounts." }
+            }
+            "${split[0].trim()}:${up_norm_platform(split[1])}"
+        } else { up_norm_platform(k) }
+        if seen.contains(norm_key) { fail Invalid { reason: "Duplicate normalized accounts mapping key '$norm_key'." } }
+        seen.push(norm_key.clone())
+        out.push((norm_key, target.clone()))
+    }
+    out
+}
+
+priv fn up_lookup_account_map(entries: Vec<(str, str)>, key: str) -> Option<str> {
+    for pair in entries {
+        if pair.0 == key { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+priv fn up_resolve_account(
+    cfg: Settings,
+    project: str,
+    profile_username: str,
+    platform: str,
+    explicit: Vec<(str, str)>,
+) -> (Option<Account>, str, str, str) {
+    let scoped = if profile_username.is_empty() { "" } else { "$profile_username:$platform" }
+    let chosen: Option<str> = if !scoped.is_empty() { up_lookup_account_map(explicit, scoped) } else { .None }
+    if chosen.is_none() { chosen = up_lookup_account_map(explicit, platform) }
+    if chosen is .Some(id) {
+        let .Some(a) = account(cfg, project, id) else {
+            return (.None, "missing_account", "Mapped account '$id' does not exist in project '$project'.", "Connect '$id' with ekg_account_add or update the accounts mapping.")
+        }
+        if !draft_capable(a) {
+            return (.None, "missing_account", "Mapped account '$id' (${a.network}) is read-only or incomplete and cannot hold drafts.", "Connect a draft-capable publishing account or complete its setup (for example bind a Pinterest board).")
+        }
+        return (.Some(a), "mapped", "", "")
+    }
+    if !up_native_network(platform) {
+        return (.None, "unsupported_platform", "ekg has no native publishing integration for '$platform'.", "Keep this job in Upload-Post, or map '$platform' explicitly in accounts to a supported destination if you intend to adapt it.")
+    }
+    let matches: Vec<Account> = []
+    for a in cfg.accounts {
+        if (a.project.is_empty() || a.project == project) && a.network == platform && draft_capable(a) {
+            matches.push(a.clone())
+        }
+    }
+    if matches.len() == 1 { return (.Some(matches[0].clone()), "auto_native", "", "") }
+    if matches.len() > 1 {
+        let ids: Vec<str> = []
+        for a in matches { ids.push(a.id.clone()) }
+        let key_hint = if scoped.is_empty() { platform.clone() } else { scoped }
+        return (.None, "missing_account", "Multiple native '$platform' accounts exist in '$project': ${std.text.join(ids, ", ")}.", "Disambiguate by passing accounts: {\"$key_hint\": \"<account_id>\"}.")
+    }
+    let bridge_ids: Vec<str> = []
+    for a in cfg.accounts {
+        if (a.project.is_empty() || a.project == project) && a.network == "upload-post" && bridge_platform(a) == platform {
+            bridge_ids.push(a.id.clone())
+        }
+    }
+    let hint = if bridge_ids.is_empty() {
+        "Connect a native '$platform' account first (inspect ekg_integration_guide with network='$platform'), or leave this job in Upload-Post."
+    } else {
+        "Connect a native '$platform' account to leave Upload-Post (see ekg_integration_guide), or pass accounts: {\"$platform\": \"${bridge_ids[0]}\"} if you intentionally want to stage on the Upload-Post bridge."
+    }
+    (.None, "missing_account", "No native '$platform' account is connected in project '$project'.", hint)
+}
+
+priv fn up_record_account_map(
+    mut mappings: Vec<MigrationAccountMap>,
+    profile_username: str,
+    platform: str,
+    acct: Option<Account>,
+    status: str,
+    guidance: str,
+) {
+    for m in mappings {
+        if m.profile_username == profile_username && m.platform == platform { return }
+    }
+    let (target, net, mode) = if acct is .Some(a) {
+        let matrix = capability_matrix(a.network)
+        (a.id.clone(), a.network.clone(), matrix.delivery_mode)
+    } else { ("", "", "") }
+    mappings.push(MigrationAccountMap {
+        profile_username: profile_username.clone(),
+        platform: platform.clone(),
+        target,
+        target_network: net,
+        delivery_mode: mode,
+        status: status.clone(),
+        guidance: guidance.clone(),
+    })
+}
+
+priv fn up_check_draft(
+    tx: sql.Tx,
+    cfg: Settings,
+    project: str,
+    a: Account,
+    d: Draft,
+    mut warnings: Vec<str>,
+) -> bool needs { sql.Db } fails { Invalid, sql.Error } {
+    validate_draft(cfg, project, d, true)?
+    let checks = inspect_attachments(tx, cfg, project, d, false)?
+    let ready = true
+    let attachment_checks: u64 = 0
+    for check in checks {
+        if check.role == "attachment" { attachment_checks += 1 }
+        if !check.compatible { ready = false }
+        for issue in check.issues { warnings.push("Blocked · $issue") }
+        for note in check.warnings {
+            if !warnings.contains(note) { warnings.push(note.clone()) }
+        }
+    }
+    let platform = post_platform(a)
+    let (rendered_text, count_links) = scheduled_edit_rendered_text(a, d)
+    let chars = publish_count(platform, rendered_text)
+    let limit = scheduled_edit_suggested_limit(platform, !d.media.urls.is_empty())
+    if !publish_capable(a) { warnings.push(publishing_hint(a)) }
+    if limit > 0 && chars > limit {
+        warnings.push("Over the typical $limit character limit. Check this account's limits.")
+    }
+    for note in instagram_options_warnings(d.media.instagram) { warnings.push(note.clone()) }
+    for note in meta_preview_warnings(a, d.media, checks, !cfg.origin.is_empty()) { warnings.push(note.clone()) }
+    if count_links > 0 {
+        warnings.push("HTTPS attachments appear as links in the post.")
+    } else if d.media.urls.len() > attachment_checks {
+        warnings.push("External media was not fetched. Verify the remote file and its accessibility before publishing.")
+    }
+    if a.network == "youtube" {
+        warnings.push(youtube_preview_summary(a.actor, d.media.visibility, d.media.youtube))
+        for note in youtube_preview_warnings(d.media.visibility, !d.media.first_comment.trim().is_empty(), d.media.youtube) {
+            warnings.push(note.clone())
+        }
+        if !d.media.first_comment.trim().is_empty() && first(d.media.visibility, "private") == "private" {
+            warnings.push("YouTube disables comments for private videos. Remove the first comment or change visibility before scheduling.")
+        }
+    }
+    if a.network == "tiktok" {
+        if tiktok_inbox(a) {
+            warnings.push("TikTok inbox mode stages a draft for the TikTok app; finish and publish from the creator inbox.")
+        } else {
+            warnings.push(TIKTOK_REVIEW.clone())
+        }
+    }
+    if a.network == "bluesky" {
+        let view = bsky_facet_preview(rendered_text)
+        for note in view.warnings { warnings.push(note.clone()) }
+    }
+    if queue_pause_in(tx, project, a.id)?.is_some() {
+        warnings.push("Queue paused for ${a.id}. New posts wait for an approved resume.")
+    }
+    ready
+}
+
+priv fn up_post_matches_tokens(p: Post, dedupe: str, tokens: Vec<str>) -> bool {
+    for tok in tokens {
+        if dedupe == tok || p.note.contains(tok) { return true }
+    }
+    false
+}
+
+priv fn up_note_job_token(note: str) -> str {
+    let marker = "upm:job:"
+    let parts = note.split(marker)
+    if parts.len() < 2 { return "" }
+    let tail = parts[1]
+    if tail.len() < 24 { return "" }
+    "$marker${tail[0..24]}"
+}
+
+priv fn up_find_existing_post(
+    tx: sql.Tx,
+    project: str,
+    target: str,
+    tokens: Vec<str>,
+    src_tok: str,
+    body: str,
+    media_json: str,
+    active_job_tokens: Vec<str>,
+    allow_replacement_match: bool,
+) -> Option<Post> needs { sql.Db } fails { sql.Error, Invalid } {
+    if tokens.is_empty() { return .None }
+    let rows = tx.query_as<Post>(sql"SELECT * FROM posts WHERE project=$project AND dedupe LIKE 'upm:%' ORDER BY id")?
+    let cross_target: Option<Post> = .None
+    for p in rows {
+        let dedupe = tx.scalar<str>(sql"SELECT coalesce(dedupe,'') FROM posts WHERE id=${p.id}")?
+        if up_post_matches_tokens(p, dedupe, tokens) {
+            if !target.is_empty() && p.target == target { return .Some(p.clone()) }
+            if cross_target.is_none() { cross_target = .Some(p.clone()) }
+        }
+    }
+    if cross_target.is_some() { return cross_target }
+    if !allow_replacement_match || target.is_empty() || src_tok.is_empty() { return .None }
+    // Detect cancel-and-recreate without external_id/request_id: same source
+    // profile+platform, same target, same copy+media, and the old job_id is no
+    // longer active in the current export.
+    for p in rows {
+        if p.target != target || !p.note.contains(src_tok) { continue }
+        let old_job = up_note_job_token(p.note)
+        if !old_job.is_empty() && active_job_tokens.contains(old_job) { continue }
+        let existing_media = std.json.encode(post_copy(p)?.media)
+        if p.body == body && existing_media == media_json {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+priv fn up_existing_changes(
+    p: Post,
+    target: str,
+    due_ms: i64,
+    draft: Draft,
+    job_tok: str,
+) -> Vec<str> fails { Invalid } {
+    let diffs: Vec<str> = []
+    if p.state == "cancelled" || p.state == "canceled" {
+        diffs.push("local post #${p.id} was cancelled")
+    }
+    if !target.is_empty() && p.target != target {
+        diffs.push("destination changed (${p.target} -> $target)")
+    }
+    let old_job = up_note_job_token(p.note)
+    if !job_tok.is_empty() && !old_job.is_empty() && old_job != job_tok {
+        diffs.push("replaced source job_id")
+    }
+    if p.due_ms != due_ms {
+        diffs.push("rescheduled time (${stamp(p.due_ms)} -> ${stamp(due_ms)})")
+    }
+    if p.body != draft.text {
+        diffs.push("changed copy")
+    }
+    let existing_media = std.json.encode(post_copy(p)?.media)
+    let incoming_media = std.json.encode(draft.media)
+    if existing_media != incoming_media {
+        diffs.push("changed media or platform options")
+    }
+    if p.campaign != draft.campaign {
+        diffs.push("changed campaign")
+    }
+    diffs
+}
+
+priv fn up_conflict_diffs(prev: SeenExportEntry, job_id: str, target: str, due_ms: i64, text: str, media_json: str) -> Vec<str> {
+    let diffs: Vec<str> = []
+    if !job_id.is_empty() && !prev.job_id.is_empty() && prev.job_id != job_id {
+        diffs.push("replaced source job_id (${prev.job_id} -> $job_id)")
+    }
+    if prev.target != target {
+        diffs.push("destination changed (${prev.target} -> $target)")
+    }
+    if prev.due_ms != due_ms {
+        diffs.push("rescheduled time (${stamp(prev.due_ms)} -> ${stamp(due_ms)})")
+    }
+    if prev.text != text {
+        diffs.push("changed copy")
+    }
+    if prev.media_json != media_json {
+        diffs.push("changed media or platform options")
+    }
+    diffs
+}
+
+priv fn up_note_tags(src_tok: str, tokens: Vec<str>) -> str {
+    let all: Vec<str> = [src_tok.clone()]
+    for tok in tokens { all.push(tok.clone()) }
+    "[ref:${std.text.join(all, " ")}]"
+}
