@@ -1,0 +1,451 @@
+namespace ekg
+
+priv fn hist_is_error(level: str) -> bool {
+    let l = lower(level)
+    l == "error" || l == "fatal"
+}
+
+priv fn hist_is_warning(level: str) -> bool {
+    let l = lower(level)
+    l == "warn" || l == "warning"
+}
+
+priv fn assert_histogram_matches_search(f: Filter, requested: i64) needs { sql.Db } fails { sql.Error } {
+    let all = search(Filter { before: 0, limit: 100_000, ..f.clone() })?
+    let hist = signal_histogram(f, requested)?
+    assert hist.from_ms == f.start && hist.to_ms == f.end
+    let expected_total = all.len().to_i64()
+    let expected_errors: i64 = 0
+    let expected_warnings: i64 = 0
+    for s in all {
+        if hist_is_error(s.level) { expected_errors += 1 }
+        if hist_is_warning(s.level) { expected_warnings += 1 }
+    }
+    assert hist.total == expected_total
+    assert hist.errors == expected_errors
+    assert hist.warnings == expected_warnings
+
+    let span = f.end - f.start + 1
+    let expected_buckets = histogram_bucket_count(span, requested)
+    assert hist.buckets.len().to_i64() == expected_buckets
+    assert hist.buckets[0].from_ms == f.start
+    assert hist.buckets[hist.buckets.len() - 1].to_ms == f.end
+
+    let sum_total: i64 = 0
+    let sum_errors: i64 = 0
+    let sum_warnings: i64 = 0
+    for i in 0..hist.buckets.len() {
+        let b = hist.buckets[i]
+        assert b.from_ms <= b.to_ms
+        if i > 0 { assert b.from_ms == hist.buckets[i - 1].to_ms + 1 }
+        let bt: i64 = 0
+        let be: i64 = 0
+        let bw: i64 = 0
+        for s in all {
+            if s.at_ms >= b.from_ms && s.at_ms <= b.to_ms {
+                bt += 1
+                if hist_is_error(s.level) { be += 1 }
+                if hist_is_warning(s.level) { bw += 1 }
+            }
+        }
+        assert b.total == bt && b.errors == be && b.warnings == bw
+        assert b.errors + b.warnings <= b.total
+        sum_total += b.total
+        sum_errors += b.errors
+        sum_warnings += b.warnings
+    }
+    assert sum_total == hist.total && sum_errors == hist.errors && sum_warnings == hist.warnings
+}
+
+test "histogram agrees with native search across filters, issues, groups, HTTP, attributes and ignores pagination" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        let base = Signal { project: "hub", kind: "span", source: "api", name: "GET /checkout", level: "info", at_ms: 1000, value: 45.0 }
+        record([
+            Signal {
+                at_ms: 1000, level: "error", value: 320.0, session_id: "sess-1", campaign: "launch",
+                attrs: r#"{"http.route":"/checkout","http.response.status_code":503,"service.version":"2.1","deployment.environment.name":"prod","tier":"gold","exception.type":"TimeoutError","exception.message":"upstream stalled"}"#,
+                ..base.clone()
+            },
+            Signal {
+                at_ms: 1025, level: "warn", value: 180.0, session_id: "sess-1", campaign: "launch",
+                attrs: r#"{"http.route":"/checkout","http.status_code":"429","service.version":"2.1","deployment.environment.name":"prod","tier":"gold"}"#,
+                ..base.clone()
+            },
+            Signal {
+                at_ms: 1050, kind: "span", source: "db", name: "SELECT orders", level: "info", value: 12.0, parent_id: "root-1",
+                attrs: r#"{"db.system.name":"postgresql","db.query.text":"SELECT * FROM orders WHERE id = 42","service.version":"2.1","deployment.environment.name":"prod"}"#,
+                ..base.clone()
+            },
+            Signal {
+                at_ms: 1070, kind: "log", source: "api", name: "retrying checkout 42", level: "warning",
+                attrs: r#"{"service.version":"2.1","deployment.environment.name":"prod","tier":"silver"}"#,
+                ..base.clone()
+            },
+            Signal {
+                at_ms: 1099, kind: "log", source: "api", name: "panic in checkout", level: "fatal",
+                attrs: r#"{"service.version":"2.0","deployment.environment.name":"staging","exception.type":"RuntimeError","exception.message":"boom"}"#,
+                ..base.clone()
+            },
+            // Outside inclusive [1000, 1099] bounds
+            Signal { at_ms: 999, level: "error", ..base.clone() },
+            Signal { at_ms: 1100, level: "error", ..base.clone() },
+            // Different project (must never leak)
+            Signal { project: "other", at_ms: 1000, level: "error", ..base },
+        ])?
+
+        let issue_key = sql"SELECT issue_key FROM signal_issues WHERE project='hub' AND source='api' ORDER BY id LIMIT 1".scalar<str>()?
+        assert !issue_key.is_empty()
+
+        let w = Filter { project: "hub", start: 1000, end: 1099 }
+        assert_histogram_matches_search(w.clone(), 5)?
+        assert_histogram_matches_search(Filter { attr_key: "http.route", attr_val: "/checkout", ..w.clone() }, 4)?
+        assert_histogram_matches_search(Filter { attr_key: "tier", ..w.clone() }, 4)?
+        assert_histogram_matches_search(Filter { http_status: 503, ..w.clone() }, 4)?
+        assert_histogram_matches_search(Filter { min_status: 400, ..w.clone() }, 4)?
+        assert_histogram_matches_search(Filter { level: "warn", ..w.clone() }, 4)?
+        assert_histogram_matches_search(Filter { selectors: SignalSelectors { min_level: "warn" }, ..w.clone() }, 4)?
+        assert_histogram_matches_search(Filter { selectors: SignalSelectors { min_level: "error" }, ..w.clone() }, 4)?
+        assert_histogram_matches_search(Filter { issue_key, ..w.clone() }, 4)?
+        assert_histogram_matches_search(Filter { db_system: "postgresql", ..w.clone() }, 4)?
+        assert_histogram_matches_search(Filter { group_label: "SELECT * FROM orders WHERE id = ?", ..w.clone() }, 4)?
+        assert_histogram_matches_search(Filter { version: "2.1", environment: "prod", ..w.clone() }, 4)?
+        assert_histogram_matches_search(Filter { q: "checkout", ..w.clone() }, 4)?
+        assert_histogram_matches_search(Filter { session: "sess-1", campaign: "launch", ..w.clone() }, 4)?
+        assert_histogram_matches_search(Filter { sort: "slowest", min_ms: 100.0, ..w.clone() }, 4)?
+
+        // Pagination (`before`, `limit`) must be ignored by the histogram
+        let first_id = sql"SELECT min(id) FROM signals WHERE project='hub' AND at_ms BETWEEN 1000 AND 1099".scalar<i64>()?
+        let paged = signal_histogram(Filter { before: first_id, limit: 1, ..w.clone() }, 5)?
+        let full = signal_histogram(w, 5)?
+        assert paged.total == 5 && paged.total == full.total && paged.errors == 2 && paged.warnings == 2
+        assert std.json.encode(paged) == std.json.encode(full)
+
+        // Verify JSON contract fields
+        let encoded = std.json.Value.parse(std.json.encode(full))?
+        assert integer(encoded, "from_ms", -1) == 1000 && integer(encoded, "to_ms", -1) == 1099
+        assert integer(encoded, "total", -1) == 5 && integer(encoded, "errors", -1) == 2 && integer(encoded, "warnings", -1) == 2
+        let json_buckets = items(field(encoded, "buckets"))
+        assert json_buckets.len() == 5
+        assert integer(json_buckets[0], "from_ms", -1) == 1000 && integer(json_buckets[4], "to_ms", -1) == 1099
+    }
+}
+
+test "histogram matches search for compound any_span and all span_scope modes including project-entry" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        let root_a = Signal {
+            project: "hub", kind: "span", at_ms: 2000, trace_id: "ta", span_id: "s-root-a", source: "edge",
+            name: "GET /pay", level: "info", value: 90.0, attrs: r#"{"otel.span.kind":2}"#,
+        }
+        // Local child server span in same project: excluded by scope="project", included by scope="server"/"entry"/"all"
+        let local_srv = Signal {
+            at_ms: 2010, trace_id: "ta", span_id: "s-srv-a", parent_id: "s-root-a", source: "billing",
+            name: "POST /charge", level: "error", value: 40.0, attrs: r#"{"otel.span.kind":"SPAN_KIND_SERVER"}"#,
+            ..root_a.clone()
+        }
+        // Client span inside trace "ta" satisfying compound any_span predicates
+        let client_err = Signal {
+            at_ms: 2015, trace_id: "ta", span_id: "s-cli-a", parent_id: "s-srv-a", source: "db",
+            name: "query", level: "error", value: 25.0,
+            attrs: r#"{"otel.span.kind":"SPAN_KIND_CLIENT","otel.status":{"code":"STATUS_CODE_ERROR"},"otel.events":[{"name":"exception"}],"db.system.name":"postgresql"}"#,
+            ..root_a.clone()
+        }
+        // External-parent server span at exact inclusive end (2099): parent only exists in "other" project,
+        // so it MUST remain a project entry span in "hub".
+        let ext_srv = Signal {
+            at_ms: 2099, trace_id: "tb", span_id: "s-srv-b", parent_id: "ext-parent", source: "edge",
+            name: "GET /status", level: "warn", value: 15.0, attrs: r#"{"otel.span.kind":2}"#,
+            ..root_a.clone()
+        }
+        let other_parent = Signal {
+            project: "other", at_ms: 2095, trace_id: "tb", span_id: "ext-parent", parent_id: "", source: "upstream",
+            name: "proxy", level: "info", value: 50.0, attrs: r#"{"otel.span.kind":3}"#,
+            ..root_a.clone()
+        }
+        // Root internal span: excluded by "project" and "entry", included by "root" and "all"
+        let internal_root = Signal {
+            at_ms: 2050, trace_id: "tc", span_id: "s-int-c", parent_id: "", source: "worker",
+            name: "cron.tick", level: "info", value: 10.0, attrs: r#"{"otel.span.kind":1}"#,
+            ..root_a.clone()
+        }
+        // Logs correlated to traces "ta", "tb", and no trace
+        let log_a = Signal { at_ms: 2020, kind: "log", trace_id: "ta", span_id: "", parent_id: "", source: "billing", name: "retry", level: "warn", value: 0.0, attrs: "{}", ..root_a.clone() }
+        let log_b = Signal { at_ms: 2060, kind: "log", trace_id: "tb", name: "ok", level: "info", ..log_a.clone() }
+        let log_no_trace = Signal { at_ms: 2070, kind: "log", trace_id: "", name: "orphan", level: "error", ..log_a.clone() }
+        // Cross-project matching client span on trace "tb" (must NOT match any_span for "hub")
+        let other_client = Signal { project: "other", trace_id: "tb", ..client_err.clone() }
+
+        record([root_a, local_srv, client_err, ext_srv, other_parent, internal_root, log_a, log_b, log_no_trace, other_client])?
+
+        let base_w = Filter { project: "hub", start: 2000, end: 2099 }
+        for scope in ["project", "entry", "server", "root", "all", ""] {
+            assert_histogram_matches_search(Filter { scope: scope.clone(), ..base_w.clone() }, 10)?
+        }
+
+        // Verify project-entry specifically counts root_a + ext_srv (=2), excluding local_srv and internal_root
+        let proj_hist = signal_histogram(Filter { scope: "project", ..base_w.clone() }, 10)?
+        assert proj_hist.total == 2 && proj_hist.warnings == 1 && proj_hist.errors == 0
+        assert proj_hist.buckets[0].total == 1 && proj_hist.buckets[9].total == 1
+
+        // Compound positive any_span on logs
+        let cond = TraceCondition {
+            selectors: SignalSelectors {
+                span_kind: "client", otel_status: "error", event_name: "exception",
+                attributes: [AttributeCondition { key: "db.system.name", mode: "equals", value: "postgresql" }],
+            },
+            source: "db", min_ms: 20.0,
+        }
+        let pos_filter = Filter { kind: "log", any_span: .Some(cond.clone()), ..base_w.clone() }
+        assert_histogram_matches_search(pos_filter, 5)?
+        let pos_hist = signal_histogram(pos_filter, 5)?
+        assert pos_hist.total == 1 && pos_hist.warnings == 1
+
+        // Compound negated any_span on logs (excludes trace "ta" and empty trace_id -> matches only log_b)
+        let neg_cond = TraceCondition { negated: true, ..cond.clone() }
+        let neg_filter = Filter { kind: "log", any_span: .Some(neg_cond), ..base_w.clone() }
+        assert_histogram_matches_search(neg_filter, 5)?
+        let neg_hist = signal_histogram(neg_filter, 5)?
+        assert neg_hist.total == 1 && neg_hist.errors == 0 && neg_hist.warnings == 0
+
+        // Combined scope="project" + compound any_span in a single SQL query
+        let combo = Filter { scope: "project", any_span: .Some(cond), ..base_w }
+        assert_histogram_matches_search(combo, 5)?
+        let combo_hist = signal_histogram(combo, 5)?
+        assert combo_hist.total == 1 && combo_hist.buckets[0].total == 1
+    }
+}
+
+test "fresh project guard isolates empty projects and fails closed on invalid slugs" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        record([
+            Signal { project: "prod", at_ms: 5000, kind: "log", source: "api", name: "err", level: "error" },
+            Signal { project: "prod", at_ms: 5050, kind: "span", source: "api", name: "GET /", level: "warn", attrs: r#"{"otel.span.kind":2}"# },
+        ])?
+
+        // Valid fresh project with zero signals returns zero-filled contiguous buckets
+        let fresh = signal_histogram(Filter { project: "fresh-project", start: 5000, end: 5099 }, 10)?
+        assert fresh.total == 0 && fresh.errors == 0 && fresh.warnings == 0
+        assert fresh.buckets.len() == 10
+        assert fresh.buckets[0].from_ms == 5000 && fresh.buckets[9].to_ms == 5099
+        for i in 0..fresh.buckets.len() {
+            let b = fresh.buckets[i]
+            assert b.total == 0 && b.errors == 0 && b.warnings == 0 && b.from_ms <= b.to_ms
+            if i > 0 { assert b.from_ms == fresh.buckets[i - 1].to_ms + 1 }
+        }
+        // Fresh project with project-entry scope also stays isolated and zero-filled
+        let fresh_proj = signal_histogram(Filter { project: "fresh-project", scope: "project", start: 5000, end: 5099 }, 10)?
+        assert fresh_proj.total == 0 && fresh_proj.buckets.len() == 10
+
+        // Invalid project slugs fail closed without querying
+        for bad_project in ["", ".", "..", "../prod", "prod/sub", "prod name", "' OR 1=1 --"] {
+            let h = signal_histogram(Filter { project: bad_project.clone(), start: 5000, end: 5099 }, 10)?
+            assert h.total == 0 && h.errors == 0 && h.warnings == 0 && h.buckets.is_empty()
+            assert h.from_ms == 5000 && h.to_ms == 5099
+        }
+    }
+}
+
+test "bucket defaults, clamping, partial milliseconds and exhaustive per-ms boundary alignment" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+
+        // Single-millisecond range [1000, 1000]
+        record([
+            Signal { project: "ms", at_ms: 999, kind: "log", source: "s", name: "before", level: "error" },
+            Signal { project: "ms", at_ms: 1000, kind: "log", source: "s", name: "exact", level: "error" },
+            Signal { project: "ms", at_ms: 1001, kind: "log", source: "s", name: "after", level: "error" },
+        ])?
+        let single = signal_histogram(Filter { project: "ms", start: 1000, end: 1000 }, 36)?
+        assert single.buckets.len() == 1
+        assert single.buckets[0].from_ms == 1000 && single.buckets[0].to_ms == 1000
+        assert single.total == 1 && single.errors == 1 && single.buckets[0].total == 1
+
+        // Requested below 1 defaults to 36; above 120 clamps to 120; bounded by span
+        let i64_min: i64 = -9_223_372_036_854_775_807 - 1
+        let i64_max: i64 = 9_223_372_036_854_775_807
+        assert signal_histogram(Filter { project: "ms", start: 1000, end: 1999 }, 0)?.buckets.len() == 36
+        assert signal_histogram(Filter { project: "ms", start: 1000, end: 1999 }, -5)?.buckets.len() == 36
+        assert signal_histogram(Filter { project: "ms", start: 1000, end: 1999 }, i64_min)?.buckets.len() == 36
+        assert signal_histogram(Filter { project: "ms", start: 1000, end: 1999 }, 121)?.buckets.len() == 120
+        assert signal_histogram(Filter { project: "ms", start: 1000, end: 1999 }, i64_max)?.buckets.len() == 120
+        assert signal_histogram(Filter { project: "ms", start: 1000, end: 1004 }, 36)?.buckets.len() == 5
+        assert signal_histogram(Filter { project: "ms", start: 1000, end: 1004 }, 1)?.buckets.len() == 1
+
+        // Exhaustive partial-millisecond check: 1 signal at EVERY ms in [3000, 3036] (span = 37)
+        let dense: Vec<Signal> = []
+        for off in 0..37 {
+            dense.push(Signal { project: "dense", at_ms: 3000 + off.to_i64(), kind: "log", source: "s", name: "m", level: "info" })
+        }
+        record(dense)?
+
+        // Test tricky non-divisible ratios that cause phantom buckets under naive ceiling width:
+        // (span=10, req=3), (span=10, req=6), (span=37, req=36), (span=37, req=17), (span=37, req=120)
+        for (end_ms, req, expect_n) in [
+            (3009i64, 3i64, 3i64),
+            (3009, 6, 6),
+            (3036, 36, 36),
+            (3036, 17, 17),
+            (3036, 120, 37),
+        ] {
+            let f = Filter { project: "dense", start: 3000, end: end_ms }
+            let h = signal_histogram(f, req)?
+            assert h.buckets.len().to_i64() == expect_n
+            assert h.buckets[0].from_ms == 3000 && h.buckets[h.buckets.len() - 1].to_ms == end_ms
+            for i in 0..h.buckets.len() {
+                let b = h.buckets[i]
+                assert b.from_ms <= b.to_ms
+                if i > 0 { assert b.from_ms == h.buckets[i - 1].to_ms + 1 }
+                // Because every ms has exactly 1 signal, SQL slot == [from_ms, to_ms] iff total == width
+                assert b.total == b.to_ms - b.from_ms + 1
+            }
+            assert_histogram_matches_search(f, req)?
+        }
+
+        // Sparse gaps are zero-filled
+        record([
+            Signal { project: "sparse", at_ms: 100, kind: "log", source: "s", name: "a", level: "info" },
+            Signal { project: "sparse", at_ms: 199, kind: "log", source: "s", name: "b", level: "warn" },
+        ])?
+        let sparse = signal_histogram(Filter { project: "sparse", start: 100, end: 199 }, 10)?
+        assert sparse.buckets.len() == 10 && sparse.total == 2 && sparse.warnings == 1
+        assert sparse.buckets[0].total == 1 && sparse.buckets[9].total == 1
+        for i in 1..9 {
+            assert sparse.buckets[i].total == 0 && sparse.buckets[i].errors == 0 && sparse.buckets[i].warnings == 0
+        }
+    }
+}
+
+test "invalid ranges and extreme timestamps at MAX_TIME stay overflow-safe" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        let i64_min: i64 = -9_223_372_036_854_775_807 - 1
+        let i64_max: i64 = 9_223_372_036_854_775_807
+
+        // Exact boundary between bucket 118 and bucket 119 over [0, MAX_TIME] with 120 buckets:
+        // span = MAX_TIME + 1 = 9_223_372_036_855; lo(119) = 9_146_510_603_215.
+        let b118_end: i64 = 9_146_510_603_214
+        let b119_start: i64 = 9_146_510_603_215
+        record([
+            Signal { project: "edge", at_ms: 1, kind: "span", source: "api", name: "early", level: "info", attrs: r#"{"otel.span.kind":2}"# },
+            Signal { project: "edge", at_ms: b118_end, kind: "span", source: "api", name: "b118", level: "warn", attrs: r#"{"otel.span.kind":2}"# },
+            Signal { project: "edge", at_ms: b119_start, kind: "span", source: "api", name: "b119", level: "error", attrs: r#"{"otel.span.kind":2}"# },
+            Signal { project: "edge", at_ms: MAX_TIME, kind: "span", source: "api", name: "max", level: "fatal", attrs: r#"{"otel.span.kind":2}"# },
+        ])?
+
+        // Invalid ranges return empty buckets safely without trapping (including with scope="project")
+        for (start, end) in [
+            (500i64, 499i64),
+            (1000, 0),
+            (-1, 100),
+            (-100, -1),
+            (0, MAX_TIME + 1),
+            (0, i64_max),
+            (i64_min, i64_max),
+            (i64_max, i64_max),
+        ] {
+            for scope in ["", "project"] {
+                let h = signal_histogram(Filter { project: "edge", start, end, scope: scope.clone() }, 120)?
+                assert h.total == 0 && h.errors == 0 && h.warnings == 0 && h.buckets.is_empty()
+                assert h.from_ms == start && h.to_ms == end
+            }
+        }
+
+        // Full [0, MAX_TIME] default Filter window with 120 buckets (both regular and project-entry scope)
+        for scope in ["", "project"] {
+            let full = signal_histogram(Filter { project: "edge", scope: scope.clone() }, 120)?
+            assert full.from_ms == 0 && full.to_ms == MAX_TIME
+            assert full.buckets.len() == 120
+            assert full.buckets[0].from_ms == 0 && full.buckets[119].to_ms == MAX_TIME
+            assert full.buckets[118].to_ms == b118_end && full.buckets[119].from_ms == b119_start
+            assert full.total == 4 && full.errors == 2 && full.warnings == 1
+            assert full.buckets[0].total == 1
+            assert full.buckets[118].total == 1 && full.buckets[118].warnings == 1
+            assert full.buckets[119].total == 2 && full.buckets[119].errors == 2
+        }
+
+        // Single-ms window at [MAX_TIME, MAX_TIME] with scope="project" (tests f.end + 1 safely)
+        let at_max = signal_histogram(Filter { project: "edge", start: MAX_TIME, end: MAX_TIME, scope: "project" }, 120)?
+        assert at_max.buckets.len() == 1 && at_max.buckets[0].from_ms == MAX_TIME && at_max.buckets[0].to_ms == MAX_TIME
+        assert at_max.total == 1 && at_max.errors == 1
+    }
+}
+
+test "canonical error and warning classification matches OTLP and generic ekg semantics" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        // OTLP logs covering trace, debug, info, warn, error, fatal
+        let otlp_logs = std.json.Value.parse(r#"{"resourceLogs":[{"scopeLogs":[{"logRecords":[
+            {"severityNumber":1,"body":{"stringValue":"t"}},
+            {"severityNumber":5,"body":{"stringValue":"d"}},
+            {"severityNumber":9,"body":{"stringValue":"i"}},
+            {"severityNumber":13,"body":{"stringValue":"w1"}},
+            {"severityText":"WARN","body":{"stringValue":"w2"}},
+            {"severityNumber":17,"body":{"stringValue":"e1"}},
+            {"severityNumber":21,"body":{"stringValue":"f1"}},
+            {"severityText":"FATAL","body":{"stringValue":"f2"}}
+        ]}]}]}"#)?
+        record(otel_batch("logs", otlp_logs, "cls", 1000)?)?
+
+        // OTLP spans: OK (info), HTTP 404 (info), STATUS_CODE_ERROR (error), HTTP 502 (error)
+        let otlp_spans = std.json.Value.parse(r#"{"resourceSpans":[{"scopeSpans":[{"spans":[
+            {"traceId":"00000000000000000000000000000001","spanId":"0000000000000001","name":"ok","startTimeUnixNano":"1000000000","endTimeUnixNano":"1005000000","status":{"code":1}},
+            {"traceId":"00000000000000000000000000000002","spanId":"0000000000000002","name":"notfound","startTimeUnixNano":"1000000000","endTimeUnixNano":"1005000000","attributes":[{"key":"http.response.status_code","value":{"intValue":"404"}}]},
+            {"traceId":"00000000000000000000000000000003","spanId":"0000000000000003","name":"boom","startTimeUnixNano":"1000000000","endTimeUnixNano":"1005000000","status":{"code":"STATUS_CODE_ERROR"}},
+            {"traceId":"00000000000000000000000000000004","spanId":"0000000000000004","name":"badgw","startTimeUnixNano":"1000000000","endTimeUnixNano":"1005000000","attributes":[{"key":"http.response.status_code","value":{"intValue":"502"}}]}
+        ]}]}]}"#)?
+        record(otel_batch("traces", otlp_spans, "cls", 1000)?)?
+
+        // Direct/generic levels including "warning" and mixed case
+        record([
+            Signal { project: "cls", at_ms: 1000, kind: "log", source: "app", name: "g-warn", level: "warning" },
+            Signal { project: "cls", at_ms: 1000, kind: "log", source: "app", name: "g-warn-up", level: "WARNING" },
+            Signal { project: "cls", at_ms: 1000, kind: "log", source: "app", name: "g-err-up", level: "ERROR" },
+            Signal { project: "cls", at_ms: 1000, kind: "log", source: "app", name: "g-other", level: "notice" },
+        ])?
+
+        let f = Filter { project: "cls", start: 1000, end: 1000 }
+        let h = signal_histogram(f.clone(), 1)?
+        // 8 OTLP logs (2 warn, 3 error/fatal) + 4 OTLP spans (2 error) + 4 generic (2 warning, 1 error) = 16 total, 6 errors, 4 warnings
+        assert h.total == 16 && h.errors == 6 && h.warnings == 4
+        // Exact agreement with min_level="error" and min_level="warn"
+        assert search(Filter { selectors: SignalSelectors { min_level: "error" }, ..f.clone() })?.len().to_i64() == h.errors
+        assert search(Filter { selectors: SignalSelectors { min_level: "warn" }, ..f })?.len().to_i64() == h.errors + h.warnings
+    }
+}
+
+test "histogram aggregates 2000 signals in one grouped pass with zero-filled gaps and project-entry scope" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        let batch: Vec<Signal> = []
+        // Leave a gap in the middle (indices 400..600 skipped) to verify sparse zero-filling at scale
+        for i in 0..2000 {
+            if i >= 400 && i < 600 { continue }
+            let lvl = if i % 20 == 0 { "fatal" } else if i % 10 == 0 { "error" } else if i % 5 == 0 { "warn" } else { "info" }
+            batch.push(Signal {
+                project: "perf", at_ms: 10_000 + i.to_i64() * 18, kind: "span", source: "api",
+                name: "GET /items", level: lvl, value: 12.0,
+                trace_id: "t$i", span_id: "s$i", attrs: r#"{"otel.span.kind":2}"#,
+            })
+        }
+        // Noise in another project covering the gap
+        for i in 400..600 {
+            batch.push(Signal {
+                project: "other", at_ms: 10_000 + i.to_i64() * 18, kind: "span", source: "api",
+                name: "GET /items", level: "error", value: 12.0,
+                trace_id: "o$i", span_id: "os$i", attrs: r#"{"otel.span.kind":2}"#,
+            })
+        }
+        record(batch)?
+
+        let f = Filter { project: "perf", start: 10_000, end: 45_999 }
+        let h = signal_histogram(f, 36)?
+        assert h.buckets.len() == 36
+        assert h.total == 1800 && h.errors == 180 && h.warnings == 180
+        // Gap spans [17_200, 20_799], which covers buckets 8, 9, 10 completely ([18000..20999] -> check [18000..19999] = buckets 8,9)
+        assert h.buckets[8].total == 0 && h.buckets[9].total == 0
+        assert_histogram_matches_search(f, 36)?
+        assert_histogram_matches_search(Filter { scope: "project", ..f }, 36)?
+    }
+}

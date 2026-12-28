@@ -871,6 +871,20 @@ ekg health --project shop
 
 Use `ekg trace-analysis --trace-id ID` to inspect exclusive time and repeated queries. The collector groups statement shapes and variable log text. Remove sensitive values at the source. SQL normalization is best effort.
 
+### Zoom into a spike
+
+In **Explorer**, **Traces** or **Logs**, select a bar to open the matching records. **Set exact time** accepts two UTC dates up to 30 days apart. The fixed interval follows you into services, operations, metrics, infrastructure and releases. Pick a rolling range to resume live updates.
+
+```sh
+ekg histogram --project shop --range 6h --kind log --min-level warn --buckets 36 \
+  --any-span '{"source":"inventory","event_name":"exception"}'
+```
+
+- `ekg_signal_histogram` in the observe profile counts every matching record, including results beyond the first page. The default is 36 buckets over 24 hours. Choose 1–120 buckets. Errors include fatal records. Warnings are counted separately.
+- Give `ekg_search_signals` the same filters and a bucket’s **inclusive** `from_ms` and `to_ms` in place of `range`. With `any_span`, also pass the top-level histogram interval as `match_from_ms` and `match_to_ms`. That keeps an earlier related span in scope while you zoom. These bounds work with `ekg_facets` too.
+- The histogram, bounded search, `ekg_trace` and `ekg_inspect_span` can return a private `dashboard_path`. Open it on your own collector. A long or sensitive filter can suppress the link. URLs can contain filter values. Keep them private. An unbounded search still covers all retained signals.
+- In **Trace detail**, search by name, service or span ID, or select **Errors only**. The waterfall keeps each branch together and shows the ancestors of a match. Timing totals use the full analyzed trace. Up to 2,000 spans and 200 other signals are included. **Inspect** links to logs, metrics, service details and known infrastructure within five minutes of that span.
+
 ### Find logs by what happened elsewhere in the trace
 
 Ask an agent “Show warning logs from requests where an inventory call threw an exception.” In **Logs → More filters**, choose a minimum level and open **Match a span in the same trace**. Use the same filters with `ekg_search_signals` or `ekg_facets`.
