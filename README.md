@@ -32,6 +32,8 @@ Use `ekg down` to stop a background collector. Start it again after a reboot or 
 
 ### Build from source
 
+The [source guide](src/README.md) maps the collector, agent tools, dashboard and social integrations to their directories. The executable starts in [`src/main.blood`](src/main.blood).
+
 Build with [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Git, Make and Clang 16 or newer. Outbound HTTPS uses the host libcurl. Ubuntu builds need `libcurl4-openssl-dev`.
 
 ```sh
@@ -151,6 +153,10 @@ Use **Logs → Log event name** to run the same search. `otel.event_name` keeps 
 Ask “Does my project have life?” or call `ekg_diagnose` for the project and range. Check `coverage` before treating activity as demand. Non-production tags and loopback website activity are labeled separately. One session shows observed activity. Two distinct sessions with events, views or tracked clicks, or an incoming conversation, count as active. A session alone cannot establish a returning person.
 
 A failing request, check or open incident takes priority over a positive service label. Some signals only confirm instrumentation. Without errors, a period with fewer than 20 requests and fewer than two checks is early evidence. A period with logs or metrics alone is observed. A small sample can put one slow request at p95. Missing uptime and empty prior windows remain explicit. These labels summarize the selected data and provide no guarantee of availability.
+
+In a mixed deployment, read `coverage.production_failed` and `coverage.production_requests` together. A production failure rate of 5% or higher marks the service degraded even if frequent development requests lower the combined rate. Untagged requests and requests with unrecognized environment labels each get their own count and the same 5% failure threshold. With at least 20 healthy production requests, a small untagged or unfamiliar group still gets a sample warning without lowering the project label. Two passing uptime checks also satisfy the sample threshold. Check `coverage.environments` for denominators and the service with the most failures in each group. Check `stalled_services`, `delivery_24h` and `clicks_without_views` before drawing conclusions from a quiet chart. Filtered OTLP data and rejected records are reported separately.
+
+`activity` describes observed project use. `social_trend` describes changes to audience counters. A growing account can coexist with a website that has only observed local traffic.
 
 Social counters compare each account, metric and unit separately. `ekg_social_series` and `ekg_diagnose` return `samples`, `previous_samples`, `baseline`, `baseline_ms`, `baseline_window` and `delta`. For a daily sync that moves from 35 followers yesterday to 42 today, the change is +7 even with only one reading each day. A value of `previous` compares the last reading in each period. A value of `current` compares the first and last in this period when no prior reading exists. A value of `none` means the delta is unknown.
 
@@ -691,7 +697,8 @@ If a connection drops, check `post live-history` and inspect the provider. Never
 ekg tracks successful sends on supported networks. You can also import an existing public post or release. Substitute a release tag from your connected repository.
 
 ```sh
-ekg post import --project shop --account repo --limit 20
+ekg post import --project shop --account repo --limit 20 --pages 3
+ekg post import --project shop --account repo --resume
 ekg post track --project shop --account repo --remote-id v0.1.0 --campaign v2
 ekg post stats --project shop --campaign v2 --range 7d
 ekg post times --project shop --account repo --metric downloads --timezone America/Chicago
@@ -700,7 +707,7 @@ ekg dashboards create --project shop --slug launch --title 'Launch day' --templa
 ekg dashboards get --project shop --slug launch
 ```
 
-Use `ekg accounts` to check `can_import`. Import reads one recent page on Bluesky, Mastodon, GitHub releases, Instagram, Facebook, YouTube, TikTok, Pinterest, DEV and WordPress. It also accepts cached Upload-Post measurements for the connected profile and platform. These keep their capture times. Expired snapshots are skipped. Repeating the import refreshes active counters and preserves campaign labels and stopped items.
+Use `ekg accounts` to check `can_import`. Pass `--pages` (1–10) to backfill across pages on Bluesky, Mastodon, GitHub releases, Instagram, Facebook, YouTube, TikTok, Pinterest, DEV and WordPress, and continue with `--cursor` or `--resume` after a page bound, rate limit or restart without duplicating tracks or measurements. Cached Upload-Post snapshots return a single page with an explicit `stop_reason` because that endpoint has no pagination. Expired snapshots are skipped. Repeating an import preserves campaign labels and stopped items.
 
 For individual posts, `--published-at` takes the original RFC 3339 timestamp or a local date and time with `--timezone`. When the provider supplies a publication time, it takes precedence. A missing time remains unknown.
 
