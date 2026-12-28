@@ -43,6 +43,9 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
 
     try:
         run("up", "--json")
+        run("record", "--kind", "span", "--name", "synthetic", "--trace-id", "11223344" * 4, "--span-id", "55667788" * 2, "--value", "5")
+        pre = json.loads(run("status"))
+        assert not pre["steps"]["trace"]["verified"] and pre["steps"]["trace"]["span_count"] == 0
         now = time.time_ns()
         span = {"traceId": "abc12345" * 4, "spanId": "def67890" * 2, "kind": 2, "name": "GET /shop",
                 "startTimeUnixNano": str(now - 10_000_000), "endTimeUnixNano": str(now)}
@@ -59,12 +62,17 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
             {"method": "notifications/initialized"},
             {"id": 2, "method": "tools/call", "params": {"name": "ekg_diagnose", "arguments": {"project": "shop"}}},
             {"id": 3, "method": "tools/list"},
+            {"id": 4, "method": "tools/call", "params": {"name": "ekg_setup_status", "arguments": {"project": "shop"}}},
         ]
         stdin = "".join(json.dumps({"jsonrpc": "2.0", **msg}) + "\n" for msg in messages)
         replies = run("mcp", "--profile", "pulse", "--read-only", stdin=stdin)
         results = {r["id"]: r["result"] for r in map(json.loads, replies.splitlines()) if "id" in r}
-        assert json.loads(results[2]["content"][0]["text"])["requests"] == 1
+        assert json.loads(results[2]["content"][0]["text"])["requests"] == 2
         assert "ekg_post_enqueue" not in {tool["name"] for tool in results[3]["tools"]}
+        setup = json.loads(results[4]["content"][0]["text"])
+        assert setup["steps"]["trace"]["verified"] and setup["steps"]["trace"]["span_count"] == 1
+        assert setup["steps"]["trace"]["transport"] == "http/json"
+        assert not setup["next_step"]["available_here"] and setup["next_step"]["tool"] == ""
 
         due = str(int(time.time() * 1000) + 2500)
         post = ["--targets", "news", "--text", "The shop is open", "--due-ms", due]

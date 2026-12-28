@@ -7,6 +7,7 @@ priv struct SetupCollectorStep {
     demo: bool = false,
     http_running: bool = false,
     same_database: bool = false,
+    listener_state: str = "",
     mode: str = "",
     version: str = "",
     collector: str = "",
@@ -41,6 +42,7 @@ priv struct SetupTraceStep {
     name: str = "",
     version: str = "",
     environment: str = "",
+    transport: str = "",
     at_ms: Option<i64> = .None,
     freshness: str = "none",
     rejected_24h: i64 = 0,
@@ -127,14 +129,29 @@ priv struct SetupNextStep {
 }
 
 @derive(sql.Row)
-priv struct LatestTraceSpan {
+priv struct LatestOtlpSpan {
     trace_id: str,
     span_id: str,
     source: str,
     name: str,
     version: str,
     environment: str,
+    transport: str,
     at_ms: i64,
+}
+
+priv struct ToolStepRequest {
+    step: str,
+    status: str,
+    action: str,
+    op_name: str,
+    arguments: std.json.Value = .Null,
+    cli_cmd: str = "",
+    url: str = "",
+    can_skip: bool = false,
+    secret_handling: str = "",
+    why_ready: str,
+    why_blocked: str,
 }
 
 priv fn parse_setup_skip(v: std.json.Value) -> Vec<str> fails { Invalid } {
@@ -155,21 +172,46 @@ priv fn other_setup_projects(cfg: Settings, project: str) -> Vec<str> needs { sq
     let rows = sql"""
         SELECT project FROM (
             SELECT DISTINCT project FROM signals
-            UNION SELECT project FROM browser_sites
-            UNION SELECT project FROM connections WHERE enabled=1
+            UNION SELECT DISTINCT project FROM browser_sites
+            UNION SELECT DISTINCT project FROM connections WHERE enabled=1
         ) WHERE project<>$project ORDER BY project LIMIT 20
         """.query_as<ProjectName>()?
     let out: Vec<str> = []
     for r in rows { out.push(r.project.clone()) }
+    for a in cfg.accounts {
+        if a.project.is_empty() || a.project == project || out.len() >= 20 { continue }
+        if !out.contains(a.project) { out.push(a.project.clone()) }
+    }
     out
 }
 
-priv fn setup_tool_available(scope: ToolScope, ops: Vec<Operation>, name: str) -> bool {
+priv fn needs_project_confirmation(project: str, implicit_project: bool, other_projects: Vec<str>, steps: SetupSteps,
+    sites: Vec<BrowserSite>, accounts: Vec<AccountInfo>) -> bool {
+    (implicit_project || project == "default") && !other_projects.is_empty() && !steps.trace.verified &&
+        steps.trace.rejected_24h == 0 && steps.trace.filtered_24h == 0 &&
+        steps.trace.non_trace_signals == 0 && sites.is_empty() &&
+        accounts.is_empty() && steps.social.disabled_count == 0
+}
+
+priv fn setup_transport(scope: ToolScope) -> str {
+    if scope.agent {
+        if scope.local { "mcp_stdio" } else { "mcp_http" }
+    } else if scope.local { "cli" } else { "http" }
+}
+
+priv fn setup_read_only(scope: ToolScope) -> bool {
+    scope.read_only || scope.profile == "pulse"
+}
+
+priv fn find_operation(ops: Vec<Operation>, name: str) -> Option<Operation> {
     for op in ops {
-        if op.name == name || "ekg_${op.name}" == name {
-            return available_in(scope, op)
-        }
+        if op.name == name || "ekg_${op.name}" == name { return .Some(op.clone()) }
     }
+    .None
+}
+
+priv fn setup_tool_available(scope: ToolScope, ops: Vec<Operation>, name: str) -> bool {
+    if find_operation(ops, name) is .Some(op) { return available_in(scope, op) }
     false
 }
 
@@ -194,11 +236,13 @@ priv fn setup_browser_report_arg(project: str, code: str) -> std.json.Value {
     args.finish()
 }
 
-priv fn setup_collector_step(cfg: Settings, state: CollectorStatus) -> SetupCollectorStep needs { sql.Db } fails { sql.Error } {
+priv fn setup_collector_step(cfg: Settings, state: CollectorStatus) -> SetupCollectorStep {
+    let demo_active = cfg.demo || state.state == "demo" || state.state == "demo_collision"
     let step = SetupCollectorStep {
-        demo: cfg.demo,
-        http_running: !cfg.demo && state.running && state.same_database && !state.stopping,
-        same_database: !cfg.demo && state.same_database,
+        demo: demo_active,
+        http_running: !demo_active && state.running && state.same_database && !state.stopping,
+        same_database: !demo_active && state.same_database,
+        listener_state: first(state.state, if cfg.demo { "demo" } else { "absent" }),
         mode: state.mode.clone(),
         version: state.version.clone(),
         collector: base_url(cfg),
@@ -206,9 +250,14 @@ priv fn setup_collector_step(cfg: Settings, state: CollectorStatus) -> SetupColl
         jobs_paused: state.jobs_paused,
         note: state.note.clone(),
     }
-    if cfg.demo {
+    if cfg.demo || state.state == "demo" {
         step.status = "failed"
         step.summary = "Connected to the in-memory demo (ekg demo). Demo data does not count as real project setup. Initialize and start a private collector outside the demo."
+        return step
+    }
+    if state.state == "demo_collision" {
+        step.status = "failed"
+        step.summary = first(state.note, "The in-memory demo (ekg demo) is listening on port ${cfg.port}. Stop ekg demo or set another EKG_PORT before starting a private collector. No credentials were sent.")
         return step
     }
     if step.http_running {
@@ -224,24 +273,14 @@ priv fn setup_collector_step(cfg: Settings, state: CollectorStatus) -> SetupColl
         }
         return step
     }
-    if state.stopping {
+    if state.stopping || state.state == "stopping" {
         step.status = "waiting"
-        step.summary = "Collector is draining requests before stopping. Wait for shutdown and recheck with ekg doctor --json."
+        step.summary = "Collector is draining requests before stopping. Wait for shutdown to complete before starting or rechecking."
         return step
     }
-    if state.http_status > 0 {
+    if state.state == "port_occupied" || state.state == "different_port" || state.state == "stale" || state.state == "unresponsive" || state.http_status > 0 {
         step.status = "failed"
-        step.summary = "Another listener answered on port ${cfg.port} (HTTP ${state.http_status}). Check EKG_HOME, EKG_DB and EKG_PORT with ekg doctor --json before starting a collector."
-        return step
-    }
-    let reg = collector_run()?
-    if reg is .Some(r) {
-        step.status = "failed"
-        step.summary = if r.port != cfg.port.to_i64() {
-            "A collector is registered for this database on port ${r.port}, while this command targets port ${cfg.port}. Reuse the same EKG_PORT and inspect with ekg doctor --json."
-        } else {
-            "A collector was registered on port ${r.port} but did not answer on loopback. Inspect with ekg doctor --json before restarting."
-        }
+        step.summary = first(state.note, "Collector on port ${cfg.port} could not be verified for this database.")
         return step
     }
     step.status = "absent"
@@ -249,12 +288,10 @@ priv fn setup_collector_step(cfg: Settings, state: CollectorStatus) -> SetupColl
     step
 }
 
-priv fn setup_profile_step(scope: ToolScope, ops: Vec<Operation>) -> SetupProfileStep {
-    let read_only = scope.read_only || scope.profile == "pulse"
+priv fn setup_profile_step(cfg: Settings, scope: ToolScope, ops: Vec<Operation>) -> SetupProfileStep {
+    let read_only = setup_read_only(scope)
     let access = if read_only { "read_only" } else { "owner" }
-    let transport = if scope.agent {
-        if scope.local { "mcp_stdio" } else { "mcp_http" }
-    } else if scope.local { "cli" } else { "http" }
+    let transport = setup_transport(scope)
     let can_verify_trace = setup_tool_available(scope, ops, "otel_snippet") && setup_tool_available(scope, ops, "verify_trace")
     let can_write_setup = !read_only && setup_tool_available(scope, ops, "browser_add") &&
         setup_tool_available(scope, ops, "account_add") && setup_tool_available(scope, ops, "account_sync")
@@ -271,19 +308,20 @@ priv fn setup_profile_step(scope: ToolScope, ops: Vec<Operation>) -> SetupProfil
             step.status = "verified"
             step.verified = true
             step.summary = if read_only {
-                "MCP ${scope.profile} profile verified with read-only access. Trace verification and setup inspection are available; owner access is needed only to add websites, register accounts or sync."
+                "MCP ${scope.profile} profile ($transport) verified with read-only access. Trace verification and setup inspection are available; owner access is needed only to add websites, register accounts or sync."
             } else if scope.profile == "setup" {
-                "MCP setup profile verified with owner access for least-privileged onboarding."
+                "MCP setup profile ($transport) verified with owner access for least-privileged onboarding."
             } else {
-                "MCP all profile verified with owner access. Prefer the setup profile (/mcp/setup or ekg mcp --profile setup) for least-privileged onboarding."
+                "MCP all profile ($transport) verified with owner access. Prefer the setup profile (${if scope.local { "ekg mcp --profile setup" } else { "${base_url(cfg)}/mcp/setup" }}) for least-privileged onboarding."
             }
         } else {
+            let reconnect = if scope.local { "ekg mcp --profile setup --read-only" } else { "${base_url(cfg)}/mcp/setup with EKG_READ_TOKEN" }
             step.status = "waiting"
-            step.summary = "MCP ${scope.profile} profile ($access) omits setup tools needed for onboarding. Reconnect with the setup profile (read-only for inspection and trace checks, owner only for approved setup writes)."
+            step.summary = "MCP ${scope.profile} profile ($transport, $access) omits setup tools needed for onboarding. Reconnect with $reconnect (use owner access only for approved setup writes)."
         }
     } else {
         step.status = "waiting"
-        step.summary = "Direct $transport session ($access) is active. An MCP client profile is verified only when ekg_setup_status is called over MCP (ekg mcp --profile setup or /mcp/setup)."
+        step.summary = "Direct $transport session ($access) is active. An MCP client profile is verified only when ekg_setup_status is called over MCP (ekg mcp --profile setup or ${base_url(cfg)}/mcp/setup)."
     }
     step
 }
@@ -302,12 +340,13 @@ priv fn setup_trace_step(cfg: Settings, project: str, t: i64, streams: Vec<Strea
         if s.kind == "span" { freshness = s.status.clone(); break }
     }
     let rows = sql"""
-        SELECT trace_id,span_id,source,substr(name,1,300) AS name,${release_version()} AS version,${release_environment()} AS environment,at_ms
-        FROM signals
-        WHERE project=$project AND kind='span' AND length(trace_id)=32 AND length(span_id)=16
-        ORDER BY at_ms DESC,id DESC LIMIT 32
-        """.query_as<LatestTraceSpan>()?
-    let latest: Option<LatestTraceSpan> = .None
+        SELECT s.trace_id,s.span_id,s.source,substr(s.name,1,300) AS name,${release_version()} AS version,
+            ${release_environment()} AS environment,o.transport,s.at_ms
+        FROM otlp_trace_spans o JOIN signals s ON s.id=o.signal_id
+        WHERE o.project=$project AND s.project=$project AND s.kind='span' AND length(s.trace_id)=32 AND length(s.span_id)=16
+        ORDER BY o.signal_id DESC LIMIT 32
+        """.query_as<LatestOtlpSpan>()?
+    let latest: Option<LatestOtlpSpan> = .None
     for r in rows {
         if valid_id(r.trace_id, 32) && valid_id(r.span_id, 16) {
             latest = .Some(r.clone())
@@ -324,12 +363,13 @@ priv fn setup_trace_step(cfg: Settings, project: str, t: i64, streams: Vec<Strea
     }
     if latest is .Some(span) {
         let count = sql"""
-            SELECT count(*) FROM signals
-            WHERE project=$project AND kind='span' AND length(trace_id)=32 AND length(span_id)=16
-              AND trace_id<>'00000000000000000000000000000000' AND span_id<>'0000000000000000'
+            SELECT count(*) FROM otlp_trace_spans o JOIN signals s ON s.id=o.signal_id
+            WHERE o.project=$project AND s.project=$project AND s.kind='span'
+              AND length(s.trace_id)=32 AND length(s.span_id)=16
+              AND s.trace_id<>'00000000000000000000000000000000' AND s.span_id<>'0000000000000000'
             """.scalar<i64>()?
         let label = route_label(span.name)
-        let summary = "Verified real trace ${span.trace_id} from service ${span.source} ($label)."
+        let summary = "OTLP trace ${span.trace_id} received via ${span.transport} from service ${span.source} ($label)."
         if rejected > 0 {
             summary.push(" ${counted(rejected, "OTLP trace record")} rejected in the past 24h; inspect ekg_ingest_freshness.")
         } else if freshness != "receiving" && freshness != "none" {
@@ -345,6 +385,7 @@ priv fn setup_trace_step(cfg: Settings, project: str, t: i64, streams: Vec<Strea
             name: label,
             version: short(span.version, 128),
             environment: short(span.environment, 128),
+            transport: span.transport,
             at_ms: .Some(span.at_ms),
             freshness,
             rejected_24h: rejected,
@@ -352,6 +393,10 @@ priv fn setup_trace_step(cfg: Settings, project: str, t: i64, streams: Vec<Strea
             summary,
         }
     }
+    let generic_spans = sql"""
+        SELECT count(*) FROM signals s LEFT JOIN otlp_trace_spans o ON o.signal_id=s.id
+        WHERE s.project=$project AND s.kind='span' AND o.signal_id IS NULL
+        """.scalar<i64>()?
     let non_trace = sql"SELECT count(*) FROM signals WHERE project=$project".scalar<i64>()?
     if rejected > 0 {
         return SetupTraceStep {
@@ -361,7 +406,7 @@ priv fn setup_trace_step(cfg: Settings, project: str, t: i64, streams: Vec<Strea
             rejected_24h: rejected,
             filtered_24h: filtered,
             non_trace_signals: non_trace,
-            summary: "No valid trace span stored for $project, and OTLP rejected ${counted(rejected, "trace record")} in the past 24h. Inspect ekg_ingest_freshness and exporter configuration.",
+            summary: "No valid OTLP trace span stored for $project, and OTLP rejected ${counted(rejected, "trace record")} in the past 24h. Inspect ekg_ingest_freshness and exporter configuration.",
         }
     }
     if filtered > 0 {
@@ -371,13 +416,15 @@ priv fn setup_trace_step(cfg: Settings, project: str, t: i64, streams: Vec<Strea
             freshness,
             filtered_24h: filtered,
             non_trace_signals: non_trace,
-            summary: "No valid trace span stored for $project; ${counted(filtered, "OTLP trace record")} filtered by project ingest rules in the past 24h. Review ekg_ingest_freshness and ekg_ingest_rules.",
+            summary: "No valid OTLP trace span stored for $project; ${counted(filtered, "OTLP trace record")} filtered by project ingest rules in the past 24h. Review ekg_ingest_freshness and ekg_ingest_rules.",
         }
     }
-    let summary = if non_trace > 0 {
-        "No real trace span (valid 32-hex trace_id and 16-hex span_id) has been received for $project. ${counted(non_trace, "non-trace signal")} recorded, which does not verify OpenTelemetry tracing."
+    let summary = if generic_spans > 0 {
+        "No OTLP trace has been received for $project yet. ${counted(generic_spans, "non-OTLP span")} recorded via generic events or local telemetry, which does not verify an OpenTelemetry OTLP exporter. Call ekg_otel_snippet, export over /v1/traces or OTLP/gRPC, and confirm with ekg_verify_trace."
+    } else if non_trace > 0 {
+        "No OTLP trace has been received for $project yet. ${counted(non_trace, "non-trace signal")} recorded, which does not verify OpenTelemetry tracing."
     } else {
-        "No real trace has been received for $project yet. Call ekg_otel_snippet, send one safe app request with its traceparent, and confirm with ekg_verify_trace."
+        "No OTLP trace has been received for $project yet. Call ekg_otel_snippet, send one safe app request with its traceparent, and confirm with ekg_verify_trace."
     }
     SetupTraceStep {
         status: "absent",
@@ -543,33 +590,94 @@ priv fn setup_social_step(cfg: Settings, project: str, accounts: Vec<AccountInfo
     step
 }
 
-priv fn switch_profile_step(cfg: Settings, project: str, scope: ToolScope, ops: Vec<Operation>, needed_tool: str, why: str, url: str = "", can_skip: bool = false, secret_handling: str = "") -> SetupNextStep {
+priv fn preferred_profile_for(op_name: str) -> str {
+    if visible_tool("setup", op_name) { return "setup" }
+    if visible_tool("observe", op_name) { return "observe" }
+    "all"
+}
+
+// Single source of truth for matching every tool-backed next action to the
+// active profile, access level and transport (cli, http, mcp_stdio, mcp_http).
+priv fn resolve_tool_step(cfg: Settings, project: str, scope: ToolScope, ops: Vec<Operation>, req: ToolStepRequest) -> SetupNextStep {
+    let op = find_operation(ops, req.op_name)
+    let is_write = if op is .Some(o) { o.write } else { false }
+    let needed_access = if is_write { "owner" } else { "read_only" }
+    let transport = setup_transport(scope)
+    let full_tool = "ekg_${req.op_name}"
+    if op is .Some(o) && available_in(scope, o) {
+        return SetupNextStep {
+            step: req.step.clone(),
+            status: req.status.clone(),
+            action: req.action.clone(),
+            access: needed_access,
+            available_here: true,
+            tool: full_tool,
+            arguments: req.arguments.clone(),
+            command: if transport == "cli" { req.cli_cmd.clone() } else { "" },
+            url: req.url.clone(),
+            can_skip: req.can_skip,
+            secret_handling: req.secret_handling.clone(),
+            why: req.why_ready.clone(),
+        }
+    }
+    let session_ro = setup_read_only(scope)
+    let missing_profile = !visible_tool(scope.profile, req.op_name)
+    let missing_write = is_write && session_ro
+    let target_profile = preferred_profile_for(req.op_name)
+    let base = base_url(cfg)
     let host_cmd = local_command(cfg, project, scope.local)
-    let has_find = setup_tool_available(scope, ops, "find_tool")
+    let profile_only = scope.agent && missing_profile && !missing_write
+    let next_step = if profile_only { "profile" } else { req.step.clone() }
+    let next_status = if profile_only { "waiting" } else { req.status.clone() }
+    let next_action = if profile_only { "switch_profile" } else { req.action.clone() }
+    let cmd = ""
+    let next_url = req.url.clone()
+    let guidance = ""
+    if transport == "mcp_stdio" {
+        cmd = if is_write { "$host_cmd mcp --profile $target_profile" } else { "$host_cmd mcp --profile $target_profile --read-only" }
+        guidance = if missing_profile && missing_write {
+            "This read-only ${scope.profile} MCP stdio session omits $full_tool and cannot write. With owner approval, reconnect using $cmd${if !req.cli_cmd.is_empty() { " or run ${req.cli_cmd} on the collector host" } else { "" }}."
+        } else if missing_write {
+            "This read-only ${scope.profile} MCP stdio session cannot run write tool $full_tool. With owner approval, reconnect without --read-only ($cmd)${if !req.cli_cmd.is_empty() { " or run ${req.cli_cmd} on the collector host" } else { "" }}."
+        } else {
+            "The active ${scope.profile} MCP stdio profile omits $full_tool. Reconnect with $cmd."
+        }
+    } else if transport == "mcp_http" {
+        let endpoint = if target_profile == "all" { "$base/mcp" } else { "$base/mcp/$target_profile" }
+        let token_var = if is_write { "EKG_TOKEN" } else { "EKG_READ_TOKEN" }
+        if next_url.is_empty() { next_url = endpoint.clone() }
+        guidance = if missing_write {
+            "This read-only ${scope.profile} MCP HTTP session cannot run write tool $full_tool. With owner approval, reconnect to $endpoint with $token_var from your client secret store."
+        } else {
+            "The active ${scope.profile} MCP HTTP profile omits $full_tool. Reconnect to $endpoint with $token_var from your client secret store."
+        }
+    } else if transport == "cli" {
+        cmd = req.cli_cmd.clone()
+        guidance = "This read-only CLI session cannot run write operation $full_tool. With owner approval, run ${first(cmd, "ekg")} on the collector host without --read-only."
+    } else {
+        let endpoint = "$base/api/tools/$full_tool"
+        if next_url.is_empty() { next_url = endpoint.clone() }
+        guidance = "This read-only HTTP API session cannot run write tool $full_tool. With owner approval, call POST $endpoint with EKG_TOKEN or use the local setup UI."
+    }
     SetupNextStep {
-        step: "profile",
-        status: "waiting",
-        action: "switch_profile",
-        access: "read_only",
-        available_here: has_find,
-        tool: if has_find { "ekg_find_tool" } else { "" },
-        arguments: if has_find { setup_key_arg(project, "q", needed_tool) } else { .Null },
-        command: "$host_cmd mcp --profile setup --read-only",
-        url: url.clone(),
-        can_skip,
-        secret_handling: secret_handling.clone(),
-        why: why.clone(),
+        step: next_step,
+        status: next_status,
+        action: next_action,
+        access: needed_access,
+        available_here: false,
+        command: cmd,
+        url: next_url,
+        can_skip: req.can_skip,
+        secret_handling: req.secret_handling.clone(),
+        why: "${req.why_blocked} $guidance",
     }
 }
 
-priv fn select_next_step(cfg: Settings, project: str, scope: ToolScope, ops: Vec<Operation>, steps: SetupSteps,
-    sites: Vec<BrowserSite>, accounts: Vec<AccountInfo>, other_projects: Vec<str>, t: i64) -> SetupNextStep {
+priv fn collector_next_step(cfg: Settings, project: str, scope: ToolScope, state: CollectorStatus,
+    collector_step: SetupCollectorStep, reg_port: i64) -> SetupNextStep {
     let host_cmd = local_command(cfg, project, scope.local)
-    let base = base_url(cfg)
-    let read_only = scope.read_only || scope.profile == "pulse"
-
-    // 1. Demo mode cannot persist real setup.
-    if cfg.demo {
+    let read_only = setup_read_only(scope)
+    if cfg.demo || state.state == "demo" {
         return SetupNextStep {
             step: "collector",
             status: "failed",
@@ -580,97 +688,133 @@ priv fn select_next_step(cfg: Settings, project: str, scope: ToolScope, ops: Vec
             why: "This connection targets the in-memory demo (ekg demo), which cannot persist project setup. Initialize and start a private collector outside the demo.",
         }
     }
-
-    // 2. Verify a live collector for this database first.
-    if steps.collector.status != "verified" {
-        if steps.collector.status == "failed" || steps.collector.status == "waiting" {
-            return SetupNextStep {
-                step: "collector",
-                status: steps.collector.status.clone(),
-                action: "diagnose_collector",
-                access: "read_only",
-                available_here: false,
-                command: "$host_cmd doctor --project $project --json",
-                why: "${steps.collector.summary} Inspect the collector before starting another process to avoid duplicates.",
-            }
-        }
-        if read_only {
-            return SetupNextStep {
-                step: "collector",
-                status: "absent",
-                action: "inspect_collector",
-                access: "read_only",
-                available_here: false,
-                command: "$host_cmd doctor --project $project --json",
-                why: "No collector is running for this database. Verify host state with ekg doctor --json and have the owner start it with ekg up --project $project --json before exporting OTLP telemetry.",
-            }
-        }
+    if state.state == "demo_collision" {
         return SetupNextStep {
             step: "collector",
-            status: "absent",
-            action: "start_collector",
+            status: "failed",
+            action: "resolve_port_collision",
+            access: "host",
+            available_here: false,
+            why: "The in-memory demo (ekg demo) is listening on port ${cfg.port}. Stop ekg demo or set a different EKG_PORT before starting a private collector with ekg up --project $project --json. No credentials were sent.",
+        }
+    }
+    if state.state == "port_occupied" || state.http_status > 0 {
+        return SetupNextStep {
+            step: "collector",
+            status: "failed",
+            action: "resolve_port_collision",
+            access: "host",
+            available_here: false,
+            why: "${collector_step.summary} Reuse that collector's EKG_HOME and EKG_DB if it is the intended one, or choose a free EKG_PORT before starting a collector with ekg up --project $project --json.",
+        }
+    }
+    if state.state == "different_port" && reg_port > 0 && reg_port <= 65535 {
+        let target_cfg = cfg.clone()
+        target_cfg.port = reg_port.to_u16()
+        let port_cmd = local_command(target_cfg, project, scope.local)
+        return SetupNextStep {
+            step: "collector",
+            status: "failed",
+            action: "reuse_collector_port",
+            access: "host",
+            available_here: false,
+            command: "$port_cmd status --project $project",
+            why: "A collector for this database is already running on port $reg_port, while this command targets port ${cfg.port}. Reuse EKG_PORT=$reg_port instead of starting a second collector.",
+        }
+    }
+    if state.state == "stale" {
+        return SetupNextStep {
+            step: "collector",
+            status: "failed",
+            action: "restart_collector",
             access: "host",
             available_here: false,
             command: "$host_cmd up --project $project --json",
-            why: "No collector is running for this database. Start or reuse one local collector so OTLP traces and background jobs can run; stdio alone cannot receive telemetry.",
+            why: if read_only {
+                "A stale collector record remains from a previous process, and no process holds this database lock. Have an owner start a fresh collector on the host with ekg up --project $project --json."
+            } else {
+                "A stale collector record remains from a previous process, and no process holds this database lock. Start a fresh collector on the host with ekg up --project $project --json."
+            },
         }
     }
-
-    // 3. Avoid duplicate project creation when resuming with unspecified default project.
-    if project == "default" && steps.trace.status == "absent" && steps.website.status == "absent" &&
-        steps.social.status == "absent" && !other_projects.is_empty() {
-        let can_projects = setup_tool_available(scope, ops, "projects")
+    if state.state == "unresponsive" {
+        return SetupNextStep {
+            step: "collector",
+            status: "failed",
+            action: "inspect_collector_process",
+            access: "host",
+            available_here: false,
+            why: "A process holds this database lock but did not answer on port ${cfg.port}. Inspect or stop the stuck process on the host (then run ekg start for foreground diagnostics if needed) before starting another collector.",
+        }
+    }
+    if state.stopping || state.state == "stopping" {
         return SetupNextStep {
             step: "collector",
             status: "waiting",
-            action: "confirm_project",
+            action: "wait_collector_shutdown",
             access: "read_only",
-            available_here: can_projects,
-            tool: if can_projects { "ekg_projects" } else { "" },
-            arguments: if can_projects { std.json.object().finish() } else { .Null },
-            why: "Project default has no setup evidence yet, while other projects already exist on this collector (${std.text.join(other_projects, ", ")}). Confirm the intended project slug with ekg_projects before configuring a new project.",
+            available_here: false,
+            why: "The collector is draining requests before stopping. Wait for shutdown to complete before restarting with ekg up --project $project --json.",
         }
     }
+    SetupNextStep {
+        step: "collector",
+        status: "absent",
+        action: "start_collector",
+        access: "host",
+        available_here: false,
+        command: "$host_cmd up --project $project --json",
+        why: if read_only {
+            "No collector is running for this database. Have an owner start or reuse one local collector on the host with ekg up --project $project --json before exporting OTLP telemetry."
+        } else {
+            "No collector is running for this database. Start or reuse one local collector on the host so OTLP traces and background jobs can run; stdio alone cannot receive telemetry."
+        },
+    }
+}
 
-    // 4. Prove the first real trace.
+priv fn select_next_step(cfg: Settings, project: str, implicit_project: bool, scope: ToolScope, ops: Vec<Operation>, state: CollectorStatus,
+    reg_port: i64, steps: SetupSteps, sites: Vec<BrowserSite>, accounts: Vec<AccountInfo>, other_projects: Vec<str>, t: i64) -> SetupNextStep {
+    let host_cmd = local_command(cfg, project, scope.local)
+    let base = base_url(cfg)
+
+    // 1. Verify a live private collector for this database first.
+    if steps.collector.status != "verified" {
+        return collector_next_step(cfg, project, scope, state, steps.collector, reg_port)
+    }
+
+    // 2. Avoid duplicate project creation when resuming with an implicit or default project (even if skip is set).
+    if needs_project_confirmation(project, implicit_project, other_projects, steps, sites, accounts) {
+        let why = "Project $project has no setup evidence yet, while other projects already exist on this collector (${std.text.join(other_projects, ", ")}). Confirm the intended project slug with ekg_projects before configuring a new project."
+        return resolve_tool_step(cfg, project, scope, ops, ToolStepRequest {
+            step: "collector", status: "waiting", action: "confirm_project", op_name: "projects",
+            arguments: std.json.object().finish(), cli_cmd: "$host_cmd projects",
+            why_ready: why.clone(), why_blocked: why,
+        })
+    }
+
+    // 3. Prove an actual OTLP trace.
     if steps.trace.status != "verified" {
         if steps.trace.status == "failed" || steps.trace.status == "waiting" {
-            if setup_tool_available(scope, ops, "ingest_freshness") {
-                return SetupNextStep {
-                    step: "trace",
-                    status: steps.trace.status.clone(),
-                    action: "inspect_trace_ingest",
-                    access: "read_only",
-                    available_here: true,
-                    tool: "ekg_ingest_freshness",
-                    arguments: setup_project_arg(project),
-                    why: steps.trace.summary.clone(),
-                }
-            }
-            return switch_profile_step(cfg, project, scope, ops, "ekg_ingest_freshness",
-                "The active ${scope.profile} profile omits ekg_ingest_freshness. Switch to the read-only setup profile ($base/mcp/setup with EKG_READ_TOKEN or ekg mcp --profile setup --read-only) to inspect trace delivery.")
+            return resolve_tool_step(cfg, project, scope, ops, ToolStepRequest {
+                step: "trace", status: steps.trace.status.clone(), action: "inspect_trace_ingest",
+                op_name: "ingest_freshness", arguments: setup_project_arg(project),
+                cli_cmd: "$host_cmd ingest freshness --project $project",
+                why_ready: steps.trace.summary.clone(), why_blocked: steps.trace.summary.clone(),
+            })
         }
         let secret_note = "Configure the OTLP ingest key only in a private shell (with shell tracing off) or secret manager on the app host. Never paste it into chat, source code or browser code."
-        if setup_tool_available(scope, ops, "otel_snippet") {
-            return SetupNextStep {
-                step: "trace",
-                status: "absent",
-                action: "verify_trace",
-                access: "read_only",
-                available_here: true,
-                tool: "ekg_otel_snippet",
-                arguments: setup_project_arg(project),
-                secret_handling: secret_note,
-                why: steps.trace.summary.clone(),
-            }
-        }
-        return switch_profile_step(cfg, project, scope, ops, "ekg_otel_snippet",
-            "The active ${scope.profile} profile cannot run ekg_otel_snippet or ekg_verify_trace. Reconnect with the read-only setup profile ($base/mcp/setup with EKG_READ_TOKEN or ekg mcp --profile setup --read-only) to verify the first real trace.",
-            "", false, secret_note)
+        return resolve_tool_step(cfg, project, scope, ops, ToolStepRequest {
+            step: "trace", status: "absent", action: "verify_trace", op_name: "otel_snippet",
+            arguments: setup_project_arg(project), cli_cmd: "$host_cmd otel --project $project",
+            secret_handling: secret_note,
+            why_ready: steps.trace.summary.clone(),
+            why_blocked: "No OTLP trace has been received for $project yet.",
+        })
     }
 
-    // 5. Fix any failed social connection before optional unstarted steps.
+    // 4. Fix any failed social connection before optional unstarted steps.
     if steps.social.status == "failed" {
+        let accounts_url = "$base/?project=${url(project)}&page=accounts"
         for a in accounts {
             if !account_failed(a, t) { continue }
             let end = if a.renewable { a.refresh_expires_ms } else { a.expires_ms }
@@ -678,96 +822,60 @@ priv fn select_next_step(cfg: Settings, project: str, scope: ToolScope, ops: Vec
             if a.can_login && auth_problem {
                 let connect = "$base/connect?project=${url(project)}&account=${url(a.id)}"
                 let secret_note = "Direct the owner to open connect_url in their browser. Never ask for tokens, client secrets or authorization codes in chat."
-                if setup_tool_available(scope, ops, "oauth_setup") {
-                    return SetupNextStep {
-                        step: "social",
-                        status: "failed",
-                        action: "reconnect_oauth",
-                        access: "read_only",
-                        available_here: true,
-                        tool: "ekg_oauth_setup",
-                        arguments: setup_key_arg(project, "account", a.id),
-                        url: connect,
-                        secret_handling: secret_note,
-                        why: "Account ${a.id} (${a.network}) authorization expired or failed. Reconnect this existing profile with ekg_oauth_setup instead of creating a duplicate.",
-                    }
-                }
-                return switch_profile_step(cfg, project, scope, ops, "ekg_oauth_setup",
-                    "Account ${a.id} (${a.network}) needs reconnection, and the active ${scope.profile} profile omits ekg_oauth_setup. Switch to the read-only setup profile or direct the owner to the local connect URL.",
-                    connect, false, secret_note)
+                return resolve_tool_step(cfg, project, scope, ops, ToolStepRequest {
+                    step: "social", status: "failed", action: "reconnect_oauth", op_name: "oauth_setup",
+                    arguments: setup_key_arg(project, "account", a.id),
+                    cli_cmd: "$host_cmd oauth --project $project --account ${a.id}",
+                    url: connect, secret_handling: secret_note,
+                    why_ready: "Account ${a.id} (${a.network}) authorization expired or failed. Reconnect this existing profile with ekg_oauth_setup instead of creating a duplicate.",
+                    why_blocked: "Account ${a.id} (${a.network}) needs reconnection.",
+                })
             }
             if auth_problem {
                 let cmd = if a.managed { "$host_cmd secret set ${a.id} --stdin" } else { "$host_cmd secret resume ${a.id}" }
                 return SetupNextStep {
-                    step: "social",
-                    status: "failed",
-                    action: "replace_credential",
-                    access: "host",
-                    available_here: false,
-                    command: cmd,
-                    url: "$base/?project=${url(project)}&page=accounts",
+                    step: "social", status: "failed", action: "replace_credential", access: "host",
+                    available_here: false, command: cmd, url: accounts_url,
                     secret_handling: "Direct the owner to update the credential privately on the collector host or via the local Accounts UI. Never paste credentials into chat transcripts or tool arguments.",
                     why: "Account ${a.id} (${a.network}) credential was rejected or expired. Replace the credential on the existing profile instead of adding a duplicate.",
                 }
             }
-            let can_list = setup_tool_available(scope, ops, "accounts_list")
-            return SetupNextStep {
-                step: "social",
-                status: "failed",
-                action: "inspect_account_error",
-                access: "read_only",
-                available_here: can_list,
-                tool: if can_list { "ekg_accounts_list" } else { "" },
-                arguments: if can_list { setup_project_arg(project) } else { .Null },
-                url: "$base/?project=${url(project)}&page=accounts",
-                why: "Account ${a.id} (${a.network}) sync failed (${a.sync_error}). Inspect ekg_accounts_list and provider limits before retrying.",
-            }
+            let why = "Account ${a.id} (${a.network}) sync failed (${a.sync_error}). Inspect ekg_accounts_list and provider limits before retrying."
+            return resolve_tool_step(cfg, project, scope, ops, ToolStepRequest {
+                step: "social", status: "failed", action: "inspect_account_error", op_name: "accounts_list",
+                arguments: setup_project_arg(project), cli_cmd: "$host_cmd accounts --project $project",
+                url: accounts_url, why_ready: why.clone(), why_blocked: why,
+            })
         }
     }
 
-    // 6. Resume any already-registered website waiting for verification.
+    // 5. Resume any already-registered website waiting for verification.
     if steps.website.status == "waiting" {
         let web_url = "$base/?project=${url(project)}&page=web"
         for site in sites {
             if site.active != 1 || site.last_ms > 0 { continue }
             if site.check_ms == 0 {
-                if setup_tool_available(scope, ops, "browser_snippet") {
-                    return SetupNextStep {
-                        step: "website",
-                        status: "waiting",
-                        action: "verify_website_check",
-                        access: "read_only",
-                        available_here: true,
-                        tool: "ekg_browser_snippet",
-                        arguments: setup_key_arg(project, "code", site.code),
-                        url: web_url,
-                        why: "Website ${site.code} (${site.origin}) is already registered. Reuse it with ekg_browser_snippet for a fresh check_url, load it with the snippet installed, and match check_id in ekg_browser_list.",
-                    }
-                }
-                return switch_profile_step(cfg, project, scope, ops, "ekg_browser_snippet",
-                    "Website ${site.code} is registered and waiting for snippet verification, but the active ${scope.profile} profile omits ekg_browser_snippet. Switch to the read-only setup profile to reuse and verify it.",
-                    web_url)
-            }
-            if setup_tool_available(scope, ops, "browser_report") {
-                return SetupNextStep {
-                    step: "website",
-                    status: "waiting",
-                    action: "verify_website_visit",
-                    access: "read_only",
-                    available_here: true,
-                    tool: "ekg_browser_report",
-                    arguments: setup_browser_report_arg(project, site.code),
+                return resolve_tool_step(cfg, project, scope, ops, ToolStepRequest {
+                    step: "website", status: "waiting", action: "verify_website_check", op_name: "browser_snippet",
+                    arguments: setup_key_arg(project, "code", site.code),
+                    cli_cmd: "$host_cmd browser snippet --project $project --code ${site.code}",
                     url: web_url,
-                    why: "Website ${site.code} (${site.origin}) passed snippet check_id ${site.check_id} and is waiting for its first real page view. Inspect ekg_browser_report after a visit.",
-                }
+                    why_ready: "Website ${site.code} (${site.origin}) is already registered. Reuse it with ekg_browser_snippet for a fresh check_url, load it with the snippet installed, and match check_id in ekg_browser_list.",
+                    why_blocked: "Website ${site.code} is registered and waiting for snippet verification.",
+                })
             }
-            return switch_profile_step(cfg, project, scope, ops, "ekg_browser_report",
-                "Website ${site.code} passed snippet check_id ${site.check_id}, but the active ${scope.profile} profile omits ekg_browser_report. Switch to the read-only setup profile to verify visits.",
-                web_url)
+            return resolve_tool_step(cfg, project, scope, ops, ToolStepRequest {
+                step: "website", status: "waiting", action: "verify_website_visit", op_name: "browser_report",
+                arguments: setup_browser_report_arg(project, site.code),
+                cli_cmd: "$host_cmd browser report --project $project --code ${site.code} --range 24h",
+                url: web_url,
+                why_ready: "Website ${site.code} (${site.origin}) passed snippet check_id ${site.check_id} and is waiting for its first real page view. Inspect ekg_browser_report after a visit.",
+                why_blocked: "Website ${site.code} passed snippet check_id ${site.check_id} and is waiting for its first page view.",
+            })
         }
     }
 
-    // 7. Resume any already-registered social account waiting for credential, board or first sync.
+    // 6. Resume any already-registered social account waiting for credential, board or first sync.
     if steps.social.status == "waiting" {
         let accounts_url = "$base/?project=${url(project)}&page=accounts"
         for a in accounts {
@@ -775,165 +883,93 @@ priv fn select_next_step(cfg: Settings, project: str, scope: ToolScope, ops: Vec
             if a.token_state == "missing" && a.can_login {
                 let connect = "$base/connect?project=${url(project)}&account=${url(a.id)}"
                 let secret_note = "Direct the owner to open connect_url in their browser (or pipe client JSON into ekg secret set ${a.id} --kind client --stdin on the collector host if can_open is false). Never collect secrets, tokens or codes in chat."
-                if setup_tool_available(scope, ops, "oauth_setup") {
-                    return SetupNextStep {
-                        step: "social",
-                        status: "waiting",
-                        action: "oauth_sign_in",
-                        access: "read_only",
-                        available_here: true,
-                        tool: "ekg_oauth_setup",
-                        arguments: setup_key_arg(project, "account", a.id),
-                        url: connect,
-                        secret_handling: secret_note,
-                        why: "Account ${a.id} (${a.network}) is registered and waiting for owner sign-in. Reuse this profile via ekg_oauth_setup instead of creating a duplicate.",
-                    }
-                }
-                return switch_profile_step(cfg, project, scope, ops, "ekg_oauth_setup",
-                    "Account ${a.id} (${a.network}) is waiting for owner sign-in, and the active ${scope.profile} profile omits ekg_oauth_setup. Switch to the read-only setup profile or direct the owner to connect_url.",
-                    connect, false, secret_note)
+                return resolve_tool_step(cfg, project, scope, ops, ToolStepRequest {
+                    step: "social", status: "waiting", action: "oauth_sign_in", op_name: "oauth_setup",
+                    arguments: setup_key_arg(project, "account", a.id),
+                    cli_cmd: "$host_cmd oauth --project $project --account ${a.id}",
+                    url: connect, secret_handling: secret_note,
+                    why_ready: "Account ${a.id} (${a.network}) is registered and waiting for owner sign-in. Reuse this profile via ekg_oauth_setup instead of creating a duplicate.",
+                    why_blocked: "Account ${a.id} (${a.network}) is waiting for owner sign-in.",
+                })
             }
             if a.token_state == "missing" {
                 return SetupNextStep {
-                    step: "social",
-                    status: "waiting",
-                    action: "store_credential",
-                    access: "host",
-                    available_here: false,
-                    command: "$host_cmd secret set ${a.id} --stdin",
-                    url: accounts_url,
+                    step: "social", status: "waiting", action: "store_credential", access: "host",
+                    available_here: false, command: "$host_cmd secret set ${a.id} --stdin", url: accounts_url,
                     secret_handling: "Direct the owner to pipe the credential from a secret manager into ekg secret set ${a.id} --stdin on the collector host, or manage accounts in the local setup UI. Never paste credentials into chat transcripts or tool arguments.",
                     why: "Account ${a.id} (${a.network}) is registered and waiting for its credential on the collector host. Reuse this profile instead of adding a duplicate.",
                 }
             }
             if a.network == "pinterest" && a.board_id.is_empty() {
-                if setup_tool_available(scope, ops, "pinterest_boards") {
-                    return SetupNextStep {
-                        step: "social",
-                        status: "waiting",
-                        action: "select_pinterest_board",
-                        access: "read_only",
-                        available_here: true,
-                        tool: "ekg_pinterest_boards",
-                        arguments: setup_key_arg(project, "account", a.id),
-                        url: accounts_url,
-                        why: "Pinterest account ${a.id} is connected and waiting for board selection. Inspect available boards with ekg_pinterest_boards and confirm one with the owner before binding.",
-                    }
-                }
-                return switch_profile_step(cfg, project, scope, ops, "ekg_pinterest_boards",
-                    "Pinterest account ${a.id} needs a board selected, and the active ${scope.profile} profile omits ekg_pinterest_boards. Switch to the read-only setup profile first.",
-                    accounts_url)
-            }
-            if setup_tool_available(scope, ops, "account_sync") {
-                return SetupNextStep {
-                    step: "social",
-                    status: "waiting",
-                    action: "sync_account",
-                    access: "owner",
-                    available_here: true,
-                    tool: "ekg_account_sync",
+                return resolve_tool_step(cfg, project, scope, ops, ToolStepRequest {
+                    step: "social", status: "waiting", action: "select_pinterest_board", op_name: "pinterest_boards",
                     arguments: setup_key_arg(project, "account", a.id),
+                    cli_cmd: "$host_cmd pinterest boards --project $project --account ${a.id}",
                     url: accounts_url,
-                    why: "Account ${a.id} (${a.network}) has credentials ready and is waiting for its first baseline measurement. Run ekg_account_sync to confirm live readings.",
-                }
+                    why_ready: "Pinterest account ${a.id} is connected and waiting for board selection. Inspect available boards with ekg_pinterest_boards and confirm one with the owner before binding.",
+                    why_blocked: "Pinterest account ${a.id} needs a board selected.",
+                })
             }
-            let can_list = setup_tool_available(scope, ops, "accounts_list")
-            return SetupNextStep {
-                step: "social",
-                status: "waiting",
-                action: "sync_account",
-                access: "owner",
-                available_here: false,
-                tool: if can_list { "ekg_accounts_list" } else { "" },
-                arguments: if can_list { setup_project_arg(project) } else { .Null },
-                command: "$host_cmd accounts sync --project $project --account ${a.id}",
+            return resolve_tool_step(cfg, project, scope, ops, ToolStepRequest {
+                step: "social", status: "waiting", action: "sync_account", op_name: "account_sync",
+                arguments: setup_key_arg(project, "account", a.id),
+                cli_cmd: "$host_cmd accounts sync --project $project --account ${a.id}",
                 url: accounts_url,
-                why: "Account ${a.id} (${a.network}) is waiting for its first baseline measurement. Running ekg_account_sync requires owner access on the setup profile or collector host; inspect ekg_accounts_list from this read-only session once synced.",
-            }
+                why_ready: "Account ${a.id} (${a.network}) has credentials ready and is waiting for its first baseline measurement. Run ekg_account_sync to confirm live readings.",
+                why_blocked: "Account ${a.id} (${a.network}) is waiting for its first baseline measurement.",
+            })
         }
     }
 
-    // 8. Optional unstarted website step.
+    // 7. Optional unstarted website step.
     if steps.website.status == "absent" {
         let web_url = "$base/?project=${url(project)}&page=web"
-        if setup_tool_available(scope, ops, "browser_add") {
-            return SetupNextStep {
-                step: "website",
-                status: "absent",
-                action: "choose_website",
-                access: "owner",
-                available_here: true,
-                tool: "ekg_browser_add",
-                url: web_url,
-                can_skip: true,
-                why: "No website is registered for $project yet (optional, not a failure). Confirm consent and exact lowercase origin with the owner before calling ekg_browser_add once, or re-run ekg_setup_status with skip=[\"website\"] to skip.",
-            }
-        }
-        let can_list = setup_tool_available(scope, ops, "browser_list")
-        return SetupNextStep {
-            step: "website",
-            status: "absent",
-            action: "choose_website",
-            access: "owner",
-            available_here: false,
-            tool: if can_list { "ekg_browser_list" } else { "" },
-            arguments: if can_list { setup_project_arg(project) } else { .Null },
-            command: "$host_cmd browser add --project $project --code SITE_CODE --origin https://example.com",
-            url: web_url,
-            can_skip: true,
-            why: "No website is registered for $project yet (optional, not a failure). Adding a website requires owner approval and write access (or the local Web analytics UI); pass skip=[\"website\"] to ekg_setup_status if this project has no website.",
-        }
+        return resolve_tool_step(cfg, project, scope, ops, ToolStepRequest {
+            step: "website", status: "absent", action: "choose_website", op_name: "browser_add",
+            cli_cmd: "$host_cmd browser add --project $project --code SITE_CODE --origin https://example.com",
+            url: web_url, can_skip: true,
+            why_ready: "No website is registered for $project yet (optional, not a failure). Confirm consent and exact lowercase origin with the owner before calling ekg_browser_add once, or re-run ekg_setup_status with skip=[\"website\"] to skip.",
+            why_blocked: "No website is registered for $project yet (optional, not a failure). Pass skip=[\"website\"] to ekg_setup_status if this project has no website.",
+        })
     }
 
-    // 9. Optional unstarted social step.
+    // 8. Optional unstarted social step.
     if steps.social.status == "absent" {
         let accounts_url = "$base/?project=${url(project)}&page=accounts"
         let secret_note = "Use ekg_account_add for approved public identifiers only. Direct credentials to ekg_oauth_setup (connect_url) or ekg secret set ACCOUNT --stdin on the collector host."
-        if setup_tool_available(scope, ops, "integration_guide") {
-            return SetupNextStep {
-                step: "social",
-                status: "absent",
-                action: "choose_social",
-                access: "read_only",
-                available_here: true,
-                tool: "ekg_integration_guide",
-                arguments: setup_project_arg(project),
-                url: accounts_url,
-                can_skip: true,
-                secret_handling: secret_note,
-                why: "No social or Search Console account is connected for $project yet (optional, not a failure). Call ekg_integration_guide to review supported networks and read-only options with the owner, or pass skip=[\"social\"] to ekg_setup_status to skip.",
-            }
-        }
-        return switch_profile_step(cfg, project, scope, ops, "ekg_integration_guide",
-            "No social account is connected for $project yet (optional, not a failure), and the active ${scope.profile} profile omits ekg_integration_guide. Switch to the read-only setup profile to review integrations, or pass skip=[\"social\"] to ekg_setup_status.",
-            accounts_url, true, secret_note)
+        return resolve_tool_step(cfg, project, scope, ops, ToolStepRequest {
+            step: "social", status: "absent", action: "choose_social", op_name: "integration_guide",
+            arguments: setup_project_arg(project), cli_cmd: "$host_cmd integrations",
+            url: accounts_url, can_skip: true, secret_handling: secret_note,
+            why_ready: "No social or Search Console account is connected for $project yet (optional, not a failure). Call ekg_integration_guide to review supported networks and read-only options with the owner, or pass skip=[\"social\"] to ekg_setup_status to skip.",
+            why_blocked: "No social account is connected for $project yet (optional, not a failure). Pass skip=[\"social\"] to ekg_setup_status to skip.",
+        })
     }
 
-    // 10. All selected setup steps are verified or intentionally skipped.
-    let can_diagnose = setup_tool_available(scope, ops, "diagnose")
-    SetupNextStep {
-        step: "complete",
-        status: "verified",
-        action: "check_life",
-        access: "read_only",
-        available_here: can_diagnose,
-        tool: if can_diagnose { "ekg_diagnose" } else { "" },
-        arguments: if can_diagnose { setup_key_arg(project, "range", "24h") } else { .Null },
-        why: "Collector, first real trace and all selected sources are verified. Run ekg_diagnose (and ekg_audit_setup) to report whether $project has life.",
-    }
+    // 9. All selected setup steps are verified or intentionally skipped.
+    let why = "Collector, OTLP trace and all selected sources are verified. Run ekg_diagnose (and ekg_audit_setup) to report whether $project has life."
+    resolve_tool_step(cfg, project, scope, ops, ToolStepRequest {
+        step: "complete", status: "verified", action: "check_life", op_name: "diagnose",
+        arguments: setup_key_arg(project, "range", "24h"),
+        cli_cmd: "$host_cmd diagnose --project $project --range 24h",
+        why_ready: why.clone(), why_blocked: why,
+    })
 }
 
-priv fn enrich_setup_progress(cfg: Settings, project: str, t: i64, scope: ToolScope, state: CollectorStatus, skipped: Vec<str>, mut status: Readiness)
+priv fn enrich_setup_progress(cfg: Settings, project: str, implicit_project: bool, t: i64, scope: ToolScope, state: CollectorStatus, skipped: Vec<str>, mut status: Readiness)
     needs { sql.Db } fails { sql.Error } {
     let ops = operations()
     let other_projects = other_setup_projects(cfg, project)?
-    let collector = setup_collector_step(cfg, state)?
-    let profile = setup_profile_step(scope, ops)
+    let reg_port: i64 = if state.state == "different_port" {
+        if collector_run()? is .Some(r) { r.port } else { 0 }
+    } else { 0 }
+    let collector = setup_collector_step(cfg, state)
+    let profile = setup_profile_step(cfg, scope, ops)
     let trace = setup_trace_step(cfg, project, t, status.streams)?
     let website = setup_website_step(cfg, status.browser_sites, skipped.contains("website"))
     let social = setup_social_step(cfg, project, status.accounts, skipped.contains("social"), t)?
     let steps = SetupSteps { collector, profile, trace, website, social }
-    let next_step = select_next_step(cfg, project, scope, ops, steps, status.browser_sites, status.accounts, other_projects, t)
+    let next_step = select_next_step(cfg, project, implicit_project, scope, ops, state, reg_port, steps, status.browser_sites, status.accounts, other_projects, t)
     status.other_projects = other_projects
     status.steps = steps
     status.next_step = next_step
