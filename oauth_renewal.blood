@@ -1,0 +1,56 @@
+namespace ekg
+
+@derive(sql.Row)
+priv struct Renewal {account:str,deadline_ms:i64,next_ms:i64,status:i64}
+
+// Refresh Meta access while it is still valid, even when a profile has no
+// scheduled posts or metrics. Keep the last valid grant on transient failures.
+priv fn renew_idle(cfg:Settings,t:i64) needs {sql.Db,std.sys.Fs,Transport} fails {sql.Error} {
+    if cfg.home.is_empty() || cfg.jobs_paused || cfg.demo {return}
+    let rows=sql"""
+        SELECT c.* FROM connections c LEFT JOIN expired_credentials x ON c.id=x.account AND c.project=x.project
+        WHERE c.enabled=1 AND x.account IS NULL AND c.network IN ('threads','instagram','linkedin')
+        ORDER BY c.id
+        """.query_as<Connection>()?
+    for c in rows {
+        if !login_network(c.network,c.channel,c.actor) || account(cfg,c.project,c.id).is_some() {continue}
+        let value=read_secret(secret_path(cfg.home,c.id)) ?? continue
+        let a=Account {id:c.id.clone(),project:c.project.clone(),network:c.network.clone(),actor:c.actor.clone(),
+            channel:c.channel.clone(),managed:true}
+        load_credential(mut a,value)
+        if a.secret.is_empty() || a.expires_ms<=0 {continue}
+        if a.expires_ms<=t {
+            if !a.renewable || a.refresh_expires_ms>0 && a.refresh_expires_ms<=t {deactivate_key(cfg,c.project,a,t)?}
+            continue
+        }
+        if !meta_login(a.network) || a.issued_ms<=0 || a.issued_ms+DAY>t {continue}
+        let margin=std.num.min<i64>(15*DAY,(a.expires_ms-a.issued_ms)/4)
+        if a.expires_ms>t+margin {continue}
+        let deadline=a.expires_ms
+        let lease=t+10*MINUTE
+        let claimed=sql"""
+            INSERT INTO oauth_renewals(account,deadline_ms,next_ms,status) VALUES(${c.id},$deadline,$lease,-1)
+            ON CONFLICT(account) DO UPDATE SET deadline_ms=excluded.deadline_ms,next_ms=excluded.next_ms,status=-1
+            WHERE oauth_renewals.deadline_ms<>$deadline OR oauth_renewals.next_ms<=$t
+            """.exec()?
+        if claimed==0 {continue}
+        let result=refresh_access(cfg,a,t,true)
+        if result.renewed {
+            let _=sql"DELETE FROM oauth_renewals WHERE account=${c.id} AND deadline_ms=$deadline AND next_ms=$lease".exec()?
+        } else {
+            let retry=t+std.num.max<i64>(HOUR,1000*result.retry_after)
+            let _=sql"""
+                UPDATE oauth_renewals SET status=${result.problem},next_ms=$retry
+                WHERE account=${c.id} AND deadline_ms=$deadline AND next_ms=$lease
+                """.exec()?
+        }
+    }
+}
+
+priv fn renewal_loop(cfg:Settings) needs {sql.Db,std.sys.Fs,Transport,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks} {
+    if cfg.demo {return}
+    while true {
+        renew_idle(cfg,now()) catch {e => std.sys.Stdio.eprintln("ekg · authorization maintenance unavailable ($e)")}
+        std.tasks.sleep(std.time.millis(30*MINUTE)) ?? return
+    }
+}

@@ -1,0 +1,185 @@
+namespace ekg
+
+priv layer MemberFixture:Transport {
+    fn send(r:Outgoing) -> Reply {
+        let body=std.text.from_utf8_slice(r.payload.view_of()) ?? ""
+        if r.address=="https://www.linkedin.com/oauth/v2/accessToken" {
+            assert body.contains("client_id=app") && body.contains("grant_type=authorization_code")
+            if body.contains("code=native") {
+                assert !body.contains("client_secret") && body.contains("code_verifier=")
+                return Reply {status:200,body:r#"{"access_token":"native-access","scope":"openid%20profile","expires_in":5184000}"#}
+            }
+            assert body.contains("client_secret=app-private") && !body.contains("code_verifier")
+            if body.contains("code=another") {return Reply {status:200,body:r#"{"access_token":"someone-else","expires_in":3600}"#}}
+            return Reply {status:200,body:r#"{"access_token":"member-private","expires_in":5184000,"scope":"openid,profile,w_member_social"}"#}
+        }
+        if r.address=="https://api.linkedin.com/v2/userinfo" {
+            if r.headers.contains("Authorization: Bearer someone-else") {return Reply {status:200,body:r#"{"sub":"other","name":"Other Member"}"#}}
+            assert r.headers.contains("Authorization: Bearer native-access") || r.headers.contains("Authorization: Bearer member-private")
+            return Reply {status:200,body:r#"{"sub":"A-77","name":"Studio & Co"}"#}
+        }
+        if r.address=="https://api.instagram.com/oauth/access_token" || r.address=="https://graph.threads.com/oauth/access_token" {
+            assert r.method=="POST" && body.contains("name=\"client_secret\"") && body.contains("app-private")
+            assert body.contains("authorization_code") && body.contains("https://ekg.example/oauth/callback/")
+            if body.contains("declined") {return Reply {status:200,body:r#"{"access_token":"limited","permissions":["instagram_business_basic"]}"#}}
+            if r.address.contains("instagram") {
+                return Reply {status:200,body:r#"{"data":[{"access_token":"short/ig","user_id":"18000000000000009","permissions":["instagram_business_basic","instagram_business_manage_insights"]}]}"#}
+            }
+            return Reply {status:200,body:r#"{"access_token":"short+th","user_id":"99"}"#}
+        }
+        if r.address=="https://graph.instagram.com/access_token?grant_type=ig_exchange_token&client_secret=app-private&access_token=short%2Fig" {
+            return Reply {status:200,body:r#"{"token_type":"bearer","access_token":"long-ig","expires_in":5184000}"#}
+        }
+        if r.address=="https://graph.instagram.com/v27.0/me?fields=user_id,username" {
+            assert r.headers.contains("Authorization: Bearer long-ig")
+            return Reply {status:200,body:r#"{"user_id":18000000000000009,"id":"not-the-actor","username":"art"}"#}
+        }
+        if r.address=="https://graph.threads.com/access_token?grant_type=th_exchange_token&client_secret=app-private&access_token=short%2Bth" {
+            return Reply {status:200,body:r#"{"token_type":"bearer","access_token":"long-th","expires_in":5184000}"#}
+        }
+        if r.address=="https://graph.threads.com/v1.0/me?fields=id,username" {
+            assert r.headers.contains("Authorization: Bearer long-th")
+            return Reply {status:200,body:r#"{"id":"99","username":"studio"}"#}
+        }
+        if r.address=="https://graph.instagram.com/refresh_access_token?grant_type=ig_refresh_token&access_token=long-ig" {
+            return Reply {status:200,body:r#"{"token_type":"bearer","access_token":"new-ig","expires_in":5184000}"#}
+        }
+        if r.address=="https://graph.threads.com/refresh_access_token?grant_type=th_refresh_token&access_token=long-th" {
+            return Reply {status:429,retry_after:7200}
+        }
+        assert false
+        Reply {status:500}
+    }
+}
+
+priv fn member_profile(cfg:Settings,id:str) -> Account needs {sql.Db,std.sys.Fs} fails {Invalid,sql.Error} {
+    account(connected(cfg,"site")?,"site",id) ?? fail Invalid {reason:"Expected an account"}
+}
+
+priv fn create_member(cfg:Settings,id:str,network:str) -> Connection needs {sql.Db,std.sys.Fs} fails {Invalid,sql.Error,std.sys.IoError} {
+    let row=std.json.object()
+    row.push("network",quoted(network))
+    row.push("account",quoted(id))
+    row.push("sync_minutes",quoted("0"))
+    let info=add_connection(cfg,"site",row.finish())?
+    assert info.can_login && !info.can_publish && info.actor.is_empty()
+    let connection=login_account(cfg,"site",id)?
+    let secret=if cfg.origin.is_empty() && network=="linkedin" {r#"{"client_id":"app"}"#} else {r#"{"client_id":"app","client_secret":"app-private"}"#}
+    ensure_secret_dir(cfg.home)?
+    replace_credential(client_path(cfg,id),client_record(connection,secret)?)?
+    connection
+}
+
+priv fn member_review(cfg:Settings,id:str,t:i64,read:bool,code:str) -> AccountReview
+    needs {std.sys.Fs,sql.Db,std.sys.Random,Transport} fails {sql.Error,Invalid} {
+    let step=begin_login(cfg,"site",id,"owner",t,read)?
+    assert !step.url.contains("app-private")
+    if id=="personal" {assert step.url.starts_with("https://www.linkedin.com/oauth/v2/authorization?") && step.url.contains("w_member_social") && !step.url.contains("code_challenge=")}
+    if id=="native" {assert step.url.starts_with("https://www.linkedin.com/oauth/native-pkce/authorization?") && !step.url.contains("w_member_social") && step.url.contains("code_challenge=")}
+    if id=="threads" {assert step.url.starts_with("https://threads.com/oauth/authorize?") && step.url.contains("threads_content_publish") && !step.url.contains("code_challenge=")}
+    if id=="ig" {assert step.url.starts_with("https://www.instagram.com/oauth/authorize?") && step.url.contains("enable_fb_login=0") && !step.url.contains("content_publish")}
+    let pairs:Vec<(str,str)>=[("state",redirect_state(step.url)),("code",code.clone())]
+    receive_login(cfg,id,pairs,step.verifier,t)?
+}
+
+test "LinkedIn membership binds only on approval and a removed credential cannot redirect the profile" {
+    let cfg=Settings {home:"/vault",origin:"https://ekg.example",project:"site"}
+    let t=3*DAY
+    provide {std.sys.Host,sql.sqlite.Memory,MemberFixture} {
+        provide {std.sys.MemFs()} {
+            migrate()?
+            let _=sql"INSERT INTO sessions(id,csrf,expires_ms) VALUES('owner','c',${t+DAY})".exec()?
+            let a=create_member(cfg,"personal","linkedin")?
+            let guide=login_guide(cfg,a)
+            assert guide.can_open && guide.discovers_actor && !guide.read_scopes.contains("w_member_social")
+            let review=member_review(cfg,"personal",t,false,"member")?
+            assert review.provider_id=="A-77" && review.handle=="Studio & Co"
+            assert member_profile(cfg,"personal")?.actor.is_empty()
+            let _=finish_login(cfg,"site",review.flow.id,"owner",t,false)?
+            let initial=member_profile(cfg,"personal")?
+            assert initial.actor.is_empty() && initial.secret.is_empty()
+            let final=member_review(cfg,"personal",t,false,"member")?
+            let _=finish_login(cfg,"site",final.flow.id,"owner",t,true)?
+            let current=member_profile(cfg,"personal")?
+            assert current.actor=="urn:li:person:A-77" && !current.renewable && publish_capable(current) && !sync_capable(current)
+            assert !std.json.encode(account_info(current)).contains("member-private")
+            assert refresh_access(cfg,current,t+60*DAY,false).problem==401
+            renew_idle(cfg,t+60*DAY)?
+            assert member_profile(cfg,"personal")?.expired
+            std.sys.Fs.remove(secret_path(cfg.home,"personal"))?
+            let other:Option<AccountReview>=try member_review(cfg,"personal",t+1,false,"another")
+            assert other.is_none() && member_profile(cfg,"personal")?.actor=="urn:li:person:A-77"
+            assert !login_network("linkedin","","urn:li:organization:9")
+            let manual=parse_grant("linkedin","",r#"{"client_id":"app","access_token":"access","expires_in":300,"read_only":true}"#,t)?
+            assert (decode_grant(manual,"linkedin") ?? fail timezone_error()).read_only
+        }
+    }
+}
+
+test "LinkedIn native authorization uses PKCE without a secret while Meta requires HTTPS" {
+    let cfg=Settings {home:"/vault",project:"site"}
+    let t=4*DAY
+    provide {std.sys.Host,sql.sqlite.Memory,MemberFixture} {
+        provide {std.sys.MemFs()} {
+            migrate()?
+            let _=sql"INSERT INTO sessions(id,csrf,expires_ms) VALUES('owner','c',${t+DAY})".exec()?
+            let a=create_member(cfg,"native","linkedin")?
+            assert login_guide(cfg,a).can_open
+            let web=cfg.clone()
+            web.origin="https://ekg.example"
+            assert !login_guide(web,a).can_open
+            let review=member_review(cfg,"native",t,true,"native")?
+            let _=finish_login(cfg,"site",review.flow.id,"owner",t,true)?
+            let current=member_profile(cfg,"native")?
+            assert current.actor=="urn:li:person:A-77" && current.read_only && !publish_capable(current)
+            let ig=create_member(cfg,"ig","instagram")?
+            assert !login_guide(cfg,ig).can_open && !login_network("instagram","facebook")
+            let blocked:Option<ConsentStep>=try begin_login(cfg,"site","ig","owner",t,true)
+            assert blocked.is_none()
+        }
+    }
+}
+
+test "Meta exchanges a short grant, checks permissions, keeps large IDs exact and renews manual accounts" {
+    let cfg=Settings {home:"/vault",origin:"https://ekg.example",project:"site"}
+    let t=4*DAY
+    provide {std.sys.Host,sql.sqlite.Memory,MemberFixture} {
+        provide {std.sys.MemFs()} {
+            migrate()?
+            let _=sql"INSERT INTO sessions(id,csrf,expires_ms) VALUES('owner','c',${t+DAY})".exec()?
+            let ig=create_member(cfg,"ig","instagram")?
+            assert login_guide(cfg,ig).can_open
+            let refused:Option<AccountReview>=try member_review(cfg,"ig",t,true,"declined")
+            assert refused.is_none() && member_profile(cfg,"ig")?.secret.is_empty()
+            let review=member_review(cfg,"ig",t,true,"ok")?
+            assert review.provider_id=="18000000000000009" && review.handle=="art"
+            let _=finish_login(cfg,"site",review.flow.id,"owner",t,true)?
+            let current=member_profile(cfg,"ig")?
+            assert current.read_only && current.renewable && current.secret=="long-ig" && !publish_capable(current) && !listens(current,true)
+            assert current.sync_minutes==0 && current.actor=="18000000000000009"
+            assert !refresh_access(cfg,current,t+HOUR,true).renewed
+            let _=create_member(cfg,"threads","threads")?
+            let approval=member_review(cfg,"threads",t,false,"ok")?
+            let _=finish_login(cfg,"site",approval.flow.id,"owner",t,true)?
+            let th=member_profile(cfg,"threads")?
+            assert th.actor=="99" && publish_capable(th) && th.renewable && th.expires_ms==t+60*DAY
+            let paused=cfg.clone()
+            paused.jobs_paused=true
+            renew_idle(paused,t+45*DAY)?
+            renew_idle(cfg,t+45*DAY-1)?
+            assert member_profile(cfg,"ig")?.secret=="long-ig"
+            renew_idle(cfg,t+45*DAY)?
+            let fresh=member_profile(cfg,"ig")?
+            assert fresh.secret=="new-ig" && fresh.read_only && fresh.expires_ms==t+105*DAY && fresh.actor==current.actor
+            assert !std.json.encode(account_info(fresh)).contains("new-ig")
+            let delayed=member_profile(cfg,"threads")?
+            assert delayed.secret=="long-th" && !delayed.expired && delayed.renewal_status==429 && delayed.renewal_retry_ms==t+45*DAY+2*HOUR
+            renew_idle(cfg,t+45*DAY+HOUR)?
+            assert member_profile(cfg,"threads")?.renewal_retry_ms==delayed.renewal_retry_ms
+            renew_idle(cfg,t+60*DAY)?
+            assert member_profile(cfg,"threads")?.expired && !member_profile(cfg,"ig")?.expired
+            reset_credential("threads")?
+            assert member_profile(cfg,"threads")?.renewal_status==0
+        }
+    }
+}

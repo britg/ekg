@@ -6,7 +6,7 @@ priv const OAUTH_PREFIX: str = "ekg-oauth-v1:"
 @derive(std.Json)
 priv struct GrantData {
     network:str,client_id:str,client_secret:str,access_token:str,refresh_token:str,
-    expires_at_ms:i64,refresh_expires_at_ms:i64,
+    expires_at_ms:i64,refresh_expires_at_ms:i64,issued_ms:i64=0,
     read_only:bool=false,subject_id:str="",subject_handle:str="",
 }
 
@@ -33,9 +33,17 @@ priv fn encode_grant(g:GrantData) -> str fails { Invalid } {
     for value in [g.access_token.clone(),g.refresh_token.clone(),g.client_id.clone(),g.client_secret.clone()] {
         if !no_lines(value) || value.len()>16384 || value!=value.trim() { fail Invalid { reason:"Invalid OAuth field" } }
     }
-    if g.access_token.is_empty() || g.network!="mastodon" && g.refresh_token.is_empty() || g.client_id.is_empty() ||
-       names("linkedin tiktok").contains(g.network) && g.client_secret.is_empty() {
-        fail Invalid { reason:"Provide client_id, access_token and refresh_token. TikTok and LinkedIn also require client_secret." }
+    if g.access_token.is_empty() || g.client_id.is_empty() {fail Invalid {reason:"Supply a client_id and access_token"}}
+    if g.network=="linkedin" && g.refresh_token.is_empty() {
+        if g.expires_at_ms<=0 {fail Invalid {reason:"Supply LinkedIn expires_in or expires_at_ms for an access-only grant"}}
+    } else if meta_login(g.network) {
+        if g.issued_ms<=0 || g.expires_at_ms<=g.issued_ms+DAY || g.subject_id.is_empty() || !g.refresh_token.is_empty() {
+            fail Invalid {reason:"Use browser sign-in for a verified long-lived grant"}
+        }
+    } else if g.network!="mastodon" {
+        if g.refresh_token.is_empty() || names("linkedin tiktok").contains(g.network) && g.client_secret.is_empty() {
+            fail Invalid {reason:"Provide a refresh_token. Renewable LinkedIn and TikTok grants also require client_secret."}
+        }
     }
     let data="$OAUTH_PREFIX${std.json.encode(g)}"
     if data.len()>65536 { fail Invalid { reason:"OAuth grant exceeds 64 KiB" } }
@@ -55,7 +63,9 @@ priv fn parse_grant(network:str,channel:str,text:str,t:i64) -> str fails { Inval
         }
         seen.push(key.clone())
     }
-    let g=GrantData { network:network.clone(),read_only:network=="search-console",client_id:first(get(v,"client_id"),get(v,"client_key")),client_secret:get(v,"client_secret"),
+    let read=field(v,"read_only")
+    if !read.is_null() && read.as_bool().is_none() {fail Invalid {reason:"Use a boolean for read_only"}}
+    let g=GrantData { network:network.clone(),read_only:network=="search-console" || (read.as_bool() ?? false),client_id:first(get(v,"client_id"),get(v,"client_key")),client_secret:get(v,"client_secret"),
         access_token:get(v,"access_token"),refresh_token:get(v,"refresh_token"),
         expires_at_ms:ttl_ms(v,false,t,0)?,refresh_expires_at_ms:ttl_ms(v,true,t,0)? }
     encode_grant(g)?
@@ -70,10 +80,11 @@ priv fn decode_grant(value:str,network:str) -> Option<GrantData> {
 
 priv fn load_credential(mut a:Account,value:str) {
     if !value.starts_with(OAUTH_PREFIX) { a.secret=value.clone(); return }
-    if !usable_oauth(a.network,a.channel) && a.network!="mastodon" { return }
+    if !usable_oauth(a.network,a.channel) && a.network!="mastodon" && !(meta_login(a.network) && a.channel!="facebook") { return }
     let g=decode_grant(value,a.network) ?? return
     a.secret=g.access_token
-    a.renewable=!g.refresh_token.is_empty()
+    a.renewable=!g.refresh_token.is_empty() || meta_login(g.network)
+    a.issued_ms=g.issued_ms
     a.read_only=g.read_only
     a.subject_id=g.subject_id
     a.subject_handle=g.subject_handle
@@ -92,6 +103,7 @@ priv fn replace_credential(path:str,value:str) needs { std.sys.Fs } fails { std.
 }
 
 priv fn refresh_request(g:GrantData) -> Outgoing fails { Invalid } {
+    if meta_login(g.network) {return meta_token_request(g.network,g.access_token,"",true)?}
     let address=match g.network {
         "youtube" | "search-console" => "https://oauth2.googleapis.com/token"
         "tiktok" => "https://open.tiktokapis.com/v2/oauth/token/"
@@ -123,6 +135,7 @@ priv fn rotate_locked(path:str,a:Account,t:i64) -> Access needs { std.sys.Fs,Tra
         load_credential(mut profile,current)
         return Access { profile,renewed:true }
     }
+    if meta_login(g.network) && g.issued_ms+DAY>t {return Access {profile:a.clone(),problem:401}}
     if g.refresh_expires_at_ms>0 && g.refresh_expires_at_ms<=t { return Access { profile:a.clone(),problem:401 } }
     let r=Transport.send(refresh_request(g)?)
     if r.status==429 || r.status==0 || r.status>=500 {
@@ -135,6 +148,14 @@ priv fn rotate_locked(path:str,a:Account,t:i64) -> Access needs { std.sys.Fs,Tra
         read_only:g.read_only,subject_id:g.subject_id.clone(),subject_handle:g.subject_handle.clone(),
         access_token:next,refresh_token:first(get(v,"refresh_token"),g.refresh_token),
         expires_at_ms:ttl_ms(v,false,t,0)?,refresh_expires_at_ms:ttl_ms(v,true,t,g.refresh_expires_at_ms)? }
+    if meta_login(g.network) {
+        let (fresh,expires)=meta_lifetime(v,t)?
+        renewed.access_token=fresh
+        renewed.refresh_token=""
+        renewed.issued_ms=t
+        renewed.expires_at_ms=expires
+        renewed.refresh_expires_at_ms=expires
+    }
     let value=encode_grant(renewed)?
     replace_credential(path,value) ?? fail Invalid { reason:"Unable to save the rotated grant" }
     let profile=a.clone()
@@ -144,6 +165,7 @@ priv fn rotate_locked(path:str,a:Account,t:i64) -> Access needs { std.sys.Fs,Tra
 
 priv fn refresh_access(cfg:Settings,a:Account,t:i64,force:bool) -> Access needs { std.sys.Fs,Transport } {
     if a.expired { return Access { profile:a.clone(),problem:401 } }
+    if !a.renewable && a.expires_ms>0 && a.expires_ms<=t {return Access {profile:a.clone(),problem:401}}
     if !a.renewable || !force && (a.expires_ms==0 || a.expires_ms>t+MINUTE) { return Access { profile:a.clone() } }
     let path=secret_path(cfg.home,a.id)
     std.sys.Fs.with_lock(credential_lock(cfg.home,a.id),.Exclusive) {
