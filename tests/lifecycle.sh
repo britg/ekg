@@ -37,6 +37,8 @@ EKG_PAUSE_JOBS=0 "$binary" up --json | grep -q '"jobs_paused":true'
 EKG_PAUSE_JOBS=0 "$binary" status | grep -q '"jobs_paused":true'
 EKG_ORIGIN=https://example.com "$binary" doctor --json | grep -q "\"collector\":\"http://127.0.0.1:$EKG_PORT\""
 "$binary" record --kind event --name first-run > /dev/null
+EKG_HOME="$tmp/other" "$binary" status | grep -q '"listener_state":"port_occupied"'
+EKG_PORT=$((EKG_PORT+10)) "$binary" status | grep -q '"listener_state":"different_port"'
 if EKG_HOME="$tmp/other" "$binary" up --json >"$tmp/other-status"; then exit 1; fi
 if EKG_PORT=$((EKG_PORT+1)) "$binary" up --json >"$tmp/other-port"; then exit 1; fi
 EKG_HOME="$tmp/other" "$binary" down --json | grep -q 'already_stopped'
@@ -52,4 +54,9 @@ fg=$!
 curl -fs --retry 8 --retry-connrefused --retry-delay 1 "http://127.0.0.1:$EKG_PORT/healthz" | grep -q ok
 if "$binary" down --json >"$tmp/refusal"; then exit 1; fi
 "$binary" doctor --json | grep -q '"mode":"foreground"'
+kill -KILL "$fg"
+wait "$fg" 2>/dev/null || true
+fg=
+"$binary" status | grep -q '"listener_state":"stale"'
+"$binary" status | grep -q '"action":"restart_collector"'
 echo "Collector lifecycle verified"

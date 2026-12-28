@@ -67,7 +67,7 @@ claude mcp add --transport stdio ekg -- "$(command -v ekg)" mcp --profile setup
 
 For Streamable HTTP, connect to your collector’s `/mcp/setup` using a Bearer token from your client’s secret store. The generated HTTP commands expect `EKG_READ_TOKEN`. For explicitly approved changes use the separate `http_owner_cmd` variant and provide `EKG_TOKEN` privately to the MCP client. Neither key belongs in a prompt or a browser snippet. The collector serves [agent instructions](http://127.0.0.1:7331/llms.txt), a [skill](http://127.0.0.1:7331/SKILL.md) and an [OpenAPI document](http://127.0.0.1:7331/openapi.json). Try the MCP prompts `setup`, `life`, `organic`, `digest`, `compare`, `incident`, `status`, `ai`, `release`, `launch`, `announce`, `thread`, `correct`, `inbox` and `dashboard`. Read `ekg://setup`, `ekg://profiles`, `ekg://integrations` and `ekg://dashboards` for the bundled guides.
 
-For the next step, inspect `next` in `ekg_setup_status` or `ekg_diagnose`. These suggestions are read-only and available on your current connection. Try `ekg_find_tool` with `{"q":"preview a post"}`, then with `{"q":"ekg_post_preview"}` for the exact schema. Use `ekg tools --profiles` to see the available sets. Choose `ekg mcp --profile setup` or connect to `/mcp/setup` for a first install. Each profile filters both discovery and execution on that connection.
+For the next step, inspect `steps` (`collector`, `profile`, `trace`, `website`, `social`), `other_projects`, `next_step` and `next` in `ekg_setup_status` (or `next` in `ekg_diagnose`). `ekg_setup_status` reports each setup step separately, distinguishes `absent`, intentionally `skipped` (via optional `skip: ["website"]` or `["social"]` without writing), `waiting` and `failed` states, and returns one least-privileged `next_step` so a fresh client can resume without duplicating projects, browser sites, credentials or accounts. Suggestions in `next` are read-only and available on your current connection. Try `ekg_find_tool` with `{"q":"preview a post"}`, then with `{"q":"ekg_post_preview"}` for the exact schema. Use `ekg tools --profiles` to see the available sets. Choose `ekg mcp --profile setup` or connect to `/mcp/setup` for a first install. Each profile filters both discovery and execution on that connection.
 
 | Profile | Intended work |
 | --- | --- |
@@ -642,6 +642,20 @@ ekg post scheduled-edit-preview --project shop --id 42 --text 'Version 2 ships F
 - Supply the full text, including any unchanged lines. Omitted `title` and `first_comment` stay as saved. Use an explicit empty string to remove one where the destination permits it. The account, audience, media, campaign and time stay fixed.
 - Reviews expire after ten minutes or one minute before delivery, whichever comes first. A concurrent change invalidates the review. Editing leaves a paused queue paused. If a response is lost, read the post again before deciding what to do.
 - Use this for one standalone post with no attempts. Shared cross-posts, launches, threads, replies, reposts and TikTok have separate approval requirements. **Edit as draft** lets you change more fields on eligible posts and clears the schedule when saved.
+
+### Preview a move from Upload-Post
+
+Export your scheduled queue (`GET /api/uploadposts/schedule`, or a single job from `GET /api/uploadposts/schedule/<job_id>`) and optional execution history (`GET /api/uploadposts/history`) as JSON, then preview the migration offline without network writes:
+
+```sh
+ekg upload-post preview --project shop --export-file schedule.json --history-file history.json
+ekg upload-post migrate --project shop --export-file schedule.json --history-file history.json \
+  --review-token TOKEN --confirm
+```
+
+- `ekg_upload_post_migrate_preview` (CLI `ekg upload-post preview`) maps destination accounts, source IDs, timestamps (preserving explicit UTC offsets and IANA timezones) and media references while reporting unsupported fields and past, already-sent, in-progress, duplicate or missing-account items.
+- `ekg_upload_post_migrate_drafts` (CLI `ekg upload-post migrate`) creates only private, unarmed drafts on explicit confirmation with the preview’s `review_token`. Replaying the same export preserves stable draft identities without duplicating jobs, downloading remote assets or leaking credentials.
+- Cancel each transferred Upload-Post job (`DELETE /api/uploadposts/schedule/<job_id>`) and re-check Upload-Post history before scheduling the matching ekg draft so nothing sends twice.
 
 ### Review several accounts together
 

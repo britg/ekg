@@ -1,0 +1,183 @@
+namespace ekg
+
+priv fn preferred_profile_for(op_name: str) -> str {
+    if visible_tool("setup", op_name) { return "setup" }
+    if visible_tool("observe", op_name) { return "observe" }
+    "all"
+}
+
+// Single source of truth for matching every tool-backed next action to the
+// active profile, access level and transport (cli, http, mcp_stdio, mcp_http).
+priv fn resolve_tool_step(cfg: Settings, project: str, scope: ToolScope, ops: Vec<Operation>, req: ToolStepRequest) -> SetupNextStep {
+    let op = find_operation(ops, req.op_name)
+    let is_write = if op is .Some(o) { o.write } else { false }
+    let needed_access = if is_write { "owner" } else { "read_only" }
+    let transport = setup_transport(scope)
+    let full_tool = "ekg_${req.op_name}"
+    if op is .Some(o) && available_in(scope, o) {
+        return SetupNextStep {
+            step: req.step.clone(),
+            status: req.status.clone(),
+            action: req.action.clone(),
+            access: needed_access,
+            available_here: true,
+            tool: full_tool,
+            arguments: req.arguments.clone(),
+            command: if transport == "cli" { req.cli_cmd.clone() } else { "" },
+            url: req.url.clone(),
+            can_skip: req.can_skip,
+            secret_handling: req.secret_handling.clone(),
+            why: req.why_ready.clone(),
+        }
+    }
+    let session_ro = setup_read_only(scope)
+    let missing_profile = !visible_tool(scope.profile, req.op_name)
+    let missing_write = is_write && session_ro
+    let target_profile = preferred_profile_for(req.op_name)
+    let base = base_url(cfg)
+    let host_cmd = local_command(cfg, project, scope.local)
+    let profile_only = scope.agent && missing_profile && !missing_write
+    let next_step = if profile_only { "profile" } else { req.step.clone() }
+    let next_status = if profile_only { "waiting" } else { req.status.clone() }
+    let next_action = if profile_only { "switch_profile" } else { req.action.clone() }
+    let cmd = ""
+    let next_url = req.url.clone()
+    let guidance = ""
+    if transport == "mcp_stdio" {
+        cmd = if is_write { "$host_cmd mcp --profile $target_profile" } else { "$host_cmd mcp --profile $target_profile --read-only" }
+        guidance = if missing_profile && missing_write {
+            "This read-only ${scope.profile} MCP stdio session omits $full_tool and cannot write. With owner approval, reconnect using $cmd${if !req.cli_cmd.is_empty() { " or run ${req.cli_cmd} on the collector host" } else { "" }}."
+        } else if missing_write {
+            "This read-only ${scope.profile} MCP stdio session cannot run write tool $full_tool. With owner approval, reconnect without --read-only ($cmd)${if !req.cli_cmd.is_empty() { " or run ${req.cli_cmd} on the collector host" } else { "" }}."
+        } else {
+            "The active ${scope.profile} MCP stdio profile omits $full_tool. Reconnect with $cmd."
+        }
+    } else if transport == "mcp_http" {
+        let endpoint = if target_profile == "all" { "$base/mcp" } else { "$base/mcp/$target_profile" }
+        let token_var = if is_write { "EKG_TOKEN" } else { "EKG_READ_TOKEN" }
+        if next_url.is_empty() { next_url = endpoint.clone() }
+        guidance = if missing_write {
+            "This read-only ${scope.profile} MCP HTTP session cannot run write tool $full_tool. With owner approval, reconnect to $endpoint with $token_var from your client secret store."
+        } else {
+            "The active ${scope.profile} MCP HTTP profile omits $full_tool. Reconnect to $endpoint with $token_var from your client secret store."
+        }
+    } else if transport == "cli" {
+        cmd = req.cli_cmd.clone()
+        guidance = "This read-only CLI session cannot run write operation $full_tool. With owner approval, run ${first(cmd, "ekg")} on the collector host without --read-only."
+    } else {
+        let endpoint = "$base/api/tools/$full_tool"
+        if next_url.is_empty() { next_url = endpoint.clone() }
+        guidance = "This read-only HTTP API session cannot run write tool $full_tool. With owner approval, call POST $endpoint with EKG_TOKEN or use the local setup UI."
+    }
+    SetupNextStep {
+        step: next_step,
+        status: next_status,
+        action: next_action,
+        access: needed_access,
+        available_here: false,
+        command: cmd,
+        url: next_url,
+        can_skip: req.can_skip,
+        secret_handling: req.secret_handling.clone(),
+        why: "${req.why_blocked} $guidance",
+    }
+}
+
+priv fn collector_next_step(cfg: Settings, project: str, scope: ToolScope, state: CollectorStatus,
+    collector_step: SetupCollectorStep, reg_port: i64) -> SetupNextStep {
+    let host_cmd = local_command(cfg, project, scope.local)
+    let read_only = setup_read_only(scope)
+    if cfg.demo || state.state == "demo" {
+        return SetupNextStep {
+            step: "collector",
+            status: "failed",
+            action: "leave_demo",
+            access: "host",
+            available_here: false,
+            command: "ekg init --project $project --json",
+            why: "This connection targets the in-memory demo (ekg demo), which cannot persist project setup. Initialize and start a private collector outside the demo.",
+        }
+    }
+    if state.state == "demo_collision" {
+        return SetupNextStep {
+            step: "collector",
+            status: "failed",
+            action: "resolve_port_collision",
+            access: "host",
+            available_here: false,
+            why: "The in-memory demo (ekg demo) is listening on port ${cfg.port}. Stop ekg demo or set a different EKG_PORT before starting a private collector with ekg up --project $project --json. No credentials were sent.",
+        }
+    }
+    if state.state == "port_occupied" || state.http_status > 0 {
+        return SetupNextStep {
+            step: "collector",
+            status: "failed",
+            action: "resolve_port_collision",
+            access: "host",
+            available_here: false,
+            why: "${collector_step.summary} Reuse that collector's EKG_HOME and EKG_DB if it is the intended one, or choose a free EKG_PORT before starting a collector with ekg up --project $project --json.",
+        }
+    }
+    if state.state == "different_port" && reg_port > 0 && reg_port <= 65535 {
+        let target_cfg = cfg.clone()
+        target_cfg.port = reg_port.to_u16()
+        let port_cmd = local_command(target_cfg, project, scope.local)
+        return SetupNextStep {
+            step: "collector",
+            status: "failed",
+            action: "reuse_collector_port",
+            access: "host",
+            available_here: false,
+            command: "$port_cmd status --project $project",
+            why: "A collector for this database is already running on port $reg_port, while this command targets port ${cfg.port}. Reuse EKG_PORT=$reg_port instead of starting a second collector.",
+        }
+    }
+    if state.state == "stale" {
+        return SetupNextStep {
+            step: "collector",
+            status: "failed",
+            action: "restart_collector",
+            access: "host",
+            available_here: false,
+            command: "$host_cmd up --project $project --json",
+            why: if read_only {
+                "A stale collector record remains from a previous process, and no process holds this database lock. Have an owner start a fresh collector on the host with ekg up --project $project --json."
+            } else {
+                "A stale collector record remains from a previous process, and no process holds this database lock. Start a fresh collector on the host with ekg up --project $project --json."
+            },
+        }
+    }
+    if state.state == "unresponsive" {
+        return SetupNextStep {
+            step: "collector",
+            status: "failed",
+            action: "inspect_collector_process",
+            access: "host",
+            available_here: false,
+            why: "A process holds this database lock but did not answer on port ${cfg.port}. Inspect or stop the stuck process on the host (then run ekg start for foreground diagnostics if needed) before starting another collector.",
+        }
+    }
+    if state.stopping || state.state == "stopping" {
+        return SetupNextStep {
+            step: "collector",
+            status: "waiting",
+            action: "wait_collector_shutdown",
+            access: "read_only",
+            available_here: false,
+            why: "The collector is draining requests before stopping. Wait for shutdown to complete before restarting with ekg up --project $project --json.",
+        }
+    }
+    SetupNextStep {
+        step: "collector",
+        status: "absent",
+        action: "start_collector",
+        access: "host",
+        available_here: false,
+        command: "$host_cmd up --project $project --json",
+        why: if read_only {
+            "No collector is running for this database. Have an owner start or reuse one local collector on the host with ekg up --project $project --json before exporting OTLP telemetry."
+        } else {
+            "No collector is running for this database. Start or reuse one local collector on the host so OTLP traces and background jobs can run; stdio alone cannot receive telemetry."
+        },
+    }
+}
