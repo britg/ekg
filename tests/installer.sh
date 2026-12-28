@@ -28,7 +28,12 @@ name="ekg-$platform.tar.gz"
 if [ -n "${EKG_TEST_ARCHIVE:-}" ]; then cp "$EKG_TEST_ARCHIVE" "$FIXTURE_DIR/$name"
 else tar czf "$FIXTURE_DIR/$name" ekg
 fi
-(cd "$FIXTURE_DIR" && shasum -a 256 "$name" > SHA256SUMS)
+(
+    cd "$FIXTURE_DIR"
+    if command -v sha256sum >/dev/null; then sha256sum "$name"
+    else shasum -a 256 "$name"
+    fi > SHA256SUMS
+)
 sh site/install.sh
 cmp ./ekg "$EKG_INSTALL_DIR/ekg"
 printf 'damaged' >> "$FIXTURE_DIR/$name"

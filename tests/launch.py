@@ -1,11 +1,14 @@
 """Send a real trace, ask a reader agent about it, then deliver a reviewed post locally."""
 import json
 import os
+import shutil
+import signal
 import subprocess
+import sys
 import tempfile
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 
 class Destination(BaseHTTPRequestHandler):
@@ -17,6 +20,15 @@ class Destination(BaseHTTPRequestHandler):
         self.wfile.write(b'{"id":"receipt-1"}')
 
 
+def interrupted(signum, frame):
+    raise SystemExit(128 + signum)
+
+
+signal.signal(signal.SIGTERM, interrupted)
+signal.signal(signal.SIGHUP, interrupted)
+binary = shutil.which(os.getenv("EKG_TEST_BINARY", "./ekg"))
+if not binary:
+    raise SystemExit("Build ekg or set EKG_TEST_BINARY first.")
 with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destination) as site:
     site.received = []
     site.timeout = 15
@@ -26,7 +38,7 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
                EKG_ACCOUNTS=json.dumps([destination]))
 
     def run(*args, stdin=None):
-        return subprocess.check_output(["./ekg", *args], env=env, input=stdin, text=True, timeout=20).strip()
+        return subprocess.check_output([binary, *args], env=env, input=stdin, text=True, timeout=20).strip()
 
     try:
         run("up", "--json")
@@ -36,7 +48,7 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         payload = {"resourceSpans": [{"scopeSpans": [{"spans": [span]}]}]}
         headers = {"Authorization": "Bearer " + run("key", "ingest"), "Content-Type": "application/json"}
         request = Request(f"http://127.0.0.1:{env['EKG_PORT']}/v1/traces", json.dumps(payload).encode(), headers)
-        with urlopen(request, timeout=5) as response:
+        with build_opener(ProxyHandler({})).open(request, timeout=5) as response:
             assert response.status == 200
 
         messages = [
@@ -72,4 +84,5 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         assert receipt["sent_ms"] >= int(due)
         print("OTLP trace, read-only MCP diagnosis and scheduled delivery verified")
     finally:
-        run("down", "--json")
+        subprocess.run([binary, "down", "--json"], env=env, timeout=20,
+                       stdout=subprocess.DEVNULL, check=sys.exc_info()[0] is None)

@@ -20,9 +20,9 @@ test: build
 test-built:
 	@set -eu; home=$$(mktemp -d); trap 'rm -rf "$$home"' EXIT; \
 	for journey in lifecycle status heartbeats reports; do \
-		env -i PATH="$$PATH" HOME="$$home" sh tests/$$journey.sh; \
+		env -i PATH="$$PATH" HOME="$$home" TMPDIR="$$home" sh tests/$$journey.sh; \
 	done; \
-	env -i PATH="$$PATH" HOME="$$home" python3 tests/launch.py
+	env -i PATH="$$PATH" HOME="$$home" TMPDIR="$$home" python3 tests/launch.py
 
 demo: dev
 	./ekg demo
