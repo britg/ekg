@@ -1,0 +1,187 @@
+namespace ekg
+
+@derive(std.Json)
+priv struct ProductStep {
+    kind:str="event",name:str="",source:str="",campaign:str="",attr_key:str="",attr_val:str="",
+}
+
+priv fn step_value(v:std.json.Value) -> ProductStep fails { Invalid } {
+    let .Object {keys,values}=v else { fail Invalid {reason:"Use a step object with kind and name"} }
+    let fields=std.Set.new<str>()
+    for i in 0..keys.len() {
+        let k=keys[i]
+        if !names("kind name source campaign attr_key attr_val").contains(k) || fields.contains(k) || !values[i].is_str() {
+            fail Invalid {reason:"A step accepts kind, name, source, campaign, attr_key and attr_val as strings"}
+        }
+        fields.insert(k.clone())
+    }
+    let step=ProductStep {kind:first(get(v,"kind"),"event"),name:get(v,"name").trim(),source:get(v,"source"),
+        campaign:get(v,"campaign"),attr_key:get(v,"attr_key"),attr_val:get(v,"attr_val")}
+    if !names("any event pageview click error").contains(step.kind) {
+        fail Invalid {reason:"Use event, pageview, click, error or any as step kind"}
+    }
+    if step.name.len()>512 || step.source.len()>256 || step.campaign.len()>128 || step.attr_val.len()>512 {
+        fail Invalid {reason:"Step filter is too long"}
+    }
+    if !step.attr_key.is_empty() && (!allowed_key(step.attr_key) || sensitive(step.attr_key)) || !step.attr_val.is_empty() && step.attr_key.is_empty() {
+        fail Invalid {reason:"Use a non-sensitive attribute key with an optional exact value"}
+    }
+    if step.name.contains("*") && (!step.name.ends_with("*") || step.name.split("*").len()>2) {
+        fail Invalid {reason:"Put a single wildcard at the end of a step name, for example /docs/*"}
+    }
+    step
+}
+
+priv fn step_matches(step:ProductStep) -> sql.Query {
+    let condition=match step.kind {
+        "any" => sql"kind IN ('pageview','event','click')"
+        "error" => sql"level IN ('error','fatal')"
+        _ => sql"kind=${step.kind}"
+    }
+    if !step.name.is_empty() && step.name!="*" {
+        if step.name.ends_with("*") {
+            let prefix=step.name[0..step.name.len()-1].clone()
+            condition=sql"$condition AND substr(name,1,length($prefix))=$prefix"
+        } else { condition=sql"$condition AND name=${step.name}" }
+    }
+    if !step.source.is_empty() { condition=sql"$condition AND source=${step.source}" }
+    if !step.campaign.is_empty() { condition=sql"$condition AND campaign=${step.campaign}" }
+    if !step.attr_key.is_empty() {
+        let path="$$.\"${step.attr_key}\""
+        if step.attr_val.is_empty() { condition=sql"$condition AND json_type(attrs,$path) IS NOT NULL" }
+        else {
+            condition=sql"""
+                $condition AND (CASE json_type(attrs,$path) WHEN 'true' THEN 'true' WHEN 'false' THEN 'false'
+                    ELSE CAST(json_extract(attrs,$path) AS TEXT) END)=${step.attr_val}
+                """
+        }
+    }
+    condition
+}
+
+priv fn identity_sql(key:str) -> sql.Query fails { Invalid } {
+    match key {
+        "session" => sql"session_id"
+        "user" => sql"coalesce(json_extract(attrs,'$$.\"user.id\"'),json_extract(attrs,'$$.user_id'),'')"
+        "visitor" => sql"coalesce(json_extract(attrs,'$$.\"visitor.id\"'),json_extract(attrs,'$$.visitor_id'),'')"
+        "group" => sql"coalesce(json_extract(attrs,'$$.\"group.id\"'),json_extract(attrs,'$$.group_id'),'')"
+        _ => fail Invalid {reason:"Choose key_by session, visitor, user or group. Each event needs the selected ID."}
+    }
+}
+
+priv fn dimension_sql(key:str) -> sql.Query fails { Invalid } {
+    if key.is_empty() || key=="none" { return sql"''" }
+    if key=="campaign" { return sql"campaign" }
+    if key=="source" { return sql"source" }
+    let attr=if key.starts_with("attribute:") { key[10..key.len()].clone() }
+             else if names("ekg_link utm_source utm_medium country device host").contains(key) { key.clone() }
+             else { fail Invalid {reason:"Choose campaign, source, ekg_link, utm_source, utm_medium, country, device, host or attribute:NAME"} }
+    if !allowed_key(attr) || sensitive(attr) || names("user.id visitor.id group.id session.id user_id visitor_id group_id session_id").contains(lower(attr)) {
+        fail Invalid {reason:"Choose a non-sensitive dimension"}
+    }
+    let path="$$.\"$attr\""
+    sql"CASE WHEN json_type(attrs,$path) IN ('text','integer','real') THEN CAST(json_extract(attrs,$path) AS TEXT) ELSE '' END"
+}
+
+priv fn conversion_seconds(v:std.json.Value) -> i64 fails { Invalid } {
+    let n=integer(v,"window_seconds",86400)
+    if n<1 || n>2592000 { fail Invalid {reason:"Use window_seconds between 1 and 2592000"} }
+    n
+}
+
+priv struct JourneyQuery {
+    key_by:str,steps:Vec<ProductStep>,dimension:str="",campaign:str="",entry_source:str="",
+    include_errors:bool=false,include_actions:bool=false,
+}
+
+@derive(sql.Row)
+priv struct ProductMark {
+    id:i64,subject:str,at_ms:i64,matched:i64,problem:i64,candidate:i64,label:str,action:str,trace_id:str,
+}
+
+// Test step predicates in SQLite so raw attributes and large log bodies stay off the analysis heap.
+// A signal can match several conditions but can advance a person by at most one step.
+priv fn product_marks(project:str,w:Window,q:JourneyQuery) -> Vec<ProductMark> needs { sql.Db } fails { sql.Error,Invalid } {
+    let identity=identity_sql(q.key_by)?
+    let dimension=dimension_sql(q.dimension)?
+    let code=sql"0"
+    let bit:i64=1
+    for step in q.steps {
+        let clause=step_matches(step)
+        if bit==1 {
+            if !q.campaign.is_empty() { clause=sql"$clause AND campaign=${q.campaign}" }
+            if !q.entry_source.is_empty() { clause=sql"$clause AND source=${q.entry_source}" }
+        }
+        code=sql"$code + CASE WHEN $clause THEN $bit ELSE 0 END"
+        bit*=2
+    }
+    let label=if q.dimension.is_empty() || q.dimension=="none" { sql"''" }
+              else { sql"coalesce(nullif(substr(($dimension),1,160),''),'(unattributed)')" }
+    let action=if !q.include_actions { sql"''" } else {
+        sql"""
+            CASE WHEN kind='pageview' THEN 'pageview ' || substr(name,1,min(160,instr(name||'?','?')-1,instr(name||'#','#')-1))
+            WHEN kind IN ('click','event') THEN kind || ' ' || substr(name,1,160) ELSE 'error' END
+            """
+    }
+    let actions=if q.include_actions { sql"kind IN ('event','pageview','click')" } else { sql"0" }
+    let problem=if q.include_errors { sql"level IN ('error','fatal')" } else { sql"0" }
+    let candidates=sql"""
+        WITH marks AS (
+            SELECT id,at_ms,kind,CAST(($identity) AS TEXT) AS subject,($code) AS matched,
+                CASE WHEN $problem THEN 1 ELSE 0 END AS problem,($label) AS label,($action) AS action,
+                CASE WHEN kind='span' AND parent_id<>'' AND level IN ('error','fatal') THEN 1 ELSE 0 END AS candidate,
+                CASE WHEN $problem THEN trace_id ELSE '' END AS trace_id
+            FROM signals s
+            WHERE project=$project AND at_ms>=${w.start} AND at_ms<${w.end}
+                AND (kind IN ('event','pageview','click') OR level IN ('error','fatal'))
+        )
+        SELECT id,subject,at_ms,matched,problem,candidate,label,action,trace_id FROM marks
+        WHERE matched<>0 OR problem=1 OR $actions
+        ORDER BY subject,at_ms,id LIMIT 100001
+        """
+    let (rows,edges)=sql.tx_with(.ReadOnly,{mut tx =>
+        let rows=tx.query_as<ProductMark>(candidates)?
+        let edges=if q.key_by=="session" && rows.len()<=100000 && rows.any({r => r.subject.is_empty() && r.candidate==1}) {
+            filtered_edges(tx,project,w,sql"""
+                s.project=$project AND s.at_ms>=${w.start} AND s.at_ms<${w.end}
+                AND s.level IN ('error','fatal') AND s.session_id=''
+                """)?
+        } else {BrowserEdges {}}
+        (rows,edges)
+    })?
+    if rows.len()>100000 { fail Invalid {reason:"Over 100,000 relevant events. Narrow the time range to keep journeys complete."} }
+    if !edges.by_span.is_empty() {
+        let changed=false
+        for r in mut rows {
+            if !r.subject.is_empty() {continue}
+            if (try edges.by_span.get(r.id)) is .Ok(i) {
+                r.subject=edges.parents[i].session_id.clone()
+                changed=true
+            }
+        }
+        if changed {
+            rows.sort_by {a,b =>
+                if a.subject!=b.subject {a.subject.cmp(b.subject)}
+                else if a.at_ms!=b.at_ms {a.at_ms.cmp(b.at_ms)}
+                else {a.id.cmp(b.id)}
+            }
+        }
+    }
+    rows
+}
+
+priv fn identified(subject:str) -> bool {
+    !subject.trim().is_empty() && subject!="[redacted]" && subject.len()<=256 && !subject.starts_with("{") && !subject.starts_with("[")
+}
+
+priv fn stage_bit(position:u64) -> i64 {
+    let bit:i64=1
+    for _ in 0..position { bit*=2 }
+    bit
+}
+
+priv fn matched_at(row:ProductMark,position:u64) -> bool { row.matched/stage_bit(position)%2==1 }
+
+priv fn product_rate(n:i64,total:i64) -> Option<f64> {
+    if total==0 { .None } else { .Some(percentage(n,total)) }
+}
