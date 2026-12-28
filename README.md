@@ -50,17 +50,17 @@ Run `ekg demo` before starting a collector, or use `EKG_PORT=7332 ekg demo` to r
 
 ## Connect an agent
 
-Run `ekg mcp` for local stdio or `ekg mcp --read-only` for diagnosis. Point your agent host at the absolute path of the binary. Stdio shares the database with the running collector. Run `ekg up --json` for background jobs and ingestion. Check `ekg_setup_status.http_running` from the agent.
+Use the registration command from `ekg init --project shop --json` to preserve the executable path, project and collector settings. It starts with the `setup` profile. For a read-only connection, append `--read-only`. These examples use the default installation. Point your agent host at the absolute path of the binary. Stdio shares the database with the running collector. Run `ekg up --json` for background jobs and ingestion. Check `ekg_setup_status.http_running` from the agent.
 
 ```sh
-codex mcp add ekg -- "$(command -v ekg)" mcp
+codex mcp add ekg -- "$(command -v ekg)" mcp --profile setup
 # Or, in Claude Code
-claude mcp add --transport stdio ekg -- "$(command -v ekg)" mcp
+claude mcp add --transport stdio ekg -- "$(command -v ekg)" mcp --profile setup
 ```
 
-For Streamable HTTP, connect to `/mcp` with a reader or owner Bearer token using your client's secret store. The collector serves [agent instructions](http://127.0.0.1:7331/llms.txt), a [skill](http://127.0.0.1:7331/SKILL.md) and an [OpenAPI document](http://127.0.0.1:7331/openapi.json). Try the MCP prompts `setup`, `life`, `organic`, `digest`, `compare`, `incident`, `status`, `ai`, `release`, `launch`, `announce`, `thread`, `correct`, `inbox` and `dashboard`. Read `ekg://setup`, `ekg://profiles`, `ekg://integrations` and `ekg://dashboards` for the bundled guides.
+For Streamable HTTP, connect to your collector’s `/mcp/setup` using a Bearer token from your client’s secret store. The generated HTTP commands expect `EKG_READ_TOKEN`. For explicitly approved changes use the separate `http_owner_cmd` variant and provide `EKG_TOKEN` privately to the MCP client. Neither key belongs in a prompt or a browser snippet. The collector serves [agent instructions](http://127.0.0.1:7331/llms.txt), a [skill](http://127.0.0.1:7331/SKILL.md) and an [OpenAPI document](http://127.0.0.1:7331/openapi.json). Try the MCP prompts `setup`, `life`, `organic`, `digest`, `compare`, `incident`, `status`, `ai`, `release`, `launch`, `announce`, `thread`, `correct`, `inbox` and `dashboard`. Read `ekg://setup`, `ekg://profiles`, `ekg://integrations` and `ekg://dashboards` for the bundled guides.
 
-Use `ekg tools --profiles` to see the available sets. Choose `ekg mcp --profile setup` or connect to `/mcp/setup` for a first install. Each profile filters both discovery and execution on that connection.
+For the next step, inspect `next` in `ekg_setup_status` or `ekg_diagnose`. These suggestions are read-only and available on your current connection. Try `ekg_find_tool` with `{"q":"preview a post"}`, then with `{"q":"ekg_post_preview"}` for the exact schema. Use `ekg tools --profiles` to see the available sets. Choose `ekg mcp --profile setup` or connect to `/mcp/setup` for a first install. Each profile filters both discovery and execution on that connection.
 
 | Profile | Intended work |
 | --- | --- |
@@ -85,7 +85,8 @@ ekg call ekg_diagnose '{"project":"shop","range":"24h"}'
 Start an instrumented server with these variables in the same private shell. The exporter supports OTLP/HTTP protobuf or JSON and gzip at `/v1/traces`, `/v1/logs` and `/v1/metrics`. Run one real request, allow time for the SDK to flush and look for the trace. Keep shell tracing disabled when handling keys.
 
 ```sh
-eval "$(ekg env --otel --project shop --source storefront --version v2 --environment development --reveal)"
+otel_env=$(ekg env --otel --project shop --source storefront --version v2 --environment development --reveal) &&
+  [ -n "$otel_env" ] && eval "$otel_env" && unset otel_env
 # Start the instrumented application in this shell.
 ```
 
@@ -106,6 +107,21 @@ ekg integrations --json
 ```
 
 Agents can preview a post, save drafts and inspect the schedule. Scheduling a post through MCP requires explicit confirmation and an idempotency key. Check each destination before retrying a delivery with an uncertain outcome.
+
+### Use a gRPC exporter
+
+OTLP/HTTP is enabled by default. To accept OTLP/gRPC on the same process, set `EKG_GRPC_PORT` to a different port before startup. Restart an existing collector under its normal service manager to change ports. For a fresh local instance run the following.
+
+```sh
+export EKG_GRPC_PORT=4317
+ekg up --json
+ekg doctor --json
+ekg otel --protocol grpc --project shop --stack python --source storefront
+```
+
+Use the returned `local_setup` in a private shell. The gRPC endpoint accepts unary Export calls for traces, logs and metrics, including gzip payloads. Omit `/v1` paths and use lowercase metadata keys. Direct HTTP/2 on the host is cleartext. For remote apps set `EKG_GRPC_ORIGIN` to your trusted HTTPS endpoint and keep the direct port on a private network. The [Compose overlay](deploy/README.md#optional-otlp-over-grpc) handles TLS and routes HTTP and gRPC on one hostname.
+
+**How requests are counted** — a server span whose upstream parent is outside this project's stored trace counts once. Internal framework startup and Node DNS or socket client spans stay in the trace explorer. In the span explorer, use `span_scope=project` for request entries or `root` to inspect strict roots. The setup probe counts as traffic. It does not create a human session.
 
 ## Audit the setup
 
@@ -269,6 +285,8 @@ Open `connect_url` as the owner. Check the requested permissions. Start with rea
 - For a [LinkedIn member](https://learn.microsoft.com/en-us/linkedin/shared/authentication/authorization-code-flow), enable Sign In with LinkedIn using OpenID Connect. Add Share on LinkedIn for publishing. Set up an HTTPS callback with the client ID and secret. [Approved native clients](https://learn.microsoft.com/en-us/linkedin/shared/authentication/authorization-code-flow-native) can use the loopback callback with the client ID alone. The read-only choice verifies identity. Organization reporting needs a separate profile with an organization URN and its own grant.
 - For [Threads](https://developers.facebook.com/docs/threads/get-started/get-access-tokens-and-permissions) or [Instagram professional accounts](https://developers.facebook.com/docs/instagram-platform/instagram-api-with-instagram-login/business-login), register the exact HTTPS callback. Pipe that product’s app ID and secret as `client_id` and `client_secret` with `--kind client`. Check the requested permissions, app mode and review requirements. Instagram through Facebook Login uses an explicit actor and a separate credential.
 - For LinkedIn members, Threads and Instagram Login, leave `--actor` unset to verify the destination in your browser. For example, run `ekg accounts add --project shop --account author --network linkedin` and `ekg oauth --project shop --account author`. The first confirmed provider ID stays bound to the profile even after you erase a credential. Choose a fresh account name for a different identity.
+- For [TikTok Login Kit](https://developers.tiktok.com/doc/login-kit-web/), supply `client_key` and `client_secret` through private client registration. Use a desktop client for loopback or a web client for HTTPS. Choose `--channel inbox --sync-minutes 0` for a handoff to the creator, or `--channel direct` for a separate Direct Post profile. Enable the required publishing product. Request profile stats and video reads only when needed.
+- For [Pinterest](https://developers.pinterest.com/docs/getting-started/set-up-authentication-and-authorization/), register an app with the exact HTTPS or loopback callback. Use `client_id` and `client_secret`. For a sandbox client use `--version sandbox` at profile creation. After authorization run `ekg pinterest boards --project shop --account pins`. Check the public board and bind its ID using `ekg pinterest bind --project shop --account pins --board-id ID --confirm`. The board stays bound to this profile. Create a separate profile to publish elsewhere.
 - For a remote collector, set `EKG_ORIGIN` to its HTTPS origin and preserve the Host header at the reverse proxy. Keep callback query strings out of access logs. The default loopback link works in a browser on the collector machine.
 - The browser request and review each expire after ten minutes. Discarding an authorization leaves the old credential in place locally. Revoke unwanted grants at the provider. `ekg secret remove ACCOUNT --kind client` removes the client registration from this collector. The active access credential is separate.
 
@@ -327,6 +345,29 @@ Use the returned `asset:` references for these variables. Each destination previ
 - **Instagram** native feed photos require JPEG, up to 8 MB with an aspect ratio from 4:5 to 1.91:1. See [Instagram media publishing](https://developers.facebook.com/docs/instagram-platform/instagram-graph-api/reference/ig-user/media/). For [Bluesky image posts](https://github.com/bluesky-social/bsky-docs/blob/main/docs/advanced-guides/posts.md), ekg sends known aspect ratios with uploaded images.
 - **PDFs** can go to native LinkedIn, Telegram, Slack and Discord accounts, one local document at a time. Set a title for LinkedIn. Check the [document page and size limits](https://learn.microsoft.com/en-us/linkedin/marketing/community-management/shares/documents-api) before publishing. ekg checks file size and waits for LinkedIn to confirm processing. It does not parse or count PDF pages. Telegram also supports a public HTTPS PDF URL with `--media-type document`.
 - **YouTube thumbnails** use a separate local JPEG or PNG up to 2 MiB in ekg. For a launch, set `thumbnail` in the YouTube account override. After the upload is confirmed, ekg requests [a thumbnail change](https://developers.google.com/youtube/v3/docs/thumbnails/set) and records its result separately under `ekg post live-history --id ID`. A rejected thumbnail leaves the published video intact. For an existing video delivered by ekg, use `ekg post live-edit-preview --id ID --thumbnail "$COVER"`. Approve this separately from title or description edits. Check channel eligibility first.
+
+- **Galleries** support up to 20 [LinkedIn images](https://learn.microsoft.com/en-us/linkedin/marketing/community-management/shares/multiimage-post-api) or four images on X. Use `--alt-texts '["An orange marker on a map","A bridge at sunrise"]'` in the same order as `--media`. An empty string reuses `--alt`. Include a placeholder for every URL, even when the provider appends it as a link. Account overrides can set `alt_texts`. A rejected [X image description](https://docs.x.com/x-api/media/create-media-metadata) stops the post.
+- **Video** checks include readable duration, dimensions, rotation and codec when available for MP4 and QuickTime files. LinkedIn accepts one local MP4 (3 seconds to 30 minutes). Bluesky video uses the account’s PDS, checks upload quota and waits for processing. Hashtags are native facets and valid Bluesky mentions are resolved at publication.
+- **Meta** can upload one local Facebook Page photo or a vertical Page Reel directly. For a Page Reel use `--media-type reel` with MP4 or MOV, 3–90 seconds and at least 540×960. Instagram professional accounts connected through Facebook Login can upload a single local Reel directly. For other Instagram media use HTTPS or a public `EKG_ORIGIN`.
+- **Pinterest** accepts a single image or video Pin. Use `--thumbnail` to select a local video cover. Verify the board before publishing. Imported Pin metrics are lifetime snapshots.
+
+### Review TikTok publication
+
+For a creator handoff, use an inbox profile and a local MP4 or MOV, an approved video URL, or supported JPEG or WebP photo URLs. The creator completes publication in TikTok. Keep the receipt in `awaiting_creator` and use `ekg post check --id ID` to refresh it. Avoid uploading the same media again.
+
+For [Direct Post](https://developers.tiktok.com/doc/content-posting-api-reference-direct-post), first save a private video draft. Check the duration of remote video before submission and pass `--duration-ms` to the submit command. On a direct profile run `ekg post tiktok-review --project shop --id ID` or choose **Review TikTok** in Calendar. Show the creator the account, content, audience options, interactions and terms. They choose the audience and any interactions explicitly. With their approval only, submit using `ekg_post_tiktok_submit` and the fresh review token. A change to the creator or to the allowed options requires a new review. Provider approval and visibility restrictions still apply.
+
+### Hold a queue or repost an original
+
+```sh
+ekg queue list --project shop
+ekg slots suggest --project shop --account studio --timezone America/Chicago
+ekg post repost-preview --project shop --account studio --post-id 42 --next-slot
+```
+
+- In **Calendar**, pause one account to hold new sends, retries and media awaiting publication. Already-submitted media may still finish at the provider. Review overdue jobs before resuming. Reflow uses future slots or staggered times. Choosing `keep` can send overdue posts immediately.
+- Suggested times require at least ten measured posts and repeated activity at the same hours. Inspect the sample and coverage before applying a reviewed suggestion. The suggestion is observational.
+- From **Post performance** or **Calendar**, preview a native [Mastodon boost](https://docs.joinmastodon.org/methods/statuses/#boost), [Bluesky repost](https://docs.bsky.app/docs/api/com-atproto-repo-create-record), [X repost](https://docs.x.com/x-api/users/repost-post) or [Threads repost](https://developers.facebook.com/docs/threads/repost-posts). Use a sent `post_id`, an active `track_id` or a `remote_id` you verified. Choose `scheduled_at`, `next_slot` or a `delay_minutes` offset from a known original time. For an authorized repost, repeat the preview arguments in `ekg_post_repost` with `review_token`, `idempotency_key` and `confirm=true`. A repost gets its own receipt and stays separate from original-post analytics.
 
 ### Review several accounts together
 
@@ -402,7 +443,7 @@ ekg dashboards create --project shop --slug launch --title 'Launch day' --templa
 ekg dashboards get --project shop --slug launch
 ```
 
-Use `ekg accounts` to check `can_import`. Import reads one recent page on Bluesky, Mastodon, GitHub releases, Instagram, Facebook, YouTube, TikTok, DEV and WordPress. It also accepts cached Upload-Post measurements for the connected profile and platform. These keep their capture times. Expired snapshots are skipped. Repeating the import refreshes active counters and preserves campaign labels and stopped items.
+Use `ekg accounts` to check `can_import`. Import reads one recent page on Bluesky, Mastodon, GitHub releases, Instagram, Facebook, YouTube, TikTok, Pinterest, DEV and WordPress. It also accepts cached Upload-Post measurements for the connected profile and platform. These keep their capture times. Expired snapshots are skipped. Repeating the import refreshes active counters and preserves campaign labels and stopped items.
 
 For individual posts, `--published-at` takes the original RFC 3339 timestamp or a local date and time with `--timezone`. When the provider supplies a publication time, it takes precedence. A missing time remains unknown.
 
@@ -524,6 +565,12 @@ A new route defaults to `incidents` only. Omitting `--topics` on an existing rou
 Social webhooks include `topic`, `event`, `project`, `subject` (the source account), `created_ms`, `tool` and `url`. Depending on the topic they include local post, thread or inbox IDs, a count or an expiry time. Configure `EKG_ORIGIN` to include links. Post copy, reply text, author names, provider responses and credentials stay out of these notifications. Incident webhooks keep their existing `event` and `incident` fields.
 
 Inspect `ekg alerts history` for failed or uncertain deliveries. Webhooks receive a stable `Idempotency-Key` on retry. Check the destination before retrying a post when the outcome is uncertain.
+
+### Investigate an error and notify a route
+
+Use `ekg issue detail --project shop --id ID` to inspect recent occurrences, exceptions, sanitized stack details, affected sessions, deployment labels and state transitions. **Issues** links the corresponding trace when one exists. Resolving or ignoring a group stops pending error notifications for it.
+
+Error notifications are opt-in. Create an alert route with `--topics incidents,errors` and inspect `ekg error-policy get --project shop`. Once the destination is approved, set the policy with `ekg error-policy set --project shop --enabled --environments production --services 'api*' --route-ids ID --daily-cap 20 --confirm`. Choose the actual route ID, service pattern and environment. The policy can filter first occurrences and regressions separately. Raw stacks stay out of notification payloads.
 
 ## Read or schedule a project digest
 
