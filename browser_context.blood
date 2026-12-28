@@ -1,0 +1,132 @@
+namespace ekg
+
+// Browser requests and OTLP can arrive in either order. Resolve the two IDs
+// against a read snapshot, never persist a public client's identity on a span.
+// Keep the two reads independent. Correlated SQL lookups on every span are
+// quadratic on the embedded engine even with a composite index.
+@derive(sql.Row)
+priv struct BrowserParent {
+    id:i64,at_ms:i64,trace_id:str,span_id:str,session_id:str,campaign:str,user_id:str,
+}
+
+@derive(sql.Row)
+priv struct BrowserChild {
+    id:i64,at_ms:i64,trace_id:str,span_id:str,parent_id:str,session_id:str,campaign:str,user_id:str,
+}
+
+priv struct BrowserEdges {
+    parents:Vec<BrowserParent> = [],
+    by_span:std.Map<i64,u64> = std.Map.new<i64,u64>(),
+    linked:std.Set<i64> = std.Set.new<i64>(),
+}
+
+priv fn browser_scope(project:str,w:Window) -> sql.Query {
+    sql"""
+        project=$project AND kind='request' AND at_ms>=${w.start-5*MINUTE} AND at_ms<${w.end+5*MINUTE}
+        AND length(trace_id)=32 AND length(span_id)=16 AND session_id<>''
+        AND source='browser.'||json_extract(attrs,'$$."browser.site"')
+        AND json_extract(attrs,'$$."browser.network.propagated"')=1
+        """
+}
+
+priv fn correlated_parent(parent:BrowserParent,s:BrowserChild) -> bool {
+    if parent.at_ms<s.at_ms-5*MINUTE || parent.at_ms>s.at_ms+5*MINUTE {return false}
+    if !s.session_id.is_empty() && s.session_id!=parent.session_id {return false}
+    if !s.campaign.is_empty() && !parent.campaign.is_empty() && s.campaign!=parent.campaign {return false}
+    if !s.user_id.is_empty() && !parent.user_id.is_empty() && s.user_id!=parent.user_id {return false}
+    true
+}
+
+priv fn browser_edges(tx:sql.Tx,project:str,w:Window) -> BrowserEdges needs {sql.Db} fails {sql.Error} {
+    let scope=browser_scope(project,w)
+    let parents=tx.query_as<BrowserParent>(sql"""
+        SELECT id,at_ms,trace_id,span_id,session_id,campaign,
+            coalesce(CAST(json_extract(attrs,'$$."user.id"') AS TEXT),'') AS user_id
+        FROM signals WHERE $scope
+        """)?
+    if parents.is_empty() {return BrowserEdges {}}
+    let graph=BrowserEdges {parents}
+    let index=std.Map.new<str,u64>()
+    let ambiguous=std.Set.new<str>()
+    for i in 0..graph.parents.len() {
+        let p=graph.parents[i]
+        let key="${p.trace_id}${p.span_id}"
+        if (try index.get(key)).is_ok() {ambiguous.insert(key.clone())}
+        else {index.insert(key,i)}
+    }
+    // The trace ID membership is independent of the outer row. Include
+    // retained local spans outside the window to reject shadowed parent IDs.
+    let rows=tx.query_as<BrowserChild>(sql"""
+        SELECT id,at_ms,trace_id,span_id,
+            CASE WHEN (${is_server_span_sql()}) OR json_type(attrs,'$$."otel.span.kind"') IS NULL
+                 THEN parent_id ELSE '' END AS parent_id,
+            session_id,campaign,
+            coalesce(CAST(json_extract(attrs,'$$."user.id"') AS TEXT),CAST(json_extract(attrs,'$$.user_id') AS TEXT),'') AS user_id
+        FROM signals WHERE project=$project AND kind='span' AND trace_id<>'' AND span_id<>''
+            AND trace_id IN (SELECT trace_id FROM signals WHERE $scope)
+            AND (parent_id IN (SELECT span_id FROM signals WHERE $scope)
+                OR span_id IN (SELECT span_id FROM signals WHERE $scope))
+        """)?
+    for s in rows {
+        let key="${s.trace_id}${s.span_id}"
+        if (try index.get(key)).is_ok() {ambiguous.insert(key)}
+    }
+    for s in rows {
+        if s.at_ms<w.start || s.at_ms>=w.end || s.parent_id.is_empty() || s.parent_id==s.span_id {continue}
+        let key="${s.trace_id}${s.parent_id}"
+        let i=index.get(key) ?? continue
+        if ambiguous.contains(key) || !correlated_parent(graph.parents[i],s) {continue}
+        let request=graph.parents[i].id
+        graph.by_span.insert(s.id,i)
+        graph.linked.insert(request)
+    }
+    graph
+}
+
+priv fn read_browser_edges(project:str,w:Window) -> BrowserEdges needs {sql.Db} fails {sql.Error} {
+    sql.tx_with(.ReadOnly,{mut tx => browser_edges(tx,project,w)?})?
+}
+
+priv fn parent_session(edges:BrowserEdges,id:i64,current:str) -> str {
+    if !current.is_empty() {return current.clone()}
+    let i=edges.by_span.get(id) ?? return ""
+    edges.parents[i].session_id.clone()
+}
+
+priv fn parent_user(edges:BrowserEdges,id:i64,current:str) -> str {
+    if !current.is_empty() {return current.clone()}
+    let i=edges.by_span.get(id) ?? return ""
+    let user=edges.parents[i].user_id
+    if opaque_id(user) {user.clone()} else {""}
+}
+
+@derive(sql.Row)
+priv struct OccurrenceIdentity {id:i64,session_id:str,user_id:str,explicit_user:i64}
+
+priv fn link_issue_visits(mut win:IssueWindowStats,mut extra:Vec<str>,edges:BrowserEdges,scope:sql.Query)
+    needs {sql.Db} fails {sql.Error} {
+    let visits=std.Set.new<str>()
+    let users=std.Set.new<str>()
+    let rows=sql"""
+        SELECT s.id,s.session_id,coalesce(u.uid,'') AS user_id,
+            CASE WHEN json_type(s.attrs,'$$."user.id"') IS NOT NULL OR json_type(s.attrs,'$$.user_id') IS NOT NULL
+                THEN 1 ELSE 0 END AS explicit_user
+        FROM signals s LEFT JOIN signal_users u ON u.signal_id=s.id AND u.project=s.project
+        WHERE $scope ORDER BY s.at_ms DESC,s.id DESC
+        """.query_as<OccurrenceIdentity>()?
+    for r in rows {
+        let sid=parent_session(edges,r.id,r.session_id)
+        if !sid.is_empty() {
+            if r.session_id.is_empty() {win.browser_linked_spans+=1}
+            if !visits.contains(sid) && extra.len()<4 {
+                let safe=issue_safe_session_id(sid)
+                if !safe.is_empty() {extra.push(safe)}
+            }
+            visits.insert(sid)
+        }
+        let user=if r.explicit_user==1 {r.user_id.clone()} else {parent_user(edges,r.id,r.user_id)}
+        if !user.is_empty() {users.insert(user)}
+    }
+    win.distinct_sessions=visits.len().to_i64()
+    win.distinct_users=users.len().to_i64()
+}
