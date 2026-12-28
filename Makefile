@@ -18,7 +18,7 @@ test: build
 	sh tests/installer.sh
 
 test-built:
-	@set -eu; home=$$(mktemp -d); trap 'rm -rf "$$home"' EXIT; \
+	@set -eu; home=$$(mktemp -d); trap 'rm -rf "$$home"' EXIT; trap 'exit 1' HUP INT TERM; \
 	for journey in lifecycle status heartbeats reports; do \
 		env -i PATH="$$PATH" HOME="$$home" TMPDIR="$$home" sh tests/$$journey.sh; \
 	done; \
