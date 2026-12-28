@@ -52,3 +52,23 @@ grep -q '"event":"project_life"' "$tmp/digest"
 if grep -q 'session1' "$tmp/digest"; then exit 1; fi
 "$bin" digest list | grep -q '"count":0'
 echo 'Concurrent report snapshots, ingest, CLI agreement and private digest verified'
+
+write_events '[
+  {"kind":"span","source":"inventory","name":"reserve","trace_id":"1234567890abcdef1234567890abcdef","span_id":"1234567890abcdef","value":19.5,
+   "attrs":{"otel.span.kind":3,"otel.status":{"code":2},"otel.events":[{"name":"exception","attributes":[{"key":"password","value":{"stringValue":"example-sensitive-data"}}]}]}},
+  {"kind":"log","name":"out of stock","level":"warn","trace_id":"1234567890abcdef1234567890abcdef","span_id":"1234567890abcdef","attrs":{"retry":3}},
+  {"kind":"log","name":"other warning","level":"warn","attrs":{"retry":5}}
+]'
+"$bin" search --read-only --kind log --min-level warn \
+    --attribute-filters '[{"key":"retry","mode":"gte","value":2}]' \
+    --any-span '{"source":"inventory","event_name":"exception","otel_status":"error"}' > "$tmp/matched"
+grep -q '"count":1' "$tmp/matched"
+grep -q 'out of stock' "$tmp/matched"
+curl -fsS --max-time 20 -H "Authorization: Bearer $reader" -H 'Content-Type: application/json' \
+    --data '{"project":"demo-check","trace_id":"1234567890abcdef1234567890abcdef","span_id":"1234567890abcdef"}' \
+    "$api/tools/ekg_inspect_span" > "$tmp/inspection"
+grep -q '"self_ms":19.5' "$tmp/inspection"
+grep -q '"name":"exception"' "$tmp/inspection"
+grep -q 'out of stock' "$tmp/inspection"
+if grep -Eq 'other warning|example-sensitive-data' "$tmp/inspection"; then exit 1; fi
+echo 'Cross-signal filters and reader span inspection verified'
