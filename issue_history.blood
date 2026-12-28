@@ -1,0 +1,216 @@
+namespace ekg
+
+@derive(sql.Row)
+priv struct IssueStateRow {
+    state: str,
+    changed_ms: i64,
+    through_id: i64,
+}
+
+@derive(sql.Row)
+priv struct IssueRegSignal {
+    id: i64,
+    at_ms: i64,
+    trace_id: str,
+}
+
+@derive(sql.Row)
+priv struct IssueHistoryRow {
+    id: i64,
+    kind: str,
+    action: str,
+    from_state: str,
+    to_state: str,
+    at_ms: i64,
+    signal_id: i64,
+    through_id: i64,
+    trace_id:str,
+}
+
+@derive(std.Json)
+priv struct IssueTransition {
+    kind: str,
+    action: str,
+    from_state: str,
+    to_state: str,
+    at_ms: i64,
+    signal_id: i64,
+    through_id: i64,
+    trace_id: str,
+}
+
+// Idempotent schema migration for error issue state transition history.
+priv fn migrate_issue_history() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+        CREATE INDEX IF NOT EXISTS signals_error_group
+            ON signals(project,source,name,at_ms DESC,id DESC) WHERE level IN ('error','fatal');
+        CREATE TABLE IF NOT EXISTS issue_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project TEXT NOT NULL,
+            source TEXT NOT NULL,
+            name TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            action TEXT NOT NULL,
+            from_state TEXT NOT NULL,
+            to_state TEXT NOT NULL,
+            at_ms INTEGER NOT NULL,
+            signal_id INTEGER NOT NULL DEFAULT 0,
+            through_id INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS issue_history_group
+            ON issue_history(project, source, name, at_ms DESC, id DESC);
+        """)?
+}
+
+priv fn issue_history_ready() -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='issue_history'".scalar<i64>()? > 0
+}
+
+priv fn issue_first_regression_tx(mut tx: sql.Tx, project: str, source: str, name: str, changed_ms: i64, through_id: i64)
+    -> Option<IssueRegSignal> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<IssueRegSignal>(sql"""
+        SELECT id,at_ms,trace_id FROM signals
+        WHERE project=$project AND source=$source AND name=$name
+          AND level IN ('error','fatal') AND at_ms>$changed_ms AND id>$through_id
+        ORDER BY at_ms ASC,id ASC LIMIT 1
+        """)?
+}
+
+priv fn issue_first_regression_read(project: str, source: str, name: str, changed_ms: i64, through_id: i64, before_ms: i64 = MAX_TIME)
+    -> Option<IssueRegSignal> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT id,at_ms,trace_id FROM signals
+        WHERE project=$project AND source=$source AND name=$name
+          AND level IN ('error','fatal') AND at_ms>$changed_ms AND at_ms<$before_ms AND id>$through_id
+        ORDER BY at_ms ASC,id ASC LIMIT 1
+        """.query_opt<IssueRegSignal>()?
+}
+
+priv fn record_issue_change_tx(mut tx: sql.Tx,row:Signal,action:str,new_state:str,t:i64,through_id:i64)
+    needs { sql.Db } fails { sql.Error } {
+    let project=row.project
+    let name=row.name
+    let source=row.source
+    let prev = tx.query_opt<IssueStateRow>(sql"""
+        SELECT state,changed_ms,through_id FROM issue_states
+        WHERE project=$project AND source=$source AND name=$name
+        """)?
+    let from_state = "open"
+    if prev is .Some(x) {
+        from_state=x.state.clone()
+        if x.state=="resolved" {
+            let reg=issue_first_regression_tx(mut tx,project,source,name,x.changed_ms,x.through_id)?
+            if reg is .Some(r) {
+                from_state="regressed"
+                let _=tx.exec(sql"""
+                    INSERT INTO issue_history(project,source,name,kind,action,from_state,to_state,at_ms,signal_id,through_id)
+                    VALUES($project,$source,$name,'regression','regressed','resolved','regressed',${r.at_ms},${r.id},${x.through_id})
+                    """)?
+            }
+        }
+    }
+    let _ = tx.exec(sql"""
+        INSERT INTO issue_states(project,source,name,state,changed_ms,through_id)
+        VALUES($project,$source,$name,$new_state,$t,$through_id)
+        ON CONFLICT(project,source,name) DO UPDATE SET state=$new_state,changed_ms=$t,through_id=$through_id
+        """)?
+    let _ = tx.exec(sql"""
+        INSERT INTO issue_history(project,source,name,kind,action,from_state,to_state,at_ms,signal_id,through_id)
+        VALUES($project,$source,$name,'action',$action,$from_state,$new_state,$t,${row.id},$through_id)
+        """)?
+}
+
+priv fn issue_transition_order(kind: str) -> i64 {
+    match kind {
+        "recorded_state" => 0
+        "regression" => 1
+        _ => 2
+    }
+}
+
+// Read-only state transition history. Never writes or invents historical transitions.
+priv fn load_issue_history(
+    project: str,
+    source: str,
+    name: str,
+    current_state: Option<IssueStateRow>,
+    limit: i64 = 50,
+) -> (Vec<IssueTransition>, bool) needs { sql.Db } fails { sql.Error } {
+    let items: Vec<IssueTransition> = []
+    let truncated = false
+    if issue_history_ready()? {
+        let rows = sql"""
+            SELECT h.id,h.kind,h.action,h.from_state,h.to_state,h.at_ms,h.signal_id,h.through_id,coalesce(s.trace_id,'') AS trace_id
+            FROM issue_history h LEFT JOIN signals s ON h.kind='regression' AND s.id=h.signal_id AND s.project=h.project
+            WHERE h.project=$project AND h.source=$source AND h.name=$name
+            ORDER BY h.at_ms DESC,h.id DESC LIMIT ${limit + 1}
+            """.query_as<IssueHistoryRow>()?
+        if rows.len() > limit.to_u64() {
+            truncated = true
+            rows.truncate(limit.to_u64())
+        }
+        let i = rows.len()
+        while i > 0 {
+            i -= 1
+            let row = rows[i]
+            let trace_id = issue_safe_session_id(row.trace_id)
+            items.push(IssueTransition {
+                kind: row.kind.clone(),
+                action: row.action.clone(),
+                from_state: row.from_state.clone(),
+                to_state: row.to_state.clone(),
+                at_ms: row.at_ms,
+                signal_id: row.signal_id,
+                through_id: row.through_id,
+                trace_id,
+            })
+        }
+    }
+    if current_state is .Some(st) {
+        let matched = for item in items {
+            if item.kind == "action" && item.to_state == st.state && item.at_ms == st.changed_ms && item.through_id == st.through_id {
+                break true
+            }
+        } else { false }
+        if !matched && st.changed_ms > 0 {
+            items.push(IssueTransition {
+                kind: "recorded_state",
+                action: "",
+                from_state: "",
+                to_state: st.state.clone(),
+                at_ms: st.changed_ms,
+                signal_id: 0,
+                through_id: st.through_id,
+                trace_id: "",
+            })
+        }
+        if st.state == "resolved" {
+            let reg = issue_first_regression_read(project, source, name, st.changed_ms, st.through_id)?
+            if reg is .Some(r) {
+                let recorded = for item in items {
+                    if item.kind == "regression" && item.signal_id == r.id {
+                        break true
+                    }
+                } else { false }
+                if !recorded {
+                    items.push(IssueTransition {
+                        kind: "regression",
+                        action: "regressed",
+                        from_state: "resolved",
+                        to_state: "regressed",
+                        at_ms: r.at_ms,
+                        signal_id: r.id,
+                        through_id: st.through_id,
+                        trace_id: issue_safe_session_id(r.trace_id),
+                    })
+                }
+            }
+        }
+    }
+    items.sort_by { a, b =>
+        if a.at_ms != b.at_ms { a.at_ms.cmp(b.at_ms) }
+        else if issue_transition_order(a.kind) != issue_transition_order(b.kind) { issue_transition_order(a.kind).cmp(issue_transition_order(b.kind)) }
+        else { a.signal_id.cmp(b.signal_id) }
+    }
+    (items, truncated)
+}
