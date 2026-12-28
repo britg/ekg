@@ -1,0 +1,340 @@
+namespace ekg
+
+priv struct InfraCpuState {
+    state:str,
+    series_id:str,
+    points:Vec<MrPoint>,
+    ids:Vec<i64>,
+}
+
+priv struct InfraCpuGroup {
+    identity:InfraIdentity,
+    unit:str,
+    states:Vec<InfraCpuState>,
+    state_idx:Map<str, u64>,
+    poisoned_ts:Map<i64, bool>,
+}
+
+priv fn infra_cpu_reduce_step(slice:[MrPoint],start_ms:i64,end_ms:i64,unit:str) -> MetricReduction {
+    let cov=MetricCoverage {
+        window_start_ms:start_ms,
+        window_end_ms:end_ms,
+        window_ms:end_ms-start_ms,
+        input_points:slice.len(),
+        in_window_points:slice.len(),
+        valid_points:slice.len(),
+    }
+    mr_reduce_cumulative_counter(slice,.None,start_ms,end_ms,"system.cpu.time",unit.clone(),move cov,[])
+}
+
+priv fn infra_cpu_step_delta(r:MetricReduction,slice:[MrPoint],prev_ts:i64,curr_ts:i64) -> Option<(f64, Option<i64>)> {
+    if r.status==.Invalid || r.status==.InsufficientData { return .None }
+    if metric_reduce_has_caveat(r,"counter_reset_estimated_lower_bound") ||
+       metric_reduce_has_caveat(r,"counter_reset_uncovered") ||
+       metric_reduce_has_caveat(r,"inconsistent_start_time") ||
+       metric_reduce_has_caveat(r,"numeric_overflow") {
+        return .None
+    }
+    let .Some(stats)=r.counter else { return .None }
+    let .Some(delta)=stats.observed_delta else { return .None }
+    if !mr_is_valid_f64(delta) || delta<0.0 { return .None }
+    let curr=slice[slice.len()-1]
+    if stats.reset_count>0 {
+        // Only accept a clean synchronized post-boot reset with explicit in-interval startTimeUnixNano.
+        if stats.reset_count!=1 || slice.len()!=2 { return .None }
+        let .Some(sm)=curr.start_ms else { return .None }
+        if sm<prev_ts || sm>=curr_ts { return .None }
+        return .Some((delta,.Some(sm)))
+    }
+    // Reject if a new post-prev startTimeUnixNano appeared without a value drop.
+    let prev=slice[0]
+    if prev.start_ms.is_none() {
+        if curr.start_ms is .Some(sm) && sm>prev_ts { return .None }
+    }
+    if r.coverage.covered_ms!=curr_ts-prev_ts { return .None }
+    .Some((delta,.None))
+}
+
+priv fn infra_eval_cpu_group(
+    tx:sql.Tx,project:str,w:Window,mut g:InfraCpuGroup,mut prior_lookups:u64,mut out:Vec<InfraSample>,
+) needs { sql.Db } fails { sql.Error } {
+    let has_idle=false
+    let has_busy=false
+    for st in g.states {
+        let k=infra_cpu_state_kind(st.state)
+        if k==1 { has_idle=true }
+        else if k==2 { has_busy=true }
+    }
+    if !has_idle || !has_busy { return }
+
+    // Look up synchronized prior baseline before w.start for every state in this base series.
+    let doc=std.json.Doc.new()
+    let priors:Vec<MrPoint> = []
+    let prior_ts:Option<i64> = .None
+    let all_priors_ok=true
+    if prior_lookups+g.states.len()<=INFRA_FALLBACK_MAX_SERIES {
+        for st in g.states {
+            if st.series_id.is_empty() { all_priors_ok=false; break }
+            prior_lookups+=1
+            let p_opt=tx.query_opt<Signal>(sql"""
+                SELECT s.* FROM metric_keys k JOIN signals s ON s.id=k.signal_id
+                WHERE k.series_id=${st.series_id} AND s.project=$project AND s.kind='metric'
+                  AND k.sample_ms<${w.start}
+                ORDER BY k.sample_ms DESC, k.signal_id DESC LIMIT 1
+                """)?
+            let .Some(psig)=p_opt else { all_priors_ok=false; break }
+            match mr_parse_point(psig,mut doc) {
+                .Ok(pmp) => {
+                    if pmp.kind!=.Sum || pmp.temporality!=.Cumulative || pmp.is_monotonic!=.Some(true) ||
+                       pmp.no_recorded_value || pmp.unit!=g.unit {
+                        all_priors_ok=false
+                        break
+                    }
+                    if prior_ts is .Some(expected) {
+                        if pmp.at_ms!=expected { all_priors_ok=false; break }
+                    } else {
+                        prior_ts=.Some(pmp.at_ms)
+                    }
+                    priors.push(move pmp)
+                }
+                .Malformed(_) => { all_priors_ok=false; break }
+            }
+        }
+    } else {
+        all_priors_ok=false
+    }
+
+    if all_priors_ok && priors.len()==g.states.len() {
+        for i in 0..g.states.len() {
+            let shifted_pts:Vec<MrPoint> = [priors[i].clone()]
+            let shifted_ids:Vec<i64> = [0]
+            for j in 0..g.states[i].points.len() {
+                shifted_pts.push(g.states[i].points[j].clone())
+                shifted_ids.push(g.states[i].ids[j])
+            }
+            g.states[i].points=move shifted_pts
+            g.states[i].ids=move shifted_ids
+        }
+    }
+
+    // Find timestamps where ALL expected states have a valid non-stale reading and no poison occurred.
+    let ts_counts:Map<i64, u64> = Map.new()
+    for st in g.states {
+        for p in st.points {
+            if p.no_recorded_value { continue }
+            if g.poisoned_ts.get_view(p.at_ms).is_some() { continue }
+            let cur:u64=ts_counts.get(p.at_ms) ?? 0
+            ts_counts.insert(p.at_ms,cur+1)
+        }
+    }
+    let need=g.states.len()
+    let complete:Vec<i64> = []
+    let keys=ts_counts.keys_view()
+    for i in 0..keys.len() {
+        let ts=keys[i]
+        let cnt:u64=ts_counts.get(ts) ?? 0
+        if cnt==need { complete.push(ts) }
+    }
+    if complete.is_empty() { return }
+    complete.sort_by {a,b => a.cmp(b)}
+
+    let cursors:Vec<u64> = []
+    for _ in 0..g.states.len() { cursors.push(0) }
+    let prev_idxs:Vec<u64> = []
+    let has_prev=false
+    let prev_ts:i64=0
+
+    for ts in complete {
+        let curr_idxs:Vec<u64> = []
+        let max_id:i64=0
+        let found_all=for si in 0..g.states.len() {
+            let c=cursors[si]
+            while c<g.states[si].points.len() && g.states[si].points[c].at_ms<ts { c+=1 }
+            if c>=g.states[si].points.len() || g.states[si].points[c].at_ms!=ts {
+                break false
+            }
+            cursors[si]=c
+            curr_idxs.push(c)
+            if g.states[si].ids[c]>max_id { max_id=g.states[si].ids[c] }
+        } else {true}
+        if !found_all { continue }
+
+        if !has_prev {
+            if ts>=w.start {
+                // Single/initial in-window scrape: only valid if every state shares a synchronized in-window startTimeUnixNano.
+                let sync_start:Option<i64> = .None
+                let boot_ok=true
+                let idle_d=0.0
+                let busy_d=0.0
+                for si in 0..g.states.len() {
+                    let pt=g.states[si].points[curr_idxs[si]].clone()
+                    let .Some(sm)=pt.start_ms else { boot_ok=false; break }
+                    if sm<w.start || sm>=ts { boot_ok=false; break }
+                    if sync_start is .Some(prev_sm) {
+                        if sm!=prev_sm { boot_ok=false; break }
+                    } else {
+                        sync_start=.Some(sm)
+                    }
+                    let one:Vec<MrPoint> = [move pt]
+                    let r=infra_cpu_reduce_step(one.view_of(),w.start,ts+1,g.unit)
+                    if r.status==.Invalid || r.status==.InsufficientData { boot_ok=false; break }
+                    let .Some(cs)=r.counter else { boot_ok=false; break }
+                    let .Some(d)=cs.observed_delta else { boot_ok=false; break }
+                    if !mr_is_valid_f64(d) || d<0.0 { boot_ok=false; break }
+                    if infra_cpu_state_kind(g.states[si].state)==1 { idle_d+=d } else { busy_d+=d }
+                }
+                if boot_ok {
+                    let total=idle_d+busy_d
+                    if total>0.0 && mr_is_valid_f64(total) && mr_is_valid_f64(busy_d) {
+                        let pct=(busy_d/total)*100.0
+                        if std.f64.is_finite(pct) {
+                            out.push(InfraSample {
+                                id:max_id, source:g.identity.source.clone(), name:"system.cpu.time",
+                                environment:g.identity.environment.clone(), at_ms:ts,
+                                utilization:std.f64.clamp(pct,0.0,100.0), component:g.identity.component.clone(),
+                                attr_key:g.identity.attr_key.clone(), attr_val:g.identity.attr_val.clone(),
+                                entity:g.identity.entity.clone(),
+                            })
+                        }
+                    }
+                }
+            }
+            has_prev=true
+            prev_ts=ts
+            prev_idxs=move curr_idxs
+            continue
+        }
+
+        if ts>prev_ts && ts>=w.start {
+            let step_ok=true
+            let any_reset=false
+            let all_sync_reset=true
+            let sync_reset_start:Option<i64> = .None
+            let idle_d=0.0
+            let busy_d=0.0
+            for si in 0..g.states.len() {
+                let slice_vec:Vec<MrPoint> = []
+                for k in prev_idxs[si]..=curr_idxs[si] {
+                    slice_vec.push(g.states[si].points[k].clone())
+                }
+                let r=infra_cpu_reduce_step(slice_vec.view_of(),prev_ts,ts+1,g.unit)
+                let .Some((d,reset_start))=infra_cpu_step_delta(r,slice_vec.view_of(),prev_ts,ts) else {
+                    step_ok=false
+                    break
+                }
+                if reset_start is .Some(sm) {
+                    any_reset=true
+                    if sync_reset_start is .Some(expected) {
+                        if sm!=expected { all_sync_reset=false; break }
+                    } else {
+                        sync_reset_start=.Some(sm)
+                    }
+                } else {
+                    all_sync_reset=false
+                }
+                if infra_cpu_state_kind(g.states[si].state)==1 { idle_d+=d } else { busy_d+=d }
+            }
+            if step_ok && (!any_reset || all_sync_reset) {
+                let total=idle_d+busy_d
+                if total>0.0 && mr_is_valid_f64(total) && mr_is_valid_f64(busy_d) {
+                    let pct=(busy_d/total)*100.0
+                    if std.f64.is_finite(pct) {
+                        out.push(InfraSample {
+                            id:max_id, source:g.identity.source.clone(), name:"system.cpu.time",
+                            environment:g.identity.environment.clone(), at_ms:ts,
+                            utilization:std.f64.clamp(pct,0.0,100.0), component:g.identity.component.clone(),
+                            attr_key:g.identity.attr_key.clone(), attr_val:g.identity.attr_val.clone(),
+                            entity:g.identity.entity.clone(),
+                        })
+                    }
+                }
+            }
+        }
+        prev_ts=ts
+        prev_idxs=move curr_idxs
+    }
+}
+
+priv fn infra_cpu_fallback_samples(
+    tx:sql.Tx,f:Filter,w:Window,entity_filter:str,has_cpu_gauge:Map<str, bool>,mut out:Vec<InfraSample>,
+) needs { sql.Db } fails { sql.Error } {
+    let rows=infra_fetch_bounded_rows(tx,f,"system.cpu.time")?
+    if rows.is_empty() { return }
+    let groups:Vec<InfraCpuGroup> = []
+    let group_idx:Map<str, u64> = Map.new()
+    let doc=std.json.Doc.new()
+
+    for r in rows {
+        let unit=r.unit.trim()
+        if !infra_cpu_time_unit_ok(unit) { continue }
+        let v=std.json.Value.parse(r.attrs) ?? .Null
+        if !v.is_object() { continue }
+        if get(v,"otel.type")!="sum" { continue }
+        let .Some(temp)=infra_parse_temporality_val(v) else { continue }
+        if temp!="cumulative" { continue }
+        let .Some(mono)=infra_parse_monotonic_val(v) else { continue }
+        if !mono { continue }
+        let ident=infra_extract_identity(v,r.source,r.name)
+        if !entity_filter.is_empty() && ident.entity!=entity_filter { continue }
+        let rkey=infra_identity_key(ident)
+        if has_cpu_gauge.get_view(rkey).is_some() { continue }
+        let .Some((state_key,state))=infra_extract_state(v,true) else { continue }
+        if infra_cpu_state_kind(state)<=0 { continue }
+
+        let bkey=infra_base_series_key(r,v,true,"sum:cumulative:mono",state_key)
+        let gi:u64=0
+        if group_idx.get_view(bkey) is .Some(existing) {
+            gi=existing.to_owned()
+        } else {
+            if groups.len()>=INFRA_FALLBACK_MAX_SERIES { continue }
+            gi=groups.len()
+            group_idx.insert(bkey,gi)
+            groups.push(InfraCpuGroup {
+                identity:move ident, unit:unit.clone(), states:[],
+                state_idx:Map.new(), poisoned_ts:Map.new(),
+            })
+        }
+
+        let si:u64=0
+        if groups[gi].state_idx.get_view(state) is .Some(existing_s) {
+            si=existing_s.to_owned()
+        } else {
+            si=groups[gi].states.len()
+            groups[gi].state_idx.insert(state.clone(),si)
+            groups[gi].states.push(InfraCpuState {
+                state:state.clone(), series_id:r.series_id.clone(), points:[], ids:[],
+            })
+        }
+        if groups[gi].states[si].series_id.is_empty() && !r.series_id.is_empty() {
+            groups[gi].states[si].series_id=r.series_id.clone()
+        }
+
+        match mr_parse_point(infra_raw_to_signal(r),mut doc) {
+            .Malformed(_) => {
+                groups[gi].poisoned_ts.insert(r.at_ms,true)
+            }
+            .Ok(mp) => {
+                if mp.kind!=.Sum || mp.temporality!=.Cumulative || mp.is_monotonic!=.Some(true) {
+                    groups[gi].poisoned_ts.insert(r.at_ms,true)
+                    continue
+                }
+                let n=groups[gi].states[si].points.len()
+                if n>0 && groups[gi].states[si].points[n-1].at_ms==mp.at_ms {
+                    let prev=groups[gi].states[si].points[n-1]
+                    if prev.no_recorded_value || mp.no_recorded_value ||
+                       prev.value!=mp.value || prev.start_ms!=mp.start_ms {
+                        groups[gi].poisoned_ts.insert(mp.at_ms,true)
+                    }
+                } else {
+                    groups[gi].states[si].points.push(move mp)
+                    groups[gi].states[si].ids.push(r.id)
+                }
+            }
+        }
+    }
+
+    let prior_lookups:u64=0
+    for g in mut groups {
+        infra_eval_cpu_group(tx,f.project,w,mut g,mut prior_lookups,mut out)?
+    }
+}

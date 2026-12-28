@@ -1,10 +1,32 @@
 namespace ekg
 
+priv const INFRA_FALLBACK_MAX_ROWS: i64 = 100_000
+priv const INFRA_FALLBACK_MAX_SERIES: u64 = 4096
+priv const INFRA_GAUGE_MAX_GROUPS: i64 = 4096
+
 @derive(sql.Row,std.Json)
 priv struct Utilization {
     source:str, environment:str, entity:str, attr_key:str, attr_val:str, name:str,
     peak_pct:f64, peak_ms:i64, peak_component:str, latest_pct:f64, last_ms:i64,
-    samples:i64, first_ms:i64,
+    samples:i64, first_ms:i64,method:str,
+}
+
+@derive(sql.Row,std.Json)
+priv struct InfraResourceKey {
+    source:str, environment:str, attr_key:str, attr_val:str, entity:str,
+}
+
+priv fn infra_gauge_key(r:Utilization) -> str {
+    std.json.encode(InfraResourceKey {source:r.source.clone(),environment:r.environment.clone(),
+        attr_key:r.attr_key.clone(),attr_val:r.attr_val.clone(),entity:r.entity.clone()})
+}
+
+priv fn infra_method(metric:str) -> str {
+    match metric {
+        "system.cpu.time"=>"cpu_time_delta"
+        "system.memory.usage"=>"memory_state_estimate"
+        _=>"gauge"
+    }
 }
 
 priv fn infra_filter(project:str,w:Window,v:std.json.Value) -> Filter fails { Invalid } {
@@ -45,6 +67,7 @@ priv fn infra_samples(f:Filter) -> sql.Query {
             'k8s.container.cpu_limit_utilization','k8s.container.memory_limit_utilization',
             'k8s.pod.cpu_limit_utilization','k8s.pod.memory_limit_utilization'
         ) AND unit IN ('','1','%','percent') AND value>=0
+            AND (json_extract(attrs,'$$."otel.type"') IS NULL OR coalesce(CAST(json_extract(attrs,'$$.flags') AS INTEGER),0)%2=0)
       ), normalized AS (
         SELECT *,
           CASE WHEN mode='idle' THEN 100.0-pct ELSE pct END AS utilization,
@@ -84,20 +107,126 @@ priv fn infra_samples(f:Filter) -> sql.Query {
       """
 }
 
+priv struct InfraAgg {
+    row:Utilization,
+    peak_id:i64,
+    recent_id:i64,
+    recent_ms:i64,
+}
+
+priv fn infra_aggregate_samples(samples:Vec<InfraSample>) -> Vec<Utilization> {
+    let aggs:Vec<InfraAgg> = []
+    let idx:Map<str, u64> = Map.new()
+    for s in samples {
+        let kparts:Vec<str> = [s.source.clone(),s.environment.clone(),s.attr_key.clone(),s.attr_val.clone(),s.entity.clone(),s.name.clone()]
+        let k=std.json.encode(kparts)
+        if idx.get_view(k) is .Some(i) {
+            aggs[i].row.samples+=1
+            if s.at_ms<aggs[i].row.first_ms { aggs[i].row.first_ms=s.at_ms }
+            if s.at_ms>aggs[i].row.last_ms { aggs[i].row.last_ms=s.at_ms }
+            let better_peak=s.utilization>aggs[i].row.peak_pct ||
+                (s.utilization==aggs[i].row.peak_pct && (s.at_ms>aggs[i].row.peak_ms ||
+                    (s.at_ms==aggs[i].row.peak_ms && s.id>aggs[i].peak_id)))
+            if better_peak {
+                aggs[i].row.peak_pct=s.utilization
+                aggs[i].row.peak_ms=s.at_ms
+                aggs[i].row.peak_component=s.component.clone()
+                aggs[i].peak_id=s.id
+            }
+            let better_recent=s.at_ms>aggs[i].recent_ms ||
+                (s.at_ms==aggs[i].recent_ms && (s.utilization>aggs[i].row.latest_pct ||
+                    (s.utilization==aggs[i].row.latest_pct && s.id>aggs[i].recent_id)))
+            if better_recent {
+                aggs[i].row.latest_pct=s.utilization
+                aggs[i].recent_ms=s.at_ms
+                aggs[i].recent_id=s.id
+            }
+        } else {
+            idx.insert(k,aggs.len())
+            aggs.push(InfraAgg {
+                row:Utilization {
+                    source:s.source.clone(), environment:s.environment.clone(), entity:s.entity.clone(),
+                    attr_key:s.attr_key.clone(), attr_val:s.attr_val.clone(), name:s.name.clone(),method:infra_method(s.name),
+                    peak_pct:s.utilization, peak_ms:s.at_ms, peak_component:s.component.clone(),
+                    latest_pct:s.utilization, last_ms:s.at_ms, samples:1, first_ms:s.at_ms,
+                },
+                peak_id:s.id, recent_id:s.id, recent_ms:s.at_ms,
+            })
+        }
+    }
+    let out:Vec<Utilization> = []
+    for a in aggs { out.push(a.row.clone()) }
+    out
+}
+
+priv fn infra_fallback_history_samples(f:Filter,w:Window,entity:str) -> Vec<InfraSample> needs { sql.Db } fails { sql.Error } {
+    let out:Vec<InfraSample> = []
+    sql.tx_with(.ReadOnly,{mut tx =>
+        if f.name=="system.cpu.time" {
+            let has_cpu=infra_gauge_resources(tx,f,"system.cpu.utilization")?
+            infra_cpu_fallback_samples(tx,f,w,entity,has_cpu,mut out)?
+        } else if f.name=="system.memory.usage" {
+            let has_mem=infra_gauge_resources(tx,f,"system.memory.utilization")?
+            infra_memory_fallback_samples(tx,f,entity,has_mem,mut out)?
+        }
+    })?
+    out
+}
+
 priv fn infrastructure(project:str,w:Window,v:std.json.Value,limit:i64) -> Vec<Utilization> needs { sql.Db } fails { sql.Error,Invalid } {
-    let head=infra_samples(infra_filter(project,w,v)?)
-    sql"""
-        $head, ranked AS (
-          SELECT *,
-            row_number() OVER (PARTITION BY source,environment,attr_key,attr_val,entity,name ORDER BY utilization DESC,at_ms DESC,id DESC) AS peak,
-            row_number() OVER (PARTITION BY source,environment,attr_key,attr_val,entity,name ORDER BY at_ms DESC,utilization DESC,id DESC) AS recent
-          FROM samples
-        )
-        SELECT source,environment,attr_key,attr_val,entity,name,count(*) AS samples,
-          max(utilization) AS peak_pct,max(at_ms) FILTER (WHERE peak=1) AS peak_ms,
-          max(component) FILTER (WHERE peak=1) AS peak_component,
-          max(utilization) FILTER (WHERE recent=1) AS latest_pct,min(at_ms) AS first_ms,max(at_ms) AS last_ms
-        FROM ranked GROUP BY source,environment,attr_key,attr_val,entity,name
-        ORDER BY peak_pct DESC,last_ms DESC,source,entity,name LIMIT $limit
-        """.query_as<Utilization>()?
+    let f=infra_filter(project,w,v)?
+    if limit<=0 { return [] }
+    let want_gauges=f.name!="system.cpu.time" && f.name!="system.memory.usage"
+    let want_cpu=f.name.is_empty() || f.name=="system.cpu.time"
+    let want_mem=f.name.is_empty() || f.name=="system.memory.usage"
+    let rows:Vec<Utilization> = []
+    let fallback:Vec<InfraSample> = []
+
+    sql.tx_with(.ReadOnly,{mut tx =>
+        let has_cpu:Map<str, bool> = Map.new()
+        let has_mem:Map<str, bool> = Map.new()
+        if want_gauges {
+            let head=infra_samples(f.clone())
+            let gauge_limit=if want_cpu || want_mem { std.num.max<i64>(limit,INFRA_GAUGE_MAX_GROUPS) } else { limit }
+            rows=tx.query_as<Utilization>(sql"""
+                $head, ranked AS (
+                  SELECT *,
+                    row_number() OVER (PARTITION BY source,environment,attr_key,attr_val,entity,name ORDER BY utilization DESC,at_ms DESC,id DESC) AS peak,
+                    row_number() OVER (PARTITION BY source,environment,attr_key,attr_val,entity,name ORDER BY at_ms DESC,utilization DESC,id DESC) AS recent
+                  FROM samples
+                )
+                SELECT source,environment,attr_key,attr_val,entity,name,count(*) AS samples,
+                  max(utilization) AS peak_pct,max(at_ms) FILTER (WHERE peak=1) AS peak_ms,
+                  max(component) FILTER (WHERE peak=1) AS peak_component,
+                  max(utilization) FILTER (WHERE recent=1) AS latest_pct,min(at_ms) AS first_ms,max(at_ms) AS last_ms,
+                  'gauge' AS method
+                FROM ranked GROUP BY source,environment,attr_key,attr_val,entity,name
+                ORDER BY peak_pct DESC,last_ms DESC,source,entity,name LIMIT $gauge_limit
+                """)?
+            for r in rows {
+                if r.name=="system.cpu.utilization" {
+                    has_cpu.insert(infra_gauge_key(r),true)
+                } else if r.name=="system.memory.utilization" {
+                    has_mem.insert(infra_gauge_key(r),true)
+                }
+            }
+        } else {
+            if want_cpu { has_cpu=infra_gauge_resources(tx,f,"system.cpu.utilization")? }
+            if want_mem { has_mem=infra_gauge_resources(tx,f,"system.memory.utilization")? }
+        }
+        if want_cpu { infra_cpu_fallback_samples(tx,f,w,"",has_cpu,mut fallback)? }
+        if want_mem { infra_memory_fallback_samples(tx,f,"",has_mem,mut fallback)? }
+    })?
+
+    if !fallback.is_empty() {
+        for r in infra_aggregate_samples(fallback) { rows.push(r.clone()) }
+        rows.sort_by {a,b =>
+            if a.peak_pct!=b.peak_pct { descending(a.peak_pct,b.peak_pct) }
+            else if a.last_ms!=b.last_ms { b.last_ms.cmp(a.last_ms) }
+            else if a.source!=b.source { a.source.cmp(b.source) }
+            else if a.entity!=b.entity { a.entity.cmp(b.entity) }
+            else { a.name.cmp(b.name) }
+        }
+    }
+    if rows.len()>limit.to_u64() { rows.slice(0,limit.to_u64()) } else { rows }
 }

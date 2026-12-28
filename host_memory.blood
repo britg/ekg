@@ -1,0 +1,152 @@
+namespace ekg
+
+@derive(Copy)
+priv struct InfraMemPoint {
+    id:i64,
+    value:f64,
+}
+
+priv struct InfraMemGroup {
+    identity:InfraIdentity,
+    seen_states:Map<str, bool>,
+    poisoned_ts:Map<i64, bool>,
+    ts_idx:Map<i64, u64>,
+    snaps:Vec<Map<str, InfraMemPoint>>,
+    ts_list:Vec<i64>,
+}
+
+// Select the non-overlapping state set for system.memory.usage:
+// 1) Semconv: used + available (ignore overlapping free/cached/buffered/slab/inactive).
+// 2) Linux hostmetricsreceiver: used + free [+ buffered] [+ cached], excluding slab_reclaimable
+//    (already included in gopsutil Cached) and slab_unreclaimable (already included in Used).
+// 3) Darwin/BSD hostmetricsreceiver: used + free + inactive (Total = Used + Free + Inactive).
+// 4) Windows / minimal: used + free.
+priv fn infra_memory_required_states(seen:Map<str, bool>) -> Vec<str> {
+    if seen.get_view("used").is_none() { return [] }
+    if seen.get_view("available").is_some() { return ["used","available"] }
+    if seen.get_view("free").is_none() { return [] }
+    let has_buf=seen.get_view("buffered").is_some()
+    let has_cache=seen.get_view("cached").is_some()
+    let has_slab=seen.get_view("slab_reclaimable").is_some() || seen.get_view("slab_unreclaimable").is_some()
+    if has_buf || has_cache || has_slab {
+        if has_slab && !has_cache { return [] }
+        let req:Vec<str> = ["used","free"]
+        if has_buf { req.push("buffered") }
+        if has_cache { req.push("cached") }
+        return req
+    }
+    if seen.get_view("inactive").is_some() { return ["used","free","inactive"] }
+    ["used","free"]
+}
+
+priv fn infra_memory_fallback_samples(
+    tx:sql.Tx,f:Filter,entity_filter:str,has_mem_gauge:Map<str, bool>,mut out:Vec<InfraSample>,
+) needs { sql.Db } fails { sql.Error } {
+    let rows=infra_fetch_bounded_rows(tx,f,"system.memory.usage")?
+    if rows.is_empty() { return }
+    let groups:Vec<InfraMemGroup> = []
+    let group_idx:Map<str, u64> = Map.new()
+    let doc=std.json.Doc.new()
+
+    for r in rows {
+        let unit=r.unit.trim()
+        if !infra_memory_usage_unit_ok(unit) { continue }
+        let v=std.json.Value.parse(r.attrs) ?? .Null
+        if !v.is_object() { continue }
+        let typ=get(v,"otel.type")
+        let schema=""
+        if typ=="sum" {
+            let .Some(temp)=infra_parse_temporality_val(v) else { continue }
+            if temp!="cumulative" { continue }
+            let .Some(mono)=infra_parse_monotonic_val(v) else { continue }
+            if mono { continue }
+            schema="sum:cumulative:nonmono"
+        } else if typ=="gauge" {
+            schema="gauge"
+        } else if typ.is_empty() {
+            if infra_has_attr_field(v,"aggregationTemporality") || infra_has_attr_field(v,"isMonotonic") { continue }
+            schema="handbuilt"
+        } else {
+            continue
+        }
+
+        let ident=infra_extract_identity(v,r.source,r.name)
+        if !entity_filter.is_empty() && ident.entity!=entity_filter { continue }
+        let rkey=infra_identity_key(ident)
+        if has_mem_gauge.get_view(rkey).is_some() { continue }
+        let .Some((state_key,state))=infra_extract_state(v,false) else { continue }
+        if !infra_memory_state_known(state) { continue }
+
+        let bkey=infra_base_series_key(r,v,false,schema,state_key)
+        let gi:u64=0
+        if group_idx.get_view(bkey) is .Some(existing) {
+            gi=existing.to_owned()
+        } else {
+            if groups.len()>=INFRA_FALLBACK_MAX_SERIES { continue }
+            gi=groups.len()
+            group_idx.insert(bkey,gi)
+            groups.push(InfraMemGroup {
+                identity:move ident, seen_states:Map.new(), poisoned_ts:Map.new(),
+                ts_idx:Map.new(), snaps:[], ts_list:[],
+            })
+        }
+        groups[gi].seen_states.insert(state.clone(),true)
+
+        match mr_parse_point(infra_raw_to_signal(r),mut doc) {
+            .Malformed(_) => {
+                groups[gi].poisoned_ts.insert(r.at_ms,true)
+            }
+            .Ok(mp) => {
+                if mp.no_recorded_value || mp.value<0.0 || !mr_is_valid_f64(mp.value) {
+                    groups[gi].poisoned_ts.insert(r.at_ms,true)
+                    continue
+                }
+                if groups[gi].ts_idx.get_view(r.at_ms) is .Some(existing_ti) {
+                    let ti=existing_ti.to_owned()
+                    if groups[gi].snaps[ti].get_view(state) is .Some(prev_pt) {
+                        if prev_pt.value!=mp.value { groups[gi].poisoned_ts.insert(r.at_ms,true) }
+                    } else {
+                        groups[gi].snaps[ti].insert(state.clone(),InfraMemPoint {id:r.id,value:mp.value})
+                    }
+                } else {
+                    let ti=groups[gi].snaps.len()
+                    let m:Map<str, InfraMemPoint> = Map.new()
+                    m.insert(state.clone(),InfraMemPoint {id:r.id,value:mp.value})
+                    groups[gi].ts_idx.insert(r.at_ms,ti)
+                    groups[gi].snaps.push(move m)
+                    groups[gi].ts_list.push(r.at_ms)
+                }
+            }
+        }
+    }
+
+    for g in groups {
+        let req=infra_memory_required_states(g.seen_states)
+        if req.is_empty() { continue }
+        for ti in 0..g.ts_list.len() {
+            let ts=g.ts_list[ti]
+            if g.poisoned_ts.get_view(ts).is_some() { continue }
+            let complete=true
+            let total=0.0
+            let used=0.0
+            let max_id:i64=0
+            for st in req {
+                let .Some(pt)=g.snaps[ti].get_view(st) else { complete=false; break }
+                if !mr_is_valid_f64(total+pt.value) { complete=false; break }
+                total+=pt.value
+                if st=="used" { used=pt.value }
+                if pt.id>max_id { max_id=pt.id }
+            }
+            if !complete || total<=0.0 { continue }
+            let pct=(used/total)*100.0
+            if !std.f64.is_finite(pct) { continue }
+            out.push(InfraSample {
+                id:max_id, source:g.identity.source.clone(), name:"system.memory.usage",
+                environment:g.identity.environment.clone(), at_ms:ts,
+                utilization:std.f64.clamp(pct,0.0,100.0), component:"",
+                attr_key:g.identity.attr_key.clone(), attr_val:g.identity.attr_val.clone(),
+                entity:g.identity.entity.clone(),
+            })
+        }
+    }
+}

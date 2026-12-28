@@ -989,7 +989,7 @@ ekg issue checks --project shop
 ekg issue detail --project shop --issue-key KEY
 ```
 
-**Verification** watches this cause on the selected service and exact `service.version`. Leave `--environment` out to watch that version in all environments. The default check needs both 60 elapsed minutes and 20 new healthy request entries. Choose 1–10,080 minutes and 1–100,000 entries. Eligible entries are server spans and request roots received after the decision with a later event time. The count stops at the target. Quiet services wait for evidence.
+**Verification** watches this cause on the selected service and exact `service.version`. Leave `--environment` out to watch that version in all environments. The default check needs both 60 elapsed minutes and 20 new healthy request entries. Choose 1–10,080 minutes and 1–100,000 entries. Eligible entries are server spans and request roots received after the decision with a later event time. The count stops at the target. Quiet services wait for evidence. Checks ignore events dated more than five minutes ahead of receipt. The collector retains those events for clock diagnostics.
 
 - A matching error marks the issue `regressed` during the check or after verification. Other releases, missing versions and excluded environments stay in the raw counts. `other_errors` counts those occurrences until the first matching failure. This check makes no claim about future versions. Start another check for a later release, or use ordinary `resolve` to watch every version again.
 - To pause notifications temporarily, preview and apply `--action snooze --hours 6`. Choose 1–720 hours. The default is 24. At expiry the issue returns to `open`. Repeating an identical active check or snooze preserves its start time. `--action reopen` cancels it.
@@ -1076,6 +1076,12 @@ ekg infra history --project shop --source agent --metric system.cpu.utilization 
 **Infrastructure** ranks each resource and metric by its observed peak. Open a time interval to see samples or inspect logs and traces within five minutes of the peak. Set matching host, container or pod attributes on those signals.
 
 Supported inputs include [system CPU and memory gauges](https://opentelemetry.io/docs/specs/semconv/system/system-metrics/), filesystem utilization, process CPU, container CPU and memory utilization, and [Kubernetes pod and container limit ratios](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/main/receiver/kubeletstatsreceiver/documentation.md). Use ratios with unit `1` or explicit percentages. For split gauges, ekg inverts CPU idle and selects used memory and filesystem values. The peak spans all reported components, including individual cores and mounts. A missing interval has no value.
+
+With the [OpenTelemetry Collector host metrics receiver](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/receiver/hostmetricsreceiver), enable the CPU and memory scrapers. Supply `host.id` or `host.name` per machine. A matching utilization gauge takes precedence. Otherwise ekg can derive percentages from the default state series.
+
+- `method=cpu_time_delta` uses aligned changes to the cumulative `system.cpu.time` readings. It divides non-idle time by the sum of idle and non-idle time for the same component. Missing baselines and ambiguous resets can leave gaps.
+- `method=memory_state_estimate` divides used bytes by the total of matching, non-overlapping `system.memory.usage` states. On Linux, available memory and cached memory accounting can differ. For an exact provider percentage, enable `system.memory.utilization`. `method=gauge` identifies values based on a utilization instrument.
+- The fallback uses up to 100,000 recent readings or 48 MB per instrument and 4,096 groups. Narrow the time range for busy hosts. Pass the returned metric name and resource filters to `ekg infra history` or `ekg_infra_history`.
 
 ## Check the collector
 
