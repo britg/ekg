@@ -40,7 +40,7 @@ The remaining examples assume `ekg` is on your PATH. Open [127.0.0.1:7331](http:
 
 ## Try the demo
 
-Run `ekg demo` in place of `ekg start`, or use `EKG_PORT=7332 ekg demo` to run it alongside your collector. The demo binds to loopback and starts fresh in memory. Follow a launch from its release marker to an error group and trace, compare follower changes with signups, or preview a post and save a draft. All deliveries are simulated.
+Run `ekg demo` in place of `ekg start`, or use `EKG_PORT=7332 ekg demo` to run it alongside your collector. The demo binds to loopback and starts fresh in memory. Follow a launch from its release marker to an error group and trace, open a funnel for a campaign, compare return cohorts, or preview a post and save a draft. All deliveries are simulated.
 
 ## Connect an agent
 
@@ -60,7 +60,7 @@ Use `ekg tools --profiles` to see the available sets. Choose `ekg mcp --profile 
 | --- | --- |
 | `setup` | Instrument a project, connect selected accounts and verify the first observations |
 | `pulse` | Read the current evidence of life and investigate a trace |
-| `observe` | Inspect and manage telemetry, releases, dashboards, SLOs, uptime and incidents |
+| `observe` | Inspect and manage telemetry, product journeys, releases, dashboards, SLOs, uptime and incidents |
 | `social` | Manage accounts, publishing, analytics, campaigns and the inbox |
 | `drafts` | Inspect and preview. The only writes are creating private drafts |
 | `all` | The full catalog, the default on `/mcp` and stdio |
@@ -94,6 +94,25 @@ ekg integrations --json
 ```
 
 Agents can preview a post, save drafts and inspect the schedule. Scheduling a post through MCP requires explicit confirmation and an idempotency key. Check each destination before retrying a delivery with an uncertain outcome.
+
+## Measure activation and returns
+
+In **Campaigns**, follow **Funnel** to see who reached each step, how long it took and whether errors occurred along the way. Test with a separate project.
+
+```sh
+ekg record --project sandbox --kind pageview --name /pricing --campaign launch --session-id visit1 --attrs '{"user.id":"opaque1","utm_source":"newsletter"}'
+ekg record --project sandbox --name signup --session-id visit1 --attrs '{"user.id":"opaque1"}'
+ekg funnel --project sandbox --steps '[{"kind":"pageview","name":"/pricing"},{"name":"signup"}]' --breakdown-by utm_source --campaign launch
+ekg paths --project sandbox --anchor '{"name":"signup"}' --direction before
+ekg retention --project sandbox --anchor '{"name":"signup"}' --key-by user --interval day --periods 7
+```
+
+- Each funnel counts one first entry per ID in the selected range. Up to eight steps can match `event`, `pageview`, `click`, `error` or `any` product action. Filter steps by exact name or trailing `*`, source, campaign or attribute. The top-level source and campaign filter the **entry**. Each later signal can advance one step. Default conversion window is 24 hours inside the selected range.
+- `--exclude-errors` stops incomplete journeys at an error or fatal signal with the same ID. Entrants remain in the denominator. Inspect examples in the trace view. Still-open journeys can convert later.
+- Paths use the first matching anchor going forward and the last going backward. The nearest action comes first. Consecutive repeated actions collapse.
+- `--key-by session` uses `session_id`. For repeat visits, send an opaque `user.id`, `group.id` or consented `visitor.id` in `attrs` on every relevant event and choose the corresponding key. IDs never fall back to campaign, IP or short link. Anonymous redirect clicks count separately. Page views and click names drop query strings and fragments. Use route templates and keep personal details out of paths and names.
+- Retention groups first matches **within the selected range**, by UTC day or Monday week. Period zero counts entries. Later periods count each returning ID once. Unfinished periods have a null rate and stay out of combined percentages. The dashboard starts with user IDs for retention. CLI and MCP default to sessions.
+- Reports reject ranges with over 100,000 relevant signals to avoid partial journeys. Narrow the range if needed.
 
 ## Watch an audience
 
