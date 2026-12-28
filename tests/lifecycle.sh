@@ -38,9 +38,10 @@ EKG_PAUSE_JOBS=0 "$binary" status | grep -q '"jobs_paused":true'
 EKG_ORIGIN=https://example.com "$binary" doctor --json | grep -q "\"collector\":\"http://127.0.0.1:$EKG_PORT\""
 "$binary" record --kind event --name first-run > /dev/null
 EKG_HOME="$tmp/other" "$binary" status | grep -q '"listener_state":"port_occupied"'
-EKG_PORT=$((EKG_PORT+10)) "$binary" status | grep -q '"listener_state":"different_port"'
+other_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+EKG_PORT=$other_port "$binary" status | grep -q '"listener_state":"different_port"'
 if EKG_HOME="$tmp/other" "$binary" up --json >"$tmp/other-status"; then exit 1; fi
-if EKG_PORT=$((EKG_PORT+1)) "$binary" up --json >"$tmp/other-port"; then exit 1; fi
+if EKG_PORT=$other_port "$binary" up --json >"$tmp/other-port"; then exit 1; fi
 EKG_HOME="$tmp/other" "$binary" down --json | grep -q 'already_stopped'
 "$binary" doctor --json >/dev/null
 "$binary" down --json | grep -q '"action":"stopped"'
