@@ -1,0 +1,439 @@
+namespace ekg
+
+priv fn li_repeat_char(ch: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push(ch) }
+    out
+}
+
+priv fn li_test_post(id: i64, text: str, media: Attachments, remote_id: str = "") -> Post {
+    Post {
+        id, project: "site", target: "li", body: text.clone(),
+        media: std.json.encode(media), campaign: "", state: "sending",
+        created_ms: 1000, due_ms: 1000, sent_ms: 0, attempts: 1,
+        next_ms: 1000, remote_id: remote_id.clone(), url: "", note: "",
+    }
+}
+
+priv fn li_png_bytes(tag: str) -> Vec<u8> {
+    let out: Vec<u8> = [0x89, 80, 78, 71, 13, 10, 26, 10]
+    for b in std.bytes.of_str(tag) { out.push(b) }
+    out
+}
+
+priv fn li_jpg_bytes(tag: str) -> Vec<u8> {
+    let out: Vec<u8> = [0xff, 0xd8, 0xff, 0xe0]
+    for b in std.bytes.of_str(tag) { out.push(b) }
+    out
+}
+
+priv fn li_webp_bytes(tag: str) -> Vec<u8> {
+    let out: Vec<u8> = [82, 73, 70, 70, 20, 0, 0, 0, 87, 69, 66, 80]
+    for b in std.bytes.of_str(tag) { out.push(b) }
+    out
+}
+
+priv layer LiNoNetwork: Transport {
+    fn send(_req: Outgoing) -> Reply {
+        assert false
+        Reply { status: 500 }
+    }
+}
+
+priv layer LiMultiHappy(
+    expected_owner: str,
+    expected_count: u64,
+    expected_alt: str,
+    expected_commentary: str,
+    init_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    put_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    post_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+): Transport {
+    fn send(req: Outgoing) -> Reply {
+        assert req.headers.contains("Authorization: Bearer li-secret-token")
+        let data = std.json.Value.parse_bytes(req.payload) ?? .Null
+        if req.address == "https://api.linkedin.com/rest/images?action=initializeUpload" {
+            assert req.method == "POST"
+            assert req.headers.contains("X-Restli-Protocol-Version: 2.0.0")
+            assert req.headers.contains("Linkedin-Version: 202611")
+            assert get(field(data, "initializeUploadRequest"), "owner") == expected_owner
+            let n = std.sync.Shared.with(init_calls) { c => c.fetch_add(1, .SeqCst) } + 1
+            return Reply {
+                status: 200,
+                body: "{\"value\":{\"uploadUrl\":\"https://www.linkedin.com/dms-uploads/signed-slot-$n?sig=private-$n\",\"image\":\"urn:li:image:pic$n\"}}",
+            }
+        }
+        if req.address.starts_with("https://www.linkedin.com/dms-uploads/signed-slot-") {
+            assert req.method == "PUT"
+            assert req.headers.contains("Content-Type: application/octet-stream")
+            assert !req.payload.is_empty()
+            let _ = std.sync.Shared.with(put_calls) { c => c.fetch_add(1, .SeqCst) }
+            return Reply { status: 201 }
+        }
+        if req.address == "https://api.linkedin.com/rest/posts" {
+            assert req.method == "POST"
+            assert req.headers.contains("X-Restli-Protocol-Version: 2.0.0")
+            assert req.headers.contains("Linkedin-Version: 202611")
+            assert get(data, "author") == expected_owner
+            assert get(data, "commentary") == expected_commentary
+            let content = field(data, "content")
+            assert field(content, "media").is_null()
+            let images = items(field(field(content, "multiImage"), "images"))
+            assert images.len() == expected_count
+            for i in 0..expected_count {
+                let idx = i + 1
+                assert get(images[i], "id") == "urn:li:image:pic$idx"
+                assert field(images[i], "title").is_null()
+                if expected_alt.is_empty() {
+                    assert field(images[i], "altText").is_null()
+                } else {
+                    assert get(images[i], "altText") == expected_alt
+                }
+            }
+            let _ = std.sync.Shared.with(post_calls) { c => c.fetch_add(1, .SeqCst) }
+            return Reply { status: 201, created_id: "urn:li:share:multi99" }
+        }
+        assert false
+        Reply { status: 400 }
+    }
+}
+
+priv layer LiUploadFailure(
+    mode: str,
+    fail_on_image: u64,
+    init_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    put_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    post_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+): Transport {
+    fn send(req: Outgoing) -> Reply {
+        if req.address == "https://api.linkedin.com/rest/images?action=initializeUpload" {
+            let n = std.sync.Shared.with(init_calls) { c => c.fetch_add(1, .SeqCst) } + 1
+            if n == fail_on_image {
+                return match mode {
+                    "bad_host" => Reply { status: 200, body: r#"{"value":{"uploadUrl":"https://evil.example/dms-uploads/x","image":"urn:li:image:ok1"}}"# }
+                    "fragment_url" => Reply { status: 200, body: r#"{"value":{"uploadUrl":"https://www.linkedin.com/dms-uploads/x#frag","image":"urn:li:image:ok1"}}"# }
+                    "bad_urn" => Reply { status: 200, body: r#"{"value":{"uploadUrl":"https://www.linkedin.com/dms-uploads/x","image":"urn:li:document:wrong"}}"# }
+                    "bad_slug" => Reply { status: 200, body: r#"{"value":{"uploadUrl":"https://www.linkedin.com/dms-uploads/x","image":"urn:li:image:../escape"}}"# }
+                    "init_401" => Reply { status: 401 }
+                    "init_403" => Reply { status: 403 }
+                    "init_429" => Reply { status: 429, retry_after: 40 }
+                    "init_500" => Reply { status: 500 }
+                    _ => Reply { status: 200, body: "{\"value\":{\"uploadUrl\":\"https://www.linkedin.com/dms-uploads/item-$n\",\"image\":\"urn:li:image:ok$n\"}}" }
+                }
+            }
+            return Reply { status: 200, body: "{\"value\":{\"uploadUrl\":\"https://www.linkedin.com/dms-uploads/item-$n\",\"image\":\"urn:li:image:ok$n\"}}" }
+        }
+        if req.address.starts_with("https://www.linkedin.com/dms-uploads/") {
+            let n = std.sync.Shared.with(put_calls) { c => c.fetch_add(1, .SeqCst) } + 1
+            if n == fail_on_image {
+                return match mode {
+                    "put_401" => Reply { status: 401 }
+                    "put_403" => Reply { status: 403 }
+                    "put_429" => Reply { status: 429, retry_after: 18 }
+                    "put_500" => Reply { status: 500 }
+                    "put_timeout" => Reply { status: 0, error: 28 }
+                    _ => Reply { status: 201 }
+                }
+            }
+            return Reply { status: 201 }
+        }
+        if req.address == "https://api.linkedin.com/rest/posts" {
+            let _ = std.sync.Shared.with(post_calls) { c => c.fetch_add(1, .SeqCst) }
+            assert false
+            return Reply { status: 201 }
+        }
+        assert false
+        Reply { status: 400 }
+    }
+}
+
+priv layer LiPostOutcome(mode: str, post_calls: std.sync.Shared<std.sync.Atomic<u64>>): Transport {
+    fn send(req: Outgoing) -> Reply {
+        assert req.address == "https://api.linkedin.com/rest/posts"
+        let _ = std.sync.Shared.with(post_calls) { c => c.fetch_add(1, .SeqCst) }
+        let data = std.json.Value.parse_bytes(req.payload) ?? .Null
+        match mode {
+            "429" => Reply { status: 429, retry_after: 33 }
+            "500" => Reply { status: 500 }
+            "timeout" => Reply { status: 0, error: 28 }
+            "missing_urn" => Reply { status: 201, body: "{}" }
+            "single_image" => {
+                let media = field(field(data, "content"), "media")
+                assert get(media, "id") == "urn:li:image:one"
+                assert get(media, "altText") == "Single photo"
+                assert get(media, "title") == "Cover"
+                assert field(field(data, "content"), "multiImage").is_null()
+                Reply { status: 201, created_id: "urn:li:share:single1" }
+            }
+            "text_only" => {
+                assert field(data, "content").is_null()
+                assert get(data, "commentary") == "Plain text \\#update"
+                Reply { status: 201, created_id: "urn:li:share:txt1" }
+            }
+            "remote_link" => {
+                assert field(data, "content").is_null()
+                assert get(data, "commentary").contains("https://example.org/deck")
+                Reply { status: 201, created_id: "urn:li:share:lnk1" }
+            }
+            _ => Reply { status: 500 }
+        }
+    }
+}
+
+test "LinkedIn multi-image worker lifecycle uploads 2 images without alt and never persists upload URLs" {
+    let acc = Account { id: "li", network: "linkedin", actor: "urn:li:person:member1", secret: "li-secret-token" }
+    let cfg = Settings { home: "/vault", project: "site", accounts: [acc] }
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        provide { std.sys.MemFs() } {
+            migrate()?
+            let t = now()
+            let b1 = li_png_bytes("first")
+            let b2 = li_jpg_bytes("second")
+            let a1 = create_asset(cfg, "site", "a.png", b1.view_of(), b1.len().to_i64(), t)?
+            let a2 = create_asset(cfg, "site", "b.jpg", b2.view_of(), b2.len().to_i64(), t)?
+            let d=Draft {targets:["li"],text:"Two photos",media:Attachments {urls:[a1.reference.clone(),a2.reference.clone()]}}
+            let preview=previews(cfg,"site",d,t)?
+            assert preview.len()==1 && preview[0].media_ready && preview[0].media_checks.len()==2
+            let entries=enqueue(cfg,"site",d,t)?
+            assert entries.len()==1
+            let post=entries[0]
+
+            let inits = std.sync.Shared.new_atomic<u64>(0)
+            defer std.sync.Shared.release_atomic(move inits)
+            let puts = std.sync.Shared.new_atomic<u64>(0)
+            defer std.sync.Shared.release_atomic(move puts)
+            let posts = std.sync.Shared.new_atomic<u64>(0)
+            defer std.sync.Shared.release_atomic(move posts)
+            provide { LiMultiHappy("urn:li:person:member1", 2, "", "Two photos", inits, puts, posts) } {
+                assert deliver_one(cfg, t)?
+                let waiting = list_posts("site", "processing", 5)?
+                assert waiting.len() == 1 && waiting[0].remote_id == "liimages:pic1,pic2"
+                assert !std.json.encode(waiting).contains("signed-slot")
+                assert !std.json.encode(waiting).contains("li-secret-token")
+                assert std.sync.Shared.with(inits) { c => c.load(.SeqCst) } == 2
+                assert std.sync.Shared.with(puts) { c => c.load(.SeqCst) } == 2
+                assert std.sync.Shared.with(posts) { c => c.load(.SeqCst) } == 0
+
+                assert deliver_one(cfg, waiting[0].next_ms)?
+            }
+            assert std.sync.Shared.with(inits) { c => c.load(.SeqCst) } == 2
+            assert std.sync.Shared.with(puts) { c => c.load(.SeqCst) } == 2
+            assert std.sync.Shared.with(posts) { c => c.load(.SeqCst) } == 1
+            let receipt = post_receipts("site", post.id, 5)?[0]
+            assert receipt.state == "sent" && receipt.remote_id == "urn:li:share:multi99"
+            assert receipt.url == "https://www.linkedin.com/feed/update/urn:li:share:multi99/"
+            assert !std.json.encode(receipt).contains("signed-slot")
+            assert !std.json.encode(receipt).contains("li-secret-token")
+        }
+    }
+}
+
+test "LinkedIn multi-image supports organization owner, shared alt, remote link and 20-image max boundary" {
+    let org = Account { id: "li", network: "linkedin", actor: "urn:li:organization:555", secret: "li-secret-token" }
+    let cfg = Settings { home: "/vault", project: "site", accounts: [org.clone()] }
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        provide { std.sys.MemFs() } {
+            migrate()?
+            let t = now()
+            let b1 = li_png_bytes("one")
+            let b2 = li_jpg_bytes("two")
+            let a1 = create_asset(cfg, "site", "1.png", b1.view_of(), b1.len().to_i64(), t)?
+            let a2 = create_asset(cfg, "site", "2.jpg", b2.view_of(), b2.len().to_i64(), t)?
+            let gif1x1: Vec<u8> = [71, 73, 70, 56, 57, 97, 1, 0, 1, 0, 0, 0, 0]
+            let a3 = create_asset(cfg, "site", "3.gif", gif1x1.view_of(), gif1x1.len().to_i64(), t)?
+
+            // 3 mixed PNG+JPEG+GIF images + shared alt (4086-char max boundary) + remote link + escaping.
+            let exact4086 = li_repeat_char("a", 4086)
+            let m3 = Attachments {
+                urls: ["https://example.org/notes"],
+                alt: "  $exact4086  ",
+                title: "Ignored on multiImage",
+            }
+            let batch3 = MediaBatch { media: m3.clone(), files: [a1.clone(), a2.clone(), a3.clone()] }
+            let expected_copy = linkedin_copy("Launch #1\nhttps://example.org/notes")
+            let in3 = std.sync.Shared.new_atomic<u64>(0)
+            defer std.sync.Shared.release_atomic(move in3)
+            let pu3 = std.sync.Shared.new_atomic<u64>(0)
+            defer std.sync.Shared.release_atomic(move pu3)
+            let po3 = std.sync.Shared.new_atomic<u64>(0)
+            defer std.sync.Shared.release_atomic(move po3)
+            provide { LiMultiHappy("urn:li:organization:555", 3, exact4086, expected_copy, in3, pu3, po3) } {
+                let first = publish_linkedin(cfg, org, li_test_post(1, "Launch #1", m3), batch3)
+                assert first.state == "processing" && first.remote_id == "liimages:pic1,pic2,pic3"
+                let second = publish_linkedin(cfg, org, li_test_post(1, "Launch #1", m3, first.remote_id), batch3)
+                assert second.state == "sent" && second.remote_id == "urn:li:share:multi99"
+            }
+            assert std.sync.Shared.with(in3) { c => c.load(.SeqCst) } == 3
+            assert std.sync.Shared.with(pu3) { c => c.load(.SeqCst) } == 3
+            assert std.sync.Shared.with(po3) { c => c.load(.SeqCst) } == 1
+
+            // 20-image maximum boundary (including 36,152,319 pixel boundary).
+            let files20: Vec<Asset> = []
+            for i in 0..20 {
+                let bytes = li_png_bytes("frame-$i")
+                let asset = create_asset(cfg, "site", "f$i.png", bytes.view_of(), bytes.len().to_i64(), t)?
+                if i == 0 {
+                    asset.width = .Some(36_152_319)
+                    asset.height = .Some(1)
+                }
+                files20.push(asset)
+            }
+            let m20 = Attachments { alt: "Carousel gallery" }
+            let batch20 = MediaBatch { media: m20.clone(), files: files20 }
+            let in20 = std.sync.Shared.new_atomic<u64>(0)
+            defer std.sync.Shared.release_atomic(move in20)
+            let pu20 = std.sync.Shared.new_atomic<u64>(0)
+            defer std.sync.Shared.release_atomic(move pu20)
+            let po20 = std.sync.Shared.new_atomic<u64>(0)
+            defer std.sync.Shared.release_atomic(move po20)
+            provide { LiMultiHappy("urn:li:organization:555", 20, "Carousel gallery", "Full set", in20, pu20, po20) } {
+                let first = publish_linkedin(cfg, org, li_test_post(2, "Full set", m20), batch20)
+                assert first.state == "processing" && first.remote_id.starts_with("liimages:pic1,") && first.remote_id.ends_with(",pic20")
+                let second = publish_linkedin(cfg, org, li_test_post(2, "Full set", m20, first.remote_id), batch20)
+                assert second.state == "sent"
+            }
+            assert std.sync.Shared.with(in20) { c => c.load(.SeqCst) } == 20
+            assert std.sync.Shared.with(pu20) { c => c.load(.SeqCst) } == 20
+            assert std.sync.Shared.with(po20) { c => c.load(.SeqCst) } == 1
+        }
+    }
+}
+
+test "LinkedIn multi-image rejects invalid counts, types, pixels, alt length and corrupted remote ids before network calls" {
+    let acc = Account { id: "li", network: "linkedin", actor: "urn:li:person:1", secret: "li-secret-token" }
+    let cfg = Settings { home: "/vault", project: "site", accounts: [acc.clone()] }
+    provide { std.sys.Host, sql.sqlite.Memory, LiNoNetwork } {
+        provide { std.sys.MemFs() } {
+            migrate()?
+            let t = now()
+            let png = li_png_bytes("ok")
+            let webp = li_webp_bytes("wp")
+            let img = create_asset(cfg, "site", "ok.png", png.view_of(), png.len().to_i64(), t)?
+            let bad_webp = create_asset(cfg, "site", "w.webp", webp.view_of(), webp.len().to_i64(), t)?
+            let pdf = create_asset(cfg, "site", "d.pdf", b"%PDF-1.7\n%%EOF", 14, t)?
+            let vid = create_asset(cfg, "site", "v.mp4", b"0000ftypisomtest", 16, t)?
+
+            // 21 images exceeds LinkedIn MultiImage max (20).
+            let files21: Vec<Asset> = []
+            for _ in 0..21 { files21.push(img.clone()) }
+            assert publish_linkedin(cfg, acc, li_test_post(1, "too many", Attachments {}), MediaBatch { media: Attachments {}, files: files21 }).state == "failed"
+
+            // Mixed MIME types rejected before any upload.
+            for bad in [bad_webp, pdf, vid] {
+                let res = publish_linkedin(cfg, acc, li_test_post(2, "mixed", Attachments {}), MediaBatch { media: Attachments {}, files: [img.clone(), bad.clone()] })
+                assert res.state == "failed"
+            }
+
+            // Pixel ceiling (36,152,320 pixels or more) rejected for multi-image posts.
+            let huge1 = Asset { width: .Some(36_152_320), height: .Some(1), ..img.clone() }
+            let huge2 = Asset { width: .Some(6013), height: .Some(6013), ..img.clone() }
+            assert publish_linkedin(cfg, acc, li_test_post(3, "huge", Attachments {}), MediaBatch { media: Attachments {}, files: [img.clone(), huge1] }).state == "failed"
+            assert publish_linkedin(cfg, acc, li_test_post(4, "huge", Attachments {}), MediaBatch { media: Attachments {}, files: [img.clone(), huge2] }).state == "failed"
+
+            // Alt length > 4086 or NUL character rejected before upload.
+            let m_long = Attachments { alt: li_repeat_char("x", 4087) }
+            assert publish_linkedin(cfg, acc, li_test_post(5, "long alt", m_long), MediaBatch { media: m_long, files: [img.clone(), img.clone()] }).state == "failed"
+            let m_nul = Attachments { alt: "a\u{0}b" }
+            assert publish_linkedin(cfg, acc, li_test_post(6, "nul alt", m_nul), MediaBatch { media: m_nul, files: [img.clone(), img.clone()] }).state == "failed"
+
+            // Corrupted or mismatched remote_id returns uncertain without network calls.
+            for bad_id in ["urn:li:image:one", "liimages:", "liimages:onlyone", "liimages:a,b,c", "liimages:a,../bad", "liimages:a,"] {
+                let res = publish_linkedin(cfg, acc, li_test_post(7, "check", Attachments {}, bad_id), MediaBatch {
+                    media: Attachments {},
+                    files: [img.clone(), img.clone()],
+                })
+                assert res.state == "uncertain" && res.remote_id == bad_id
+            }
+        }
+    }
+}
+
+test "LinkedIn multi-image handles upload failures, host validation, retry reuse and uncertain receipts" {
+    let acc = Account { id: "li", network: "linkedin", actor: "urn:li:person:1", secret: "li-secret-token" }
+    let cfg = Settings { home: "/vault", project: "site", accounts: [acc.clone()] }
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        provide { std.sys.MemFs() } {
+            migrate()?
+            let t = now()
+            let p1 = li_png_bytes("one")
+            let p2 = li_png_bytes("two")
+            let p3 = li_png_bytes("three")
+            let a1 = create_asset(cfg, "site", "1.png", p1.view_of(), p1.len().to_i64(), t)?
+            let a2 = create_asset(cfg, "site", "2.png", p2.view_of(), p2.len().to_i64(), t)?
+            let a3 = create_asset(cfg, "site", "3.png", p3.view_of(), p3.len().to_i64(), t)?
+            let batch = MediaBatch { media: Attachments {}, files: [a1.clone(), a2.clone(), a3.clone()] }
+
+            // Upload errors on image #2 stop immediately and never call /rest/posts.
+            let cases: Vec<(str, str, bool)> = [
+                ("bad_host", "failed", false),
+                ("fragment_url", "failed", false),
+                ("bad_urn", "failed", false),
+                ("bad_slug", "failed", false),
+                ("init_401", "failed", true),
+                ("init_403", "failed", false),
+                ("init_429", "retry", false),
+                ("init_500", "retry", false),
+                ("put_401", "failed", true),
+                ("put_403", "failed", false),
+                ("put_429", "retry", false),
+                ("put_500", "retry", false),
+                ("put_timeout", "retry", false),
+            ]
+            for (mode, expected_state, expected_unauth) in cases {
+                let inits = std.sync.Shared.new_atomic<u64>(0)
+                defer std.sync.Shared.release_atomic(move inits)
+                let puts = std.sync.Shared.new_atomic<u64>(0)
+                defer std.sync.Shared.release_atomic(move puts)
+                let posts = std.sync.Shared.new_atomic<u64>(0)
+                defer std.sync.Shared.release_atomic(move posts)
+                provide { LiUploadFailure(mode.clone(), 2, inits, puts, posts) } {
+                    let res = publish_linkedin(cfg, acc, li_test_post(10, "hi", Attachments {}), batch)
+                    assert res.state == expected_state && res.unauthorized == expected_unauth
+                    if mode == "init_429" { assert res.backoff_s == 40 }
+                    if mode == "put_429" { assert res.backoff_s == 18 }
+                }
+                assert std.sync.Shared.with(inits) { c => c.load(.SeqCst) } == 2
+                assert std.sync.Shared.with(posts) { c => c.load(.SeqCst) } == 0
+            }
+
+            // Post creation 429 retries with preserved liimages: remote_id; 500/timeout/missing URN -> uncertain.
+            let job = "liimages:a1,a2,a3"
+            for (mode, expected_state, keep_job) in [("429", "retry", true), ("500", "uncertain", true), ("timeout", "uncertain", true), ("missing_urn", "uncertain", false)] {
+                let calls = std.sync.Shared.new_atomic<u64>(0)
+                defer std.sync.Shared.release_atomic(move calls)
+                provide { LiPostOutcome(mode.clone(), calls) } {
+                    let res = publish_linkedin(cfg, acc, li_test_post(11, "hi", Attachments {}, job), batch)
+                    assert res.state == expected_state
+                    if keep_job { assert res.remote_id == job }
+                    if mode == "429" { assert res.backoff_s == 33 }
+                }
+                assert std.sync.Shared.with(calls) { c => c.load(.SeqCst) } == 1
+            }
+
+            // Preserved single-image, text-only and remote link flows.
+            let c1 = std.sync.Shared.new_atomic<u64>(0)
+            defer std.sync.Shared.release_atomic(move c1)
+            let m_single = Attachments { alt: " Single photo ", title: "Cover" }
+            provide { LiPostOutcome("single_image", c1) } {
+                let res = publish_linkedin(cfg, acc, li_test_post(12, "hi", m_single, "urn:li:image:one"), MediaBatch {
+                    media: m_single,
+                    files: [a1],
+                })
+                assert res.state == "sent" && res.remote_id == "urn:li:share:single1"
+            }
+            let c2 = std.sync.Shared.new_atomic<u64>(0)
+            defer std.sync.Shared.release_atomic(move c2)
+            provide { LiPostOutcome("text_only", c2) } {
+                let res = publish_linkedin(cfg, acc, li_test_post(13, "Plain text #update", Attachments {}), MediaBatch { media: Attachments {}, files: [] })
+                assert res.state == "sent" && res.remote_id == "urn:li:share:txt1"
+            }
+            let c3 = std.sync.Shared.new_atomic<u64>(0)
+            defer std.sync.Shared.release_atomic(move c3)
+            let m_link = Attachments { urls: ["https://example.org/deck"] }
+            provide { LiPostOutcome("remote_link", c3) } {
+                let res = publish_linkedin(cfg, acc, li_test_post(14, "Read", m_link), MediaBatch { media: m_link, files: [] })
+                assert res.state == "sent" && res.remote_id == "urn:li:share:lnk1"
+            }
+        }
+    }
+}
