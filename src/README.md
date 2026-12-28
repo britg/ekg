@@ -11,6 +11,7 @@ A [CLI command](cli/cli.blood) or [MCP call](agents/mcp.blood) selects an operat
 | Area | Where to start |
 | --- | --- |
 | Startup, storage and worker jobs | [runtime](runtime/), [setup](setup/) |
+| Backups and paused restores | [backup](runtime/backup/) |
 | Commands, agent profiles and tools | [cli](cli/), [agents](agents/) |
 | Project health and launch comparisons | [reports](reports/), [digests](reports/digests/) |
 | Launch planning, delivery and links | [launches](launches/) |
