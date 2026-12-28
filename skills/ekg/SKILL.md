@@ -38,6 +38,8 @@ Check `ekg_inbox_feeds` for freshness, errors and truncation. Use `ekg_inbox` fo
 
 Use `ekg_search_signals` with sort slowest and min_ms, then `ekg_trace` on a matching request. Check `ekg_operations` against the prior window. Use `ekg_facets` to discover attributes, `ekg_log_patterns` for new patterns, `ekg_db_queries` for grouped statements and `ekg_trace_analysis` for expensive spans and repeated queries. For metrics use `ekg_trend` on a source and name. Use `ekg_issues` for open or regressed errors. Check the actual failure before resolving a group. Inspect `ekg_health` and `ekg_incidents_list` for availability. A probe and an instrumented server share a trace ID when the server propagates traceparent.
 
+Before diagnosing silence, compare `ekg_ingest_freshness` across sources and check `ekg_storage_stats` for retention and volume. Fresh receipt of an old event may indicate replay. Check the normal cadence of a quiet service before drawing conclusions.
+
 Check `ekg_releases` and `ekg_release_report` for version comparisons within one environment. Inspect traffic share, unversioned traffic and example traces. Match deployment markers to the service, version and environment on the actual telemetry. Treat fatal events as a crash proxy.
 
 Use `ekg_slos_list` and `ekg_slo_get` to inspect rolling budgets, sample coverage, paired burn rates and missed requests. Check `ekg_slo_preview` against observed traffic before saving a goal. A hold or missing sample does not show recovery.

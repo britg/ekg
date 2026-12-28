@@ -1,0 +1,127 @@
+namespace ekg
+
+// Batch receipt and signal time answer different questions for replayed
+// telemetry. Commit both clocks in the same transaction as the samples.
+priv fn record_arrivals(mut tx:sql.Tx,after:i64,received:i64) needs { sql.Db } fails { sql.Error } {
+    let _=tx.exec(sql"""
+        INSERT INTO ingest_activity(project,kind,source,event_ms,received_ms,batch_ms)
+        SELECT project,CASE WHEN kind='pageview' THEN 'event' ELSE kind END,source,
+             coalesce(max(at_ms) FILTER (WHERE $received=0 OR at_ms<=${received+5*MINUTE}),0),$received,max(at_ms)
+        FROM signals WHERE id>$after AND kind IN ('span','metric','log','event','pageview','social','heartbeat','check')
+        GROUP BY 1,2,3
+        ON CONFLICT(project,kind,source) DO UPDATE SET event_ms=max(event_ms,excluded.event_ms),
+             batch_ms=CASE WHEN excluded.received_ms>=received_ms THEN excluded.batch_ms ELSE batch_ms END,
+             received_ms=max(received_ms,excluded.received_ms)
+        """)?
+}
+
+@derive(sql.Row)
+priv struct SourceClock {kind:str,source:str,event_ms:i64,received_ms:i64,batch_ms:i64}
+
+@derive(std.Json)
+priv struct StreamHealth {
+    kind:str, source:str, status:str, last_seen_ms:Option<i64>, lag_s:Option<i64>, last_received_ms:Option<i64>,
+    last_batch_event_ms:Option<i64>, minutes:i64, backlog:bool, note:str,
+}
+
+@derive(std.Json)
+priv struct Freshness {
+    project:str,as_of_ms:i64,telemetry:str,hint:str,streams:Vec<StreamHealth>,
+    sources:Vec<StreamHealth>,truncated:bool, stalled_services:i64,
+}
+
+priv fn positive_time(n:i64) -> Option<i64> {
+    if n>0 { .Some(n) } else { .None }
+}
+
+priv fn stream_health(c:SourceClock,t:i64,minutes:i64) -> StreamHealth {
+    let interval=if minutes>0 { minutes } else if c.kind=="social" { 1440 } else if c.kind=="check" { 60 } else { 5 }
+    let allowed=interval*MINUTE
+    let gap=std.num.max<i64>(0,t-c.event_ms)
+    let stale=c.event_ms>0 && gap>allowed
+    let skew=c.batch_ms>t+5*MINUTE || c.event_ms>t+5*MINUTE
+    let status=if skew { "clock_skew" } else if c.event_ms==0 { "none" }
+        else if gap>3*allowed { "stalled" } else if stale { "delayed" } else { "receiving" }
+    let backlog=stale && c.received_ms>0 && c.received_ms>=t-allowed && !skew
+    let note=if skew { "Event time is ahead of the collector. Check clocks and timestamp units." }
+             else if c.event_ms==0 { "No samples observed" }
+             else if backlog { "Arriving now with old timestamps. Check replay or exporter backlog." }
+             else if c.received_ms==0 { "Receipt time unavailable for older samples." }
+             else if stale { "No fresh samples. Compare with expected traffic and collection frequency." }
+             else { "" }
+    StreamHealth {kind:c.kind.clone(),source:c.source.clone(),status,last_seen_ms:positive_time(c.event_ms),
+        lag_s:if c.event_ms>0 { .Some(gap/1000) } else { .None },last_received_ms:positive_time(c.received_ms),
+        last_batch_event_ms:positive_time(c.batch_ms),minutes:interval,backlog,note}
+}
+
+priv fn stream_summary(project:str,source:str,t:i64,minutes:i64) -> Vec<StreamHealth> needs { sql.Db } fails { sql.Error } {
+    let data=sql"""
+        WITH ranked AS (
+            SELECT *,row_number() OVER (PARTITION BY kind ORDER BY received_ms DESC,batch_ms DESC,source) AS recent
+            FROM ingest_activity WHERE project=$project AND ($source='' OR source=$source)
+        )
+        SELECT kind,'' AS source,max(event_ms) AS event_ms,max(received_ms) AS received_ms,
+            max(batch_ms) FILTER (WHERE recent=1) AS batch_ms FROM ranked GROUP BY kind
+        """.query_as<SourceClock>()?
+    let out:Vec<StreamHealth> = []
+    for kind in ["span","log","metric","event","heartbeat","check","social"] {
+        let c=SourceClock {kind:kind.clone(),source:source.clone(),event_ms:0,received_ms:0,batch_ms:0}
+        for row in data {
+            if row.kind==kind { c=SourceClock {source:source.clone(),..row.clone()}; break }
+        }
+        out.push(stream_health(c,t,minutes))
+    }
+    out
+}
+
+priv fn telemetry_state(streams:Vec<StreamHealth>) -> (str,str) {
+    let active:i64=0
+    let idle:i64=0
+    let late:i64=0
+    let backlog=false
+    let skew=false
+    for r in streams {
+        if r.kind!="span" && r.kind!="metric" && r.kind!="log" { continue }
+        match r.status {
+            "receiving" => active+=1
+            "delayed" => late+=1
+            "stalled" => idle+=1
+            "clock_skew" => skew=true
+            _ => {}
+        }
+        if r.backlog { backlog=true }
+    }
+    if skew { return ("clock_skew","Some telemetry is ahead of collector time. Verify sender clocks and timestamp units.") }
+    if backlog { return ("backlog","Batches are arriving with old event times. Check queued exports and replays.") }
+    if active>0 && late+idle>0 { return ("mixed","Some streams have older samples. Compare sources and check their normal cadence.") }
+    if active>0 { return ("receiving","Recent technical samples are present. Check individual sources for gaps.") }
+    if late>0 { return ("delayed","All observed technical streams are quiet. Check the expected traffic and exporter cadence.") }
+    if idle>0 { return ("stalled","All observed technical streams have stopped. Send a known request, then check the exporter and collector path.") }
+    ("none","No spans, logs or metrics observed. Send a request through an instrumented service.")
+}
+
+priv fn ingest_freshness(project:str,source:str,t:i64,minutes:i64,limit:i64) -> Freshness needs { sql.Db } fails { sql.Error } {
+    let streams=stream_summary(project,source,t,minutes)?
+    let (telemetry,hint)=telemetry_state(streams)
+    let threshold=if minutes>0 { minutes } else { 5 }
+    let stalled_services=sql"""
+        SELECT count(*) FROM (
+            SELECT source FROM ingest_activity WHERE project=$project AND kind IN ('log','span','metric')
+            AND ($source='' OR source=$source) GROUP BY source HAVING max(event_ms)<${t-3*threshold*MINUTE}
+        )
+        """.scalar<i64>()?
+    if telemetry=="receiving" && stalled_services>0 {
+        telemetry="mixed"
+        hint="Other services are reporting. Check instrumentation and normal traffic for the $stalled_services quiet service(s)."
+    }
+    let rows=sql"""
+        SELECT * FROM ingest_activity WHERE project=$project AND ($source='' OR source=$source)
+        ORDER BY max(received_ms,event_ms) DESC,source,kind LIMIT ${limit+1}
+        """.query_as<SourceClock>()?
+    let sources:Vec<StreamHealth> = []
+    for r in rows {
+        if sources.len()>=limit.to_u64() { break }
+        sources.push(stream_health(r,t,minutes))
+    }
+    Freshness {project:project.clone(),as_of_ms:t,telemetry,hint,streams,sources,stalled_services,truncated:rows.len()>limit.to_u64()}
+}
