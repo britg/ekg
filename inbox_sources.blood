@@ -12,29 +12,42 @@ priv fn listens(a:Account,tracked:bool) -> bool {
     names("hn bluesky mastodon instagram facebook threads youtube linkedin wordpress devto").contains(a.network)
 }
 
-priv struct InboxOwner { id:str="" }
-
-priv fn inbox_response(a:Account,remote:str,mut owner:InboxOwner) -> Reply needs { Transport } fails { Invalid } {
+priv fn inbox_response(a:Account,remote:str,cursor:InboxCursor,mut auth:InboxRunAuth) -> Reply needs { Transport } fails { Invalid } {
     if a.network=="facebook" {facebook_oauth_require_read(a)?}
     let tracked=!remote.is_empty()
     if !listens(a,tracked) { fail Invalid { reason:"This profile does not provide the requested inbox" } }
+    let has_cursor=!inbox_cursor_empty(cursor)
+    if has_cursor && cursor.kind!=inbox_cursor_kind(a,tracked) {
+        fail Invalid { reason:"Saved pagination cursor does not match this feed" }
+    }
     let id=if tracked { url(post_identifier(a,remote)?) } else { "" }
     let headers=bearer(a.secret)
     let address=match a.network {
-        "wordpress" => return wp_envelope(Outgoing {address:"${wp_root(a)}/comments?post=$id&status=approve&order=desc&per_page=50&_envelope=1&_fields=id,post,parent,author,author_name,link,status,content,date_gmt",headers:wp_headers(a)})
+        "wordpress" => {
+            let page=if has_cursor && cursor.page>1 { "&page=${cursor.page}" } else { "" }
+            return wp_envelope(Outgoing {address:"${wp_root(a)}/comments?post=$id&status=approve&order=desc&per_page=50&_envelope=1&_fields=id,post,parent,author,author_name,link,status,content,date_gmt$page",headers:wp_headers(a)})
+        }
         "devto" => {
             headers=["Accept: application/vnd.forem.api-v1+json"]
-            "https://dev.to/api/comments?a_id=$id&page=1&per_page=50"
+            let page=if has_cursor && cursor.page>1 { cursor.page } else { 1 }
+            "https://dev.to/api/comments?a_id=$id&page=$page&per_page=50"
         }
         "github" => {
             let profile=profile_request(a)?
             headers=profile.headers
-            "${profile.address}/issues/comments?sort=created&direction=desc&per_page=50"
+            let extra=if has_cursor && !cursor.token.is_empty() {
+                if !inbox_cursor_token_ok(cursor.token) { fail Invalid { reason:"Invalid GitHub pagination cursor" } }
+                "&after=${url(cursor.token)}"
+            } else if has_cursor && cursor.page>1 {
+                "&page=${cursor.page}"
+            } else { "" }
+            "${profile.address}/issues/comments?sort=created&direction=desc&per_page=50$extra"
         }
         "hn" => {
             headers=[]
             let query=if tracked { "tags=comment,story_$id" } else { "tags=comment&query=${url(a.actor)}" }
-            "https://hn.algolia.com/api/v1/search_by_date?$query&hitsPerPage=50"
+            let extra=if has_cursor && cursor.page>0 { "&page=${cursor.page}" } else { "" }
+            "https://hn.algolia.com/api/v1/search_by_date?$query&hitsPerPage=50$extra"
         }
         "bluesky" => {
             if tracked {
@@ -46,47 +59,99 @@ priv fn inbox_response(a:Account,remote:str,mut owner:InboxOwner) -> Reply needs
                 "$root/xrpc/app.bsky.feed.getPostThread?uri=$id&parentHeight=0&depth=1"
             } else {
                 let root=first(a.base,"https://bsky.social")
-                let login=Transport.send(json_post("$root/xrpc/com.atproto.server.createSession",[],
-                    """
-                        {"identifier":${j(a.actor)},"password":${j(a.secret)}}
-                        """))
-                if !accepted(login) { return login }
-                let session=response_data(login)
-                let jwt=get(session,"accessJwt")
-                if jwt.is_empty() || !no_lines(jwt) { return Reply { status:502 } }
-                let did=inbox_normalize_author_id("bluesky",get(session,"did"))
-                if !did.is_empty() { owner.id=did }
-                headers=bearer(jwt)
-                "$root/xrpc/app.bsky.notification.listNotifications?reasons=mention&reasons=reply&reasons=quote&limit=50"
+                if auth.bsky_jwt.is_empty() {
+                    let login=Transport.send(json_post("$root/xrpc/com.atproto.server.createSession",[],
+                        """
+                            {"identifier":${j(a.actor)},"password":${j(a.secret)}}
+                            """))
+                    if !accepted(login) { return login }
+                    let session=response_data(login)
+                    let jwt=get(session,"accessJwt")
+                    if jwt.is_empty() || !no_lines(jwt) { return Reply { status:502 } }
+                    auth.bsky_jwt=jwt
+                    let did=inbox_normalize_author_id("bluesky",get(session,"did"))
+                    if !did.is_empty() { auth.owner_id=did }
+                }
+                headers=bearer(auth.bsky_jwt)
+                let extra=if has_cursor && !cursor.token.is_empty() {
+                    if !inbox_cursor_token_ok(cursor.token) { fail Invalid { reason:"Invalid Bluesky pagination cursor" } }
+                    "&cursor=${url(cursor.token)}"
+                } else { "" }
+                "$root/xrpc/app.bsky.notification.listNotifications?reasons=mention&reasons=reply&reasons=quote&limit=50$extra"
             }
         }
         "mastodon" => {
             if tracked { "${a.base}/api/v1/statuses/$id/context" }
-            else { "${a.base}/api/v1/notifications?types%5B%5D=mention&limit=40" }
+            else {
+                let extra=if has_cursor && !cursor.token.is_empty() {
+                    if !inbox_cursor_token_ok(cursor.token) || !slug(cursor.token) { fail Invalid { reason:"Invalid Mastodon pagination cursor" } }
+                    "&max_id=${url(cursor.token)}"
+                } else { "" }
+                "${a.base}/api/v1/notifications?types%5B%5D=mention&limit=40$extra"
+            }
         }
         "x" => {
-            let me=Transport.send(profile_request(a)?)
-            if !accepted(me) { return me }
-            let me_data=field(response_data(me),"data")
-            let owner_id=get(me_data,"id")
-            if !digits(owner_id) { return Reply { status:502 } }
-            owner.id=inbox_normalize_author_id("x",owner_id)
-            "https://api.x.com/2/users/$owner_id/mentions?max_results=50&tweet.fields=created_at,conversation_id,author_id,referenced_tweets&expansions=author_id&user.fields=username"
+            if auth.x_owner_id.is_empty() {
+                let me=Transport.send(profile_request(a)?)
+                if !accepted(me) { return me }
+                let me_data=field(response_data(me),"data")
+                let owner_id=get(me_data,"id")
+                if !digits(owner_id) { return Reply { status:502 } }
+                auth.x_owner_id=owner_id.clone()
+                auth.owner_id=inbox_normalize_author_id("x",owner_id)
+            }
+            let extra=if has_cursor && !cursor.token.is_empty() {
+                if !inbox_cursor_token_ok(cursor.token) { fail Invalid { reason:"Invalid X pagination token" } }
+                "&pagination_token=${url(cursor.token)}"
+            } else { "" }
+            "https://api.x.com/2/users/${auth.x_owner_id}/mentions?max_results=50&tweet.fields=created_at,conversation_id,author_id,referenced_tweets&expansions=author_id&user.fields=username$extra"
         }
-        "instagram" => "${graph_root(a)}/$id/comments?fields=id,text,from,timestamp,parent_id&limit=50"
-        "facebook" => "${graph_root(a)}/$id/comments?fields=id,from,message,created_time,permalink_url,parent&order=reverse_chronological&limit=50"
-        "threads" => "${graph_root(a)}/$id/conversation?fields=id,text,username,owner,timestamp,permalink,replied_to&reverse=true&limit=50"
+        "instagram" => {
+            let extra=if has_cursor && !cursor.token.is_empty() {
+                if !inbox_cursor_token_ok(cursor.token) { fail Invalid { reason:"Invalid Instagram pagination cursor" } }
+                "&after=${url(cursor.token)}"
+            } else { "" }
+            "${graph_root(a)}/$id/comments?fields=id,text,from,timestamp,parent_id&limit=50$extra"
+        }
+        "facebook" => {
+            let extra=if has_cursor && !cursor.token.is_empty() {
+                if !inbox_cursor_token_ok(cursor.token) { fail Invalid { reason:"Invalid Facebook pagination cursor" } }
+                "&after=${url(cursor.token)}"
+            } else { "" }
+            "${graph_root(a)}/$id/comments?fields=id,from,message,created_time,permalink_url,parent&order=reverse_chronological&limit=50$extra"
+        }
+        "threads" => {
+            let extra=if has_cursor && !cursor.token.is_empty() {
+                if !inbox_cursor_token_ok(cursor.token) { fail Invalid { reason:"Invalid Threads pagination cursor" } }
+                "&after=${url(cursor.token)}"
+            } else { "" }
+            "${graph_root(a)}/$id/conversation?fields=id,text,username,owner,timestamp,permalink,replied_to&reverse=true&limit=50$extra"
+        }
         "youtube" => {
             if a.channel=="api-key" { headers=["X-Goog-Api-Key: ${a.secret}"] }
-            "https://www.googleapis.com/youtube/v3/commentThreads?part=snippet,replies&videoId=$id&textFormat=plainText&order=time&maxResults=50"
+            let extra=if has_cursor && !cursor.token.is_empty() {
+                if !inbox_cursor_token_ok(cursor.token) { fail Invalid { reason:"Invalid YouTube pagination token" } }
+                "&pageToken=${url(cursor.token)}"
+            } else { "" }
+            "https://www.googleapis.com/youtube/v3/commentThreads?part=snippet,replies&videoId=$id&textFormat=plainText&order=time&maxResults=50$extra"
         }
         "linkedin" => {
             headers=linkedin_auth(a)
-            "https://api.linkedin.com/rest/socialActions/$id/comments?count=50"
+            let extra=if has_cursor && !cursor.token.is_empty() {
+                if !inbox_cursor_token_ok(cursor.token) { fail Invalid { reason:"Invalid LinkedIn pagination token" } }
+                "&paginationToken=${url(cursor.token)}"
+            } else if has_cursor && cursor.page>0 {
+                "&start=${cursor.page}"
+            } else { "" }
+            "https://api.linkedin.com/rest/socialActions/$id/comments?count=50$extra"
         }
         "upload-post" => {
             headers=bridge_auth(a)
-            "https://api.upload-post.com/api/uploadposts/comments?platform=${url(bridge_platform(a))}&user=${url(a.actor)}&post_id=$id&limit=50"
+            let extra=if has_cursor && !cursor.token.is_empty() {
+                if !inbox_cursor_token_ok(cursor.token) { fail Invalid { reason:"Invalid Upload-Post pagination cursor" } }
+                "&after=${url(cursor.token)}"
+            } else { "" }
+            "https://api.upload-post.com/api/uploadposts/comments?platform=${url(bridge_platform(a))}&user=${url(a.actor)}&post_id=$id&limit=50$extra"
         }
         _ => fail Invalid { reason:"No comment source" }
     }
