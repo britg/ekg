@@ -1,0 +1,286 @@
+namespace ekg
+
+priv fn check_post_untouched(tx: sql.Tx, p: Post) needs { sql.Db } fails { sql.Error, Invalid } {
+    let id = p.id
+    if p.state != "queued" {
+        fail Invalid { reason: "Post #$id is in state '${p.state}'. Only untouched queued posts with zero attempts can be rescheduled as a group." }
+    }
+    if p.attempts != 0 || p.sent_ms != 0 {
+        fail Invalid { reason: "Post #$id already has delivery attempts (${p.attempts}) and cannot be group-rescheduled." }
+    }
+    if !p.remote_id.trim().is_empty() || !p.url.trim().is_empty() {
+        fail Invalid { reason: "Post #$id already has a delivery receipt or URL and cannot be group-rescheduled." }
+    }
+    if tx.scalar<i64>(sql"SELECT count(*) FROM delivery_receipts WHERE post_id=$id")? > 0 {
+        fail Invalid { reason: "Post #$id has existing delivery receipts and cannot be group-rescheduled." }
+    }
+    if tx.scalar<i64>(sql"SELECT count(*) FROM post_origins WHERE post_id=$id")? > 0 {
+        fail Invalid { reason: "Post #$id has an existing delivery origin and cannot be group-rescheduled." }
+    }
+    if tx.scalar<i64>(sql"SELECT count(*) FROM post_retry_limits WHERE post_id=$id")? > 0 {
+        fail Invalid { reason: "Post #$id has an active retry guard and cannot be group-rescheduled." }
+    }
+    if tx.scalar<i64>(sql"SELECT count(*) FROM live_changes WHERE post_id=$id")? > 0 {
+        fail Invalid { reason: "Post #$id has live-change history and cannot be group-rescheduled." }
+    }
+    if tx.scalar<i64>(sql"SELECT count(*) FROM tracked_posts WHERE post_id=$id")? > 0 {
+        fail Invalid { reason: "Post #$id is already tracked and cannot be group-rescheduled." }
+    }
+    if tx.scalar<i64>(sql"SELECT count(*) FROM media_grants WHERE post_id=$id")? > 0 {
+        fail Invalid { reason: "Post #$id already has issued media download grants and cannot be group-rescheduled." }
+    }
+}
+
+priv fn validate_group_thread_item(
+    tx: sql.Tx,
+    cfg: Settings,
+    project: str,
+    p: Post,
+    media: Attachments,
+    thread_id: i64,
+    mut seen_threads: Vec<i64>,
+    mut conflicts: Vec<RescheduleConflict>,
+    mut item_warnings: Vec<str>,
+    mut item_ready: bool,
+) -> (Option<ThreadInfo>, i64, i64) needs { sql.Db } fails { sql.Error, Invalid } {
+    let id = p.id
+    let row = tx.query_opt<ThreadInfo>(sql"SELECT * FROM post_threads WHERE project=$project AND id=$thread_id")?
+    let .Some(tr) = row else {
+        add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "thread_state", true, 0,
+            "Thread #$thread_id was not found for post #$id.")
+        return (.None, 0, 0)
+    }
+    let thread_revision = tr.revision
+    let thread_parts_remaining: i64 = 0
+    if seen_threads.contains(thread_id) {
+        add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "thread_order", true, 0,
+            "Thread #$thread_id appears multiple times in this batch. Reschedule only the queued head part of the thread.")
+    } else {
+        seen_threads.push(thread_id)
+    }
+    if p.state == "waiting_parent" {
+        add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "thread_order", true, 0,
+            "Part ${media.thread_position} of thread #$thread_id waits for its parent part and follows automatically. Reschedule the queued head part instead.")
+        return (.Some(tr), 0, thread_revision)
+    }
+    check_post_untouched(tx, p)?
+    if tr.state == "uncertain" || names("sent simulated partially_removed unpublished").contains(tr.state) {
+        add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "thread_state", true, 0,
+            "Thread #$thread_id is in state '${tr.state}' and cannot be rescheduled.")
+        return (.Some(tr), 0, thread_revision)
+    }
+    let tposts = thread_posts(tx, tr) catch {
+        Invalid { reason } => {
+            add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "thread_state", true, 0, reason)
+            []
+        }
+        _ => ?
+    }
+    if tposts.is_empty() { return (.Some(tr), 0, thread_revision) }
+    let start_opt: Option<u64> = try { .Some(unsent_index(tposts, false)?) } catch {
+        Invalid { reason } => {
+            add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "thread_state", true, 0, reason)
+            .None
+        }
+    }
+    let .Some(start) = start_opt else { return (.Some(tr), 0, thread_revision) }
+    if tposts[start].id != id {
+        add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "thread_order", true, tposts[start].id,
+            "Part ${media.thread_position} of thread #$thread_id cannot be scheduled ahead of unsent part #${tposts[start].id}.")
+        return (.Some(tr), 0, thread_revision)
+    }
+    thread_parts_remaining = (tposts.len() - start).to_i64()
+    if linked_media(tx, media)?.is_none() {
+        add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "thread_order", true, 0,
+            "Thread #$thread_id requires a verified parent receipt before scheduling part ${media.thread_position}.")
+    }
+    require_thread_account(cfg, tr) catch {
+        Invalid { reason } => add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "provider_limit", true, 0, reason)
+    }
+    for j in start..tposts.len() {
+        let part_draft = post_copy(tposts[j])?
+        if j == start { part_draft.draft = false }
+        if part_draft.media.thread_id != tr.id || part_draft.media.thread_position != j.to_i64() + 1 || part_draft.media.thread_network != tr.network {
+            add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "thread_state", true, 0,
+                "Stored parts of thread #$thread_id do not match its destination.")
+        } else {
+            validate_draft(cfg, project, part_draft) catch {
+                Invalid { reason } => add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "provider_limit", true, 0, "Thread part ${j + 1}: $reason")
+            }
+            file_preflight(tx, cfg, project, part_draft, true) catch {
+                Invalid { reason } => add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "media_preflight", true, 0, "Thread part ${j + 1}: $reason")
+                _ => ?
+            }
+        }
+    }
+    (.Some(tr), thread_parts_remaining, thread_revision)
+}
+
+priv fn validate_group_standalone_item(
+    tx: sql.Tx,
+    project: str,
+    p: Post,
+    dedupe: str,
+    media: Attachments,
+    mut conflicts: Vec<RescheduleConflict>,
+    mut item_warnings: Vec<str>,
+    mut item_ready: bool,
+) needs { sql.Db } fails { sql.Error, Invalid } {
+    let id = p.id
+    check_post_untouched(tx, p)?
+    // Queued native reposts set parent_required=true with an empty reply_to so
+    // legacy workers stop before dispatch; repost validation runs in checked_repost.
+    if !repost_kind(media) && media.parent_required && media.reply_to.trim().is_empty() {
+        add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "thread_order", true, 0,
+            "Post #$id requires a confirmed parent post before it can be scheduled.")
+    }
+    if !repost_kind(media) && dedupe.starts_with("comment-") {
+        let parent_id = std.num.parse_i64(dedupe[8..dedupe.len()]) ?? 0
+        if parent_id > 0 {
+            let parent = tx.query_opt<Post>(sql"SELECT * FROM posts WHERE project=$project AND id=$parent_id")?
+            if parent is .Some(parent_row) && !names("sent simulated").contains(parent_row.state) {
+                add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "thread_order", true, parent_id,
+                    "First-comment post #$id cannot be scheduled before parent post #$parent_id is sent.")
+            }
+        }
+    }
+}
+
+priv fn compute_group_item_time(
+    tx: sql.Tx,
+    project: str,
+    p: Post,
+    input: GroupRescheduleInput,
+    batch_ids: Vec<i64>,
+    t: i64,
+    mut slot_accounts: Vec<str>,
+    mut slot_taken: Vec<std.Set<i64>>,
+    mut conflicts: Vec<RescheduleConflict>,
+    mut item_warnings: Vec<str>,
+    mut item_ready: bool,
+) -> (i64, str, bool) needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    let id = p.id
+    let item_tz = if input.has_timezone { input.timezone.clone() } else { account_default_zone(tx, project, p.target)? }
+    if input.has_shift {
+        return (p.due_ms + input.shift_minutes * MINUTE, item_tz, true)
+    }
+    if input.has_target_time {
+        return (input.target_due_ms, item_tz, true)
+    }
+    let windows = slots_for_account(tx, project, p.target)?
+    if windows.is_empty() {
+        add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "provider_limit", true, 0,
+            "Add a recurring publishing slot for ${p.target} before using next_slot.")
+        return (0, item_tz, false)
+    }
+    let cache_idx: Option<u64> = .None
+    for k in 0..slot_accounts.len() {
+        if slot_accounts[k] == p.target { cache_idx = .Some(k); break }
+    }
+    let idx = if cache_idx is .Some(k) { k } else {
+        slot_accounts.push(p.target.clone())
+        slot_taken.push(occupied_minutes_excluding(tx, project, p.target, batch_ids, t)?)
+        slot_accounts.len() - 1
+    }
+    let (picked_ms, picked_slot) = pick_reflow_slot(windows, slot_taken[idx], t)?
+    if picked_ms == 0 {
+        add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "provider_limit", true, 0,
+            "No free recurring slot for ${p.target} in the next year.")
+        return (0, item_tz, false)
+    }
+    let _ = slot_taken[idx].insert(picked_ms / MINUTE)
+    if !input.has_timezone { item_tz = canonical_zone(picked_slot.timezone) }
+    (picked_ms, item_tz, true)
+}
+
+priv fn validate_group_account_item(
+    tx: sql.Tx,
+    cfg: Settings,
+    project: str,
+    p: Post,
+    media: Attachments,
+    thread_id: i64,
+    new_due_ms: i64,
+    acct: Option<Account>,
+    mut conflicts: Vec<RescheduleConflict>,
+    mut item_warnings: Vec<str>,
+    mut item_ready: bool,
+) needs { sql.Db } fails { sql.Error, Invalid } {
+    let id = p.id
+    let .Some(a) = acct else {
+        add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "account_unavailable", true, 0,
+            "Account ${p.target} is disconnected or unavailable for this project.")
+        return
+    }
+    let is_repost = thread_id == 0 && repost_kind(media)
+    if a.expired && !cfg.demo {
+        add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "credential_expiry", true, 0,
+            "Credential for ${a.id} is expired. Reconnect before rescheduling.")
+    } else if !is_repost && !cfg.demo && !publish_capable(a) {
+        add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "provider_limit", true, 0,
+            publishing_hint(a))
+    }
+    if !cfg.demo && a.network == "facebook" {
+        facebook_oauth_require_publish(a) catch {
+            Invalid { reason } => add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "provider_limit", true, 0, reason)
+        }
+    }
+    if direct_tiktok(a) || media.tiktok.is_some() {
+        add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "provider_limit", true, 0,
+            "TikTok Direct Post requires creator review for any new schedule time. Cancel and review again with ekg_post_tiktok_review.")
+    }
+    if new_due_ms > 0 && new_due_ms <= MAX_TIME {
+        if !cfg.demo && !a.renewable && a.expires_ms > 0 && new_due_ms >= a.expires_ms {
+            add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "credential_expiry", false, 0,
+                "New time ${stamp(new_due_ms)} is after ${a.id}'s access token expiry (${stamp(a.expires_ms)}). Reconnect before delivery.")
+        } else if !cfg.demo && a.renewable && a.refresh_expires_ms > 0 && new_due_ms >= a.refresh_expires_ms {
+            add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "credential_expiry", false, 0,
+                "New time ${stamp(new_due_ms)} is after ${a.id}'s refresh token expiry (${stamp(a.refresh_expires_ms)}). Reconnect before delivery.")
+        }
+    }
+    if thread_id > 0 { return }
+
+    if is_repost {
+        if !cfg.demo && !repost_capable(a) {
+            let reason = if publish_capable(a) {
+                let msg = publishing_hint(a)
+                repost_origin_check(a) catch { Invalid { reason } => { msg = reason } }
+                msg
+            } else {
+                publishing_hint(a)
+            }
+            add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "provider_limit", true, 0, reason)
+        } else {
+            let _ = checked_repost(tx, cfg, p, a, media) catch {
+                Invalid { reason } => {
+                    add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "provider_limit", true, 0, reason)
+                    RepostJob { network: "", remote: "", binding: "", source_key: "", request_key: "", review_token: "" }
+                }
+                _ => ?
+            }
+        }
+        return
+    }
+
+    let copy = post_copy(p)?
+    copy.draft = false
+    copy.due_ms = if new_due_ms > 0 && new_due_ms <= MAX_TIME { new_due_ms } else { p.due_ms }
+    validate_draft(cfg, project, copy) catch {
+        Invalid { reason } => add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "provider_limit", true, 0, reason)
+    }
+    file_preflight(tx, cfg, project, copy, true) catch {
+        Invalid { reason } => add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "media_preflight", true, 0, reason)
+        _ => ?
+    }
+    let launch_meta = tx.query_opt<LaunchMeta>(sql"SELECT * FROM launch_items WHERE post_id=$id")?
+    if launch_meta is .Some(m) {
+        let l = tx.query_one<Launch>(sql"SELECT * FROM launches WHERE id=${m.launch_id} AND project=$project")?
+        validate_launch_copy(cfg, l, m, copy) catch {
+            Invalid { reason } => add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "provider_limit", true, 0, reason)
+        }
+        if !l.origin.is_empty() && tx.scalar<i64>(sql"SELECT count(*) FROM links WHERE project=$project AND code=${m.code} AND active=1")? != 1 {
+            add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "provider_limit", true, 0,
+                "Resume the paused campaign link ${m.code} before rescheduling post #$id.")
+        }
+    }
+}
