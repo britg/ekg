@@ -1,0 +1,331 @@
+namespace ekg
+
+// Saved keyword reply rule lifecycle: confirmed creation, listing, pause,
+// resume, removal and automatic pause on disconnect, untrack or credential reset.
+// Saved rules only stage private drafts for eligible NEW comments and never
+// queue or send public replies.
+
+priv fn pause_inbox_rules_for_account(tx: sql.Tx, project: str, account_id: str, reason: str, t: i64)
+    needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        UPDATE inbox_reply_rules
+        SET state='paused',
+            revision=revision+1,
+            paused_ms=CASE WHEN $t>0 THEN $t ELSE paused_ms END,
+            pause_reason=$reason,
+            updated_ms=CASE WHEN $t>0 THEN $t ELSE updated_ms END
+        WHERE account=$account_id AND ($project='' OR project=$project) AND state='active'
+        """)?
+}
+
+priv fn pause_inbox_rules_for_track(tx: sql.Tx, project: str, track_id: i64, reason: str, t: i64)
+    needs { sql.Db } fails { sql.Error } {
+    if track_id <= 0 { return }
+    let _ = tx.exec(sql"""
+        UPDATE inbox_reply_rules
+        SET state='paused',
+            revision=revision+1,
+            paused_ms=CASE WHEN $t>0 THEN $t ELSE paused_ms END,
+            pause_reason=$reason,
+            updated_ms=CASE WHEN $t>0 THEN $t ELSE updated_ms END
+        WHERE project=$project AND track_id=$track_id AND state='active'
+        """)?
+}
+
+priv fn inbox_rule_decode_keywords(raw: str) -> Vec<str> {
+    std.json.decode<Vec<str>>(raw) ?? []
+}
+
+priv fn inbox_rule_view(tx: sql.Tx, row: InboxReplyRuleRow, t: i64) -> InboxReplyRuleView
+    needs { sql.Db } fails { sql.Error } {
+    let since = t - DAY
+    let used_24h = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_reply_suggestions
+        WHERE rule_id=${row.id} AND created_ms>$since
+        """)?
+    let pending_suggestions = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_reply_suggestions s
+        JOIN posts p ON p.id=s.post_id
+        WHERE s.rule_id=${row.id} AND s.state='pending' AND p.state='draft'
+        """)?
+    let remaining_24h = std.num.max<i64>(0, row.daily_cap - used_24h)
+    InboxReplyRuleView {
+        id: row.id,
+        project: row.project.clone(),
+        account: row.account.clone(),
+        network: row.network.clone(),
+        platform: row.platform.clone(),
+        track_id: row.track_id,
+        precedence_tier: if row.track_id > 0 { "post" } else { "account" },
+        precedence: row.precedence,
+        name: row.name.clone(),
+        keywords: inbox_rule_decode_keywords(row.keywords_json),
+        reply_text: row.reply_text.clone(),
+        max_age_hours: row.max_age_hours,
+        cooldown_hours: row.cooldown_hours,
+        daily_cap: row.daily_cap,
+        used_24h,
+        remaining_24h,
+        pending_suggestions,
+        state: row.state.clone(),
+        revision: row.revision,
+        enabled_ms: row.enabled_ms,
+        enabled_at: if row.enabled_ms > 0 { stamp(row.enabled_ms) } else { "" },
+        watermark_inbox_id: row.watermark_inbox_id,
+        paused_ms: row.paused_ms,
+        paused_at: if row.paused_ms > 0 { stamp(row.paused_ms) } else { "" },
+        pause_reason: row.pause_reason.clone(),
+        created_ms: row.created_ms,
+        created_at: if row.created_ms > 0 { stamp(row.created_ms) } else { "" },
+        updated_ms: row.updated_ms,
+        updated_at: if row.updated_ms > 0 { stamp(row.updated_ms) } else { "" },
+        drafts_created: row.drafts_created,
+        last_draft_ms: row.last_draft_ms,
+        last_draft_at: if row.last_draft_ms > 0 { stamp(row.last_draft_ms) } else { "" },
+        private_drafts_only: true,
+    }
+}
+
+priv fn inbox_rules_list(project: str, v: std.json.Value, t: i64, limit: i64) -> Vec<InboxReplyRuleView>
+    needs { sql.Db } fails { sql.Error, Invalid } {
+    let account_id = get(v, "account").trim()
+    if !account_arg_valid(account_id) {
+        fail Invalid { reason: "Invalid account id" }
+    }
+    let track_id = integer(v, "track_id", 0)
+    if track_id < 0 {
+        fail Invalid { reason: "Invalid tracked post id" }
+    }
+    let state = first(get(v, "state"), "all")
+    if !names("all active paused removed").contains(state) {
+        fail Invalid { reason: "Choose all, active, paused or removed" }
+    }
+    sql.tx_with(.ReadOnly, { mut tx =>
+        let rows = tx.query_as<InboxReplyRuleRow>(sql"""
+            SELECT * FROM inbox_reply_rules
+            WHERE project=$project
+              AND ($account_id='' OR account=$account_id)
+              AND ($track_id=0 OR track_id=$track_id)
+              AND (($state='all' AND state<>'removed') OR state=$state)
+            ORDER BY account ASC, CASE WHEN track_id>0 THEN 0 ELSE 1 END ASC, precedence DESC, id ASC
+            LIMIT $limit
+            """)?
+        let out: Vec<InboxReplyRuleView> = []
+        for row in rows {
+            out.push(inbox_rule_view(tx, row, t)?)
+        }
+        out
+    })?
+}
+
+priv fn account_arg_valid(account_id: str) -> bool {
+    account_id.is_empty() || slug(account_id)
+}
+
+priv fn inbox_rule_add(cfg: Settings, project: str, v: std.json.Value, t: i64) -> InboxReplyRuleView
+    needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    if cfg.demo {
+        fail Invalid { reason: "Saved keyword reply rules are disabled in the demo" }
+    }
+    if !(field(v, "confirm").as_bool() is .Some(true)) {
+        fail Invalid { reason: "Preview the keyword rule with ekg_inbox_rule_preview and set confirm=true after approval" }
+    }
+    let supplied = get(v, "review_token").trim()
+    let issued = inbox_rule_token_issued(supplied, t)?
+    let approval_hash = content_digest(supplied)
+    let input = inbox_rule_parse_input(v)?
+
+    sql.tx_write({ mut tx =>
+        let snap = inbox_rule_snapshot_in_tx(tx, cfg, project, input.account_arg, input.track_id, input.state)?
+        let reply = inbox_rule_check_reply_text(snap.network, snap.platform, input.raw_reply_text)?
+        let capability = inbox_rule_account_capability(
+            snap.connected_acct, snap.meta_acct, snap.disabled, snap.network, snap.platform, snap.tracked, snap.owner, t,
+        )
+        let blockers = inbox_rule_save_blockers(cfg, snap, capability, reply)
+        if !blockers.is_empty() {
+            fail Invalid { reason: "Cannot save keyword rule: ${inbox_rule_reason_summary(blockers)}" }
+        }
+        let .Some(acct) = snap.connected_acct else {
+            fail Invalid { reason: "Account disconnected" }
+        }
+        let binding = inbox_rule_account_binding(acct, snap.owner.self_key, snap.salt_value)
+
+        // Idempotent retry for the exact same preview confirmation if the rule
+        // is still active and unchanged.
+        let prior = tx.query_opt<InboxReplyRuleRow>(sql"""
+            SELECT * FROM inbox_reply_rules
+            WHERE project=$project AND account=${snap.account_id} AND approval_hash=$approval_hash
+            ORDER BY id DESC LIMIT 1
+            """)?
+        if prior is .Some(existing) {
+            if existing.state == "active" &&
+               existing.track_id == input.track_id &&
+               existing.binding == binding &&
+               existing.keyword_fingerprint == input.keyword_fingerprint &&
+               existing.reply_text == reply.text &&
+               existing.max_age_hours == input.max_age_hours &&
+               existing.cooldown_hours == input.cooldown_hours &&
+               existing.daily_cap == input.daily_cap &&
+               existing.precedence == input.precedence &&
+               existing.name == input.name {
+                return inbox_rule_view(tx, existing, t)?
+            }
+            fail Invalid { reason: "This review_token was already used and the rule or state changed. Run ekg_inbox_rule_preview again." }
+        }
+
+        let expected = inbox_rule_review_token(issued, cfg, project, input, snap, reply)
+        if expected.is_empty() || !std.crypto.ct_eq(supplied, expected) {
+            fail Invalid { reason: "Preview is stale or arguments changed. Run ekg_inbox_rule_preview again before saving." }
+        }
+
+        let total_rules = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM inbox_reply_rules WHERE project=$project AND state<>'removed'
+            """)?
+        if total_rules >= INBOX_RULE_MAX_PER_PROJECT {
+            fail Invalid { reason: "Project limit of $INBOX_RULE_MAX_PER_PROJECT saved keyword rules reached. Remove an unused rule first." }
+        }
+
+        let duplicate = tx.scalar_opt<i64>(sql"""
+            SELECT id FROM inbox_reply_rules
+            WHERE project=$project AND account=${snap.account_id} AND track_id=${input.track_id}
+              AND keyword_fingerprint=${input.keyword_fingerprint} AND state='active'
+            LIMIT 1
+            """)?
+        if duplicate is .Some(dup_id) {
+            fail Invalid { reason: "An active keyword rule (#$dup_id) already covers these exact keywords in this scope. Pause or remove it first." }
+        }
+
+        let track_remote_id = if snap.tracked is .Some(tp) { tp.remote_id.clone() } else { "" }
+        let keywords_json = std.json.encode(input.keywords)
+        let saved = tx.returning_one<InboxReplyRuleRow>(sql"""
+            INSERT INTO inbox_reply_rules(
+                project, account, network, platform, track_id, track_remote_id, binding, approval_hash,
+                name, keywords_json, keyword_fingerprint, reply_text, max_age_hours, cooldown_hours,
+                daily_cap, precedence, state, revision, enabled_ms, watermark_inbox_id, watermark_created_ms,
+                paused_ms, pause_reason, created_ms, updated_ms
+            )
+            VALUES(
+                $project, ${snap.account_id}, ${snap.network}, ${snap.platform}, ${input.track_id},
+                $track_remote_id, $binding, $approval_hash, ${input.name}, $keywords_json,
+                ${input.keyword_fingerprint}, ${reply.text}, ${input.max_age_hours}, ${input.cooldown_hours},
+                ${input.daily_cap}, ${input.precedence}, 'active', 1, $t, ${snap.max_inbox_id}, $t,
+                0, '', $t, $t
+            )
+            RETURNING *
+            """)?
+        inbox_rule_view(tx, saved, t)?
+    })?
+}
+
+priv fn inbox_rule_change(cfg: Settings, project: str, v: std.json.Value, t: i64) -> InboxReplyRuleView
+    needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    if cfg.demo {
+        fail Invalid { reason: "Saved keyword reply rules are disabled in the demo" }
+    }
+    let id = integer(v, "id", 0)
+    if id <= 0 {
+        fail Invalid { reason: "Provide a positive saved rule id from ekg_inbox_rules" }
+    }
+    let action = get(v, "action").trim()
+    if !names("pause resume remove").contains(action) {
+        fail Invalid { reason: "Choose pause, resume or remove" }
+    }
+    if !(field(v, "confirm").as_bool() is .Some(true)) {
+        fail Invalid { reason: "Set confirm=true after approving this keyword rule change" }
+    }
+    let expected_revision = integer(v, "revision", 0)
+    if expected_revision < 0 {
+        fail Invalid { reason: "Invalid rule revision" }
+    }
+
+    sql.tx_write({ mut tx =>
+        let found = tx.query_opt<InboxReplyRuleRow>(sql"""
+            SELECT * FROM inbox_reply_rules WHERE project=$project AND id=$id
+            """)?
+        let rule = found ?? fail Invalid { reason: "Unknown keyword rule id in this project" }
+        if expected_revision > 0 && rule.revision != expected_revision {
+            fail Invalid { reason: "Rule #$id changed concurrently (revision ${rule.revision}). Inspect ekg_inbox_rules and retry." }
+        }
+        if rule.state == "removed" {
+            fail Invalid { reason: "Removed keyword rules cannot be modified or resumed" }
+        }
+        if action == "pause" {
+            if rule.state == "paused" {
+                fail Invalid { reason: "Keyword rule #$id is already paused" }
+            }
+            let updated = tx.returning_one<InboxReplyRuleRow>(sql"""
+                UPDATE inbox_reply_rules
+                SET state='paused', revision=revision+1, paused_ms=$t,
+                    pause_reason='Paused by owner', updated_ms=$t
+                WHERE project=$project AND id=$id AND revision=${rule.revision}
+                RETURNING *
+                """)?
+            return inbox_rule_view(tx, updated, t)?
+        }
+        if action == "remove" {
+            let updated = tx.returning_one<InboxReplyRuleRow>(sql"""
+                UPDATE inbox_reply_rules
+                SET state='removed', revision=revision+1, paused_ms=$t,
+                    pause_reason='Removed by owner', updated_ms=$t
+                WHERE project=$project AND id=$id AND revision=${rule.revision}
+                RETURNING *
+                """)?
+            return inbox_rule_view(tx, updated, t)?
+        }
+        // action == "resume": fail closed unless account, owner identity,
+        // tracked post, reply text and history are currently verified, and
+        // advance the watermark/enabled_ms to skip the entire pause/resume gap.
+        if rule.state == "active" {
+            fail Invalid { reason: "Keyword rule #$id is already active" }
+        }
+        let snap = inbox_rule_snapshot_in_tx(tx, cfg, project, rule.account, rule.track_id, "active")?
+        let reply = inbox_rule_check_reply_text(snap.network, snap.platform, rule.reply_text)?
+        let capability = inbox_rule_account_capability(
+            snap.connected_acct, snap.meta_acct, snap.disabled, snap.network, snap.platform, snap.tracked, snap.owner, t,
+        )
+        let blockers = inbox_rule_save_blockers(cfg, snap, capability, reply)
+        if !blockers.is_empty() {
+            fail Invalid { reason: "Cannot resume keyword rule #$id: ${inbox_rule_reason_summary(blockers)}" }
+        }
+        let .Some(acct) = snap.connected_acct else {
+            fail Invalid { reason: "Cannot resume keyword rule #$id: account disconnected" }
+        }
+        if snap.network != rule.network || snap.platform != rule.platform {
+            fail Invalid { reason: "Cannot resume keyword rule #$id: account network or platform changed" }
+        }
+        if rule.track_id > 0 {
+            let .Some(tp) = snap.tracked else {
+                fail Invalid { reason: "Cannot resume keyword rule #$id: tracked post is missing" }
+            }
+            if tp.active == 0 || tp.remote_id != rule.track_remote_id {
+                fail Invalid { reason: "Cannot resume keyword rule #$id: tracked post is inactive or changed" }
+            }
+        }
+        let duplicate = tx.scalar_opt<i64>(sql"""
+            SELECT id FROM inbox_reply_rules
+            WHERE project=$project AND account=${rule.account} AND track_id=${rule.track_id}
+              AND keyword_fingerprint=${rule.keyword_fingerprint} AND state='active' AND id<>${rule.id}
+            LIMIT 1
+            """)?
+        if duplicate is .Some(dup_id) {
+            fail Invalid { reason: "Cannot resume keyword rule #$id: active rule #$dup_id already covers these exact keywords in this scope" }
+        }
+        let binding = inbox_rule_account_binding(acct, snap.owner.self_key, snap.salt_value)
+        let next_watermark = std.num.max<i64>(rule.watermark_inbox_id, snap.max_inbox_id)
+        let next_created_wm = std.num.max<i64>(rule.watermark_created_ms, t)
+        let updated = tx.returning_one<InboxReplyRuleRow>(sql"""
+            UPDATE inbox_reply_rules
+            SET state='active',
+                binding=$binding,
+                revision=revision+1,
+                enabled_ms=$t,
+                watermark_inbox_id=$next_watermark,
+                watermark_created_ms=$next_created_wm,
+                pause_reason='',
+                updated_ms=$t
+            WHERE project=$project AND id=$id AND revision=${rule.revision}
+            RETURNING *
+            """)?
+        inbox_rule_view(tx, updated, t)?
+    })?
+}
