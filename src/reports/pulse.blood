@@ -1,0 +1,261 @@
+namespace ekg
+
+priv fn fmt(n: f64, decimals: u64) -> str { std.text.fmt_f64_fixed(n, decimals) }
+
+@derive(Copy, std.Json)
+priv struct Window { start: i64, end: i64 }
+
+priv fn window(range: str, t: i64) -> Window {
+    let width: i64 = match range {
+        "15m" => 15 * MINUTE
+        "1h" => HOUR
+        "6h" => 6 * HOUR
+        "7d" => 7 * DAY
+        "30d" => 30 * DAY
+        _ => DAY
+    }
+    Window { start: t - width, end: t }
+}
+
+@derive(std.Json, sql.Row)
+priv struct Totals {
+    signals: i64, last_ms: i64, requests: i64, failed: i64,
+    spans: i64, logs: i64, metrics: i64, errors: i64,
+    conversations:i64, events: i64, visitors: i64, views: i64, clicks: i64, social: i64,
+    checks: i64, down: i64, releases: i64, published: i64,activity_sessions:i64,loopback_actions:i64,
+}
+
+@derive(std.Json, sql.Row)
+priv struct Bucket {
+    slot: i64, requests: i64 = 0, errors: i64 = 0, events: i64 = 0, social: i64 = 0,
+    posts: i64 = 0, releases: i64 = 0, checks: i64 = 0, down: i64 = 0, latency: f64 = 0.0,
+}
+
+@derive(std.Json)
+priv struct Pulse {
+    project: str, window: Window, state: str, audience: str,coverage:LifeCoverage,
+    current: Totals, previous: Totals, p50_ms: f64, p95_ms: f64, p99_ms: f64,
+    error_pct: f64, uptime_pct: Option<f64>, open_incidents: i64, buckets: Vec<Bucket>,
+}
+
+priv fn percentage(a: i64, b: i64) -> f64 {
+    if b == 0 { return 0.0 }
+    100.0 * a.to_f64() / b.to_f64()
+}
+
+// Include remote-parent server spans in the same request population as
+// non-internal roots. All other spans remain visible in trace and service views.
+priv fn totals(project: str, w: Window) -> Totals needs { sql.Db } fails { sql.Error } {
+    sql"""
+        WITH ${local_server_children_cte_sql(project, w.start, w.end)}
+        SELECT count(*) AS signals,coalesce(max(s.at_ms),0) AS last_ms,
+        count(*) FILTER (WHERE ${project_entry_request_sql("s")}) AS requests,
+        count(*) FILTER (WHERE s.level IN ('error','fatal') AND ${project_entry_request_sql("s")}) AS failed,
+        count(*) FILTER (WHERE s.kind='span') AS spans,
+        count(*) FILTER (WHERE s.kind='log') AS logs,
+        count(*) FILTER (WHERE s.kind='metric') AS metrics,
+        count(*) FILTER (WHERE s.level IN ('error','fatal')) AS errors,
+        count(*) FILTER (WHERE s.kind='conversation') AS conversations,
+        count(*) FILTER (WHERE s.kind='event') AS events,
+        count(DISTINCT nullif(s.session_id,'')) AS visitors,
+        count(DISTINCT nullif(s.session_id,'')) FILTER (WHERE s.kind IN ('pageview','event','click')) AS activity_sessions,
+        count(*) FILTER (WHERE s.kind IN ('pageview','event','click') AND s.source IN (
+            SELECT 'browser.'||code FROM browser_sites WHERE project=$project AND (
+                origin LIKE 'http://127.0.0.1:%' OR origin LIKE 'http://localhost:%' OR origin LIKE 'http://[::1]:%'
+                OR origin LIKE 'https://localhost:%' OR origin LIKE 'https://127.0.0.1:%' OR origin LIKE 'https://[::1]:%'
+                OR origin IN ('http://localhost','http://127.0.0.1','https://localhost','https://127.0.0.1','http://[::1]','https://[::1]')
+            ))) AS loopback_actions,
+        count(*) FILTER (WHERE s.kind='pageview') AS views,
+        count(*) FILTER (WHERE s.kind='click') AS clicks,
+        count(*) FILTER (WHERE s.kind='social') AS social,
+        count(*) FILTER (WHERE s.kind='check') AS checks,
+        count(*) FILTER (WHERE s.kind='check' AND s.level='error') AS down,
+        count(*) FILTER (WHERE s.kind='deploy') AS releases,
+        count(*) FILTER (WHERE s.kind='post' AND s.name IN ('sent','simulated')) AS published
+        FROM signals s LEFT JOIN local_children lc ON lc.child_id=s.id
+        WHERE s.project=$project AND s.at_ms>=${w.start} AND s.at_ms<${w.end}
+        """.query_one<Totals>()?
+}
+
+priv fn chart(project: str, w: Window, slots: i64) -> Vec<Bucket> needs { sql.Db } fails { sql.Error } {
+    let width = std.num.max<i64>(1, (w.end - w.start + slots - 1) / slots)
+    let values = sql"""
+        WITH ${local_server_children_cte_sql(project, w.start, w.end)}
+        SELECT CAST((s.at_ms-${w.start})/$width AS INTEGER) AS slot,
+        count(*) FILTER (WHERE ${project_entry_request_sql("s")}) AS requests,
+        count(*) FILTER (WHERE s.level IN ('error','fatal')) AS errors,
+        count(*) FILTER (WHERE s.kind IN ('event','click','pageview','conversation')) AS events,
+        count(*) FILTER (WHERE s.kind='social') AS social,
+        count(*) FILTER (WHERE s.kind='post' AND s.name IN ('sent','simulated')) AS posts,
+        count(*) FILTER (WHERE s.kind='deploy') AS releases,
+        count(*) FILTER (WHERE s.kind='check') AS checks,
+        count(*) FILTER (WHERE s.kind='check' AND s.level='error') AS down,
+        coalesce(avg(s.value) FILTER (WHERE ${project_entry_request_sql("s")}),0.0) AS latency
+        FROM signals s LEFT JOIN local_children lc ON lc.child_id=s.id
+        WHERE s.project=$project AND s.at_ms>=${w.start} AND s.at_ms<${w.end}
+        GROUP BY 1 ORDER BY 1
+        """.query_as<Bucket>()?
+    let result: Vec<Bucket> = []
+    let idx: u64 = 0
+    for i in 0..slots.to_u64() {
+        if idx < values.len() && values[idx].slot == i.to_i64() {
+            result.push(values[idx].clone())
+            idx += 1
+        } else { result.push(Bucket { slot: i.to_i64() }) }
+    }
+    result
+}
+
+@derive(sql.Row,Copy)
+priv struct PulseLatency { p50:f64, p95:f64, p99:f64 }
+
+// Rank the entire sample once. Computing the population inside the same
+// query also keeps ranks valid during concurrent exports and retention.
+priv fn pulse_latency(project:str,w:Window) -> PulseLatency needs {sql.Db} fails {sql.Error} {
+    sql"""
+        WITH ${local_server_children_cte_sql(project,w.start,w.end)}, ranked AS (
+            SELECT s.value,row_number() OVER (ORDER BY s.value) AS r,count(*) OVER () AS n
+            FROM signals s LEFT JOIN local_children lc ON lc.child_id=s.id
+            WHERE s.project=$project AND s.kind='span' AND ${project_entry_span_sql("s")}
+              AND s.at_ms>=${w.start} AND s.at_ms<${w.end}
+        )
+        SELECT coalesce(max(value) FILTER (WHERE r=(n*50+99)/100),0.0) AS p50,
+               coalesce(max(value) FILTER (WHERE r=(n*95+99)/100),0.0) AS p95,
+               coalesce(max(value) FILTER (WHERE r=(n*99+99)/100),0.0) AS p99
+        FROM ranked
+        """.query_one<PulseLatency>()?
+}
+
+priv fn pulse(project: str, w: Window) -> Pulse needs { sql.Db } fails { sql.Error } {
+    let c = totals(project, w)?
+    let previous = totals(project, Window { start: w.start - (w.end - w.start), end: w.start })?
+    let incidents = sql"SELECT count(*) FROM incidents WHERE project=$project AND closed_ms=0".scalar<i64>()?
+    let error_pct = percentage(c.failed, c.requests)
+    let coverage=life_coverage(project,w,c,previous)?
+    let degraded = coverage.environments.any({g => health_environment(g.environment) && g.failed>0 && g.error_pct>=5.0})
+    let sparse_sample = c.requests < PULSE_REQUEST_FLOOR || coverage.production_low_sample ||
+                        (coverage.production_requests==0 && coverage.unknown_low_sample)
+    let state = if incidents > 0 { "incident" }
+                else if c.signals == 0 { "waiting" }
+                else if (c.failed > 0 && error_pct >= 5.0) || degraded || (c.checks > 0 && c.down == c.checks) { "degraded" }
+                else if c.requests + c.checks + c.metrics + c.logs + c.spans == 0 { "unmeasured" }
+                else if c.errors > 0 || c.down>0 { "watch" }
+                else if coverage.non_production_only { "non-production" }
+                else if c.requests+c.checks==0 { "observed" }
+                else if sparse_sample && c.checks<2 { "early" }
+                else { "healthy" }
+    let post_reads = sql"""
+        SELECT count(*) FROM tracked_posts WHERE project=$project AND success_ms>0 AND success_ms>=${w.start} AND success_ms<${w.end}
+        """.scalar<i64>()?
+    let audience = if coverage.local_activity_only { "local only" }
+                   else if c.conversations>0 || c.activity_sessions>1 { "active" }
+                   else if c.events + c.visitors + c.views + c.clicks > 0 { "observed" }
+                   else if c.social > 0 || post_reads > 0 { "observed" }
+                   else { "quiet" }
+    let uptime: Option<f64> = if c.checks > 0 { .Some(percentage(c.checks - c.down, c.checks)) } else { .None }
+    let latency = pulse_latency(project,w)?
+    Pulse {
+        project: project.clone(), window: w, state, audience, coverage, current: c.clone(), previous, error_pct,
+        p50_ms: latency.p50, p95_ms: latency.p95, p99_ms: latency.p99, uptime_pct: uptime, open_incidents: incidents,
+        buckets: chart(project, w, 48)?,
+    }
+}
+
+@derive(sql.Row, std.Json)
+priv struct ServiceStats {
+    source: str, spans: i64, errors: i64, logs: i64, mean_ms: f64, max_ms: f64, last_ms: i64,
+}
+
+priv fn services(project: str, w: Window) -> Vec<ServiceStats> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT source,count(*) FILTER (WHERE kind='span') AS spans,
+        count(*) FILTER (WHERE level IN ('error','fatal')) AS errors,count(*) FILTER (WHERE kind='log') AS logs,
+        coalesce(avg(value) FILTER (WHERE kind='span'),0.0) AS mean_ms,
+        coalesce(max(value) FILTER (WHERE kind='span'),0.0) AS max_ms,
+        max(at_ms) AS last_ms FROM signals WHERE project=$project AND at_ms>=${w.start} AND at_ms<${w.end}
+        AND kind IN ('span','log','metric','heartbeat') GROUP BY source ORDER BY spans DESC,errors DESC LIMIT 200
+        """.query_as<ServiceStats>()?
+}
+
+@derive(sql.Row, std.Json)
+priv struct Edge { upstream: str, downstream: str, calls: i64, errors: i64, mean_ms: f64 }
+
+// Attribute each edge to the child start time. The matching parent can be
+// earlier or exported later. Read children first so the partial trace/span
+// lookup stays indexed even on projects with many nested calls.
+priv fn service_edges_sql(project:str,w:Window,scope:sql.Query) -> sql.Query {
+    sql"""
+        distinct_edges AS (
+            SELECT c.id,c.trace_id,c.span_id,c.source AS downstream,min(p.source) AS upstream,
+                c.value AS ms,CASE WHEN c.level IN ('error','fatal') THEN 1 ELSE 0 END AS failed
+            FROM signals c CROSS JOIN signals p
+              ON p.project=$project AND p.kind='span' AND p.trace_id<>'' AND p.span_id<>''
+             AND p.trace_id=c.trace_id AND p.span_id=c.parent_id AND p.source<>c.source
+            WHERE c.project=$project AND c.kind='span' AND c.at_ms>=${w.start} AND c.at_ms<${w.end}
+              AND c.trace_id<>'' AND c.parent_id<>'' AND c.parent_id<>c.span_id AND ($scope)
+            GROUP BY c.id
+        ), edge_exports AS (
+            SELECT *,row_number() OVER (PARTITION BY upstream,downstream,trace_id,span_id,
+                CASE WHEN span_id='' THEN id ELSE 0 END ORDER BY id) AS export_number
+            FROM distinct_edges
+        ), edges AS (SELECT * FROM edge_exports WHERE export_number=1)
+        """
+}
+
+priv fn service_map(project: str, w: Window) -> Vec<Edge> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        WITH ${service_edges_sql(project,w,sql"1")}
+        SELECT upstream,downstream,count(*) AS calls,sum(failed) AS errors,avg(ms) AS mean_ms
+        FROM edges GROUP BY upstream,downstream ORDER BY calls DESC,upstream,downstream LIMIT 200
+        """.query_as<Edge>()?
+}
+
+@derive(sql.Row, std.Json)
+priv struct Series {
+    source: str, name: str, unit: str, samples: i64, low: f64, high: f64, mean: f64,
+    initial: f64, latest: f64, at_ms: i64,
+    previous_samples:i64,baseline_window:str,baseline:Option<f64>,baseline_ms:Option<i64>,delta:Option<f64>,
+}
+
+priv fn series(project: str, w: Window, kind: str) -> Vec<Series> needs { sql.Db } fails { sql.Error } {
+    if kind=="social" {return social_measurements(project,w)?}
+    sql"""
+        SELECT source,name,unit,count(*) AS samples,min(value) AS low,max(value) AS high,
+        avg(value) AS mean,min(first_sample) AS initial,min(last_sample) AS latest,max(at_ms) AS at_ms,
+        0 AS previous_samples,CASE WHEN count(*)>1 THEN 'current' ELSE 'none' END AS baseline_window,
+        CASE WHEN count(*)>1 THEN min(first_sample) END AS baseline,
+        CASE WHEN count(*)>1 THEN min(at_ms) END AS baseline_ms,
+        CASE WHEN count(*)>1 THEN min(last_sample)-min(first_sample) END AS delta
+        FROM (
+            SELECT source,name,unit,value,at_ms,
+            first_value(value) OVER (PARTITION BY source,name,unit ORDER BY at_ms,id) AS first_sample,
+            first_value(value) OVER (PARTITION BY source,name,unit ORDER BY at_ms DESC,id DESC) AS last_sample
+            FROM signals WHERE project=$project AND kind=$kind AND at_ms>=${w.start} AND at_ms<${w.end}
+                AND ${recorded_metric()}
+        ) GROUP BY source,name,unit ORDER BY source,name,unit LIMIT 300
+        """.query_as<Series>()?
+}
+
+@derive(sql.Row, std.Json)
+priv struct Campaign {
+    campaign: str, published: i64, conversations:i64, clicks: i64, views: i64, users: i64, events: i64, errors: i64, last_ms: i64,
+}
+
+priv fn campaigns(project: str, w: Window) -> Vec<Campaign> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT campaign,count(*) FILTER (WHERE kind='post' AND name IN ('sent','simulated')) AS published,
+        count(*) FILTER (WHERE kind='conversation') AS conversations,
+        count(*) FILTER (WHERE kind='click') AS clicks,count(*) FILTER (WHERE kind='pageview') AS views,
+        count(DISTINCT nullif(session_id,'')) AS users,count(*) FILTER (WHERE kind='event') AS events,
+        count(*) FILTER (WHERE level IN ('error','fatal')) AS errors,max(at_ms) AS last_ms
+        FROM signals WHERE project=$project AND at_ms>=${w.start} AND at_ms<${w.end} AND campaign<>''
+        GROUP BY campaign ORDER BY last_ms DESC LIMIT 100
+        """.query_as<Campaign>()?
+}
+
+@derive(sql.Row, std.Json)
+priv struct Visit { session_id: str, first_ms: i64, last_ms: i64, events: i64, errors: i64, campaign: str }
+
+priv fn visits(project: str, w: Window) -> Vec<Visit> needs { sql.Db } fails { sql.Error } {
+    identity_sessions(sql"project=$project AND at_ms>=${w.start} AND at_ms<${w.end}",200)?
+}

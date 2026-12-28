@@ -1,0 +1,351 @@
+namespace ekg
+
+priv const MAX_BATCH: u64 = 4096
+priv const MAX_BODY: u64 = 4194304
+
+priv struct Invalid { reason: str }
+
+priv fn quoted(s: str) -> std.json.Value { .Str(s.clone()) }
+
+// SDKs use different word separators for the same credential fields.
+priv fn credential_alias(k: str) -> bool {
+    if !k.contains("key") && !k.contains("connection") { return false }
+    let compact=k.replace("_","").replace("-","").replace(".","").replace(" ","")
+    compact.contains("apikey") || compact.contains("privatekey") ||
+        compact.contains("accesskey") || compact.contains("connectionstring")
+}
+
+priv fn sensitive(key: str) -> bool {
+    let k = lower(key)
+    ai_content(k) || private_mcp_attribute(k) || k.contains("password") || k.contains("passwd") || k.contains("secret") ||
+    k.contains("authorization") || k.contains("cookie") || k.contains("token") ||
+    credential_alias(k) || k == "url.query" ||
+    k.starts_with("db.query.parameter") || k.starts_with("db.statement.parameter") ||
+    k == "db.parameters" || k == "db.query.arguments"
+}
+
+priv fn route_label(s:str) -> str {
+    let end=std.num.min<u64>(s.find("?") ?? s.len(),s.find("#") ?? s.len())
+    short(s,end)
+}
+
+// Only the last word of a possible compound credential needs to survive
+// nested objects or OTLP's KeyValue / AnyValue envelope.
+priv fn credential_prefix(key:str) -> str {
+    let k=lower(key)
+    if k.ends_with("api") {return "api"}
+    if k.ends_with("private") {return "private"}
+    if k.ends_with("access") {return "access"}
+    if k.ends_with("connection") {return "connection"}
+    ""
+}
+
+priv fn clean_value(key: str, value: std.json.Value, depth: u64, agent:bool=false, prefix:str="", kvlist:bool=false) -> std.json.Value {
+    if depth<16 && usage_counter(key) && token_count(value)>=0 {return value.clone()}
+    if depth >= 16 || sensitive(key) || (agent && agent_payload(key)) { return quoted("[redacted]") }
+    if query_attribute(key) || key == "db.query.summary" {
+        return quoted(query_shape(value.as_str() ?? ""))
+    }
+    if value is .Object { keys, values } {
+        let obj = std.json.object()
+        let protect=agent || (depth==0 && private_agent_context(keys))
+        let field_key=get(value,"key")
+        let hidden=sensitive(field_key) || query_attribute(field_key) || (protect && agent_payload(field_key)) ||
+            (!prefix.is_empty() && credential_alias("$prefix.${lower(field_key)}"))
+        for i in 0..keys.len() {
+            let leaf=keys[i]
+            // An OTLP scalar type is metadata. Only its logical key can be secret.
+            let wrapper=(kvlist && leaf=="key") ||
+                (leaf=="stringValue" && (key=="value" || key=="values"))
+            let nested=!wrapper && !prefix.is_empty() && credential_alias("$prefix.${lower(leaf)}")
+            if (hidden && lower(leaf)=="value") || nested {
+                obj.push(leaf,quoted("[redacted]"))
+                continue
+            }
+            let next=if leaf=="value" && !field_key.is_empty() {credential_prefix(field_key)}
+                else if leaf=="kvlistValue" || leaf=="arrayValue" || leaf=="values" {prefix}
+                else {credential_prefix(leaf)}
+            obj.push(leaf,clean_value(leaf,values[i],depth+1,protect,next,key=="kvlistValue" && leaf=="values"))
+        }
+        return obj.finish()
+    }
+    if value is .List(xs) {
+        let out: Vec<std.json.Value> = []
+        for i in 0..xs.len() { out.push(clean_value(key,xs[i],depth+1,agent,prefix,kvlist)) }
+        return .List(out.items)
+    }
+    if value.as_str() is .Some(s) {
+        if s.starts_with("https://") || s.starts_with("http://") || key == "http.target" {
+            return quoted(route_label(s))
+        }
+    }
+    value.clone()
+}
+
+priv fn generic_signal(v: std.json.Value, project: str, t: i64) -> Signal fails { Invalid } {
+    let kind = first(get(v, "kind"), "event")
+    if !(kind == "event" || kind == "log" || kind == "span" || kind == "metric" ||
+         kind == "social" || kind == "deploy" || kind == "heartbeat" || kind == "pageview" || kind == "click") {
+        fail Invalid { reason: "Unknown signal kind" }
+    }
+    let attrs = field(v, "attrs")
+    if !attrs.is_null() && !attrs.is_object() { fail Invalid { reason: "attrs must be an object" } }
+    if !field(v, "at_ms").is_null() && integer(v, "at_ms", -1) < 1 {
+        fail Invalid { reason: "at_ms must be a positive Unix timestamp in milliseconds" }
+    }
+    if !field(v, "value").is_null() && field(v, "value").as_f64().is_none() {
+        fail Invalid { reason: "value must be a number" }
+    }
+    let name = first(get(v, "name"), get(v, "message"))
+    if !field(v, "name").is_null() && !field(v, "name").is_str() {
+        fail Invalid { reason: "name must be text" }
+    }
+    if kind == "span" { name = db_name(name,attrs) }
+    if kind == "pageview" || kind == "click" { name=route_label(name) }
+    let s = Signal {
+        project: project.clone(), at_ms: integer(v, "at_ms", t), kind: kind.clone(),
+        source: first(get(v, "source"), "app"), name, level: lower(first(get(v, "level"), "info")),
+        value: decimal(v, "value", 1.0), unit: first(get(v, "unit"), if kind == "span" { "ms" } else { "" }),
+        trace_id: get(v, "trace_id"), span_id: get(v, "span_id"), parent_id: get(v, "parent_id"),
+        campaign: get(v, "campaign"), session_id: get(v, "session_id"),
+        attrs: if attrs.is_null() { "{}" } else { clean_value("", attrs, 0).encode() },
+    }
+    if !valid_signal(s) || (kind == "span" && s.value < 0.0) {
+        fail Invalid { reason: "Invalid signal. Check name, time, value and field lengths" }
+    }
+    s
+}
+
+priv fn generic_batch(root: std.json.Value, project: str, t: i64) -> Vec<Signal> fails { Invalid } {
+    if root.is_object() { return [generic_signal(root, project, t)?] }
+    if !root.is_array() || root.len() < 1 || root.len() > MAX_BATCH {
+        fail Invalid { reason: "Send an object or up to $MAX_BATCH objects" }
+    }
+    let out: Vec<Signal> = []
+    for item in items(root) { out.push(generic_signal(item, project, t)?) }
+    out
+}
+
+priv fn attr_value(v: std.json.Value, depth: u64) -> std.json.Value {
+    if depth >= 12 { return quoted("[truncated]") }
+    for k in ["stringValue", "intValue", "boolValue", "doubleValue", "bytesValue"] {
+        if v.get_view(k) is .Some(x) { return x.to_owned() }
+    }
+    if v.get_view("arrayValue") is .Some(list) {
+        let vs: Vec<std.json.Value> = []
+        for item in items(field(list, "values")) { vs.push(attr_value(item, depth + 1)) }
+        return .List(vs.items)
+    }
+    if v.get_view("kvlistValue") is .Some(list) {
+        let obj = std.json.object()
+        for pair in items(field(list, "values")) {
+            obj.push(get(pair, "key"), attr_value(field(pair, "value"), depth + 1))
+        }
+        return obj.finish()
+    }
+    .Null
+}
+
+priv fn add_attrs(mut obj: std.json.ObjectBuilder, node: std.json.Value, metric:bool=false, log:bool=false) {
+    for p in items(field(node, "attributes")) {
+        let k = get(p, "key")
+        if metric && metric_reserved(k) { k="label.$k" }
+        if log && (k=="otel.event_name" || k=="otel.log.body" || k=="otel.flags" ||
+                   k=="otel.severity_number" || k=="otel.observed_ns" || k=="otel.dropped_attributes_count") {
+            k="attribute.$k"
+        }
+        if !k.is_empty() { obj.push(k, attr_value(field(p, "value"), 0)) }
+    }
+}
+
+priv fn attrs_for(resource: std.json.Value, scope: std.json.Value, v: std.json.Value, metric:bool=false, log:bool=false) -> std.json.ObjectBuilder {
+    let obj = std.json.object()
+    add_attrs(mut obj, resource,metric,log)
+    if !get(scope, "name").is_empty() { obj.push("otel.scope.name", field(scope, "name")) }
+    if !get(scope, "version").is_empty() { obj.push("otel.scope.version", field(scope, "version")) }
+    add_attrs(mut obj, v,metric,log)
+    obj
+}
+
+priv fn otel_base(project: str, at: i64, v: std.json.Value, attrs: std.json.Value) -> Signal {
+    Signal {
+        project: project.clone(), at_ms: at, kind: "", name: "",
+        source: short(first(get(attrs, "service.name"), "unknown_service"), 256),
+        trace_id: lower(get(v, "traceId")), span_id: lower(get(v, "spanId")),
+        parent_id: lower(get(v, "parentSpanId")), session_id: get(attrs, "session.id"),
+        campaign: first(get(attrs, "utm.campaign"), get(attrs, "campaign")),
+        attrs: encoded_otel_attrs(attrs),
+    }
+}
+
+// A malformed request fails before storage. A valid request can contain
+// individually invalid records. Keep the original input order and count all
+// records, including rejected points, against the same batch limit.
+priv struct OtelBatch {
+    signals:Vec<Signal> = [], invalid:u64=0, fields:u64=0,
+}
+
+priv fn otel_accept(mut batch:OtelBatch,move s:Signal) {
+    if valid_signal(s) {batch.signals.push(move s)}
+    else {batch.fields+=1}
+}
+
+priv fn otel_room(batch:OtelBatch,n:u64) fails {Invalid} {
+    if batch.signals.len()+batch.invalid+batch.fields+n>MAX_BATCH {
+        fail Invalid {reason:"Too many signals. Split the request into batches of at most $MAX_BATCH records."}
+    }
+}
+
+priv fn otel_array(v:std.json.Value,key:str) -> Vec<std.json.Value> fails {Invalid} {
+    if !v.is_object() {fail Invalid {reason:"Expected an OTLP object"}}
+    let .Some(raw)=v.get_view(key) else {return []}
+    if !raw.is_array() {fail Invalid {reason:"Expected an array for OTLP $key"}}
+    items(raw)
+}
+
+priv fn log_level(v: std.json.Value) -> str {
+    let n = integer(v, "severityNumber", 0)
+    let txt = lower(get(v, "severityText"))
+    if n >= 21 || txt.starts_with("fatal") { return "fatal" }
+    if n >= 17 || txt.starts_with("err") || txt == "critical" { return "error" }
+    if n >= 13 || txt.starts_with("warn") { return "warn" }
+    if n >= 9 { return "info" }
+    if n >= 5 { return "debug" }
+    if n >= 1 { return "trace" }
+    first(txt, "info")
+}
+
+priv fn nano_ms(v: std.json.Value, key: str, fallback: i64) -> i64 {
+    let n = integer(v, key, 0)
+    if n > 0 { n / 1_000_000 } else { fallback }
+}
+
+priv fn decode_log(project: str, resource: std.json.Value, scope: std.json.Value, v: std.json.Value, t: i64) -> Signal {
+    let obj=attrs_for(resource,scope,v,false,true)
+    if v.get_view("severityText") is .Some(text) {obj.push("severity",text)}
+    let event=string(clean_value("",field(v,"eventName"),0))
+    if !event.is_empty() {obj.push("otel.event_name",quoted(event))}
+    for (key,target) in [("flags","otel.flags"),("droppedAttributesCount","otel.dropped_attributes_count"),
+            ("observedTimeUnixNano","otel.observed_ns"),("severityNumber","otel.severity_number")] {
+        let n=integer(v,key,0)
+        if n>0 && (key=="observedTimeUnixNano" || n<=4_294_967_295) {obj.push(target,std.json.Value.from_i64(n))}
+    }
+    let body=clean_value("",attr_value(field(v,"body"),0),0)
+    let rendered=string(body)
+    if body.is_object() || body.is_array() {
+        obj.push("otel.log.body",body)
+        // Never store a truncated JSON fragment outside the redaction tree.
+        if rendered.len()>8192 {rendered=first(event,"(structured log)")}
+    }
+    let at=nano_ms(v,"timeUnixNano",nano_ms(v,"observedTimeUnixNano",t))
+    let base=otel_base(project,at,v,obj.finish())
+    Signal {kind:"log",level:log_level(v),name:short(first(rendered,first(event,"(empty log)")),8192),..base}
+}
+
+priv fn valid_id(id: str, size: u64) -> bool {
+    id.len() == size && std.enc.is_lower_hex(id) && id.replace("0", "").len() > 0
+}
+
+priv fn decode_span(project: str, resource: std.json.Value, scope: std.json.Value, v: std.json.Value) -> Signal fails { Invalid } {
+    let start = integer(v, "startTimeUnixNano", 0)
+    let end = integer(v, "endTimeUnixNano", 0)
+    if start < 1 || end < start { fail Invalid { reason: "Invalid span timestamps" } }
+    let obj = attrs_for(resource, scope, v)
+    let status = field(v, "status")
+    obj.push("otel.span.kind", field(v, "kind"))
+    obj.push("otel.start_ns", std.json.Value.from_i64(start))
+    obj.push("otel.status", status)
+    for (input,key) in [("droppedEventsCount","otel.dropped_events_count"),
+        ("droppedAttributesCount","otel.dropped_attributes_count"),("droppedLinksCount","otel.dropped_links_count")] {
+        let count=integer(v,input,0)
+        if count>0 && count<=4_294_967_295 {obj.push(key,std.json.Value.from_i64(count))}
+    }
+    if v.get_view("events") is .Some(events) { obj.push("otel.events", events) }
+    if v.get_view("links") is .Some(links) { obj.push("otel.links", links) }
+    let attrs = obj.finish()
+    let error = inspect_status(get(status, "code")) == "error" ||
+        integer(attrs, "http.response.status_code", integer(attrs, "http.status_code", 0)) >= 500
+    let base = otel_base(project, start / 1_000_000, v, attrs)
+    if !valid_id(base.trace_id, 32) || !valid_id(base.span_id, 16) ||
+       (!base.parent_id.is_empty() && !valid_id(base.parent_id, 16)) {
+        fail Invalid { reason: "Invalid span or trace identifier" }
+    }
+    Signal {
+        kind: "span", name: db_name(get(v,"name"),attrs), level: if error { "error" } else { "info" },
+        value: (end - start).to_f64() / 1_000_000.0, unit: "ms", ..base
+    }
+}
+
+priv fn decode_metric(mut batch: OtelBatch, project: str, resource: std.json.Value, scope: std.json.Value, v: std.json.Value, t: i64) fails { Invalid } {
+    if !v.is_object() {fail Invalid {reason:"Expected an OTLP metric object"}}
+    let kind_found=false
+    for typ in ["gauge", "sum", "histogram", "exponentialHistogram", "summary"] {
+        let .Some(data) = v.get_view(typ) else { continue }
+        if kind_found {fail Invalid {reason:"Use exactly one data type per OTLP metric"}}
+        kind_found=true
+        let points=otel_array(data,"dataPoints")?
+        otel_room(batch,points.len())?
+        for pt in points {
+            if !pt.is_object() {batch.invalid+=1;continue}
+            if (typ=="sum" || typ=="gauge") && integer(pt,"flags",0)%2==0 {
+                let has_double=!field(pt,"asDouble").is_null()
+                let has_int=!field(pt,"asInt").is_null()
+                if has_double==has_int {batch.invalid+=1;continue}
+            }
+            let obj = attrs_for(resource, scope, pt,true)
+            obj.push("otel.type", quoted(typ))
+            for key in ["aggregationTemporality", "isMonotonic"] {
+                if data.get_view(key) is .Some(x) { obj.push(key, x) }
+            }
+            for key in ["count", "sum", "min", "max", "explicitBounds", "bucketCounts", "quantileValues",
+                        "zeroCount", "positive", "negative", "scale", "zeroThreshold", "flags", "startTimeUnixNano"] {
+                if pt.get_view(key) is .Some(x) { obj.push(key, x) }
+            }
+            add_exemplars(mut obj,pt)
+            let count = decimal(pt, "count", 0.0)
+            let mean = if count > 0.0 { decimal(pt, "sum", 0.0) / count } else { 0.0 }
+            let val=if pt.get_view("asDouble").is_some() {decimal(pt,"asDouble",1.0e110)}
+                else if pt.get_view("asInt").is_some() {decimal(pt,"asInt",1.0e110)}
+                else {mean}
+            let base = otel_base(project, nano_ms(pt, "timeUnixNano", t), pt, obj.finish())
+            otel_accept(mut batch, Signal { kind: "metric", name: get(v, "name"), value: val, unit: get(v, "unit"), ..base })
+        }
+    }
+}
+
+priv fn otel_decode(kind:str,root:std.json.Value,project:str,t:i64) -> OtelBatch fails {Invalid} {
+    let suffix=if kind=="traces" {"Spans"} else if kind=="metrics" {"Metrics"} else {"Logs"}
+    let key=if kind=="traces" {"spans"} else if kind=="metrics" {"metrics"} else {"logRecords"}
+    if !root.is_object() || (root.len()>0 && !field(root,"resource$suffix").is_array()) {
+        fail Invalid {reason:"Expected an OTLP resource$suffix envelope"}
+    }
+    let batch=OtelBatch {}
+    for group in otel_array(root,"resource$suffix")? {
+        let resource=field(group,"resource")
+        if !resource.is_null() && !resource.is_object() {fail Invalid {reason:"Expected an OTLP resource object"}}
+        for set in otel_array(group,"scope$suffix")? {
+            let scope=field(set,"scope")
+            if !scope.is_null() && !scope.is_object() {fail Invalid {reason:"Expected an OTLP scope object"}}
+            let records=otel_array(set,key)?
+            if kind!="metrics" {otel_room(batch,records.len())?}
+            for v in records {
+                if kind=="metrics" {
+                    decode_metric(mut batch,project,resource,scope,v,t)?
+                } else if !v.is_object() {
+                    batch.invalid+=1
+                } else if kind=="traces" {
+                    let s=decode_span(project,resource,scope,v) catch {
+                        Invalid {..}=>{batch.invalid+=1;continue}
+                    }
+                    otel_accept(mut batch,move s)
+                } else {
+                    otel_accept(mut batch,decode_log(project,resource,scope,v,t))
+                }
+            }
+        }
+    }
+    if batch.signals.is_empty() && batch.invalid+batch.fields>0 {
+        fail Invalid {reason:otel_reason(kind,batch.invalid,batch.fields)}
+    }
+    batch
+}

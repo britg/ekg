@@ -1,0 +1,2827 @@
+namespace ekg
+
+// Pure, privacy-preserving exception classifier and deterministic issue
+// fingerprinting for native ekg signals (OTLP traces/logs, generic events,
+// and legacy error signals).
+//
+// Properties:
+// - Pure & total: no DB, filesystem, clock, network, or regex dependencies.
+// - Bounded: all untrusted inputs are capped in bytes, lines, events, and attrs.
+// - Deterministic: computes a versioned SHA-256 hex key via `content_digest`.
+// - Privacy-preserving: strips secrets, credentials, URLs, PII, filesystem paths,
+//   line numbers, build hashes, and stack traces from public summaries and keys.
+// - Dimension-preserving: always keeps `service` (source) and `kind` distinct.
+// - Backward-compatible: signals with no meaningful exception evidence fall back
+//   cleanly to deterministic `(service, kind, name)` identity.
+
+priv const EXCEPTION_KEY_VERSION: str = "ekg-issue-v1"
+
+priv const EXK_MAX_ATTRS_BYTES: u64 = 65_536
+priv const EXK_MAX_TEXT_BYTES: u64 = 8_192
+priv const EXK_MAX_STACK_BYTES: u64 = 32_768
+priv const EXK_MAX_STACK_LINES: u64 = 160
+priv const EXK_MAX_LINE_BYTES: u64 = 1_024
+priv const EXK_MAX_EVENTS: u64 = 64
+priv const EXK_MAX_EVENT_ATTRS: u64 = 64
+priv const EXK_MAX_SERVICE_BYTES: u64 = 256
+priv const EXK_MAX_KIND_BYTES: u64 = 24
+priv const EXK_MAX_TYPE_BYTES: u64 = 96
+priv const EXK_MAX_FRAME_BYTES: u64 = 128
+priv const EXK_MAX_MESSAGE_BYTES: u64 = 240
+priv const EXK_MAX_SUMMARY_BYTES: u64 = 160
+priv const EXK_MAX_TOKEN_COLONS: u64 = 8
+priv const EXK_MAX_COLON_SCAN_BYTES: u64 = 96
+
+@derive(Eq, Show, std.Json)
+priv struct ExceptionKey {
+    version: str,
+    key: str,
+    fingerprint: str,
+    service: str,
+    kind: str,
+    summary: str,
+    reason: str,
+    exception_type: str,
+    has_exception: bool,
+    legacy_fallback: bool,
+}
+
+priv struct ExkEvidence {
+    ex_type: str,
+    ex_message: str,
+    ex_stack: str,
+    code_function: str,
+    code_filepath: str,
+    code_namespace: str,
+    status_message: str,
+    http_method: str,
+    http_route: str,
+    has_structured_exception: bool,
+}
+
+priv struct ExkKeySpec {
+    service: str,
+    kind: str,
+    bucket: str,
+    part1: str,
+    part2: str = "",
+    part3: str = "",
+    summary: str,
+    reason: str,
+    exception_type: str = "",
+    has_exception: bool = false,
+    legacy_fallback: bool = false,
+}
+
+priv struct ExkFrame {
+    file: str,
+    func: str,
+    display_symbol: str,
+}
+
+// --- ASCII / UTF-8 byte classification helpers ---
+
+priv fn exk_is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn exk_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn exk_is_hex(b: u8) -> bool {
+    exk_is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn exk_is_alnum(b: u8) -> bool {
+    exk_is_alpha(b) || exk_is_digit(b)
+}
+
+priv fn exk_is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !exk_is_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn exk_is_all_hex(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !exk_is_hex(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn exk_next_utf8(s: str, i: u64) -> u64 {
+    let next = i + 1
+    while next < s.len() && (s.byte(next) & 0xc0) == 0x80 {
+        next += 1
+    }
+    next
+}
+
+priv fn exk_rfind_byte(s: str, target: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn exk_find(s: str, needle: str) -> Option<u64> {
+    try s.find(needle)
+}
+
+priv fn exk_find_from(s: str, needle: str, start: u64) -> Option<u64> {
+    try s.find_from(needle, start)
+}
+
+priv fn exk_bound(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    short(s, max_bytes)
+}
+
+// --- Secret, PII, dynamic token & filesystem path predicates ---
+
+priv fn exk_is_secret_key_leaf(k: str) -> bool {
+    if k.is_empty() { return false }
+    match k {
+        "password" | "passwd" | "pwd" | "secret" | "token" | "access_token" |
+        "refresh_token" | "id_token" | "api_key" | "apikey" | "api-key" | "x-api-key" |
+        "client_secret" | "private_key" | "authorization" | "proxy-authorization" |
+        "x-authorization" | "cookie" | "set-cookie" | "session_secret" |
+        "connection_string" | "dsn" | "auth_token" | "bearer_token" |
+        "signing_secret" | "webhook_secret" | "master_key" | "encryption_key" |
+        "database_url" | "redis_url" | "auth" | "jwt" | "session_id" | "sessionid" |
+        "csrf_token" | "xsrf_token" | "x-auth-token" | "x-access-token" | "x-csrf-token" |
+        "access_key" | "secret_key" | "secret_access_key" | "credential" | "credentials" => true
+        _ => k.ends_with("_secret") || k.ends_with("-secret") ||
+             k.ends_with("_token") || k.ends_with("-token") ||
+             k.ends_with("_password") || k.ends_with("-password") ||
+             k.ends_with("_passwd") || k.ends_with("-passwd") ||
+             k.ends_with("_api_key") || k.ends_with("-api-key") ||
+             k.ends_with("_apikey") || k.ends_with("-apikey") ||
+             k.ends_with("-key") ||
+             k.ends_with("_secret_key") || k.ends_with("_private_key") ||
+             k.ends_with("_access_key") || k.ends_with("_encryption_key") ||
+             k.ends_with("_master_key") || k.ends_with("_signing_key") ||
+             k.ends_with("_authorization") || k.ends_with("-authorization") ||
+             k.ends_with("_cookie") || k.ends_with("-cookie") ||
+             k.ends_with("_auth") || k.ends_with("-auth") ||
+             k.ends_with("_credential") || k.ends_with("-credential") ||
+             k.ends_with("_credentials") || k.ends_with("-credentials")
+    }
+}
+
+priv fn exk_is_secret_key(key: str) -> bool {
+    let k = lower(key.trim())
+    if k.is_empty() { return false }
+    if exk_is_secret_key_leaf(k) || credential_alias(k) { return true }
+    if exk_rfind_byte(k, '.') is .Some(dot) && dot + 1 < k.len() {
+        return exk_is_secret_key_leaf(k[dot + 1..k.len()].clone())
+    }
+    false
+}
+
+priv fn exk_is_full_line_secret_key(key: str) -> bool {
+    let k = lower(key.trim())
+    k.contains("cookie") || k.contains("authorization")
+}
+
+priv fn exk_is_pii_key_leaf(k: str) -> bool {
+    match k {
+        "email" | "e-mail" | "phone" | "phone_number" | "mobile" | "ssn" |
+        "social_security" | "username" | "user_name" | "full_name" | "first_name" |
+        "last_name" | "customer_name" | "address" | "street" | "ip" | "ip_address" |
+        "client_ip" | "remote_addr" | "x-forwarded-for" | "credit_card" |
+        "card_number" | "cvv" | "pan" | "dob" | "birth_date" | "national_id" |
+        "passport" => true
+        _ => k.ends_with("_email") || k.ends_with("_phone") || k.ends_with("_ssn") ||
+             k.ends_with("_address")
+    }
+}
+
+priv fn exk_is_pii_key(key: str) -> bool {
+    let k = lower(key.trim())
+    if k.is_empty() { return false }
+    if exk_is_pii_key_leaf(k) { return true }
+    if exk_rfind_byte(k, '.') is .Some(dot) && dot + 1 < k.len() {
+        return exk_is_pii_key_leaf(k[dot + 1..k.len()].clone())
+    }
+    false
+}
+
+priv fn exk_is_sensitive_kv_key(key: str) -> bool {
+    exk_is_secret_key(key) || exk_is_pii_key(key)
+}
+
+priv fn exk_is_secret_token(tok: str) -> bool {
+    if tok.len() >= 20 && tok.starts_with("eyJ") {
+        let dots: u64 = 0
+        for i in 0..tok.len() {
+            if tok.byte(i) == '.' { dots += 1 }
+        }
+        if dots >= 2 { return true }
+    }
+    for prefix in [
+        "sk_live_", "sk_test_", "rk_live_", "rk_test_", "pk_live_", "pk_test_", "whsec_",
+        "sk-proj-", "sk-ant-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+        "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxs-", "xoxr-", "xapp-", "ya29.", "npm_", "pypi-",
+        "shpat_", "shpca_", "shpss_", "sq0atp-", "sq0csp-", "EAAG",
+    ] {
+        if tok.starts_with(prefix) && tok.len() > prefix.len() + 3 { return true }
+    }
+    for prefix in ["sk-", "AKIA", "ASIA", "AIza", "SG.", "hf_"] {
+        if tok.starts_with(prefix) && tok.len() >= 16 { return true }
+    }
+    // High-entropy base64 / bearer-like opaque token (len >= 28 with upper, lower, digits,
+    // and real character-class mixing so structured service/class names are not falsely redacted)
+    if tok.len() >= 28 && !tok.contains("/") && !tok.contains("\\") && !tok.contains(":") {
+        let has_upper = false
+        let has_lower = false
+        let digits: u64 = 0
+        let seps: u64 = 0
+        let transitions: u64 = 0
+        let digit_alpha_transitions: u64 = 0
+        let prev_cls: u8 = 0
+        let all_tok = for i in 0..tok.len() {
+            let b = tok.byte(i)
+            let cls: u8 = 0
+            if b >= 'A' && b <= 'Z' { has_upper = true; cls = 1 }
+            else if b >= 'a' && b <= 'z' { has_lower = true; cls = 2 }
+            else if exk_is_digit(b) { digits += 1; cls = 3 }
+            else if b == '_' || b == '-' || b == '.' {
+                seps += 1
+                cls = 0
+            } else if b == '+' || b == '=' {
+                cls = 0
+            } else {
+                break false
+            }
+            if cls != 0 && prev_cls != 0 && cls != prev_cls {
+                transitions += 1
+                if cls == 3 || prev_cls == 3 {
+                    digit_alpha_transitions += 1
+                }
+            }
+            prev_cls = cls
+        } else { true }
+        if all_tok && has_upper && has_lower && digits >= 4 && seps <= 2 &&
+           transitions >= 8 && digit_alpha_transitions >= 2 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn exk_is_email(raw: str) -> bool {
+    let tok = raw.trim()
+    if tok.len() >= 2 && (tok.byte(0) == '<' && tok.byte(tok.len() - 1) == '>' ||
+        tok.byte(0) == '(' && tok.byte(tok.len() - 1) == ')') {
+        tok = tok[1..tok.len() - 1].clone()
+    }
+    let at = tok.find("@") ?? return false
+    if at == 0 || at + 4 > tok.len() { return false }
+    let local: view str = tok[0..at]
+    let domain: view str = tok[at + 1..tok.len()]
+    if domain.contains("@") || domain.starts_with(".") || domain.ends_with(".") { return false }
+    let last_dot: u64 = 0
+    let found_dot = false
+    for i in 0..domain.len() {
+        let b = domain.byte(i)
+        if b == '.' { last_dot = i; found_dot = true }
+        else if !(exk_is_alnum(b) || b == '-') { return false }
+    }
+    if !found_dot || domain.len() - last_dot < 3 { return false }
+    for i in (last_dot + 1)..domain.len() {
+        if !exk_is_alpha(domain.byte(i)) { return false }
+    }
+    for i in 0..local.len() {
+        let b = local.byte(i)
+        if !(exk_is_alnum(b) || b == '.' || b == '_' || b == '%' || b == '+' || b == '-') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn exk_is_uuid(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36u64 {
+        let b = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' { return false }
+        } else if !exk_is_hex(b) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn exk_is_ulid(s: str) -> bool {
+    if s.len() != 26 { return false }
+    let digits: u64 = 0
+    let letters: u64 = 0
+    for i in 0..26u64 {
+        let b = s.byte(i)
+        if exk_is_digit(b) { digits += 1 }
+        else if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') {
+            if b == 'I' || b == 'L' || b == 'O' || b == 'U' || b == 'i' || b == 'l' || b == 'o' || b == 'u' {
+                return false
+            }
+            letters += 1
+        } else {
+            return false
+        }
+    }
+    digits >= 4 && letters >= 4
+}
+
+priv fn exk_is_ipv4(raw: str) -> bool {
+    let host = raw.clone()
+    if exk_rfind_byte(host, ':') is .Some(colon) {
+        let port = host[colon + 1..host.len()].clone()
+        if exk_is_all_digits(port) && port.len() <= 5 {
+            host = host[0..colon].clone()
+        }
+    }
+    let parts = host.split(".")
+    if parts.len() != 4 { return false }
+    for p in parts {
+        if p.is_empty() || p.len() > 3 || !exk_is_all_digits(p) { return false }
+        let n = std.num.parse_u64(p) ?? return false
+        if n > 255 { return false }
+    }
+    true
+}
+
+priv fn exk_is_ipv6(raw: str) -> bool {
+    let s = raw.clone()
+    if s.starts_with("[") {
+        let close = s.find("]") ?? return false
+        s = s[1..close].clone()
+    }
+    if s.len() < 2 || !s.contains(":") { return false }
+    let colons: u64 = 0
+    let has_double = s.contains("::")
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ':' { colons += 1 }
+        else if !exk_is_hex(b) && b != '.' { return false }
+    }
+    if has_double { colons >= 2 } else { colons >= 4 }
+}
+
+priv fn exk_is_date_prefix_at(s: str, pos: u64) -> bool {
+    if pos + 10 > s.len() { return false }
+    let sep = s.byte(pos + 4)
+    if sep != '-' && sep != '/' { return false }
+    if s.byte(pos + 7) != sep { return false }
+    exk_is_digit(s.byte(pos)) && exk_is_digit(s.byte(pos + 1)) && exk_is_digit(s.byte(pos + 2)) &&
+    exk_is_digit(s.byte(pos + 3)) && exk_is_digit(s.byte(pos + 5)) && exk_is_digit(s.byte(pos + 6)) &&
+    exk_is_digit(s.byte(pos + 8)) && exk_is_digit(s.byte(pos + 9))
+}
+
+priv fn exk_is_date_prefix(s: str) -> bool {
+    exk_is_date_prefix_at(s, 0)
+}
+
+priv fn exk_is_time_token(s: str) -> bool {
+    if s.len() < 8 { return false }
+    if s.byte(2) != ':' || s.byte(5) != ':' { return false }
+    if !(exk_is_digit(s.byte(0)) && exk_is_digit(s.byte(1)) &&
+         exk_is_digit(s.byte(3)) && exk_is_digit(s.byte(4)) &&
+         exk_is_digit(s.byte(6)) && exk_is_digit(s.byte(7))) {
+        return false
+    }
+    for i in 8..s.len() {
+        let b = s.byte(i)
+        if !(exk_is_digit(b) || b == '.' || b == ',' || b == 'Z' || b == 'z' ||
+             b == '+' || b == '-' || b == ':') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn exk_is_iso_timestamp(s: str) -> bool {
+    if exk_is_date_prefix(s) {
+        if s.len() == 10 { return true }
+        let sep = s.byte(10)
+        if sep == 'T' || sep == 't' || sep == ' ' {
+            return exk_is_time_token(s[11..s.len()].clone())
+        }
+    }
+    exk_is_time_token(s)
+}
+
+priv fn exk_is_duration_or_size(s: str) -> bool {
+    if s.len() < 2 || !exk_is_digit(s.byte(0)) { return false }
+    let i: u64 = 0
+    let dots: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if exk_is_digit(b) { i += 1 }
+        else if b == '.' && dots == 0 && i + 1 < s.len() && exk_is_digit(s.byte(i + 1)) {
+            dots += 1
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i == 0 || i >= s.len() { return false }
+    let unit = lower(s[i..s.len()].clone())
+    match unit {
+        "ns" | "us" | "ms" | "s" | "sec" | "secs" | "m" | "min" | "mins" |
+        "h" | "hr" | "hrs" | "d" | "b" | "kb" | "mb" | "gb" | "tb" | "kib" | "mib" | "gib" => true
+        _ => false
+    }
+}
+
+priv fn exk_is_numeric_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    let start: u64 = 0
+    let first_b = s.byte(0)
+    if first_b == '-' || first_b == '+' || first_b == '#' || first_b == '$' {
+        start = 1
+    }
+    if start >= s.len() { return false }
+    let body = s[start..s.len()].clone()
+    if body.ends_with("%") && body.len() > 1 {
+        body = body[0..body.len() - 1].clone()
+    }
+    if body.starts_with("0x") || body.starts_with("0X") {
+        return body.len() >= 3 && exk_is_all_hex(body[2..body.len()].clone())
+    }
+    let digits: u64 = 0
+    let dashes: u64 = 0
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if exk_is_digit(b) { digits += 1 }
+        else if b == '.' || b == ',' { continue }
+        else if b == '-' { dashes += 1 }
+        else { return false }
+    }
+    if digits == 0 { return false }
+    // Allow plain numbers, decimals, and hyphenated digit runs (SSN/phone/card)
+    if dashes > 0 { return digits >= 6 }
+    true
+}
+
+priv fn exk_is_variable_id_segment(seg: str) -> bool {
+    if seg.is_empty() { return false }
+    if exk_is_uuid(seg) || exk_is_ulid(seg) || exk_is_all_digits(seg) { return true }
+    if seg.len() >= 6 && exk_is_all_hex(seg) { return true }
+    // Mixed alphanumeric IDs (e.g. "3N2k9L8p", "x9k2m7a1", "7d8f9c6b5")
+    if seg.len() >= 6 {
+        let digits: u64 = 0
+        let letters: u64 = 0
+        let all_alnum = for i in 0..seg.len() {
+            let b = seg.byte(i)
+            if exk_is_digit(b) { digits += 1 }
+            else if exk_is_alpha(b) { letters += 1 }
+            else { break false }
+        } else { true }
+        if all_alnum && digits >= 2 && letters >= 1 && (seg.len() >= 8 || exk_is_digit(seg.byte(0)) || digits >= 3) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn exk_is_build_hash_part(part: str) -> bool {
+    if part.is_empty() { return false }
+    if exk_is_uuid(part) || exk_is_ulid(part) { return true }
+    if part.len() >= 4 && exk_is_all_digits(part) { return true }
+    if part.len() >= 6 && exk_is_all_hex(part) { return true }
+    // Vite / Webpack / esbuild base62 content hashes (e.g. "Bf3k9XzQ") — single segment only
+    if part.len() >= 8 && part.len() <= 32 {
+        let upper: u64 = 0
+        let lower_c: u64 = 0
+        let digits: u64 = 0
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if b >= 'A' && b <= 'Z' { upper += 1 }
+            else if b >= 'a' && b <= 'z' { lower_c += 1 }
+            else if exk_is_digit(b) { digits += 1 }
+            else { return false }
+        }
+        if digits >= 1 && upper >= 1 && lower_c >= 1 { return true }
+        if digits >= 3 && (upper + lower_c) >= 2 { return true }
+    }
+    false
+}
+
+priv fn exk_match_url_scheme_at(low: str, pos: u64) -> u64 {
+    let tail: view str = low[pos..low.len()]
+    for scheme in [
+        "https://", "http://", "postgresql://", "postgres://", "mysql://",
+        "rediss://", "redis://", "mongodb+srv://", "mongodb://",
+        "amqps://", "amqp://", "wss://", "ws://", "ftp://", "s3://", "gs://", "file://",
+    ] {
+        if tail.starts_with(scheme) { return scheme.len() }
+    }
+    0
+}
+
+priv fn exk_is_file_extension(ext_low: str) -> bool {
+    match ext_low {
+        "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "py" | "go" | "rs" |
+        "java" | "kt" | "kts" | "rb" | "php" | "cs" | "cpp" | "cc" | "c" |
+        "h" | "hpp" | "swift" | "scala" | "blood" | "json" | "yaml" | "yml" |
+        "toml" | "xml" | "env" | "pem" | "key" | "crt" | "p12" | "log" |
+        "db" | "sqlite" | "sqlite3" | "sql" | "sock" | "pid" | "conf" |
+        "cfg" | "ini" | "sh" | "bash" | "wasm" | "map" | "txt" | "csv" | "bin" => true
+        _ => false
+    }
+}
+
+priv fn exk_strip_line_col_suffix(raw: str) -> str {
+    let s = raw.clone()
+    for _ in 0..2 {
+        let .Some(colon) = exk_rfind_byte(s, ':') else { break }
+        let tail = s[colon + 1..s.len()].clone()
+        if exk_is_all_digits(tail) && tail.len() <= 7 {
+            s = s[0..colon].clone()
+        } else {
+            break
+        }
+    }
+    s
+}
+
+priv fn exk_is_fs_path_token(raw: str) -> bool {
+    if raw.len() < 3 { return false }
+    let s = exk_strip_line_col_suffix(raw)
+    // Windows drive path: C:\... or C:/...
+    if s.len() >= 3 && exk_is_alpha(s.byte(0)) && s.byte(1) == ':' &&
+       (s.byte(2) == '\\' || s.byte(2) == '/') {
+        return true
+    }
+    if s.starts_with("./") || s.starts_with("../") || s.starts_with("~/") || s.starts_with(".\\") {
+        return true
+    }
+    let low = lower(s)
+    for root in [
+        "/users/", "/home/", "/var/", "/srv/", "/opt/", "/etc/", "/tmp/",
+        "/usr/", "/proc/", "/sys/", "/root/", "/mnt/", "/workspace/",
+        "/builds/", "/app/", "/private/", "/lib/", "/bin/", "/sbin/",
+        "/dev/", "/run/", "/data/", "/go/", "/node_modules/", "/dist/", "/build/",
+    ] {
+        if low.starts_with(root) { return true }
+    }
+    // Any slash/backslash path ending in a known source/config/data file extension
+    if low.contains("/") || low.contains("\\") {
+        if exk_rfind_byte(low, '.') is .Some(dot) {
+            if dot + 1 < low.len() {
+                let ext = low[dot + 1..low.len()].clone()
+                if exk_is_file_extension(ext) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn exk_is_http_status_context(prev_word: str) -> bool {
+    let w = lower(prev_word)
+    match w {
+        "http" | "status" | "status_code" | "statuscode" | "code" | "response" |
+        "returned" | "upstream" | "downstream" | "gateway" => true
+        _ => false
+    }
+}
+
+priv fn exk_is_http_status_code(tok: str) -> bool {
+    if tok.len() != 3 || !exk_is_all_digits(tok) { return false }
+    let n = std.num.parse_u64(tok) ?? return false
+    n >= 400 && n <= 599
+}
+
+priv fn exk_strip_pem_blocks(s: str) -> str {
+    let out = ""
+    let rest = s.clone()
+    for _ in 0..8 {
+        let start = rest.find("-----BEGIN ") ?? {
+            out.push(rest)
+            break
+        }
+        out.push(rest[0..start].clone())
+        out.push("<redacted>")
+        let after = rest[start + 11..rest.len()].clone()
+        let end_mark = exk_find(after, "-----END ")
+        if end_mark is .Some(pos) {
+            let tail = after[pos + 9..after.len()].clone()
+            if exk_find(tail, "-----") is .Some(cpos) {
+                rest = tail[cpos + 5..tail.len()].clone()
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+// --- Stack trace & frame normalization ---
+
+priv fn exk_strip_url_to_path(raw: str) -> str {
+    let s = raw.trim().replace("\\", "/")
+    // Strip query and fragment
+    let q = s.find("?") ?? s.len()
+    let h = s.find("#") ?? s.len()
+    let cut = std.num.min<u64>(q, h)
+    s = s[0..cut].clone()
+    // Strip scheme://authority
+    if exk_find(s, "://") is .Some(sep) {
+        let after = s[sep + 3..s.len()].clone()
+        let low = lower(s[0..sep].clone())
+        if low == "file" || low == "webpack" || low == "webpack-internal" || low == "turbopack" {
+            // file:///srv/app/... or webpack:///./src/...
+            s = after
+        } else {
+            // https://user:pass@cdn.example.com/assets/app.js -> /assets/app.js
+            let slash = after.find("/") ?? after.len()
+            s = after[slash..after.len()].clone()
+        }
+    }
+    // Strip Windows drive letter prefix like /C:/... or C:/...
+    if s.len() >= 3 && s.byte(0) == '/' && exk_is_alpha(s.byte(1)) && s.byte(2) == ':' {
+        s = s[3..s.len()].clone()
+    } else if s.len() >= 2 && exk_is_alpha(s.byte(0)) && s.byte(1) == ':' {
+        s = s[2..s.len()].clone()
+    }
+    s
+}
+
+priv fn exk_is_vendor_or_runtime(raw_file: str, raw_func: str) -> bool {
+    let f = lower(raw_file.trim().replace("\\", "/"))
+    let fn_low = lower(raw_func.trim())
+
+    if f == "<anonymous>" || f == "[native code]" || f == "native" || f == "native method" ||
+       f == "unknown source" || f == "<unknown>" || f == "eval" {
+        if fn_low.is_empty() || fn_low == "<anonymous>" || fn_low == "anonymous" || fn_low == "eval" {
+            return true
+        }
+    }
+
+    if f.starts_with("node:") || f.starts_with("internal/") || f.starts_with("<frozen ") ||
+       f.contains("webpack/bootstrap") || f.contains("/node_modules/") || f.starts_with("node_modules/") ||
+       f.contains("/site-packages/") || f.contains("/dist-packages/") || f.contains("/.venv/") ||
+       f.contains("/venv/") || f.contains("/virtualenv/") || f.contains("/usr/lib/") ||
+       f.contains("/usr/local/lib/") || f.contains("/lib/python") || f.contains("/lib/ruby/") ||
+       f.contains("/gems/") || f.contains("/vendor/bundle/") || f.contains("/vendor/") ||
+       f.contains("/pkg/mod/") || f.contains("/go/pkg/") || f.contains("/usr/local/go/src/") ||
+       f.contains("/goroot/") || f.contains("/.cargo/registry/") || f.contains("/.rustup/") ||
+       f.contains("/rustc/") || f.contains("/opentelemetry/") {
+        return true
+    }
+
+    for prefix in [
+        "java.", "javax.", "jakarta.", "sun.", "jdk.", "kotlin.", "kotlinx.", "scala.",
+        "org.springframework.", "org.apache.", "io.netty.", "io.grpc.", "io.opentelemetry.",
+        "com.fasterxml.", "org.hibernate.", "org.eclipse.jetty.", "org.junit.",
+        "node:internal", "module._", "function.module", "object.module",
+        "processticksandrejections", "nexttick", "runmicrotasks", "async_hooks",
+        "__webpack_require__", "runtime.", "runtime/", "net/http.", "syscall.", "reflect.",
+        "google.golang.org/grpc", "go.opentelemetry.io/",
+        "std::", "core::", "alloc::", "tokio::", "hyper::", "tower::", "axum::",
+        "actix_", "tonic::", "__rust_", "backtrace::",
+        "system.", "microsoft.aspnetcore.", "microsoft.extensions.", "grpc.",
+        "importlib", "asyncio.", "urllib3.", "requests.", "werkzeug.", "flask.",
+        "django.", "starlette.", "uvicorn.", "fastapi.", "opentelemetry.",
+    ] {
+        if fn_low.starts_with(prefix) { return true }
+    }
+    if fn_low.contains("java.base/") || fn_low.contains("java.sql/") || fn_low.contains("java.net.http/") {
+        return true
+    }
+    false
+}
+
+priv fn exk_normalize_filename_hashes(filename: str) -> str {
+    let clean = filename.trim()
+    if clean.is_empty() { return "" }
+    let parts = clean.split(".")
+    if parts.len() == 1 {
+        return exk_strip_dash_hash_suffix(clean)
+    }
+    // Keep extension (last part) if it looks like a short file extension
+    let last_idx = parts.len() - 1
+    let ext = parts[last_idx]
+    let keep_ext = ext.len() >= 1 && ext.len() <= 8 && exk_is_file_extension(lower(ext))
+    let stem_end = if keep_ext { last_idx } else { parts.len() }
+
+    let kept: Vec<str> = []
+    for i in 0..stem_end {
+        let part = parts[i]
+        if part.is_empty() { continue }
+        let low = lower(part)
+        if low == "chunk" || low == "min" || low == "bundle" { continue }
+        let stripped = exk_strip_dash_hash_suffix(part)
+        if !stripped.is_empty() && !exk_is_build_hash_part(stripped) {
+            kept.push(stripped)
+        }
+    }
+    let out = ""
+    for i in 0..kept.len() {
+        if i > 0 { out.push(".") }
+        out.push(kept[i])
+    }
+    if out.is_empty() {
+        if keep_ext { return "chunk.$ext" }
+        return ""
+    }
+    if keep_ext { "$out.$ext" } else { out }
+}
+
+priv fn exk_strip_dash_hash_suffix(stem: str) -> str {
+    let cur = stem.clone()
+    for _ in 0..3 {
+        let sep_pos: Option<u64> = .None
+        let i = cur.len()
+        while i > 0 {
+            i -= 1
+            let b = cur.byte(i)
+            if b == '-' || b == '_' {
+                sep_pos = .Some(i)
+                break
+            }
+        }
+        let .Some(pos) = sep_pos else { break }
+        if pos == 0 || pos + 1 >= cur.len() { break }
+        let tail = cur[pos + 1..cur.len()].clone()
+        if exk_is_build_hash_part(tail) {
+            cur = cur[0..pos].clone()
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+priv fn exk_is_code_anchor_dir(seg_low: str) -> bool {
+    match seg_low {
+        "src" | "dist" | "build" | "out" | "lib" | "internal" | "cmd" | "pkg" |
+        "packages" | "services" | "handlers" | "routes" | "controllers" |
+        "workers" | "jobs" | "pages" | "components" | "api" | "server" | "client" => true
+        _ => false
+    }
+}
+
+priv fn exk_is_deploy_root_dir(seg_low: str) -> bool {
+    match seg_low {
+        "var" | "task" | "www" | "srv" | "opt" | "app" | "workspace" | "work" |
+        "code" | "repo" | "project" | "projects" | "root" | "mnt" | "tmp" |
+        "private" | "current" | "dist" | "build" | "out" | "target" | "src" |
+        ".next" | "static" | "assets" | "public" | "chunks" | "js" | "go" |
+        "github" | "runner" | "deploy" | "deploys" | "release" | "releases" => true
+        _ => false
+    }
+}
+
+priv fn exk_normalize_frame_path(raw_file: str) -> str {
+    if raw_file.is_empty() { return "" }
+    let stripped = exk_strip_url_to_path(raw_file)
+    if stripped.is_empty() { return "" }
+
+    let raw_segs = stripped.split("/")
+    let segs: Vec<str> = []
+    for seg in raw_segs {
+        let t = seg.trim()
+        if t.is_empty() || t == "." || t == ".." { continue }
+        segs.push(t)
+    }
+    if segs.is_empty() { return "" }
+
+    // Never strip the final filename segment
+    let start: u64 = 0
+    let last = segs.len() - 1
+
+    // 1. Strip user home / CI workspace / release prefixes
+    if start + 1 < last {
+        let s0 = lower(segs[start])
+        if s0 == "users" || s0 == "home" {
+            start += 2
+            // If a code anchor appears shortly after the user's home dir (e.g. /Users/alice/dev/myshop/src/...)
+            let scan_end = std.num.min<u64>(start + 4, last)
+            for j in start..scan_end {
+                if exk_is_code_anchor_dir(lower(segs[j])) {
+                    start = j
+                    break
+                }
+            }
+        } else if s0 == "builds" && start + 3 <= last {
+            start += 3
+        } else if s0 == "go" && start + 1 < last && lower(segs[start + 1]) == "src" {
+            start += 2
+            if start + 3 <= last && segs[start].contains(".") {
+                start += 3
+            }
+        }
+    }
+
+    // 2. Strip leading deployment roots, release IDs, build dirs, and commit hashes
+    while start < last {
+        let seg = segs[start]
+        let low = lower(seg)
+        if low == "releases" && start + 1 < last {
+            start += 2
+            continue
+        }
+        if exk_is_deploy_root_dir(low) || exk_is_build_hash_part(seg) || exk_is_variable_id_segment(seg) {
+            start += 1
+            continue
+        }
+        if low.starts_with("v") && low.len() >= 2 && exk_is_digit(low.byte(1)) && low.contains(".") {
+            start += 1
+            continue
+        }
+        break
+    }
+
+    // 3. Normalize remaining segments and keep at most the last 2 meaningful segments
+    //    ("<module>/<file>") so arbitrary local/container repo root nesting never splits keys.
+    let norm_segs: Vec<str> = []
+    for i in start..segs.len() {
+        let seg = segs[i]
+        if i == last {
+            let norm_name = exk_normalize_filename_hashes(seg)
+            if !norm_name.is_empty() { norm_segs.push(norm_name) }
+        } else {
+            let low = lower(seg)
+            if exk_is_secret_token(seg) || exk_is_email(seg) || exk_is_variable_id_segment(seg) {
+                norm_segs.push("id")
+            } else if low != "dist" && low != "build" && low != "src" && low != "chunks" {
+                norm_segs.push(exk_strip_dash_hash_suffix(seg))
+            }
+        }
+    }
+
+    let keep_start = if norm_segs.len() > 2 { norm_segs.len() - 2 } else { 0 }
+    let joined = ""
+    for i in keep_start..norm_segs.len() {
+        if i > keep_start { joined.push("/") }
+        joined.push(norm_segs[i])
+    }
+    exk_bound(joined, EXK_MAX_FRAME_BYTES)
+}
+
+priv fn exk_is_generic_chunk_file(norm_file: str) -> bool {
+    let low = lower(norm_file)
+    low.is_empty() || low == "chunk.js" || low == "chunk.mjs" || low == "chunk.cjs" ||
+    low == "unknown" || low == "anonymous"
+}
+
+priv fn exk_normalize_frame_func(raw_func: str) -> str {
+    let s = raw_func.trim()
+    if s.is_empty() { return "" }
+
+    // Strip V8 alias "[as realName]" -> prefer alias name if present
+    if exk_find(s, "[as ") is .Some(as_pos) {
+        if exk_find_from(s, "]", as_pos + 4) is .Some(close_pos) {
+            let alias = s[as_pos + 4..close_pos].trim()
+            if !alias.is_empty() { s = alias }
+        }
+    }
+
+    // Strip leading qualifiers: async / new / bound / Object. / Module. / exports.
+    for _ in 0..3 {
+        if s.starts_with("async ") { s = s[6..s.len()].trim() }
+        else if s.starts_with("new ") { s = s[4..s.len()].trim() }
+        else if s.starts_with("bound ") { s = s[6..s.len()].trim() }
+        else if s.starts_with("Object.") { s = s[7..s.len()].trim() }
+        else if s.starts_with("Module.") { s = s[7..s.len()].trim() }
+        else if s.starts_with("exports.") { s = s[8..s.len()].trim() }
+        else { break }
+    }
+
+    // Strip Go/C#/.NET call arguments while preserving Go receiver like "(*Client).Charge"
+    if s.contains("(*") {
+        s = s.replace("(*", "").replace(")", "")
+    }
+    if exk_find(s, "(") is .Some(lp) {
+        s = s[0..lp].trim()
+    }
+
+    // Strip Go package path prefix before last "/" (e.g. "github.com/acme/shop/payments.Client.Charge" -> "payments.Client.Charge")
+    if exk_rfind_byte(s, '/') is .Some(slash) {
+        if slash + 1 < s.len() {
+            s = s[slash + 1..s.len()].trim()
+        }
+    }
+
+    // Strip Rust mangled hash suffix "::h<16hex>"
+    if exk_rfind_byte(s, ':') is .Some(c) {
+        if c >= 2 && s.byte(c - 1) == ':' && c + 1 < s.len() {
+            let tail = s[c + 1..s.len()].clone()
+            if tail.len() == 17 && tail.byte(0) == 'h' && exk_is_all_hex(tail[1..tail.len()].clone()) {
+                s = s[0..c - 1].clone()
+            }
+        }
+    }
+
+    // Strip JVM Spring CGLIB / Lambda dynamic proxies:
+    // "OrderController$$EnhancerBySpringCGLIB$$a1b2c3.create" -> "OrderController.create"
+    if exk_find(s, "$$") is .Some(dd) {
+        let head = s[0..dd].clone()
+        let rest = s[dd + 2..s.len()].clone()
+        if exk_rfind_byte(rest, '.') is .Some(dot) {
+            let method = rest[dot..rest.len()].clone()
+            s = "$head$method"
+        } else {
+            s = head
+        }
+    }
+
+    // Strip trailing Java lambda index "$0" / "$12"
+    if exk_rfind_byte(s, '$') is .Some(dlr) {
+        if dlr > 0 && exk_is_all_digits(s[dlr + 1..s.len()].clone()) {
+            s = s[0..dlr].clone()
+        }
+    }
+
+    // Keep only safe symbol characters and reject secrets/PII/URLs
+    let cleaned = ""
+    let i: u64 = 0
+    while i < s.len() && cleaned.len() < EXK_MAX_FRAME_BYTES {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f || b == ' ' || b == '/' || b == '\\' || b == '@' || b == '?' || b == '#' {
+            break
+        }
+        if b >= 0x80 {
+            let next = exk_next_utf8(s, i)
+            cleaned.push(s[i..next].clone())
+            i = next
+        } else {
+            cleaned.push(s[i..i + 1].clone())
+            i += 1
+        }
+    }
+
+    let low = lower(cleaned)
+    if low.is_empty() || low == "<anonymous>" || low == "anonymous" || low == "eval" ||
+       low == "<module>" || low == "module" || low == "global" || low == "async" ||
+       low == "unknown" || low == "<unknown>" || exk_is_secret_token(cleaned) ||
+       exk_is_email(cleaned) || exk_is_uuid(cleaned) {
+        return ""
+    }
+    cleaned
+}
+
+priv fn exk_try_build_app_frame(raw_file: str, raw_func: str) -> Option<ExkFrame> {
+    if exk_is_vendor_or_runtime(raw_file, raw_func) { return .None }
+    let norm_file = exk_normalize_frame_path(raw_file)
+    let norm_func = exk_normalize_frame_func(raw_func)
+    if norm_func.is_empty() && (norm_file.is_empty() || exk_is_generic_chunk_file(norm_file)) {
+        return .None
+    }
+    // Display symbol is strictly symbol-only (never a path, slash, or line number).
+    let display = if !norm_func.is_empty() && !norm_func.contains("/") && !norm_func.contains("\\") &&
+                     !norm_func.contains("@") && !exk_is_secret_token(norm_func) {
+        exk_bound(norm_func, 80)
+    } else {
+        ""
+    }
+    .Some(ExkFrame { file: norm_file, func: norm_func, display_symbol: display })
+}
+
+// Parse Python line: File "/app/payments/charge.py", line 42, in charge_card
+priv fn exk_parse_python_frame(trimmed: str) -> Option<(str, str)> {
+    if !trimmed.starts_with("File \"") { return .None }
+    let end_q = trimmed.find_from("\"", 6) ?? return .None
+    let file = trimmed[6..end_q].clone()
+    let func = ""
+    if exk_find_from(trimmed, ", in ", end_q) is .Some(in_pos) {
+        func = trimmed[in_pos + 5..trimmed.len()].trim()
+    }
+    .Some((file, func))
+}
+
+// Parse V8 / Java / .NET "at ..." frame
+priv fn exk_parse_at_line(trimmed: str) -> Option<(str, str)> {
+    let body = if trimmed.starts_with("at ") || trimmed.starts_with("at\t") {
+        trimmed[3..trimmed.len()].trim()
+    } else {
+        return .None
+    }
+    if body.is_empty() { return .None }
+
+    // .NET: "Acme.Payments.Charge(String id) in /srv/app/Payments.cs:line 42"
+    if exk_find(body, ") in ") is .Some(in_pos) {
+        let func = body[0..in_pos + 1].trim()
+        let file = body[in_pos + 5..body.len()].trim()
+        if exk_find(file, ":line ") is .Some(lp) {
+            file = file[0..lp].clone()
+        }
+        return .Some((exk_strip_line_col_suffix(file), func))
+    }
+
+    // "func (location)" (V8 or Java)
+    if body.ends_with(")") {
+        if exk_rfind_byte(body, '(') is .Some(lp) {
+            let func = body[0..lp].trim()
+            let inner = body[lp + 1..body.len() - 1].trim()
+            if inner.starts_with("eval at ") {
+                if exk_find(inner, "(") is .Some(elp) {
+                    if exk_rfind_byte(inner, ')') is .Some(erp) && erp > elp {
+                        inner = inner[elp + 1..erp].trim()
+                    }
+                }
+            }
+            let file = exk_strip_line_col_suffix(inner)
+            return .Some((file, func))
+        }
+    }
+
+    // Bare "at /srv/app/pay.js:42:10" or "at async /srv/app/pay.js:42:10"
+    let bare = if body.starts_with("async ") { body[6..body.len()].trim() } else { body }
+    let file = exk_strip_line_col_suffix(bare)
+    if file != bare || exk_is_fs_path_token(file) || file.contains("://") {
+        return .Some((file, ""))
+    }
+    .None
+}
+
+// Parse Firefox/Safari "func@https://app.example.com/a.js:10:5"
+priv fn exk_parse_spidermonkey_line(trimmed: str) -> Option<(str, str)> {
+    let at_pos = trimmed.find("@") ?? return .None
+    let func = trimmed[0..at_pos].trim()
+    let loc = trimmed[at_pos + 1..trimmed.len()].trim()
+    if loc.is_empty() || func.contains("://") || func.contains(": ") { return .None }
+    // Must look like a file/url with line number (avoid matching emails)
+    let stripped = exk_strip_line_col_suffix(loc)
+    if stripped == loc && !loc.contains(" line ") { return .None }
+    if exk_find(loc, " line ") is .Some(lp) {
+        stripped = loc[0..lp].trim()
+    }
+    if !(stripped.contains("/") || stripped.contains("\\") || stripped.contains("://") || stripped.contains(".")) {
+        return .None
+    }
+    .Some((stripped, func))
+}
+
+// Parse Ruby "/app/pay.rb:42:in `charge'"
+priv fn exk_parse_ruby_line(trimmed: str) -> Option<(str, str)> {
+    let marker = trimmed.find(":in `") ?? return .None
+    let left = exk_strip_line_col_suffix(trimmed[0..marker].trim())
+    let rest = trimmed[marker + 5..trimmed.len()].clone()
+    let end_q = rest.find("'") ?? rest.len()
+    let func = rest[0..end_q].trim()
+    .Some((left, func))
+}
+
+// Parse Rust numbered frame "0: crate::payments::charge::h1234567890abcdef"
+priv fn exk_parse_rust_numbered_line(trimmed: str) -> Option<str> {
+    let colon = trimmed.find(": ") ?? return .None
+    if colon == 0 || colon > 4 { return .None }
+    if !exk_is_all_digits(trimmed[0..colon].clone()) { return .None }
+    let sym = trimmed[colon + 2..trimmed.len()].trim()
+    if !sym.contains("::") { return .None }
+    .Some(sym)
+}
+
+// Parse Go stack function line: "github.com/acme/shop/payments.(*Client).Charge(0xc000...)"
+priv fn exk_is_go_func_line(trimmed: str) -> bool {
+    if trimmed.is_empty() || trimmed.starts_with("at ") || trimmed.starts_with("File ") ||
+       trimmed.starts_with("goroutine ") || trimmed.starts_with("created by ") {
+        return false
+    }
+    trimmed.ends_with(")") && trimmed.contains("(") && (trimmed.contains("/") || trimmed.contains("."))
+}
+
+// Parse Go/generic file:line line: "/go/src/.../client.go:42 +0x1a4"
+priv fn exk_parse_file_line_only(trimmed: str) -> Option<str> {
+    let part = trimmed.split(" ")[0].trim()
+    let stripped = exk_strip_line_col_suffix(part)
+    if stripped == part { return .None }
+    if exk_is_fs_path_token(part) || stripped.contains("/") || stripped.contains("\\") {
+        return .Some(stripped)
+    }
+    .None
+}
+
+priv fn exk_top_app_frame(stack: str) -> Option<ExkFrame> {
+    if stack.is_empty() { return .None }
+    let bounded = exk_bound(stack, EXK_MAX_STACK_BYTES)
+    let is_python = bounded.contains("Traceback (most recent call last)") || bounded.contains("File \"")
+
+    let lines: Vec<str> = []
+    let pos: u64 = 0
+    let n = bounded.len()
+    while pos < n && lines.len() < EXK_MAX_STACK_LINES {
+        let start = pos
+        while pos < n && bounded.byte(pos) != 10 { pos += 1 }
+        let end = pos
+        if end > start && bounded.byte(end - 1) == 13 { end -= 1 }
+        if pos < n && bounded.byte(pos) == 10 { pos += 1 }
+        if end - start <= EXK_MAX_LINE_BYTES {
+            lines.push(bounded[start..end].clone())
+        }
+    }
+
+    if is_python {
+        // Python tracebacks are bottom-up: innermost raising frame is last.
+        let py_frames: Vec<(str, str)> = []
+        for line in lines {
+            let trimmed = line.trim()
+            if exk_parse_python_frame(trimmed) is .Some(pair) {
+                py_frames.push(pair)
+            }
+        }
+        let i = py_frames.len()
+        while i > 0 {
+            i -= 1
+            let (raw_file, raw_func) = py_frames[i]
+            if exk_try_build_app_frame(raw_file, raw_func) is .Some(frame) {
+                return .Some(move frame)
+            }
+        }
+    }
+
+    let idx: u64 = 0
+    while idx < lines.len() {
+        let trimmed = lines[idx].trim()
+        if trimmed.is_empty() {
+            idx += 1
+            continue
+        }
+
+        // Rust numbered frame + optional next-line "at ./src/..."
+        if exk_parse_rust_numbered_line(trimmed) is .Some(sym) {
+            let file = ""
+            if idx + 1 < lines.len() {
+                let next_t = lines[idx + 1].trim()
+                if next_t.starts_with("at ") {
+                    let cand = exk_strip_line_col_suffix(next_t[3..next_t.len()].trim())
+                    if !cand.is_empty() {
+                        file = cand
+                        idx += 1
+                    }
+                }
+            }
+            if exk_try_build_app_frame(file, sym) is .Some(frame) {
+                return .Some(move frame)
+            }
+            idx += 1
+            continue
+        }
+
+        // V8 / Java / .NET "at ..."
+        if exk_parse_at_line(trimmed) is .Some((raw_file, raw_func)) {
+            if exk_try_build_app_frame(raw_file, raw_func) is .Some(frame) {
+                return .Some(move frame)
+            }
+            idx += 1
+            continue
+        }
+
+        // Ruby "...:42:in `func'"
+        if exk_parse_ruby_line(trimmed) is .Some((raw_file, raw_func)) {
+            if exk_try_build_app_frame(raw_file, raw_func) is .Some(frame) {
+                return .Some(move frame)
+            }
+            idx += 1
+            continue
+        }
+
+        // Firefox / Safari "func@loc:line:col"
+        if exk_parse_spidermonkey_line(trimmed) is .Some((raw_file, raw_func)) {
+            if exk_try_build_app_frame(raw_file, raw_func) is .Some(frame) {
+                return .Some(move frame)
+            }
+            idx += 1
+            continue
+        }
+
+        // Go two-line frame: func(...) followed by file.go:line +0x...
+        if exk_is_go_func_line(trimmed) && idx + 1 < lines.len() {
+            let next_t = lines[idx + 1].trim()
+            if exk_parse_file_line_only(next_t) is .Some(raw_file) {
+                idx += 1
+                if exk_try_build_app_frame(raw_file, trimmed) is .Some(frame) {
+                    return .Some(move frame)
+                }
+                idx += 1
+                continue
+            }
+        }
+
+        // Generic single-line file:line
+        if exk_parse_file_line_only(trimmed) is .Some(raw_file) {
+            if exk_try_build_app_frame(raw_file, "") is .Some(frame) {
+                return .Some(move frame)
+            }
+        }
+
+        idx += 1
+    }
+    .None
+}
+
+// --- Exception type extraction & sanitization ---
+
+priv fn exk_is_valid_type_char(b: u8) -> bool {
+    exk_is_alnum(b) || b == '_' || b == '.' || b == ':' || b == '-' || b == '$'
+}
+
+priv fn exk_normalize_exception_type(raw: str) -> str {
+    let trimmed = exk_bound(raw, 256).trim()
+    if trimmed.is_empty() { return "" }
+    let low = lower(trimmed)
+    if low == "_other" || low == "[redacted]" || low == "<redacted>" ||
+       low == "unknown" || low == "null" || low == "none" || low == "undefined" {
+        return ""
+    }
+    if exk_is_secret_token(trimmed) || exk_is_email(trimmed) || exk_is_fs_path_token(trimmed) ||
+       trimmed.contains("://") {
+        return ""
+    }
+
+    // If someone passed "TypeError: cannot read...", keep only the type prefix
+    let candidate = trimmed
+    if exk_find(candidate, ": ") is .Some(colon) {
+        candidate = candidate[0..colon].trim()
+    }
+    if exk_find(candidate, " ") is .Some(sp) {
+        candidate = candidate[0..sp].trim()
+    }
+    // Strip pointer address or dynamic suffix like "@0x7fff..." or "#1234"
+    if exk_find(candidate, "@") is .Some(at) {
+        candidate = candidate[0..at].trim()
+    }
+    if exk_find(candidate, "#") is .Some(hash) {
+        candidate = candidate[0..hash].trim()
+    }
+
+    let out = ""
+    let has_alpha = false
+    for i in 0..candidate.len() {
+        let b = candidate.byte(i)
+        if !exk_is_valid_type_char(b) { break }
+        if exk_is_alpha(b) { has_alpha = true }
+        if out.len() >= EXK_MAX_TYPE_BYTES { break }
+        out.push(candidate[i..i + 1].clone())
+    }
+
+    // Allow pure 3-digit HTTP status error.type (OTel semconv allows e.g. "503")
+    if !has_alpha {
+        if exk_is_http_status_code(out) { return "HTTP_$out" }
+        return ""
+    }
+    if exk_is_secret_token(out) || exk_is_uuid(out) { return "" }
+    out
+}
+
+priv fn exk_first_valid_type(a: str, b: str) -> str {
+    let na = exk_normalize_exception_type(a)
+    if !na.is_empty() { return na }
+    exk_normalize_exception_type(b)
+}
+
+priv fn exk_extract_type_from_stack(stack: str) -> str {
+    let bounded = exk_bound(stack, EXK_MAX_STACK_BYTES)
+    let raw_lines: Vec<str> = []
+    let pos: u64 = 0
+    while pos < bounded.len() && raw_lines.len() < EXK_MAX_STACK_LINES {
+        let start = pos
+        while pos < bounded.len() && bounded.byte(pos) != 10 { pos += 1 }
+        let end = pos
+        if end > start && bounded.byte(end - 1) == 13 { end -= 1 }
+        if pos < bounded.len() && bounded.byte(pos) == 10 { pos += 1 }
+        let raw_line = bounded[start..end].clone()
+        if !raw_line.trim().is_empty() { raw_lines.push(raw_line) }
+    }
+    if raw_lines.is_empty() { return "" }
+
+    // Python traceback: exception line is the last non-indented "<Type>: msg" or "<Type>" line
+    if bounded.contains("Traceback (most recent call last)") {
+        let i = raw_lines.len()
+        while i > 0 {
+            i -= 1
+            let raw_line = raw_lines[i]
+            if raw_line.byte(0) == ' ' || raw_line.byte(0) == '\t' { continue }
+            let line = raw_line.trim()
+            if line.starts_with("File \"") || line.starts_with("Traceback ") { continue }
+            if exk_find(line, ": ") is .Some(colon) {
+                let prefix = line[0..colon].trim()
+                if !prefix.contains(" ") {
+                    let t = exk_normalize_exception_type(prefix)
+                    if !t.is_empty() { return t }
+                }
+            } else if !line.contains(" ") {
+                let t = exk_normalize_exception_type(line)
+                if !t.is_empty() { return t }
+            }
+        }
+        return ""
+    }
+
+    // V8 / Java / Go / Ruby: first line often looks like "TypeError: message"
+    let first_line = raw_lines[0].trim()
+    if first_line.starts_with("at ") || first_line.starts_with("File ") { return "" }
+    if exk_find(first_line, ": ") is .Some(colon) {
+        let prefix = first_line[0..colon].trim()
+        if !prefix.contains(" ") {
+            let t = exk_normalize_exception_type(prefix)
+            if !t.is_empty() { return t }
+        }
+    }
+    ""
+}
+
+// --- Conservative message & log normalizer (privacy-first) ---
+
+priv fn exk_first_message_line(raw: str) -> str {
+    let bounded = exk_bound(raw, EXK_MAX_TEXT_BYTES)
+    let no_pem = exk_strip_pem_blocks(bounded)
+    let pos: u64 = 0
+    let n = no_pem.len()
+    while pos < n {
+        let start = pos
+        while pos < n && no_pem.byte(pos) != 10 { pos += 1 }
+        let end = pos
+        if end > start && no_pem.byte(end - 1) == 13 { end -= 1 }
+        if pos < n && no_pem.byte(pos) == 10 { pos += 1 }
+        let line = no_pem[start..end].trim()
+        if line.is_empty() { continue }
+        // Skip Python traceback header to avoid using it as a message
+        if line == "Traceback (most recent call last):" { continue }
+        // Stop before stack frames
+        if line.starts_with("at ") || line.starts_with("File \"") { break }
+        return line
+    }
+    ""
+}
+
+priv fn exk_is_token_stop(b: u8) -> bool {
+    b <= ' ' || b == '"' || b == '\'' || b == '`' || b == ',' || b == ';' ||
+    b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}' ||
+    b == '<' || b == '>' || b == '&'
+}
+
+priv fn exk_is_url_stop(b: u8) -> bool {
+    b <= ' ' || b == '"' || b == '\'' || b == '`' || b == ',' || b == ';' ||
+    b == ')' || b == ']' || b == '}' || b == '<' || b == '>'
+}
+
+priv fn exk_is_short_pod_suffix(seg: str) -> bool {
+    if seg.len() < 4 || seg.len() > 8 { return false }
+    let digits: u64 = 0
+    let letters: u64 = 0
+    for i in 0..seg.len() {
+        let b = seg.byte(i)
+        if exk_is_digit(b) { digits += 1 }
+        else if exk_is_alpha(b) { letters += 1 }
+        else { return false }
+    }
+    digits >= 1 && letters >= 1
+}
+
+priv fn exk_normalize_prefixed_id(tok: str) -> Option<str> {
+    // Handle prefixed IDs like "ord_1b53a35f", "usr_99182", "req-7f8a9b0c", "pod-web-7d8f9c6b5-x9k2m"
+    if tok.contains("_") {
+        let parts = tok.split("_")
+        if parts.len() >= 2 {
+            let tail = parts[parts.len() - 1]
+            let head = parts[0]
+            if exk_is_variable_id_segment(tail) && head.len() >= 1 && head.len() <= 16 {
+                let head_ok = for i in 0..head.len() {
+                    if !exk_is_alpha(head.byte(i)) { break false }
+                } else { true }
+                if head_ok {
+                    let prefix = tok[0..tok.len() - tail.len()].clone()
+                    return .Some("$prefix<id>")
+                }
+            }
+        }
+    }
+    if tok.contains("-") {
+        let parts = tok.split("-")
+        if parts.len() >= 2 {
+            let tail = parts[parts.len() - 1]
+            let k8s_pod = parts.len() >= 3 && exk_is_short_pod_suffix(tail) &&
+                exk_is_variable_id_segment(parts[parts.len() - 2])
+            if exk_is_variable_id_segment(tail) || k8s_pod {
+                // Keep leading static alpha segments, collapse trailing dynamic segments
+                let keep_until = if k8s_pod { parts.len() - 2 } else { parts.len() - 1 }
+                while keep_until > 0 && exk_is_variable_id_segment(parts[keep_until - 1]) {
+                    keep_until -= 1
+                }
+                if keep_until > 0 {
+                    let prefix = ""
+                    let ok = true
+                    for i in 0..keep_until {
+                        if parts[i].is_empty() || parts[i].len() > 16 { ok = false; break }
+                        for j in 0..parts[i].len() {
+                            if !exk_is_alpha(parts[i].byte(j)) { ok = false; break }
+                        }
+                        if !ok { break }
+                        if i > 0 { prefix.push("-") }
+                        prefix.push(parts[i])
+                    }
+                    if ok && !prefix.is_empty() {
+                        return .Some("$prefix-<id>")
+                    }
+                }
+                return .Some("<id>")
+            }
+        }
+    }
+    .None
+}
+
+priv fn exk_normalize_token(tok: str, prev_word: str) -> str {
+    if tok.is_empty() { return "" }
+    if tok == "<redacted>" || tok == "[redacted]" || tok == "<id>" || tok == "<num>" ||
+       tok == "<ts>" || tok == "<url>" || tok == "<path>" || tok == "<email>" || tok == "<ip>" ||
+       tok == "<dur>" {
+        return if tok == "[redacted]" { "<redacted>" } else { tok.clone() }
+    }
+    if exk_is_secret_token(tok) { return "<redacted>" }
+    if exk_is_email(tok) { return "<email>" }
+    if exk_is_iso_timestamp(tok) { return "<ts>" }
+    if exk_is_uuid(tok) || exk_is_ulid(tok) { return "<id>" }
+    if exk_is_ipv4(tok) || exk_is_ipv6(tok) { return "<ip>" }
+    if exk_is_fs_path_token(tok) { return "<path>" }
+    if exk_is_duration_or_size(tok) { return "<dur>" }
+    if exk_is_http_status_code(tok) && exk_is_http_status_context(prev_word) {
+        return tok.clone()
+    }
+    if exk_is_numeric_token(tok) { return "<num>" }
+    if tok.len() >= 8 && exk_is_all_hex(tok) { return "<id>" }
+    if exk_normalize_prefixed_id(tok) is .Some(norm) { return norm }
+    if exk_is_variable_id_segment(tok) { return "<id>" }
+    // Drop overlong opaque tokens conservatively
+    if tok.len() > 48 { return "<id>" }
+    tok.clone()
+}
+
+priv fn exk_match_auth_scheme_at(low: str, pos: u64) -> u64 {
+    if pos > 0 && exk_is_alnum(low.byte(pos - 1)) { return 0 }
+    let tail: view str = low[pos..low.len()]
+    for prefix in ["bearer ", "basic ", "digest "] {
+        if tail.starts_with(prefix) { return prefix.len() }
+    }
+    0
+}
+
+priv fn exk_is_ipv6_next_group(s: str, pos: u64) -> bool {
+    let n = s.len()
+    let hex_len: u64 = 0
+    let p = pos
+    while p < n && hex_len < 5 && exk_is_hex(s.byte(p)) {
+        hex_len += 1
+        p += 1
+    }
+    if hex_len == 0 || hex_len > 4 { return false }
+    if p >= n { return true }
+    let after = s.byte(p)
+    after == ':' || after == '.' || after == ']' || exk_is_token_stop(after)
+}
+
+// Normalize a single-line error/log message conservatively while scrubbing secrets,
+// PII, URLs, filesystem paths, timestamps, UUIDs, dynamic IDs, and noisy numbers.
+priv fn exk_normalize_message(raw: str) -> str {
+    let line = exk_first_message_line(raw)
+    if line.is_empty() { return "" }
+    let low = lower(line)
+    let out = ""
+    let prev_word = ""
+    let i: u64 = 0
+    let n = line.len()
+    let pending_space = false
+
+    while i < n && out.len() < EXK_MAX_MESSAGE_BYTES {
+        let b = line.byte(i)
+        if b <= ' ' || b == 0x7f {
+            if !out.is_empty() { pending_space = true }
+            i += 1
+            continue
+        }
+        if pending_space {
+            out.push(" ")
+            pending_space = false
+        }
+
+        // Non-ASCII UTF-8 word/symbol
+        if b >= 0x80 {
+            let start = i
+            while i < n && line.byte(i) >= 0x80 {
+                i = exk_next_utf8(line, i)
+            }
+            let piece = line[start..i].clone()
+            out.push(piece)
+            prev_word = piece
+            continue
+        }
+
+        // 1. URLs & DB connection strings -> "<url>" (never leak host, userinfo, query, or path)
+        let scheme_len = exk_match_url_scheme_at(low, i)
+        if scheme_len > 0 {
+            let end = i + scheme_len
+            while end < n && !exk_is_url_stop(line.byte(end)) {
+                end = if line.byte(end) >= 0x80 { exk_next_utf8(line, end) } else { end + 1 }
+            }
+            out.push("<url>")
+            prev_word = "<url>"
+            i = end
+            continue
+        }
+
+        // 2. Authorization scheme values: Bearer / Basic / Digest
+        let auth_len = exk_match_auth_scheme_at(low, i)
+        if auth_len > 0 {
+            let vstart = i + auth_len
+            while vstart < n && (line.byte(vstart) == ' ' || line.byte(vstart) == '\t') { vstart += 1 }
+            if vstart < n && !exk_is_token_stop(line.byte(vstart)) {
+                let vend = vstart
+                while vend < n && !exk_is_token_stop(line.byte(vend)) {
+                    vend = if line.byte(vend) >= 0x80 { exk_next_utf8(line, vend) } else { vend + 1 }
+                }
+                out.push(line[i..i + auth_len].clone())
+                out.push("<redacted>")
+                prev_word = "<redacted>"
+                i = vend
+                continue
+            }
+        }
+
+        // 3. Space-separated ISO date + time: "2026-12-28 05:50:19.123"
+        if i + 19 <= n && exk_is_date_prefix_at(line, i) && line.byte(i + 10) == ' ' {
+            let tend = i + 11
+            while tend < n && !exk_is_token_stop(line.byte(tend)) {
+                tend = if line.byte(tend) >= 0x80 { exk_next_utf8(line, tend) } else { tend + 1 }
+            }
+            if exk_is_time_token(line[i + 11..tend].clone()) {
+                out.push("<ts>")
+                prev_word = "<ts>"
+                i = tend
+                continue
+            }
+        }
+
+        // 4. Quoted strings: normalize conservatively inside quotes (keep short static identifiers,
+        //    redact secrets/PII/paths/IDs, collapse overly long dynamic literals)
+        if b == '"' || b == '\'' {
+            let qchar = b
+            let end = i + 1
+            while end < n && line.byte(end) != qchar {
+                if line.byte(end) == '\\' && end + 1 < n {
+                    end = exk_next_utf8(line, end + 1)
+                } else {
+                    end = if line.byte(end) >= 0x80 { exk_next_utf8(line, end) } else { end + 1 }
+                }
+            }
+            let inner = line[i + 1..end].clone()
+            let next_i = if end < n { end + 1 } else { end }
+            // Check if this is a JSON key followed by ":" (e.g. "api_key": "secret")
+            let after_q = next_i
+            while after_q < n && (line.byte(after_q) == ' ' || line.byte(after_q) == '\t') { after_q += 1 }
+            if after_q < n && line.byte(after_q) == ':' && inner.len() <= 64 && exk_is_sensitive_kv_key(inner) {
+                let vpos = after_q + 1
+                while vpos < n && (line.byte(vpos) == ' ' || line.byte(vpos) == '\t') { vpos += 1 }
+                out.push(line[i..next_i].clone())
+                out.push(": ")
+                if vpos < n && (line.byte(vpos) == '"' || line.byte(vpos) == '\'') {
+                    let vq = line.byte(vpos)
+                    let vend = vpos + 1
+                    while vend < n && line.byte(vend) != vq {
+                        if line.byte(vend) == '\\' && vend + 1 < n {
+                            vend = exk_next_utf8(line, vend + 1)
+                        } else {
+                            vend = if line.byte(vend) >= 0x80 { exk_next_utf8(line, vend) } else { vend + 1 }
+                        }
+                    }
+                    if vend < n { vend += 1 }
+                    out.push("\"<redacted>\"")
+                    prev_word = "<redacted>"
+                    i = vend
+                    continue
+                } else {
+                    let vend = vpos
+                    if exk_is_full_line_secret_key(inner) {
+                        while vend < n && line.byte(vend) != '\n' {
+                            vend = if line.byte(vend) >= 0x80 { exk_next_utf8(line, vend) } else { vend + 1 }
+                        }
+                    } else {
+                        while vend < n && !exk_is_token_stop(line.byte(vend)) {
+                            vend = if line.byte(vend) >= 0x80 { exk_next_utf8(line, vend) } else { vend + 1 }
+                        }
+                    }
+                    out.push("<redacted>")
+                    prev_word = "<redacted>"
+                    i = vend
+                    continue
+                }
+            }
+            let norm_inner = exk_normalize_quoted_inner(inner)
+            out.push(line[i..i + 1].clone())
+            out.push(norm_inner)
+            out.push(line[i..i + 1].clone())
+            prev_word = norm_inner
+            i = next_i
+            continue
+        }
+
+        // 5. General tokens (handles KV assignments, paths, emails, IPs, IDs, numbers, words)
+        if !exk_is_token_stop(b) && b != '=' && b != ':' {
+            let start = i
+            let end = i
+            let colon_count: u64 = 0
+            let all_hex_or_colon = true
+            let hex_run: u64 = 0
+            let has_dot_or_slash = false
+            while end < n && !exk_is_token_stop(line.byte(end)) && line.byte(end) != '=' {
+                let cb = line.byte(end)
+                if cb >= 0x80 {
+                    all_hex_or_colon = false
+                    hex_run = 0
+                    end = exk_next_utf8(line, end)
+                    continue
+                }
+                if cb == ':' {
+                    if colon_count >= EXK_MAX_TOKEN_COLONS || (end - start) >= EXK_MAX_COLON_SCAN_BYTES {
+                        break
+                    }
+                    let next_b = if end + 1 < n { line.byte(end + 1) } else { 0 }
+                    let prev_b = if end > start { line.byte(end - 1) } else { 0 }
+                    if next_b == ' ' || next_b == '\t' || next_b == 0 || exk_is_token_stop(next_b) {
+                        break
+                    }
+                    // Sensitive KV keys never contain colons; check at most once on the first colon.
+                    if colon_count == 0 && (end - start) <= 64 && exk_is_sensitive_kv_key(line[start..end].clone()) {
+                        break
+                    }
+                    let keep_colon =
+                        // Rust/C++ "::" or IPv6 "::" (never keep ":::").
+                        ((next_b == ':' && prev_b != ':') || (prev_b == ':' && next_b != ':')) ||
+                        // Windows drive letter "C:\" or "C:/"
+                        (colon_count == 0 && end == start + 1 && exk_is_alpha(prev_b) && (next_b == '\\' || next_b == '/')) ||
+                        // Timestamps (05:50:19), host/IP:port (10.0.0.1:5432), file.ts:42
+                        (exk_is_digit(next_b) && (exk_is_digit(prev_b) || has_dot_or_slash)) ||
+                        // IPv6 hex groups (2001:db8:...): bounded O(1) lookahead, no cloning
+                        (all_hex_or_colon && hex_run >= 1 && hex_run <= 4 && exk_is_ipv6_next_group(line, end + 1))
+                    if !keep_colon {
+                        break
+                    }
+                    colon_count += 1
+                    hex_run = 0
+                    end += 1
+                    continue
+                }
+                if cb == '.' || cb == '/' || cb == '\\' { has_dot_or_slash = true }
+                if exk_is_hex(cb) {
+                    hex_run += 1
+                } else {
+                    all_hex_or_colon = false
+                    hex_run = 0
+                }
+                end += 1
+            }
+            let tok = line[start..end].clone()
+
+            // Check sensitive KV: key=value or key: value
+            let sep = end
+            while sep < n && (line.byte(sep) == ' ' || line.byte(sep) == '\t') { sep += 1 }
+            if exk_is_sensitive_kv_key(tok) && sep < n && (line.byte(sep) == '=' || line.byte(sep) == ':') {
+                let vpos = sep + 1
+                while vpos < n && (line.byte(vpos) == ' ' || line.byte(vpos) == '\t') { vpos += 1 }
+                out.push(tok)
+                out.push(line[sep..sep + 1].clone())
+                if line.byte(sep) == ':' { out.push(" ") }
+                if vpos < n && (line.byte(vpos) == '"' || line.byte(vpos) == '\'') {
+                    let vq = line.byte(vpos)
+                    let vend = vpos + 1
+                    while vend < n && line.byte(vend) != vq {
+                        if line.byte(vend) == '\\' && vend + 1 < n {
+                            vend = exk_next_utf8(line, vend + 1)
+                        } else {
+                            vend = if line.byte(vend) >= 0x80 { exk_next_utf8(line, vend) } else { vend + 1 }
+                        }
+                    }
+                    if vend < n { vend += 1 }
+                    out.push("\"<redacted>\"")
+                    prev_word = "<redacted>"
+                    i = vend
+                    continue
+                } else {
+                    let vend = vpos
+                    if exk_is_full_line_secret_key(tok) {
+                        while vend < n && line.byte(vend) != '\n' {
+                            vend = if line.byte(vend) >= 0x80 { exk_next_utf8(line, vend) } else { vend + 1 }
+                        }
+                    } else {
+                        while vend < n && !exk_is_token_stop(line.byte(vend)) {
+                            vend = if line.byte(vend) >= 0x80 { exk_next_utf8(line, vend) } else { vend + 1 }
+                        }
+                    }
+                    out.push("<redacted>")
+                    prev_word = "<redacted>"
+                    i = vend
+                    continue
+                }
+            }
+
+            // Strip trailing sentence punctuation ('.' or ':') before classifying token
+            let trail = ""
+            if tok.len() > 1 {
+                let last_b = tok.byte(tok.len() - 1)
+                if last_b == '.' || last_b == ':' || last_b == '!' || last_b == '?' {
+                    trail = tok[tok.len() - 1..tok.len()].clone()
+                    tok = tok[0..tok.len() - 1].clone()
+                }
+            }
+            let norm = exk_normalize_token(tok, prev_word)
+            out.push(norm)
+            out.push(trail)
+            prev_word = norm
+            i = end
+            continue
+        }
+
+        // Single punctuation byte (=, :, (, ), etc.)
+        out.push(line[i..i + 1].clone())
+        i += 1
+    }
+
+    exk_bound(out.trim(), EXK_MAX_MESSAGE_BYTES)
+}
+
+priv fn exk_normalize_quoted_kv_token(t: str) -> Option<(str, bool)> {
+    // Check inline "key=value" or "key:value" inside quoted literals.
+    let eq_pos = exk_find(t, "=")
+    let col_pos = exk_find(t, ":")
+    let sep_pos: Option<u64> = match (eq_pos, col_pos) {
+        (.Some(e), .Some(c)) => .Some(std.num.min<u64>(e, c))
+        (.Some(e), .None) => .Some(e)
+        (.None, .Some(c)) => .Some(c)
+        (.None, .None) => .None
+    }
+    let .Some(sp) = sep_pos else { return .None }
+    if sp == 0 { return .None }
+    let k = t[0..sp].clone()
+    if !exk_is_sensitive_kv_key(k) { return .None }
+    let sep = t[sp..sp + 1].clone()
+    let full_line = exk_is_full_line_secret_key(k)
+    if sp + 1 < t.len() {
+        let gap = if sep == ":" { " " } else { "" }
+        return .Some(("$k$sep$gap<redacted>", full_line))
+    }
+    .Some(("$k$sep", full_line))
+}
+
+priv fn exk_normalize_quoted_inner(inner: str) -> str {
+    let trimmed = inner.trim()
+    if trimmed.is_empty() { return "" }
+    if trimmed.len() > 48 { return "<val>" }
+    let low = lower(trimmed)
+    if exk_match_url_scheme_at(low, 0) > 0 { return "<url>" }
+    let auth_len = exk_match_auth_scheme_at(low, 0)
+    if auth_len > 0 {
+        return "${trimmed[0..auth_len].clone()}<redacted>"
+    }
+    if exk_is_secret_token(trimmed) { return "<redacted>" }
+    if exk_is_email(trimmed) { return "<email>" }
+    if exk_is_fs_path_token(trimmed) { return "<path>" }
+    if exk_is_iso_timestamp(trimmed) { return "<ts>" }
+    if exk_is_uuid(trimmed) || exk_is_ulid(trimmed) { return "<id>" }
+    if exk_is_ipv4(trimmed) || exk_is_ipv6(trimmed) { return "<ip>" }
+    if exk_is_duration_or_size(trimmed) { return "<dur>" }
+    if exk_is_numeric_token(trimmed) { return "<num>" }
+    if exk_normalize_prefixed_id(trimmed) is .Some(norm) { return norm }
+    if !trimmed.contains(" ") {
+        if exk_normalize_quoted_kv_token(trimmed) is .Some((redacted, _)) {
+            return redacted
+        }
+        return exk_normalize_token(trimmed, "")
+    }
+    // Multi-word quoted value: normalize each word conservatively and redact auth/KV secrets
+    let parts = trimmed.split(" ")
+    let out = ""
+    let prev = ""
+    let redact_next = false
+    let redact_rest = false
+    for p in parts {
+        let t = p.trim()
+        if t.is_empty() { continue }
+        if redact_rest { break }
+        if redact_next {
+            if !out.is_empty() { out.push(" ") }
+            out.push("<redacted>")
+            prev = "<redacted>"
+            redact_next = false
+            continue
+        }
+        let t_low = lower(t)
+        if t_low == "bearer" || t_low == "basic" || t_low == "digest" {
+            if !out.is_empty() { out.push(" ") }
+            out.push(t)
+            prev = t
+            redact_next = true
+            continue
+        }
+        if exk_match_url_scheme_at(t_low, 0) > 0 {
+            if !out.is_empty() { out.push(" ") }
+            out.push("<url>")
+            prev = "<url>"
+            continue
+        }
+        if exk_normalize_quoted_kv_token(t) is .Some((redacted, full_line)) {
+            if !out.is_empty() { out.push(" ") }
+            out.push(redacted)
+            if redacted.ends_with(":") || redacted.ends_with("=") {
+                if full_line {
+                    out.push(" <redacted>")
+                    redact_rest = true
+                } else {
+                    redact_next = true
+                }
+            } else if full_line {
+                redact_rest = true
+            }
+            prev = "<redacted>"
+            continue
+        }
+        let norm = exk_normalize_token(t, prev)
+        if !out.is_empty() { out.push(" ") }
+        out.push(norm)
+        prev = norm
+    }
+    exk_bound(out, 64)
+}
+
+priv fn exk_has_static_words(norm: str) -> bool {
+    // True if the normalized message retains at least one non-placeholder alphabetic word.
+    let i: u64 = 0
+    let n = norm.len()
+    while i < n {
+        let b = norm.byte(i)
+        if b == '<' {
+            // Skip placeholder like <id>, <num>, <ts>, <redacted>, <path>, <url>, <email>, <ip>, <dur>, <val>
+            while i < n && norm.byte(i) != '>' { i += 1 }
+            if i < n { i += 1 }
+            continue
+        }
+        if exk_is_alpha(b) || b >= 0x80 {
+            let start = i
+            while i < n && (exk_is_alnum(norm.byte(i)) || norm.byte(i) == '_' || norm.byte(i) >= 0x80) {
+                i = if norm.byte(i) >= 0x80 { exk_next_utf8(norm, i) } else { i + 1 }
+            }
+            if i - start >= 2 { return true }
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+// --- Span name / HTTP route normalizer ---
+
+priv fn exk_is_http_method(w: str) -> bool {
+    match w {
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" => true
+        _ => false
+    }
+}
+
+priv fn exk_is_sensitive_route_seg(seg_low: str) -> bool {
+    match seg_low {
+        "reset" | "recover" | "confirm" | "auth" | "activate" | "otp" | "password" |
+        "token" | "invite" | "invitation" | "magic" | "magic-link" | "verify" |
+        "callback" | "session" | "share" | "unsubscribe" => true
+        _ => false
+    }
+}
+
+priv fn exk_is_static_auth_subseg(seg_low: str) -> bool {
+    match seg_low {
+        "login" | "logout" | "signin" | "signout" | "signup" | "register" |
+        "refresh" | "callback" | "token" | "oauth" | "oauth2" | "sso" | "saml" |
+        "oidc" | "mfa" | "totp" | "status" | "me" | "session" | "sessions" |
+        "password" | "reset" | "change" | "forgot" | "verify" => true
+        _ => false
+    }
+}
+
+priv fn exk_is_route_template_param(seg: str) -> bool {
+    if seg.is_empty() { return false }
+    if seg == "*" { return true }
+    let first_b = seg.byte(0)
+    let last_b = seg.byte(seg.len() - 1)
+    if (first_b == ':' || first_b == '*') && seg.len() >= 2 {
+        return true
+    }
+    if seg.len() >= 3 && (
+        (first_b == '{' && last_b == '}') ||
+        (first_b == '<' && last_b == '>') ||
+        (first_b == '[' && last_b == ']')
+    ) {
+        return true
+    }
+    false
+}
+
+priv fn exk_has_explicit_route_template(path: str) -> bool {
+    for seg in path.split("/") {
+        if exk_is_route_template_param(seg) { return true }
+    }
+    false
+}
+
+priv fn exk_is_private_dot_seg(seg_low: str) -> bool {
+    seg_low.starts_with(".") && seg_low != ".well-known"
+}
+
+priv fn exk_is_sensitive_fs_filename(seg_low: str) -> bool {
+    match seg_low {
+        "passwd" | "shadow" | "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa" |
+        "authorized_keys" | "known_hosts" | "master.key" | "credentials" | "htpasswd" => true
+        _ => false
+    }
+}
+
+priv fn exk_is_private_fs_extension(ext_low: str) -> bool {
+    match ext_low {
+        "py" | "go" | "rs" | "java" | "kt" | "kts" | "rb" | "php" | "cs" |
+        "cpp" | "cc" | "c" | "h" | "hpp" | "swift" | "scala" | "blood" |
+        "env" | "pem" | "key" | "crt" | "p12" | "log" | "db" | "sqlite" |
+        "sqlite3" | "sql" | "sock" | "pid" | "conf" | "cfg" | "ini" |
+        "sh" | "bash" | "map" | "toml" | "yaml" | "yml" | "ts" | "tsx" | "jsx" => true
+        _ => false
+    }
+}
+
+priv fn exk_is_fs_path_in_route(path: str, explicit_http: bool) -> bool {
+    if path.is_empty() { return false }
+    let s = exk_strip_line_col_suffix(path)
+    // Windows drive, backslashes, or relative path prefixes are always filesystem paths.
+    if s.contains("\\") || s.starts_with("./") || s.starts_with("../") || s.starts_with("~/") {
+        return true
+    }
+    if s.len() >= 3 && exk_is_alpha(s.byte(0)) && s.byte(1) == ':' && s.byte(2) == '/' {
+        return true
+    }
+    let low = lower(s)
+    // Encoded path traversal or encoded path separators
+    if low.contains("%2e%2e") || low.contains("%2f") || low.contains("%5c") {
+        return true
+    }
+
+    let last_seg_low = ""
+    for seg in s.split("/") {
+        if seg.is_empty() { continue }
+        let seg_low = lower(seg)
+        if seg == ".." || exk_is_private_dot_seg(seg_low) || exk_is_sensitive_fs_filename(seg_low) {
+            return true
+        }
+        last_seg_low = seg_low
+    }
+
+    // Check file extension on final segment
+    let has_any_file_ext = false
+    let has_private_file_ext = false
+    if exk_rfind_byte(last_seg_low, '.') is .Some(dot) && dot + 1 < last_seg_low.len() {
+        let ext = last_seg_low[dot + 1..last_seg_low.len()].clone()
+        has_any_file_ext = exk_is_file_extension(ext)
+        has_private_file_ext = exk_is_private_fs_extension(ext)
+    }
+    if has_private_file_ext { return true }
+
+    let has_template = exk_has_explicit_route_template(s)
+
+    // Unambiguous local OS roots (never real HTTP APIs unless using explicit route templates)
+    if !has_template {
+        for root in ["/etc/", "/proc/", "/sys/", "/private/", "/usr/", "/sbin/", "/node_modules/"] {
+            if low.starts_with(root) { return true }
+        }
+    }
+
+    // OS home/deploy roots combined with any file extension (e.g. /Users/alice/src/secret.js)
+    if has_any_file_ext {
+        if s.starts_with("/Users/") { return true }
+        for root in ["/home/", "/var/", "/srv/", "/opt/", "/tmp/", "/workspace/", "/builds/", "/root/", "/mnt/"] {
+            if low.starts_with(root) { return true }
+        }
+    }
+
+    // macOS home paths like /Users/alice/Documents/notes (capital Users + non-ID username + deeper path)
+    if !has_template && s.starts_with("/Users/") {
+        let seg_count: u64 = 0
+        let second_seg = ""
+        for seg in s.split("/") {
+            if seg.is_empty() { continue }
+            if seg_count == 1 { second_seg = seg.clone() }
+            seg_count += 1
+            if seg_count >= 3 { break }
+        }
+        if seg_count >= 3 {
+            let looks_id = exk_is_all_digits(second_seg) || exk_is_uuid(second_seg) ||
+                exk_is_ulid(second_seg) || exk_is_variable_id_segment(second_seg) ||
+                exk_normalize_prefixed_id(second_seg).is_some()
+            if !looks_id { return true }
+        }
+    }
+
+    // For bare paths (no HTTP method and not from http.route), treat OS roots and file extensions as fs paths
+    // while still allowing common HTTP API prefixes like /users/, /app/, /data/ when they look like routes.
+    if !explicit_http && !has_template {
+        if has_any_file_ext || s.starts_with("/Users/") { return true }
+        for root in [
+            "/home/", "/var/", "/srv/", "/opt/", "/tmp/", "/root/", "/mnt/",
+            "/workspace/", "/builds/", "/lib/", "/bin/", "/dev/", "/run/",
+            "/go/", "/dist/", "/build/",
+        ] {
+            if low.starts_with(root) { return true }
+        }
+    }
+
+    false
+}
+
+priv fn exk_normalize_http_route_ctx(raw_route: str, explicit_http: bool) -> str {
+    let line = exk_first_message_line(exk_bound(raw_route, 512))
+    let trimmed = exk_bound(line, 256).trim()
+    if !trimmed.starts_with("/") { return "" }
+    let q = trimmed.find("?") ?? trimmed.len()
+    let h = trimmed.find("#") ?? trimmed.len()
+    let cut = std.num.min<u64>(q, h)
+    let path = trimmed[0..cut].clone()
+    if exk_is_fs_path_in_route(path, explicit_http) { return "<path>" }
+
+    let out = ""
+    let sensitive_prev = ""
+    let count: u64 = 0
+    for seg in path.split("/") {
+        if seg.is_empty() { continue }
+        if count >= 10 { break }
+        count += 1
+        let low = lower(seg)
+        let is_template = exk_is_route_template_param(seg)
+        let redact_for_prev = if sensitive_prev.is_empty() {
+            false
+        } else if (sensitive_prev == "auth" || sensitive_prev == "password") && exk_is_static_auth_subseg(low) {
+            false
+        } else {
+            true
+        }
+        let looks_encoded_email = low.contains("%40") && low.contains(".")
+        let has_kv_or_ctrl = seg.contains("=") || seg.contains(";") || seg.contains(" ") || seg.contains("\t")
+        if is_template || redact_for_prev || has_kv_or_ctrl || looks_encoded_email ||
+           seg.len() > 42 || exk_is_secret_token(seg) || exk_is_email(seg) ||
+           exk_is_iso_timestamp(seg) || exk_is_ipv4(seg) || exk_is_ipv6(seg) ||
+           exk_is_uuid(seg) || exk_is_ulid(seg) || exk_is_all_digits(seg) ||
+           exk_is_numeric_token(seg) || exk_is_variable_id_segment(seg) ||
+           exk_normalize_prefixed_id(seg).is_some() {
+            out.push("/:id")
+        } else {
+            out.push("/$seg")
+        }
+        sensitive_prev = if exk_is_sensitive_route_seg(low) { low } else { "" }
+    }
+    if out.is_empty() { "/" } else { out }
+}
+
+priv fn exk_normalize_http_route(raw_route: str) -> str {
+    exk_normalize_http_route_ctx(raw_route, true)
+}
+
+priv fn exk_normalize_span_name(raw_name: str) -> str {
+    let line = exk_first_message_line(raw_name)
+    if line.is_empty() { return "" }
+    // Recognize HTTP span names like "POST /checkout", "GET /users/42/profile", "GET /orders/{id}"
+    if exk_find(line, " ") is .Some(sp) {
+        let method = line[0..sp].clone()
+        let rest = line[sp + 1..line.len()].trim()
+        if exk_is_http_method(method) && rest.starts_with("/") && !rest.contains(" ") {
+            let route = exk_normalize_http_route_ctx(rest, true)
+            return "$method $route"
+        }
+    }
+    if line.starts_with("/") && !line.contains(" ") {
+        return exk_normalize_http_route_ctx(line, false)
+    }
+    exk_normalize_message(line)
+}
+
+// --- Service, kind, and public summary sanitization ---
+
+priv fn exk_normalize_kind(raw: str) -> str {
+    let trimmed = lower(exk_bound(raw, EXK_MAX_KIND_BYTES).trim())
+    let out = ""
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if exk_is_alnum(b) || b == '_' || b == '-' {
+            out.push(trimmed[i..i + 1].clone())
+        }
+    }
+    if out.is_empty() { "unknown" } else { out }
+}
+
+priv fn exk_redact_embedded_secret(tok: str) -> str {
+    if exk_is_secret_token(tok) { return "<redacted>" }
+    if tok.len() < 16 { return tok.clone() }
+    let checks: u64 = 0
+    for i in 1..tok.len() {
+        let prev = tok.byte(i - 1)
+        if (prev == '-' || prev == '_' || prev == '.') && tok.len() - i >= 12 {
+            checks += 1
+            if checks > 8 { break }
+            let tail = tok[i..tok.len()].clone()
+            if exk_is_secret_token(tail) {
+                return "${tok[0..i].clone()}<redacted>"
+            }
+        }
+    }
+    tok.clone()
+}
+
+priv fn exk_clean_service_control(raw: str) -> str {
+    let no_pem = exk_strip_pem_blocks(exk_bound(raw, EXK_MAX_TEXT_BYTES))
+    let out = ""
+    let last_space = true
+    let i: u64 = 0
+    let n = no_pem.len()
+    while i < n && out.len() < EXK_MAX_TEXT_BYTES {
+        let b = no_pem.byte(i)
+        if b < 0x20 || b == 0x7f || b == ' ' {
+            if !last_space {
+                out.push(" ")
+                last_space = true
+            }
+            i += 1
+            continue
+        }
+        let next = exk_next_utf8(no_pem, i)
+        out.push(no_pem[i..next].clone())
+        last_space = false
+        i = next
+    }
+    out.trim()
+}
+
+priv fn exk_is_service_tok_stop(b: u8) -> bool {
+    exk_is_token_stop(b) || b == '=' || b == ':' || b == '?' || b == '#' || b == '/' || b == '\\'
+}
+
+// Sanitize service name while keeping distinct services distinct (preserving exact case,
+// digits, and ID suffixes like worker-1 vs worker-2 or api_01 vs api_02 up to 256B),
+// while still redacting private emails, secrets, URLs/queries, and control bytes.
+priv fn exk_safe_service(raw: str) -> str {
+    let line = exk_clean_service_control(raw)
+    if line.is_empty() { return "unknown_service" }
+    let low = lower(line)
+    let out = ""
+    let i: u64 = 0
+    let n = line.len()
+    let pending_space = false
+
+    while i < n && out.len() < EXK_MAX_SERVICE_BYTES {
+        let b = line.byte(i)
+        if b <= ' ' || b == 0x7f {
+            if !out.is_empty() { pending_space = true }
+            i += 1
+            continue
+        }
+        if pending_space {
+            out.push(" ")
+            pending_space = false
+        }
+
+        if b >= 0x80 {
+            let start = i
+            while i < n && line.byte(i) >= 0x80 {
+                i = exk_next_utf8(line, i)
+            }
+            out.push(line[start..i].clone())
+            continue
+        }
+
+        // 1. URLs & DB connection strings -> "<url>"
+        let scheme_len = exk_match_url_scheme_at(low, i)
+        if scheme_len > 0 {
+            let end = i + scheme_len
+            while end < n && !exk_is_url_stop(line.byte(end)) {
+                end = if line.byte(end) >= 0x80 { exk_next_utf8(line, end) } else { end + 1 }
+            }
+            out.push("<url>")
+            i = end
+            continue
+        }
+
+        // 2. Bare query string (?key=val...) -> "?<redacted>" (never leak query params)
+        if b == '?' {
+            let end = i + 1
+            while end < n && !exk_is_url_stop(line.byte(end)) {
+                end = if line.byte(end) >= 0x80 { exk_next_utf8(line, end) } else { end + 1 }
+            }
+            if out.is_empty() { out.push("<redacted>") } else { out.push("?<redacted>") }
+            i = end
+            continue
+        }
+
+        // 3. Auth scheme values: Bearer / Basic / Digest
+        let auth_len = exk_match_auth_scheme_at(low, i)
+        if auth_len > 0 {
+            let vstart = i + auth_len
+            while vstart < n && line.byte(vstart) == ' ' { vstart += 1 }
+            if vstart < n && !exk_is_token_stop(line.byte(vstart)) {
+                let vend = vstart
+                while vend < n && !exk_is_token_stop(line.byte(vend)) {
+                    vend = if line.byte(vend) >= 0x80 { exk_next_utf8(line, vend) } else { vend + 1 }
+                }
+                out.push(line[i..i + auth_len].clone())
+                out.push("<redacted>")
+                i = vend
+                continue
+            }
+        }
+
+        // 4. Quoted strings / JSON keys
+        if b == '"' || b == '\'' {
+            let qchar = b
+            let end = i + 1
+            while end < n && line.byte(end) != qchar {
+                if line.byte(end) == '\\' && end + 1 < n {
+                    end = exk_next_utf8(line, end + 1)
+                } else {
+                    end = if line.byte(end) >= 0x80 { exk_next_utf8(line, end) } else { end + 1 }
+                }
+            }
+            let inner = line[i + 1..end].clone()
+            let next_i = if end < n { end + 1 } else { end }
+            let after_q = next_i
+            while after_q < n && line.byte(after_q) == ' ' { after_q += 1 }
+            if after_q < n && line.byte(after_q) == ':' && inner.len() <= 64 && exk_is_sensitive_kv_key(inner) {
+                let vpos = after_q + 1
+                while vpos < n && line.byte(vpos) == ' ' { vpos += 1 }
+                out.push(line[i..next_i].clone())
+                out.push(": ")
+                if vpos < n && (line.byte(vpos) == '"' || line.byte(vpos) == '\'') {
+                    let vq = line.byte(vpos)
+                    let vend = vpos + 1
+                    while vend < n && line.byte(vend) != vq {
+                        if line.byte(vend) == '\\' && vend + 1 < n {
+                            vend = exk_next_utf8(line, vend + 1)
+                        } else {
+                            vend = if line.byte(vend) >= 0x80 { exk_next_utf8(line, vend) } else { vend + 1 }
+                        }
+                    }
+                    if vend < n { vend += 1 }
+                    out.push("\"<redacted>\"")
+                    i = vend
+                    continue
+                } else {
+                    let vend = vpos
+                    if exk_is_full_line_secret_key(inner) {
+                        vend = n
+                    } else {
+                        while vend < n && !exk_is_token_stop(line.byte(vend)) {
+                            vend = if line.byte(vend) >= 0x80 { exk_next_utf8(line, vend) } else { vend + 1 }
+                        }
+                    }
+                    out.push("<redacted>")
+                    i = vend
+                    continue
+                }
+            }
+            let inner_trimmed = inner.trim()
+            let inner_low = lower(inner_trimmed)
+            let safe_inner = if exk_match_url_scheme_at(inner_low, 0) > 0 {
+                "<url>"
+            } else if exk_match_auth_scheme_at(inner_low, 0) > 0 {
+                "<redacted>"
+            } else if exk_is_email(inner_trimmed) {
+                "<email>"
+            } else if exk_is_secret_token(inner_trimmed) {
+                "<redacted>"
+            } else if exk_normalize_quoted_kv_token(inner_trimmed) is .Some((redacted, _)) {
+                redacted
+            } else if exk_find(inner_trimmed, "?") is .Some(qpos) {
+                let prefix = exk_redact_embedded_secret(inner_trimmed[0..qpos].clone())
+                if prefix.is_empty() { "<redacted>" } else { "$prefix?<redacted>" }
+            } else {
+                exk_redact_embedded_secret(inner)
+            }
+            out.push(line[i..i + 1].clone())
+            out.push(safe_inner)
+            out.push(line[i..i + 1].clone())
+            i = next_i
+            continue
+        }
+
+        // 5. General service tokens (preserve exact case, digits, and suffixes; redact KV secrets, emails, secrets)
+        if !exk_is_service_tok_stop(b) {
+            let start = i
+            let end = i
+            while end < n && !exk_is_service_tok_stop(line.byte(end)) {
+                end = if line.byte(end) >= 0x80 { exk_next_utf8(line, end) } else { end + 1 }
+            }
+            let tok = line[start..end].clone()
+
+            let sep = end
+            while sep < n && line.byte(sep) == ' ' { sep += 1 }
+            if exk_is_sensitive_kv_key(tok) && sep < n && (line.byte(sep) == '=' || line.byte(sep) == ':') {
+                let vpos = sep + 1
+                while vpos < n && line.byte(vpos) == ' ' { vpos += 1 }
+                out.push(tok)
+                out.push(line[sep..sep + 1].clone())
+                if line.byte(sep) == ':' { out.push(" ") }
+                if vpos < n && (line.byte(vpos) == '"' || line.byte(vpos) == '\'') {
+                    let vq = line.byte(vpos)
+                    let vend = vpos + 1
+                    while vend < n && line.byte(vend) != vq {
+                        if line.byte(vend) == '\\' && vend + 1 < n {
+                            vend = exk_next_utf8(line, vend + 1)
+                        } else {
+                            vend = if line.byte(vend) >= 0x80 { exk_next_utf8(line, vend) } else { vend + 1 }
+                        }
+                    }
+                    if vend < n { vend += 1 }
+                    out.push("\"<redacted>\"")
+                    i = vend
+                    continue
+                } else {
+                    let vend = vpos
+                    if exk_is_full_line_secret_key(tok) {
+                        vend = n
+                    } else {
+                        while vend < n && !exk_is_token_stop(line.byte(vend)) {
+                            vend = if line.byte(vend) >= 0x80 { exk_next_utf8(line, vend) } else { vend + 1 }
+                        }
+                    }
+                    out.push("<redacted>")
+                    i = vend
+                    continue
+                }
+            }
+
+            if tok == "[redacted]" || tok == "<redacted>" {
+                out.push("<redacted>")
+            } else if exk_is_email(tok) {
+                out.push("<email>")
+            } else {
+                out.push(exk_redact_embedded_secret(tok))
+            }
+            i = end
+            continue
+        }
+
+        // Single punctuation byte (=, :, /, \, etc.)
+        out.push(line[i..i + 1].clone())
+        i += 1
+    }
+
+    let capped = exk_bound(out.trim(), EXK_MAX_SERVICE_BYTES)
+    if capped.is_empty() { "unknown_service" } else { capped }
+}
+
+priv fn exk_clean_single_line(raw: str) -> str {
+    let out = ""
+    let last_space = true
+    let i: u64 = 0
+    while i < raw.len() && out.len() < EXK_MAX_SUMMARY_BYTES {
+        let b = raw.byte(i)
+        if b < 0x20 || b == 0x7f || b == ' ' {
+            if !last_space {
+                out.push(" ")
+                last_space = true
+            }
+            i += 1
+            continue
+        }
+        let next = exk_next_utf8(raw, i)
+        out.push(raw[i..next].clone())
+        last_space = false
+        i = next
+    }
+    out.trim()
+}
+
+priv fn exk_finalize_summary(raw: str, service: str, kind: str) -> str {
+    let no_pem = exk_strip_pem_blocks(raw)
+    let single = exk_clean_single_line(no_pem)
+    // Belt-and-suspenders: also apply existing issue_detail sanitizer to ensure zero secret leaks
+    let safe = sanitize_issue_text(single, EXK_MAX_SUMMARY_BYTES)
+    if safe.is_empty() {
+        return exk_bound("Error in $service ($kind)", EXK_MAX_SUMMARY_BYTES)
+    }
+    exk_bound(safe, EXK_MAX_SUMMARY_BYTES)
+}
+
+// --- OTLP & generic Signal exception evidence extraction ---
+
+priv fn exk_event_attr_str(attrs: std.json.Value, target: str) -> str {
+    if attrs.is_object() {
+        return get(attrs, target)
+    }
+    if attrs.is_array() {
+        let list = items(attrs)
+        let cap = std.num.min<u64>(list.len(), EXK_MAX_EVENT_ATTRS)
+        for i in 0..cap {
+            let item = list[i]
+            if get(item, "key") == target {
+                let v = field(item, "value")
+                if v.is_object() { return string(attr_value(v, 0)) }
+                return string(v)
+            }
+        }
+    }
+    ""
+}
+
+priv fn exk_event_attr_bool(attrs: std.json.Value, target: str) -> bool {
+    let raw = lower(exk_event_attr_str(attrs, target).trim())
+    raw == "true" || raw == "1"
+}
+
+priv fn exk_extract_evidence(s: Signal) -> ExkEvidence {
+    let ev = ExkEvidence {
+        ex_type: "",
+        ex_message: "",
+        ex_stack: "",
+        code_function: "",
+        code_filepath: "",
+        code_namespace: "",
+        status_message: "",
+        http_method: "",
+        http_route: "",
+        has_structured_exception: false,
+    }
+
+    if !s.attrs.is_empty() && s.attrs != "{}" && s.attrs.len() <= EXK_MAX_ATTRS_BYTES {
+        let data = std.json.Value.parse(s.attrs) ?? std.json.Value.Null
+        if data.is_object() {
+            let top_type = exk_first_valid_type(get(data, "exception.type"), get(data, "error.type"))
+            let top_msg = first(get(data, "exception.message"), get(data, "error.message"))
+            let top_stack = first(
+                get(data, "exception.stacktrace"),
+                first(get(data, "error.stack"), first(get(data, "exception.stack"), get(data, "stacktrace"))),
+            )
+
+            // Scan bounded OTLP span events for "exception" events, preferring escaped/richest event
+            let best_score: i64 = -1
+            let ev_type = ""
+            let ev_msg = ""
+            let ev_stack = ""
+            let events = items(field(data, "otel.events"))
+            let ev_cap = std.num.min<u64>(events.len(), EXK_MAX_EVENTS)
+            for i in 0..ev_cap {
+                let item = events[i]
+                if lower(get(item, "name")) != "exception" { continue }
+                let ea = field(item, "attributes")
+                let t = exk_first_valid_type(
+                    exk_event_attr_str(ea, "exception.type"),
+                    exk_event_attr_str(ea, "error.type"),
+                )
+                let m = first(exk_event_attr_str(ea, "exception.message"), exk_event_attr_str(ea, "error.message"))
+                let st = first(exk_event_attr_str(ea, "exception.stacktrace"), exk_event_attr_str(ea, "error.stack"))
+                let escaped = exk_event_attr_bool(ea, "exception.escaped")
+                let score: i64 = (if escaped { 8 } else { 0 }) +
+                    (if !st.is_empty() { 4 } else { 0 }) +
+                    (if !t.is_empty() { 2 } else { 0 }) +
+                    (if !m.is_empty() { 1 } else { 0 })
+                // Tie-break toward later exception event (typically the terminal unhandled failure)
+                if score >= best_score {
+                    best_score = score
+                    ev_type = t
+                    ev_msg = m
+                    ev_stack = st
+                }
+            }
+
+            ev.ex_type = first(ev_type, top_type)
+            ev.ex_message = first(ev_msg, top_msg)
+            ev.ex_stack = first(ev_stack, top_stack)
+            if !ev.ex_type.is_empty() || !ev.ex_message.is_empty() || !ev.ex_stack.is_empty() {
+                ev.has_structured_exception = true
+            }
+
+            ev.code_function = first(get(data, "code.function.name"), get(data, "code.function"))
+            ev.code_filepath = first(get(data, "code.file.path"), get(data, "code.filepath"))
+            ev.code_namespace = get(data, "code.namespace")
+
+            let status = field(data, "otel.status")
+            if status.is_object() {
+                ev.status_message = get(status, "message")
+            }
+
+            ev.http_method = first(get(data, "http.request.method"), get(data, "http.method"))
+            ev.http_route = get(data, "http.route")
+        }
+    }
+
+    // For logs whose body is a structured JSON object, check standard error keys
+    if s.kind == "log" && !ev.has_structured_exception && s.name.len() <= EXK_MAX_TEXT_BYTES {
+        let trimmed = s.name.trim()
+        if trimmed.starts_with("{") && trimmed.ends_with("}") {
+            let body = std.json.Value.parse(trimmed) ?? std.json.Value.Null
+            if body.is_object() {
+                let bt = exk_first_valid_type(
+                    get(body, "exception.type"),
+                    first(get(body, "error.type"), get(body, "error_type")),
+                )
+                let bm = first(get(body, "exception.message"), first(get(body, "error.message"), first(get(body, "error"), first(get(body, "msg"), get(body, "message")))))
+                let bs = first(get(body, "exception.stacktrace"), first(get(body, "stacktrace"), get(body, "stack")))
+                if !bt.is_empty() || !bs.is_empty() {
+                    ev.ex_type = bt
+                    ev.ex_message = bm
+                    ev.ex_stack = bs
+                    ev.has_structured_exception = true
+                } else if !bm.is_empty() {
+                    ev.ex_message = bm
+                }
+            }
+        }
+    }
+
+    ev
+}
+
+priv fn exk_build_key(spec: ExkKeySpec) -> ExceptionKey {
+    // Keep service exact (case-sensitive and suffix-preserving) to match storage's exact source dimension.
+    let service_key = spec.service.clone()
+    let p1 = lower(spec.part1)
+    let p2 = lower(spec.part2)
+    let p3 = lower(spec.part3)
+    let preimage = "$EXCEPTION_KEY_VERSION\n$service_key\n${spec.kind}\n${spec.bucket}\n$p1\n$p2\n$p3"
+    let digest = content_digest(preimage)
+    let safe_summary = exk_finalize_summary(spec.summary, spec.service, spec.kind)
+    ExceptionKey {
+        version: EXCEPTION_KEY_VERSION,
+        key: digest.clone(),
+        fingerprint: short(digest, 12),
+        service: spec.service.clone(),
+        kind: spec.kind.clone(),
+        summary: safe_summary,
+        reason: spec.reason.clone(),
+        exception_type: spec.exception_type.clone(),
+        has_exception: spec.has_exception,
+        legacy_fallback: spec.legacy_fallback,
+    }
+}
+
+priv fn exk_frame_summary(ex_type: str, frame: ExkFrame, fallback_label: str) -> str {
+    if !ex_type.is_empty() && !frame.display_symbol.is_empty() {
+        return "$ex_type in ${frame.display_symbol}"
+    }
+    if !ex_type.is_empty() {
+        return ex_type.clone()
+    }
+    if !frame.display_symbol.is_empty() {
+        return "Exception in ${frame.display_symbol}"
+    }
+    fallback_label.clone()
+}
+
+priv fn exk_span_fallback_op(s: Signal, ev: ExkEvidence) -> str {
+    let route = exk_normalize_http_route(ev.http_route)
+    if !route.is_empty() && route != "<path>" {
+        let m = std.text.ascii_upper_str(ev.http_method.trim())
+        if exk_is_http_method(m) { return "$m $route" }
+        return route
+    }
+    exk_normalize_span_name(s.name)
+}
+
+priv fn exk_strip_leading_ts(s: str) -> str {
+    let cur = s.trim()
+    while cur.starts_with("<ts> ") {
+        cur = cur[5..cur.len()].trim()
+    }
+    if cur.starts_with("[<ts>] ") {
+        cur = cur[7..cur.len()].trim()
+    }
+    cur
+}
+
+// --- Public (package-priv) API ---
+
+/// Pure, total, privacy-preserving exception classifier and deterministic issue
+/// fingerprint generator for any stored or incoming `Signal`.
+priv fn classify_exception(s: Signal) -> ExceptionKey {
+    let service = exk_safe_service(s.source)
+    let kind = exk_normalize_kind(s.kind)
+    let ev = exk_extract_evidence(s)
+
+    let ex_type = exk_normalize_exception_type(ev.ex_type)
+    if ex_type.is_empty() && !ev.ex_stack.is_empty() {
+        ex_type = exk_extract_type_from_stack(ev.ex_stack)
+    }
+
+    let norm_ex_msg = exk_normalize_message(ev.ex_message)
+    let norm_status_msg = exk_normalize_message(ev.status_message)
+    let has_ex_evidence = !ex_type.is_empty() || !ev.ex_stack.is_empty() ||
+        (ev.has_structured_exception && exk_has_static_words(norm_ex_msg))
+
+    // Extract top useful application frame from stacktrace (or secondary OTel code.* attrs)
+    let top_frame = exk_top_app_frame(ev.ex_stack)
+    if top_frame.is_none() && has_ex_evidence &&
+       (!ev.code_function.is_empty() || !ev.code_filepath.is_empty()) {
+        let qual_func = if !ev.code_namespace.is_empty() && !ev.code_function.is_empty() {
+            "${ev.code_namespace}.${ev.code_function}"
+        } else {
+            ev.code_function.clone()
+        }
+        top_frame = exk_try_build_app_frame(ev.code_filepath, qual_func)
+    }
+
+    // Multiline log bodies containing an inline stacktrace can also yield a top useful app frame
+    if top_frame.is_none() && kind == "log" && s.name.contains("\n") {
+        let inline_frame = exk_top_app_frame(s.name)
+        if inline_frame is .Some(frame) {
+            let inline_type = exk_extract_type_from_stack(s.name)
+            if !inline_type.is_empty() {
+                if ex_type.is_empty() { ex_type = inline_type }
+                ev.has_structured_exception = true
+                top_frame = .Some(move frame)
+            }
+        }
+    }
+
+    let has_ex = !ex_type.is_empty() || top_frame.is_some() ||
+        (ev.has_structured_exception && exk_has_static_words(norm_ex_msg))
+
+    // --- 1. Failed spans ---
+    if kind == "span" {
+        if has_ex {
+            if top_frame is .Some(frame) {
+                let type_key = first(ex_type, "unknown_exception")
+                let summary = exk_frame_summary(ex_type, frame, "Span exception")
+                return exk_build_key(ExkKeySpec {
+                    service, kind, bucket: "exception_frame",
+                    part1: type_key, part2: frame.file, part3: frame.func,
+                    summary, reason: "span_exception_frame", exception_type: ex_type,
+                    has_exception: true,
+                })
+            }
+            let chosen_msg = if exk_has_static_words(norm_ex_msg) {
+                norm_ex_msg
+            } else if exk_has_static_words(norm_status_msg) {
+                norm_status_msg
+            } else {
+                ""
+            }
+            if !chosen_msg.is_empty() {
+                let type_key = first(ex_type, "unknown_exception")
+                let summary = if !ex_type.is_empty() { "$ex_type: $chosen_msg" } else { chosen_msg.clone() }
+                return exk_build_key(ExkKeySpec {
+                    service, kind, bucket: "exception_message",
+                    part1: type_key, part2: chosen_msg,
+                    summary, reason: "span_exception_message", exception_type: ex_type,
+                    has_exception: true,
+                })
+            }
+            let op = exk_span_fallback_op(s, ev)
+            let type_key = first(ex_type, "unknown_exception")
+            let summary = if !ex_type.is_empty() && !op.is_empty() {
+                "$ex_type on $op"
+            } else if !ex_type.is_empty() {
+                ex_type.clone()
+            } else {
+                first(op, "Span exception")
+            }
+            return exk_build_key(ExkKeySpec {
+                service, kind, bucket: "exception_fallback",
+                part1: type_key, part2: op,
+                summary, reason: "span_exception_fallback", exception_type: ex_type,
+                has_exception: true,
+            })
+        }
+
+        let op = exk_span_fallback_op(s, ev)
+        if exk_has_static_words(norm_status_msg) {
+            let summary = if !op.is_empty() { "$op: $norm_status_msg" } else { norm_status_msg.clone() }
+            return exk_build_key(ExkKeySpec {
+                service, kind, bucket: "status_message",
+                part1: op, part2: norm_status_msg,
+                summary, reason: "span_status_message",
+            })
+        }
+
+        let clean_raw = exk_clean_single_line(exk_bound(s.name, EXK_MAX_TEXT_BYTES))
+        let norm_name = first(op, exk_normalize_span_name(s.name))
+        let is_legacy = ev.http_route.is_empty() && !clean_raw.is_empty() &&
+            norm_name == clean_raw && !norm_name.contains("<")
+        let reason = if is_legacy { "legacy_fallback" } else { "span_normalized_name" }
+        let chosen = first(norm_name, "span_error")
+        return exk_build_key(ExkKeySpec {
+            service, kind, bucket: "fallback",
+            part1: chosen.clone(),
+            summary: chosen, reason, legacy_fallback: is_legacy,
+        })
+    }
+
+    // --- 2. Log errors ---
+    if kind == "log" {
+        if has_ex {
+            if top_frame is .Some(frame) {
+                let type_key = first(ex_type, "unknown_exception")
+                let summary = exk_frame_summary(ex_type, frame, "Log exception")
+                return exk_build_key(ExkKeySpec {
+                    service, kind, bucket: "exception_frame",
+                    part1: type_key, part2: frame.file, part3: frame.func,
+                    summary, reason: "log_exception_frame", exception_type: ex_type,
+                    has_exception: true,
+                })
+            }
+            let body_msg = exk_strip_leading_ts(exk_normalize_message(s.name))
+            let chosen_msg = if exk_has_static_words(norm_ex_msg) {
+                exk_strip_leading_ts(norm_ex_msg)
+            } else if exk_has_static_words(body_msg) {
+                body_msg
+            } else {
+                ""
+            }
+            if !chosen_msg.is_empty() {
+                let type_key = first(ex_type, "unknown_exception")
+                let summary = if !ex_type.is_empty() { "$ex_type: $chosen_msg" } else { chosen_msg.clone() }
+                return exk_build_key(ExkKeySpec {
+                    service, kind, bucket: "exception_message",
+                    part1: type_key, part2: chosen_msg,
+                    summary, reason: "log_exception_message", exception_type: ex_type,
+                    has_exception: true,
+                })
+            }
+            let type_key = first(ex_type, "unknown_exception")
+            return exk_build_key(ExkKeySpec {
+                service, kind, bucket: "exception_fallback",
+                part1: type_key,
+                summary: first(ex_type, "Log exception"), reason: "log_exception_fallback",
+                exception_type: ex_type, has_exception: true,
+            })
+        }
+
+        // Plain or structured-JSON log error without structured exception type/stack
+        let msg_src = if !ev.ex_message.is_empty() { ev.ex_message } else { s.name.clone() }
+        let clean_raw = exk_clean_single_line(exk_bound(msg_src, EXK_MAX_TEXT_BYTES))
+        let norm_msg = exk_strip_leading_ts(exk_normalize_message(msg_src))
+        let is_legacy = ev.ex_message.is_empty() && !clean_raw.is_empty() &&
+            norm_msg == clean_raw && !norm_msg.contains("<")
+        let reason = if is_legacy { "legacy_fallback" } else { "log_normalized_message" }
+        let chosen = if exk_has_static_words(norm_msg) {
+            norm_msg
+        } else if !norm_msg.is_empty() {
+            norm_msg
+        } else {
+            "log_error"
+        }
+        return exk_build_key(ExkKeySpec {
+            service, kind, bucket: "fallback",
+            part1: chosen.clone(),
+            summary: chosen, reason, legacy_fallback: is_legacy,
+        })
+    }
+
+    // --- 3. Other signal kinds (event, metric, deploy, etc.) ---
+    if has_ex {
+        if top_frame is .Some(frame) {
+            let type_key = first(ex_type, "unknown_exception")
+            let summary = exk_frame_summary(ex_type, frame, "Signal exception")
+            return exk_build_key(ExkKeySpec {
+                service, kind, bucket: "exception_frame",
+                part1: type_key, part2: frame.file, part3: frame.func,
+                summary, reason: "exception_frame", exception_type: ex_type,
+                has_exception: true,
+            })
+        }
+        let body_msg = exk_normalize_message(s.name)
+        let chosen_msg = if exk_has_static_words(norm_ex_msg) {
+            norm_ex_msg
+        } else if exk_has_static_words(body_msg) {
+            body_msg
+        } else {
+            ""
+        }
+        if !chosen_msg.is_empty() {
+            let type_key = first(ex_type, "unknown_exception")
+            let summary = if !ex_type.is_empty() { "$ex_type: $chosen_msg" } else { chosen_msg.clone() }
+            return exk_build_key(ExkKeySpec {
+                service, kind, bucket: "exception_message",
+                part1: type_key, part2: chosen_msg,
+                summary, reason: "exception_message", exception_type: ex_type,
+                has_exception: true,
+            })
+        }
+        let type_key = first(ex_type, "unknown_exception")
+        return exk_build_key(ExkKeySpec {
+            service, kind, bucket: "exception_fallback",
+            part1: type_key,
+            summary: first(ex_type, "Signal exception"), reason: "exception_fallback",
+            exception_type: ex_type, has_exception: true,
+        })
+    }
+
+    let clean_raw = exk_clean_single_line(exk_bound(s.name, EXK_MAX_TEXT_BYTES))
+    let norm_msg = exk_normalize_message(s.name)
+    let is_legacy = !clean_raw.is_empty() && norm_msg == clean_raw && !norm_msg.contains("<")
+    let reason = if is_legacy { "legacy_fallback" } else { "normalized_message" }
+    let chosen = first(norm_msg, "${kind}_error")
+    exk_build_key(ExkKeySpec {
+        service, kind, bucket: "fallback",
+        part1: chosen.clone(),
+        summary: chosen, reason, legacy_fallback: is_legacy,
+    })
+}

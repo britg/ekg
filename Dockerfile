@@ -3,7 +3,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     ca-certificates tzdata clang curl git libcurl4-openssl-dev make && rm -rf /var/lib/apt/lists/*
 ARG TARGETARCH
 RUN set -eu; \
-    case "$TARGETARCH" in \
+    case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
       arm64) arch=arm64; digest=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249 ;; \
       amd64) arch=x86_64; digest=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84 ;; \
       *) exit 1 ;; \
@@ -17,7 +17,7 @@ COPY package.blood package.lock ./
 RUN blood --version && blood pkg fetch
 
 FROM toolchain AS build
-COPY *.blood Makefile ./
+COPY src/ ./src/
 RUN blood --frozen check && blood --frozen lint && blood --frozen build -o /out-ekg && /out-ekg version
 
 FROM ubuntu:24.04 AS runtime

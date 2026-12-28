@@ -1,0 +1,215 @@
+namespace ekg
+
+priv fn profile_request(a: Account) -> Outgoing fails { Invalid } {
+    if a.network=="facebook" {facebook_oauth_require_read(a)?}
+    if a.network=="pinterest" {return pinterest_profile_request(a)?}
+    let headers = bearer(a.secret)
+    let address = match a.network {
+        "instagram" => "${graph_root(a)}/${url(a.actor)}?fields=followers_count,follows_count,media_count"
+        "facebook" => "${graph_root(a)}/${url(a.actor)}?fields=followers_count,fan_count"
+        "threads" => "${graph_root(a)}/${url(a.actor)}/threads_insights?metric=followers_count"
+        "tiktok" => "https://open.tiktokapis.com/v2/user/info/?fields=follower_count,following_count,likes_count,video_count"
+        "youtube" => {
+            if a.channel == "api-key" { headers = ["X-Goog-Api-Key: ${a.secret}"] }
+            let id = if a.actor.starts_with("@") { "forHandle" } else { "id" }
+            "https://www.googleapis.com/youtube/v3/channels?part=statistics&$id=${url(a.actor)}"
+        }
+        "linkedin" => {
+            headers = linkedin_auth(a)
+            "https://api.linkedin.com/rest/organizationalEntityShareStatistics?q=organizationalEntity&organizationalEntity=${url(a.actor)}"
+        }
+        "upload-post" => {
+            headers = bridge_auth(a)
+            bridge_metrics_url(a)
+        }
+        "github" => {
+            let parts = a.actor.split("/")
+            if parts.len() != 2 || !slug(parts[0]) || !slug(parts[1]) { fail Invalid { reason: "Expected owner/repository" } }
+            headers.push("Accept: application/vnd.github+json")
+            "https://api.github.com/repos/${url(parts[0])}/${url(parts[1])}"
+        }
+        "hn" => {
+            headers = []
+            "https://hn.algolia.com/api/v1/search_by_date?query=${url(a.actor)}&hitsPerPage=10"
+        }
+        "bluesky" => {
+            headers = []
+            "${bsky_public_root(a)}/xrpc/app.bsky.actor.getProfile?actor=${url(a.actor)}"
+        }
+        "wordpress" => return wp_counts_request(a,"posts","")
+        "devto" => {
+            headers=dev_headers(a)
+            "https://dev.to/api/analytics/totals"
+        }
+        "mastodon" => "${a.base}/api/v1/accounts/verify_credentials"
+        "x" => "https://api.x.com/2/users/me?user.fields=public_metrics"
+        "slack" => "https://slack.com/api/conversations.info?channel=${url(a.channel)}&include_num_members=true"
+        "telegram" => {
+            headers = []
+            "https://api.telegram.org/bot${a.secret}/getChatMemberCount?chat_id=${url(a.channel)}"
+        }
+        "discord" => {
+            headers = ["Authorization: Bot ${a.secret}"]
+            "https://discord.com/api/v10/guilds/${url(a.actor)}?with_counts=true"
+        }
+        _ => fail Invalid { reason: "Account analytics are unavailable for this network" }
+    }
+    Outgoing { address, headers, timeout_ms: 10000 }
+}
+
+priv fn measurements(a: Account, project: str, data: std.json.Value, t: i64) -> Vec<Signal> {
+    if a.network=="pinterest" {return pinterest_measurements(a,project,data,t)}
+    let source = match a.network {
+        "devto" => dev_totals(data)
+        "tiktok" => field(field(data,"data"),"user")
+        "youtube" => field(items(field(data,"items")).get(0) ?? .Null,"statistics")
+        "linkedin" => field(items(field(data,"elements")).get(0) ?? .Null,"totalShareStatistics")
+        "threads" => {
+            let metric = items(field(data,"data")).get(0) ?? std.json.Value.Null
+            let total = field(metric,"total_value")
+            if total.is_object() { total } else { items(field(metric,"values")).get(0) ?? .Null }
+        }
+        "upload-post" => field(data,bridge_platform(a))
+        "slack" => field(data, "channel")
+        "x" => field(field(data, "data"), "public_metrics")
+        _ => data.clone()
+    }
+    let mapping = match a.network {
+        "devto" => "views:views reactions:reactions likes:likes saves:saves follows:follows comments:comments"
+        "wordpress" => "posts:posts comments:comments"
+        "instagram" => "followers_count:followers follows_count:following media_count:posts"
+        "facebook" => "followers_count:followers fan_count:likes"
+        "threads" => "value:followers"
+        "tiktok" => "follower_count:followers following_count:following likes_count:likes video_count:videos"
+        "youtube" => "subscriberCount:subscribers videoCount:videos viewCount:views"
+        "linkedin" => "impressionCount:impressions_12m uniqueImpressionsCount:unique_impressions_12m clickCount:clicks_12m likeCount:likes_12m commentCount:comments_12m shareCount:shares_12m"
+        "upload-post" => "followers:followers followers_count:followers following:following subscribers:subscribers impressions:impressions views:views likes:likes comments:comments shares:shares profileViews:profile_views profile_views:profile_views reach:reach posts:posts saves:saves"
+        "github" => "stargazers_count:stars forks_count:forks subscribers_count:watchers open_issues_count:open_issues_and_prs"
+        "hn" => "nbHits:mentions"
+        "bluesky" => "followersCount:followers followsCount:following postsCount:posts"
+        "mastodon" => "followers_count:followers following_count:following statuses_count:posts"
+        "slack" => "num_members:members"
+        "telegram" => "result:members"
+        "discord" => "approximate_member_count:members approximate_presence_count:online"
+        "x" => "followers_count:followers following_count:following tweet_count:posts listed_count:lists like_count:likes"
+        _ => ""
+    }
+    snapshot_fields(a, project, source, mapping, t)
+}
+
+priv fn snapshot_fields(a: Account, project: str, source: std.json.Value, mapping: str, t: i64) -> Vec<Signal> {
+    let out: Vec<Signal> = []
+    for pair in names(mapping) {
+        let parts = pair.split(":")
+        if parts.len() != 2 { continue }
+        let value = decimal(source, parts[0], -1.0)
+        if value < 0.0 || !std.f64.is_finite(value) || value > 1.0e100 { continue }
+        let duplicate = for point in out { if point.name == parts[1] { break true } } else { false }
+        if duplicate { continue }
+        let attrs = """
+            {"network":${j(a.network)},"actor":${j(a.actor)}}
+            """
+        out.push(Signal { project: project.clone(), at_ms: t, kind: "social", source: a.id.clone(),
+            name: parts[1].clone(), value, unit: "count", attrs })
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct SyncResult {
+    account: str, status: i64, checked_ms: i64, success_ms: i64, next_ms: i64,
+    error: str, measurements: Vec<Signal>, search:Option<SearchSync>=.None,
+}
+
+priv fn sync_error(res: Reply, empty: bool) -> str {
+    if res.status == 401 || res.status == 403 { return "Access denied. Verify the token, scopes and provider limits." }
+    if res.status == 429 { return "Provider rate limit. Wait for the next sync." }
+    if res.status == 0 { return "Network error ${res.error}. Check connectivity and provider availability." }
+    if !accepted(res) { return "Provider returned HTTP ${res.status}. Check the profile and settings." }
+    if empty { return "No supported counters returned. Verify the profile and read permissions." }
+    ""
+}
+
+priv fn sync_account(cfg: Settings, project: str, id: str, t: i64, manual: bool) -> SyncResult
+    needs { sql.Db, std.sys.Fs, Transport } fails { sql.Error, Invalid } {
+    if cfg.demo { fail Invalid { reason: "Network sync is disabled in the demo" } }
+    let a = account(connected(cfg, project)?, project, id) ?? fail Invalid { reason: "No connected account with that id" }
+    if a.network=="tiktok" && !a.analytics {fail Invalid {reason:"This TikTok login only allows publishing. Set sync_minutes above zero, then reconnect to include analytics."}}
+    if !sync_capable(a) { fail Invalid { reason: "This profile does not supply analytics" } }
+    if needs_secret(a) && a.secret.is_empty() { fail Invalid { reason: "Store the credential on the host with ekg secret set ACCOUNT --stdin" } }
+    if a.expired { fail Invalid { reason:reconnect_hint(a) } }
+    let search=a.network=="search-console"
+    let zone=if search {load_zone(PACIFIC)?} else {Zone {}}
+    if !search {let _ = profile_request(a)?}
+    let lease=if search {10*MINUTE} else {2*MINUTE}
+    let force: i64 = if manual { 1 } else { 0 }
+    let claimed = sql.tx_write({ mut tx =>
+        require_google_connection(tx,project,a,t)?
+        let _ = tx.exec(sql"INSERT OR IGNORE INTO sync_state(project,account) VALUES($project,$id)")?
+        tx.exec(sql"""
+            UPDATE sync_state SET checked_ms=$t,next_ms=${t + lease},status=-1
+            WHERE project=$project AND account=$id AND (next_ms<=$t OR ($force=1 AND status NOT IN (-1,429)))
+            """)?
+    })?
+    if claimed == 0 { fail Invalid { reason: "Sync is already running or rate limited. Check accounts_list." } }
+    if search {return sync_search(cfg,project,a,t,zone)?}
+    let res = read_authorized(cfg,project,a,t) { authorized => profile_response(authorized)? }?
+    let points = if accepted(res) { measurements(a, project, response_data(res), t) } else { [] }
+    let error = if res.status==401 { reconnect_hint(a) } else { sync_error(res, points.is_empty()) }
+    let success = if error.is_empty() { t } else { a.sync.success_ms }
+    let wait = std.num.max<i64>(if res.status == 429 { MINUTE } else { 0 }, res.retry_after * 1000)
+    let next = if a.sync_minutes == 0 && wait == 0 { 0 } else { t + std.num.max<i64>(a.sync_minutes * MINUTE, wait) }
+    sql.tx_write({ mut tx =>
+        let updated = tx.exec(sql"""
+            UPDATE sync_state SET status=${res.status},error=$error,success_ms=$success,next_ms=$next
+            WHERE project=$project AND account=$id AND status=-1 AND checked_ms=$t
+            """)?
+        if updated == 1 { insert_batch(mut tx,points,t)? }
+    })?
+    SyncResult { account: id.clone(), checked_ms: t, success_ms: success, next_ms: next,
+                 status: res.status, error, measurements: points }
+}
+
+@derive(sql.Row)
+priv struct DueProfile { id: str, project: str }
+
+priv fn sync_due(cfg: Settings, t: i64) -> bool needs { sql.Db, std.sys.Fs, Transport } fails { sql.Error } {
+    let due = sql"""
+        SELECT c.id,c.project FROM connections c LEFT JOIN sync_state s ON c.project=s.project AND c.id=s.account
+        LEFT JOIN expired_credentials x ON c.project=x.project AND c.id=x.account
+        WHERE x.account IS NULL AND c.enabled=1 AND c.sync_minutes>0 AND coalesce(s.next_ms,0)<=$t
+        ORDER BY coalesce(s.next_ms,0) ASC LIMIT 100
+        """.query_as<DueProfile>()?
+    for a in cfg.accounts {
+        let project = first(a.project, cfg.project)
+        if a.sync_minutes > 0 && sync_capable(a) {
+            let next = sql"SELECT next_ms FROM sync_state WHERE project=$project AND account=${a.id}".scalar_opt<i64>()? ?? 0
+            let blocked=sql"SELECT count(*) FROM expired_credentials WHERE project=$project AND account=${a.id}".scalar<i64>()?
+            if blocked==0 && next <= t { due.push(DueProfile { id: a.id.clone(), project }) }
+        }
+    }
+    for a in due {
+        let _ = sync_account(cfg, a.project, a.id, t, false) catch {
+            Invalid { .. } => continue
+            e => fail e
+        }
+        return true
+    }
+    false
+}
+
+priv fn synchronize(cfg: Settings) needs { sql.Db, std.sys.Fs, Transport, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if cfg.demo { return }
+    while true {
+        let worked = sync_due(cfg, now()) catch {
+            e => { std.sys.Stdio.eprintln("ekg · account sync unavailable ($e)"); false }
+        }
+        let post = sync_due_post(cfg,now()) catch {
+            e => { std.sys.Stdio.eprintln("ekg · post sync unavailable ($e)"); false }
+        }
+        let inbox=sync_due_inbox(cfg,now()) catch {
+            e => { std.sys.Stdio.eprintln("ekg · inbox sync unavailable ($e)"); false }
+        }
+        std.tasks.sleep(std.time.millis(if post || inbox { 3500 } else if worked { 750 } else { 10000 })) ?? return
+    }
+}
