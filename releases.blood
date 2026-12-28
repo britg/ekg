@@ -5,16 +5,16 @@ priv struct ReleaseHealth {
     source:str="", environment:str="", version:str="", first_seen_ms:i64=0, last_seen_ms:i64=0,
     deployments:i64=0, deployed_ms:i64=0, commit:str="", campaign:str="",
     requests:i64=0, failed:i64=0, p95_ms:Option<f64> = .None, error_pct:Option<f64> = .None, slow_trace_id:str="",
-    sessions:i64=0, error_free_sessions_pct:Option<f64> = .None, crash_free_sessions_pct:Option<f64> = .None,
+    sessions:i64=0, browser_linked_spans:i64=0, error_free_sessions_pct:Option<f64> = .None, crash_free_sessions_pct:Option<f64> = .None,
     errors:i64=0, issues:i64=0, new_issues:i64=0, regressed_issues:i64=0, error_trace_id:str="",
     events:i64=0, pageviews:i64=0,
     previous_version:str="", previous_requests:Option<i64> = .None, previous_error_pct:Option<f64> = .None, previous_p95_ms:Option<f64> = .None,
     delta_error_points:Option<f64> = .None, delta_p95_pct:Option<f64> = .None,
 }
 
-priv fn release_inlet() -> sql.Query {
+priv fn release_inlet(alias:str="signals") -> sql.Query {
     sql"""
-        kind='span' AND (${request_root()} OR (${is_server_span_sql()}))
+        kind='span' AND (${request_root(alias)} OR (${is_server_span_sql(alias)}))
         """
 }
 
@@ -37,7 +37,7 @@ priv struct ReleaseAccumulator {
     causes:Vec<ReleaseCause> = [],
 }
 
-priv fn release_measure(mut group:ReleaseAccumulator,r:ReleaseMeasure,idx:u64,
+priv fn release_measure(mut group:ReleaseAccumulator,r:ReleaseMeasure,idx:u64,edges:BrowserEdges,
     mut sessions:std.Map<str,u64>,mut errors:std.Map<str,u64>) {
     let failed=r.level=="error" || r.level=="fatal"
     if r.at_ms<group.health.first_seen_ms {group.health.first_seen_ms=r.at_ms}
@@ -63,8 +63,10 @@ priv fn release_measure(mut group:ReleaseAccumulator,r:ReleaseMeasure,idx:u64,
         group.health.requests+=1
         if failed {group.health.failed+=1}
     }
-    if !r.session_id.is_empty() {
-        let session="$idx ${r.session_id}"
+    let visit=parent_session(edges,r.id,r.session_id)
+    if !visit.is_empty() {
+        if r.session_id.is_empty() {group.health.browser_linked_spans+=1}
+        let session="$idx $visit"
         let prior=sessions.get(session) ?? 0
         let severity:u64=if r.level=="fatal" {3} else if failed {2} else {1}
         if prior==0 {group.health.sessions+=1}
@@ -133,11 +135,13 @@ priv fn previous_release(mut current:ReleaseHealth,previous:ReleaseHealth) {
 // window of wide rows per version can exceed the single-query work budget.
 priv fn releases(project:str,w:Window,source:str,environment:str,version:str,limit:i64)
     -> Vec<ReleaseHealth> needs { sql.Db } fails { sql.Error } {
-    let scope=sql"signals.project=$project AND at_ms>=${w.start} AND at_ms<${w.end}"
-    if !source.is_empty() {scope=sql"$scope AND signals.source=$source"}
+    let scope=sql"s.project=$project AND at_ms>=${w.start} AND at_ms<${w.end}"
+    if !source.is_empty() {scope=sql"$scope AND s.source=$source"}
     if !environment.is_empty() {scope=sql"$scope AND ${release_environment()}=$environment"}
     let all:Vec<ReleaseHealth> = []
     sql.tx_with(.ReadOnly,{mut tx =>
+        let edges=if source.is_empty() && environment.is_empty() {browser_edges(tx,project,w)?}
+            else {filtered_edges(tx,project,w,scope)?}
         let groups:Vec<ReleaseAccumulator> = []
         let index=std.Map.new<str,u64>()
         let sessions=std.Map.new<str,u64>()
@@ -145,22 +149,27 @@ priv fn releases(project:str,w:Window,source:str,environment:str,version:str,lim
         let cursor=w.end
         let before:i64=0
         while true {
-            let rows=tx.query_as<ReleaseMeasure>(sql"""
-                SELECT id,signals.source,${release_version()} AS version,${release_environment()} AS environment,at_ms,kind,level,
-                    CASE WHEN ${release_inlet()} THEN 1 ELSE 0 END AS request,
-                    CASE WHEN kind='deploy' THEN coalesce(CAST(json_extract(attrs,'$$."vcs.ref.head.revision"') AS TEXT),'') ELSE '' END AS revision,
-                    session_id,trace_id,value,campaign,coalesce(i.issue_key,'') AS issue_key,
-                    CASE WHEN (x.state='resolved' OR x.state='verifying') AND id>x.through_id AND at_ms>x.changed_ms AND
-                        (w.issue_key IS NULL OR (w.version=${release_version()} AND (w.environment='' OR w.environment=${release_environment()})))
-                        THEN 1 ELSE 0 END AS regressed
-                FROM signals LEFT JOIN (SELECT id AS occurrence_id,issue_key FROM signal_issues) i ON id=i.occurrence_id
-                   LEFT JOIN issue_decisions x ON x.project=signals.project AND x.source=signals.source AND x.issue_key=i.issue_key
-                   LEFT JOIN (SELECT project AS wp,source AS ws,issue_key,version,environment FROM issue_watches WHERE action='verify') w
-                        ON w.wp=signals.project AND w.ws=signals.source AND w.issue_key=i.issue_key
-                WHERE $scope AND at_ms<=$cursor AND (at_ms<$cursor OR id>$before)
+            let page=sql"""
+                $scope AND at_ms<=$cursor AND (at_ms<$cursor OR id>$before)
                   AND (kind='deploy' OR instr(attrs,'"service.version"')>0)
                   AND length(${release_version()}) BETWEEN 1 AND 256 AND length(${release_environment()})<=128
                 ORDER BY at_ms DESC,id ASC LIMIT 8192
+                """
+            let rows=tx.query_as<ReleaseMeasure>(sql"""
+                SELECT id,s.source,${release_version()} AS version,${release_environment()} AS environment,at_ms,kind,level,
+                    CASE WHEN ${release_inlet("s")} THEN 1 ELSE 0 END AS request,
+                    CASE WHEN kind='deploy' THEN coalesce(CAST(json_extract(attrs,'$$."vcs.ref.head.revision"') AS TEXT),'') ELSE '' END AS revision,
+                    s.session_id,
+                    trace_id,value,campaign,coalesce(i.issue_key,'') AS issue_key,
+                    CASE WHEN (x.state='resolved' OR x.state='verifying') AND id>x.through_id AND at_ms>x.changed_ms AND
+                        (w.issue_key IS NULL OR (w.version=${release_version()} AND (w.environment='' OR w.environment=${release_environment()})))
+                        THEN 1 ELSE 0 END AS regressed
+                FROM signals s
+                    LEFT JOIN (SELECT id AS occurrence_id,issue_key FROM signal_issues) i ON id=i.occurrence_id
+                   LEFT JOIN issue_decisions x ON x.project=s.project AND x.source=s.source AND x.issue_key=i.issue_key
+                   LEFT JOIN (SELECT project AS wp,source AS ws,issue_key,version,environment FROM issue_watches WHERE action='verify') w
+                        ON w.wp=s.project AND w.ws=s.source AND w.issue_key=i.issue_key
+                WHERE $page
                 """)?
             for r in rows {
                 cursor=r.at_ms
@@ -174,7 +183,7 @@ priv fn releases(project:str,w:Window,source:str,environment:str,version:str,lim
                         first_seen_ms:r.at_ms,last_seen_ms:r.at_ms,
                     }})
                 }
-                release_measure(mut groups[gi],r,gi,mut sessions,mut errors)
+                release_measure(mut groups[gi],r,gi,edges,mut sessions,mut errors)
             }
             if rows.len()<8192 {break}
         }
