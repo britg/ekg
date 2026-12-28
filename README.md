@@ -85,7 +85,7 @@ ekg call ekg_diagnose '{"project":"shop","range":"24h"}'
 
 ## Send the first signals
 
-Start an instrumented server with these variables in the same private shell. The exporter supports OTLP/HTTP protobuf or JSON and gzip at `/v1/traces`, `/v1/logs` and `/v1/metrics`. Run one real request, allow time for the SDK to flush and look for the trace. Keep shell tracing disabled when handling keys.
+Start an instrumented server with these variables in the same private shell. The collector accepts OTLP/HTTP protobuf or JSON with optional gzip or deflate compression at `/v1/traces`, `/v1/logs` and `/v1/metrics`. Run one real request, allow time for the SDK to flush and look for the trace. Keep shell tracing disabled when handling keys.
 
 ```sh
 otel_env=$(ekg env --otel --project shop --source storefront --version v2 --environment development --reveal) &&
