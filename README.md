@@ -1084,7 +1084,7 @@ ekg issue detail --project shop --issue-key KEY
 
 Run `ekg diagnose --project shop --goal checkout_complete` or `ekg digest --project shop --goal checkout_complete`. Open the local `launch` result and follow its `ekg_link_outcomes` call in `next`. The call keeps the project, launch, post, goal and exact reporting window. In **Project digests**, choose **Inspect visits and errors**.
 
-ekg compares up to 25 recent launch deliveries. It highlights the post with the most tagged sessions that saw an error and had no observed goal. Ties favor more visits, then more sessions with a goal, then newer deliveries. A post needs a delivery, tagged activity or recorded clicks in the period to qualify. Check the destination snippet and the goal event before concluding that an error prevented a sale. The outgoing digest includes aggregate counts for the highlighted post. Its identity and follow-up stay local.
+ekg compares up to 25 recent launch deliveries. It highlights the post with the most tagged sessions that saw an error and had no observed goal. Ties favor more visits, then more sessions with a goal, more measured clicks and finally newer deliveries. A post needs a delivery, tagged activity or recorded clicks in the period to qualify. Check the destination snippet and the goal event before concluding that an error prevented a sale. The outgoing digest includes aggregate counts for the highlighted post. Its identity and follow-up stay local.
 
 ## Read or schedule a project digest
 
