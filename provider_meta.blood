@@ -1,0 +1,125 @@
+namespace ekg
+
+priv fn processing(id: str, note: str, seconds: i64) -> Delivery {
+    Delivery { state: "processing", remote_id: id.clone(), note: note.clone(), backoff_s: seconds }
+}
+
+priv fn uncertain(note: str, id: str = "") -> Delivery {
+    Delivery { state: "uncertain", remote_id: id.clone(), note: note.clone() }
+}
+
+priv fn poll_problem(res: Reply, p: Post) -> Delivery {
+    if res.status == 429 || res.status == 0 || res.status >= 500 {
+        return processing(p.remote_id,"Waiting to check provider status",std.num.max<i64>(30,res.retry_after))
+    }
+    uncertain("Provider status unavailable (HTTP ${res.status}). Check the destination first.", p.remote_id)
+}
+
+priv fn post_caption(p: Post, media: Attachments) -> str {
+    if media.link.is_empty() { return p.body.clone() }
+    "${p.body}\n${media.link}".trim()
+}
+
+priv fn graph_root(a: Account) -> str {
+    if a.network == "threads" { return "https://graph.threads.com/${first(a.version,"v1.0")}" }
+    let host = if a.network == "instagram" && a.channel != "facebook" { "instagram" } else { "facebook" }
+    "https://graph.$host.com/${first(a.version,"v27.0")}"
+}
+
+priv fn graph_post(a: Account, path: str, fields: Vec<(str,str)>) -> Reply needs { Transport } {
+    Transport.send(form_post("${graph_root(a)}/$path",bearer(a.secret),fields))
+}
+
+priv fn graph_receipt(res: Reply, fallback: str = "") -> Delivery {
+    if !accepted(res) { return rejection(res,false) }
+    let obj = response_data(res)
+    let id = first(get(obj,"post_id"),get(obj,"id"))
+    if id.is_empty() { return uncertain("Provider accepted the request without returning a post id", fallback) }
+    sent(id,get(obj,"permalink"))
+}
+
+priv fn publish_facebook(a: Account, p: Post, m: Attachments) -> Delivery needs { Transport } {
+    if !m.reply_to.is_empty() {
+        return graph_receipt(graph_post(a,"${url(m.reply_to)}/comments",[("message",post_caption(p,m))]))
+    }
+    if !m.urls.is_empty() {
+        if is_video(m,m.urls[0]) {
+            return graph_receipt(graph_post(a,"${url(a.actor)}/videos",[("file_url",m.urls[0].clone()),("description",post_caption(p,m)),("title",m.title.clone())]))
+        }
+        return graph_receipt(graph_post(a,"${url(a.actor)}/photos",[("url",m.urls[0].clone()),("message",post_caption(p,m))]))
+    }
+    let fields: Vec<(str,str)> = [("message",p.body.clone())]
+    if !m.link.is_empty() { fields.push(("link",m.link.clone())) }
+    graph_receipt(graph_post(a,"${url(a.actor)}/feed",fields))
+}
+
+priv fn container_fields(a: Account, p: Post, media: Attachments, address: str, child: bool) -> Vec<(str,str)> {
+    let threads = a.network == "threads"
+    let fields: Vec<(str,str)> = []
+    if child { fields.push(("is_carousel_item","true")) }
+    else {
+        fields.push((if threads { "text" } else { "caption" },post_caption(p,media)))
+        if threads && !media.reply_to.is_empty() { fields.push(("reply_to_id",media.reply_to.clone())) }
+    }
+    if address.is_empty() { fields.push(("media_type","TEXT")) }
+    else if is_video(media,address) {
+        fields.push(("media_type",if threads || child { "VIDEO" } else { "REELS" }))
+        fields.push(("video_url",address.clone()))
+    } else {
+        if threads { fields.push(("media_type","IMAGE")) }
+        fields.push(("image_url",address.clone()))
+        if !media.alt.is_empty() { fields.push(("alt_text",media.alt.clone())) }
+    }
+    fields
+}
+
+priv fn poll_container(a: Account, p: Post, id: str) -> Option<Delivery> needs { Transport } {
+    let key = if a.network == "threads" { "status" } else { "status_code" }
+    let res = Transport.send(Outgoing { address: "${graph_root(a)}/${url(id)}?fields=$key", headers: bearer(a.secret) })
+    if !accepted(res) { return .Some(poll_problem(res,p)) }
+    let state = get(response_data(res),key)
+    match state {
+        "FINISHED" => .None
+        "PUBLISHED" => .Some(uncertain("Provider reports this container already published. Check the post id.",id))
+        "ERROR" | "EXPIRED" => .Some(failed("The provider could not process the media ($state)"))
+        _ => .Some(processing(p.remote_id,"Provider is preparing the media",60))
+    }
+}
+
+priv fn publish_container(a: Account, p: Post, m: Attachments) -> Delivery needs { Transport } {
+    let threads = a.network == "threads"
+    if !threads && !m.reply_to.is_empty() {
+        return graph_receipt(graph_post(a,"${url(m.reply_to)}/comments",[("message",post_caption(p,m))]))
+    }
+    let resource = if threads { "threads" } else { "media" }
+    let endpoint = "${url(a.actor)}/$resource"
+    if p.remote_id.starts_with("container:") {
+        let id = p.remote_id[10..p.remote_id.len()].clone()
+        if poll_container(a,p,id) is .Some(problem) { return problem }
+        let res = graph_post(a,"${endpoint}_publish",[("creation_id",id.clone())])
+        if res.status == 429 { return poll_problem(res,p) }
+        return graph_receipt(res,id)
+    }
+    if p.remote_id.starts_with("children:") {
+        let ids = p.remote_id[9..p.remote_id.len()].clone()
+        for id in ids.split(",") { if poll_container(a,p,id) is .Some(problem) { return problem } }
+        let key = if threads { "text" } else { "caption" }
+        let parent = graph_post(a,endpoint,[("media_type","CAROUSEL"),("children",ids),(key,post_caption(p,m))])
+        if !accepted(parent) { return poll_problem(parent,p) }
+        let id = get(response_data(parent),"id")
+        if id.is_empty() { return failed("Missing carousel container id") }
+        return processing("container:$id","Preparing carousel",30)
+    }
+    let children = m.urls.len() > 1
+    let ids: Vec<str> = []
+    let urls: Vec<str> = if m.urls.is_empty() { [""] } else { m.urls.clone() }
+    for address in urls {
+        let res = graph_post(a,endpoint,container_fields(a,p,m,address,children))
+        if !accepted(res) { return rejection(res,true) }
+        let id = get(response_data(res),"id")
+        if !slug(id) { return failed("Missing media container id") }
+        ids.push(id)
+    }
+    if children { return processing("children:${std.text.join(ids,",")}","Preparing carousel items",30) }
+    processing("container:${ids[0]}","Preparing media", if threads { 10 } else { 60 })
+}

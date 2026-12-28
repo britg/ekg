@@ -27,6 +27,8 @@ priv struct Attachments {
     reply_to: str = "",
     link: str = "",
     visibility: str = "",
+    media_type: str = "",
+    first_comment: str = "",
 }
 
 priv struct Draft {
@@ -37,6 +39,7 @@ priv struct Draft {
     due_ms: i64 = 0,
     draft: bool = false,
     dedupe: str = "",
+    overrides: std.json.Value = std.json.Value.Null,
 }
 
 priv fn scheduled_at(s: str) -> i64 fails { Invalid } {
@@ -56,23 +59,33 @@ priv fn read_draft(v: std.json.Value, dedupe: str) -> Draft fails { Invalid } {
     for x in items(field(v, "media")) {
         media.push(x.as_str() ?? fail Invalid { reason: "Each media attachment must be a URL or asset reference" })
     }
+    let overrides = field(v, "overrides")
+    if !overrides.is_null() {
+        let .Object { keys, values } = overrides else { fail Invalid { reason: "Use an overrides object keyed by account id" } }
+        for i in 0..keys.len() {
+            if !targets.contains(keys[i]) { fail Invalid { reason: "Every override must name a selected target" } }
+            validate_overrides(values[i])?
+        }
+    }
     let when = scheduled_at(get(v, "scheduled_at"))?
+    if when > 0 && v.get_view("due_ms").is_some() { fail Invalid { reason: "Choose scheduled_at or due_ms, not both" } }
     let due = if v.get_view("due_ms") is .Some(_) { integer(v, "due_ms", -1) } else { when }
     if v.get_view("draft") is .Some(flag) && !flag.is_bool() {
         fail Invalid { reason: "draft must be true or false" }
     }
     if v.get_view("text") is .Some(text) && !text.is_str() { fail Invalid { reason: "text must be a string" } }
     Draft {
-        targets, text: get(v, "text"), campaign: get(v, "campaign"),
+        targets, overrides, text: get(v, "text"), campaign: get(v, "campaign"),
         due_ms: due, draft: field(v, "draft").as_bool() ?? false, dedupe: dedupe.clone(),
         media: Attachments { title: get(v, "title"), urls: media, alt: get(v, "alt"),
+                             media_type: get(v, "media_type"), first_comment: get(v,"first_comment"),
                              reply_to: get(v, "reply_to"), link: get(v, "link"), visibility: get(v, "visibility") },
     }
 }
 
 priv fn validate_draft(cfg: Settings, project: str, d: Draft) fails { Invalid } {
     if d.targets.is_empty() || d.targets.len() > 24 { fail Invalid { reason: "Select 1–24 connected accounts" } }
-    if d.text.trim().is_empty() && d.media.urls.is_empty() { fail Invalid { reason: "Write a message or attach media" } }
+    if d.text.trim().is_empty() && d.media.urls.is_empty() && d.overrides.is_null() { fail Invalid { reason: "Write a message or attach media" } }
     if d.text.len() > 100000 || d.campaign.len() > 128 || d.media.title.len() > 512 ||
        d.media.alt.len() > 4096 || d.media.reply_to.len() > 512 || d.media.visibility.len() > 64 ||
        d.media.urls.len() > 20 || d.dedupe.len() > 128 || !no_lines(d.dedupe) {
@@ -90,7 +103,9 @@ priv fn validate_draft(cfg: Settings, project: str, d: Draft) fails { Invalid } 
         if seen.contains(target) { fail Invalid { reason: "An account can appear only once" } }
         seen.push(target.clone())
         let .Some(a) = account(cfg, project, target) else { fail Invalid { reason: "Account unavailable for this project" } }
-        if !account_info(a).can_publish { fail Invalid { reason: "This account only supplies metrics" } }
+        if !account_info(a).can_publish { fail Invalid { reason: "This account only supplies metrics or needs a publishing credential" } }
+        let copy = target_draft(d, target)?
+        validate_post(a, copy)?
     }
 }
 
@@ -98,14 +113,16 @@ priv fn enqueue(cfg: Settings, project: str, d: Draft, t: i64) -> Vec<Post> need
     validate_draft(cfg, project, d)?
     let state = if d.draft { "draft" } else { "queued" }
     let due = if d.due_ms == 0 { t } else { d.due_ms }
-    let media = std.json.encode(d.media)
+    if !d.draft && d.due_ms > 0 && d.due_ms + MINUTE < t { fail Invalid { reason: "Schedule a future time or omit the time for immediate delivery" } }
     sql.tx_write({ mut tx =>
         let posts: Vec<Post> = []
         for target in d.targets {
+            let copy = target_draft(d,target)?
+            let media = std.json.encode(copy.media)
             if !d.dedupe.is_empty() {
                 let existing = tx.query_opt<Post>(sql"SELECT * FROM posts WHERE project=$project AND target=$target AND dedupe=${d.dedupe}")?
                 if existing is .Some(p) {
-                    if p.body != d.text || p.campaign != d.campaign || p.media != media || (d.due_ms > 0 && p.due_ms != d.due_ms) {
+                    if p.body != copy.text || p.campaign != d.campaign || p.media != media || (d.due_ms > 0 && p.due_ms != d.due_ms) {
                         fail Invalid { reason: "Idempotency key already used for a different post" }
                     }
                     posts.push(p)
@@ -114,7 +131,7 @@ priv fn enqueue(cfg: Settings, project: str, d: Draft, t: i64) -> Vec<Post> need
             }
             posts.push(tx.returning_one<Post>(sql"""
                 INSERT INTO posts(project,created_ms,due_ms,target,body,media,campaign,state,next_ms,dedupe)
-                VALUES($project,$t,$due,$target,${d.text},$media,${d.campaign},$state,$due,NULLIF(${d.dedupe},''))
+                VALUES($project,$t,$due,$target,${copy.text},$media,${d.campaign},$state,$due,NULLIF(${d.dedupe},''))
                 RETURNING *
                 """)?)
         }
@@ -131,6 +148,7 @@ priv fn list_posts(project: str, state: str, limit: i64) -> Vec<Post> needs { sq
 
 priv fn change_post(project: str, id: i64, action: str, due: i64, t: i64) -> Post needs { sql.Db } fails { sql.Error, Invalid } {
     if due < 0 || due > MAX_TIME { fail Invalid { reason: "Invalid due time" } }
+    if action == "schedule" && (due == 0 || due + MINUTE < t) { fail Invalid { reason: "Schedule a future time or use publish for immediate delivery" } }
     let at = if due == 0 { t } else { due }
     let post = match action {
         "cancel" => sql"""
@@ -152,11 +170,11 @@ priv fn change_post(project: str, id: i64, action: str, due: i64, t: i64) -> Pos
 
 priv fn claim_post(t: i64) -> Option<Post> needs { sql.Db } fails { sql.Error } {
     sql.tx_write({ mut tx =>
-        let id = tx.scalar_opt<i64>(sql"SELECT id FROM posts WHERE state IN ('queued','retry') AND next_ms<=$t ORDER BY next_ms,id LIMIT 1")?
+        let id = tx.scalar_opt<i64>(sql"SELECT id FROM posts WHERE state IN ('queued','retry','processing') AND next_ms<=$t ORDER BY next_ms,id LIMIT 1")?
         if id is .Some(n) {
             tx.returning_opt<Post>(sql"""
                 UPDATE posts SET state='sending',attempts=attempts+1,next_ms=$t WHERE id=$n
-                AND state IN ('queued','retry') RETURNING *
+                AND state IN ('queued','retry','processing') RETURNING *
                 """)?
         } else { Option<Post>.None }
     })?

@@ -1,0 +1,114 @@
+namespace ekg
+
+@derive(std.Json, sql.Row)
+priv struct TrackedLink {
+    code: str, project: str, campaign: str, source: str, destination: str,
+    created_ms: i64, active: i64, clicks: i64, last_ms: i64,
+}
+
+@derive(std.Json)
+priv struct LinkReceipt { short_url: str, target: str, link: TrackedLink }
+
+priv fn landing_url(row: TrackedLink) -> str {
+    let base = row.destination
+    let n = base.find("#") ?? base.len()
+    let path = base[0..n]
+    let hash = base[n..base.len()]
+    let separator = if path.contains("?") { "&" } else { "?" }
+    "$path${separator}utm_source=${url(row.source)}&utm_medium=social&utm_campaign=${url(row.campaign)}&ekg_link=${url(row.code)}$hash"
+}
+
+priv fn add_link(cfg: Settings, project: str, obj: std.json.Value, t: i64) -> LinkReceipt
+    needs { sql.Db } fails { sql.Error, Invalid } {
+    let code = get(obj,"code")
+    let dest = get(obj,"url").trim()
+    let source = get(obj,"source")
+    let campaign = get(obj,"campaign")
+    if !slug(code) || !slug(source) || !slug(campaign) { fail Invalid { reason: "Link code, campaign and source must be slugs" } }
+    if !dest.starts_with("https://") || !allowed_address(dest) || dest.len() > 2000 {
+        fail Invalid { reason: "Choose a public HTTPS destination with no credentials" }
+    }
+    for b in 0..dest.len() {
+        if dest.byte(b) < 33 || dest.byte(b) >= 127 { fail Invalid { reason: "Percent-encode non-ASCII characters in the destination" } }
+    }
+    let pos = dest.find("?") ?? dest.len()
+    if pos < dest.len() {
+        for (key,_) in http.Form.parse(dest[pos+1..dest.len()]) {
+            let k = lower(key)
+            if k.starts_with("utm_") || k == "ekg_link" || sensitive(k) || k == "key" || k == "signature" {
+                fail Invalid { reason: "Remove existing campaign tags and secret parameters before creating a link" }
+            }
+        }
+    }
+    let row = sql"""
+        INSERT OR IGNORE INTO links(code,project,campaign,source,destination,created_ms)
+        VALUES($code,$project,$campaign,$source,$dest,$t) RETURNING *
+        """.returning_opt<TrackedLink>()?
+    let saved = row ?? sql"""
+        SELECT * FROM links WHERE code=$code AND project=$project AND destination=$dest AND campaign=$campaign AND source=$source AND active=1
+        """.query_opt<TrackedLink>()? ?? fail Invalid { reason: "Link code unavailable. Pick a different code." }
+    LinkReceipt { short_url: "${base_url(cfg)}/r/$code", target: landing_url(saved), link: saved }
+}
+
+priv fn tracked_links(project: str) -> Vec<TrackedLink> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM links WHERE project=$project ORDER BY created_ms DESC LIMIT 200".query_as<TrackedLink>()?
+}
+
+priv fn link_change(project: str, code: str, action: str) needs { sql.Db } fails { sql.Error, Invalid } {
+    if action != "pause" && action != "resume" { fail Invalid { reason: "Use pause or resume" } }
+    let active: i64 = if action == "pause" { 0 } else { 1 }
+    let n = sql"UPDATE links SET active=$active WHERE code=$code AND project=$project".exec()?
+    if n == 0 { fail Invalid { reason: "Link does not exist in this project" } }
+}
+
+priv fn is_prefetch(req: http.Request) -> bool {
+    if req.method() != .Get || lower(req.header("purpose") ?? "").contains("prefetch") ||
+       lower(req.header("sec-purpose") ?? "").contains("prefetch") { return true }
+    let ua = lower(req.header("user-agent") ?? "")
+    for bot in names("bot/ crawler spider slurp facebookexternalhit whatsapp/ preview discordbot telegrambot slackbot twitterbot linkedinbot") {
+        if ua.contains(bot) { return true }
+    }
+    false
+}
+
+priv fn follow_link(req: http.Request, t: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let code = req.param(0) ?? ""
+    let record = sql"SELECT * FROM links WHERE code=$code AND active=1".query_opt<TrackedLink>()?
+    let .Some(row) = record else { return http.Response.status(404) }
+    if !is_prefetch(req) {
+        sql.tx_write({ mut tx =>
+            let n = tx.exec(sql"UPDATE links SET clicks=clicks+1,last_ms=$t WHERE code=$code AND active=1")?
+            if n == 1 {
+                let point = Signal { project: row.project.clone(), source: row.source.clone(), name: code.clone(),
+                                     campaign: row.campaign.clone(), at_ms: t, kind: "click", value: 1.0, unit: "click" }
+                insert_batch(mut tx, [point])?
+            }
+        })?
+    }
+    http.Response.empty(302).with_header("Location", landing_url(row)).with_header("X-Robots-Tag", "noindex, nofollow")
+}
+
+priv fn links_panel(cfg: Settings, c: Panel) -> str needs { sql.Db } fails { sql.Error } {
+    let rows = ""
+    for item in tracked_links(c.project)? {
+        let value = "${base_url(cfg)}/r/${item.code}"
+        let action = if item.active == 1 { "pause" } else { "resume" }
+        rows.push("""
+            <tr><td><code>${esc(value)}</code></td><td>${esc(item.campaign)}</td><td>${esc(item.source)}</td>
+            <td>${item.clicks}</td><td>${ago(c.t,item.last_ms)}</td><td>${form_open(c,"link_change")}
+            ${hidden("code",item.code)}${hidden("action",action)}<button>$action</button></form></td></tr>
+            """)
+    }
+    let list = table("Short link|Campaign|Source|All clicks|Latest|Action",rows,"No tracked links yet.")
+    let note = if cfg.origin.is_empty() { "<p class=\"warn\">Loopback links work locally. Configure EKG_ORIGIN before sharing a link outside this machine.</p>" } else { "" }
+    let form = """
+        <div class="pad stack">$note
+        <p>Use a unique code per network. The redirect adds utm_source, utm_medium, utm_campaign and ekg_link. Pass the campaign to your app events to follow signups.</p>
+        ${form_open(c,"link_add")}<div class="stack"><label>Destination<input type="url" name="url" required placeholder="https://example.com/launch"></label>
+        <div class="row"><label>Short code<input name="code" placeholder="orbit-sky" required></label>
+        <label>Campaign<input name="campaign" required placeholder="orbit-v2"></label>
+        <label>Source<input name="source" required placeholder="bluesky"></label></div>
+        <button>Create tracked link</button></div></form></div>
+        """
+    box("Tracked links","$list$form")
+}
