@@ -1,4 +1,5 @@
 """Send a real trace, ask a reader agent about it, then deliver a reviewed post locally."""
+import gzip
 import json
 import os
 import shutil
@@ -47,7 +48,8 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
                 "startTimeUnixNano": str(now - 10_000_000), "endTimeUnixNano": str(now)}
         payload = {"resourceSpans": [{"scopeSpans": [{"spans": [span]}]}]}
         headers = {"Authorization": "Bearer " + run("key", "ingest"), "Content-Type": "application/json"}
-        request = Request(f"http://127.0.0.1:{env['EKG_PORT']}/v1/traces", json.dumps(payload).encode(), headers)
+        headers["Content-Encoding"] = "gzip"
+        request = Request(f"http://127.0.0.1:{env['EKG_PORT']}/v1/traces/", gzip.compress(json.dumps(payload).encode()), headers)
         with build_opener(ProxyHandler({})).open(request, timeout=5) as response:
             assert response.status == 200
 
