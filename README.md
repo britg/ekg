@@ -174,6 +174,32 @@ ekg browser change --project shop --code store --action pause
 - After login, `window.ekg.identify('opaque-user', {group:'opaque-team'})` applies to later events in the current document. Pass `visitor` only with permission. Call `window.ekg.reset()` on logout. No raw query strings, fragments, input text, exception messages, IP addresses or user agents are persisted by the browser collector. Selected UTM slugs, `ekg_link`, a referring hostname and sanitized route labels can be stored. **Keep personal data and credentials out of URLs, paths, slugs and IDs.** The route filter cannot recognize every sensitive segment. Review proxy logs separately.
 - A site code is public. [Origin checks](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS) restrict browser requests. Other clients can forge telemetry. Keep the ingest key server-side, limit requests at the edge and treat `browser.CODE` as untrusted. Each active site accepts 600 signals per minute by default, configured with `--per-minute`. A batch is limited to 16 signals and 16 KiB. Network failures, privacy controls and throttling may reduce counts.
 
+### Trace browser requests into a service
+
+Install the browser script and instrument your own backend first. In **Web analytics → Browser requests**, open **Request settings**, or ask an agent with the setup or observe profile to read `ekg_browser_requests`. Request capture starts off.
+
+```sh
+ekg browser requests --project shop --code store
+ekg browser tracing --project shop --code store --mode observe --sample-pct 25 --revision 0 --confirm
+ekg browser requests --project shop --code store --range 1h
+```
+
+**Observe** samples same-origin `fetch` and XMLHttpRequest timing without adding headers. **Trace** can add a [W3C traceparent](https://www.w3.org/TR/trace-context/) to selected API prefixes. A [backend with context propagation](https://opentelemetry.io/docs/concepts/context-propagation/) can then report a child span. Confirm site permission first. Read the current `tracing.revision` before every change. Each save replaces all settings, including exclusions.
+
+```sh
+ekg browser tracing --project shop --code store --mode trace --revision 1 \
+  --trace-paths /api,/graphql --exclude-paths /api/redirect,/api/private,/auth \
+  --sample-pct 10 --max-per-minute 30 --confirm
+ekg browser requests --project shop --code store --campaign launch
+ekg browser tracing --project shop --code store --mode off --revision 2 --confirm
+```
+
+- Use static same-origin prefixes for APIs you control. Settings are visible in the script. Keep account data and private identifiers out. Exclude sign-in, sensitive routes and any paths that can redirect off-site. A browser may [follow a redirect before the script can inspect it](https://developer.mozilla.org/en-US/docs/Web/API/Response/redirected).
+- Reload the instrumented page after saving. Existing tabs can keep their old wrappers until reload. The collector drops request events from old revisions. Visitor privacy signals, the site budget and ingest rules still apply.
+- The browser records sanitized paths, method, outcome, duration, trace context and permitted session tags. It skips request and response bodies and query strings. Keep sensitive text out of paths. Configure backend telemetry redaction separately.
+- Existing trace headers take precedence. Body-bearing `Request` objects, streams and some custom options can be measured without injection. If a tracing SDK already injects headers, use observation first.
+- A linked sample has a retained span with the same trace ID and browser parent in this project. Inspect the session, the matching trace and the service’s own error rate. Browser events are untrusted and stay separate from server request counts.
+
 ## Follow search visits to goals and errors
 
 Ask your agent to “connect Search Console to ekg and show which landing pages lead to signups or errors.” After setup, try the `organic` MCP prompt or open **Search Console** in the dashboard.

@@ -1,0 +1,882 @@
+namespace ekg
+
+priv const BROWSER_NETWORK_DEFAULT_SAMPLE_PCT: i64 = 100
+priv const BROWSER_NETWORK_DEFAULT_MAX_PER_MINUTE: i64 = 60
+priv const BROWSER_NETWORK_MAX_PER_MINUTE_LIMIT: i64 = 600
+priv const BROWSER_NETWORK_MAX_DURATION_MS: f64 = 3_600_000.0
+priv const BROWSER_NETWORK_MAX_EXCLUDES: u64 = 16
+
+@derive(std.Json)
+priv struct BrowserNetworkConfig {
+    enabled: bool = false,
+    sample_pct: i64 = BROWSER_NETWORK_DEFAULT_SAMPLE_PCT,
+    max_per_minute: i64 = BROWSER_NETWORK_DEFAULT_MAX_PER_MINUTE,
+    exclude_paths: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct BrowserNetworkRequest {
+    session: str,
+    method: str,
+    target: str,
+    page_path: str,
+    status: i64,
+    duration_ms: f64,
+    transport: str,
+    outcome: str,
+    trace_id: str = "",
+    span_id: str = "",
+    propagated: bool = false,
+    redirected: bool = false,
+    at_ms: i64 = 0,
+    campaign: str = "",
+    ekg_link: str = "",
+    utm_source: str = "",
+    utm_medium: str = "",
+    plan: str = "",
+    variant: str = "",
+    user: str = "",
+    visitor: str = "",
+    group: str = "",
+    referrer_host: str = "",
+    device: str = "",
+}
+
+priv fn browser_network_is_hex(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+priv fn browser_network_is_lower_hex(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+}
+
+priv fn browser_network_has_control_or_space(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c <= 0x20 || c == 0x7f { return true }
+    }
+    false
+}
+
+priv fn browser_network_sensitive_segment(name: str) -> bool {
+    names(
+        "reset recover confirm auth activate otp password passwd token tokens invite invitation magic magic-link magic_link verify callback session sessions share unsubscribe secret secrets key keys apikey api-key oauth sso csrf nonce ticket grant jwt bearer signed presigned webhook webhooks credential credentials download"
+    ).contains(name)
+}
+
+priv fn browser_network_secret_prefix(seg: str) -> bool {
+    if seg.starts_with("eyJ") { return true }
+    let low = lower(seg)
+    for prefix in [
+        "sk_", "pk_", "rk_", "whsec_", "ghp_", "gho_", "ghu_", "ghs_",
+        "xox", "ak_", "tok_", "ses_", "sess_", "usr_", "ord_", "cus_",
+        "sub_", "inv_", "key_", "sec_", "acct_", "req_", "pay_", "pi_",
+    ] {
+        if low.starts_with(prefix) && low.len() > prefix.len() { return true }
+    }
+    false
+}
+
+priv fn browser_network_is_uuid(seg: str) -> bool {
+    if seg.len() != 36 { return false }
+    for i in 0..36 {
+        let c = seg.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' { return false }
+        } else if !browser_network_is_hex(c) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn browser_network_is_long_hex(seg: str) -> bool {
+    if seg.len() < 8 { return false }
+    let has_digit = false
+    for i in 0..seg.len() {
+        let c = seg.byte(i)
+        if !browser_network_is_hex(c) { return false }
+        if c >= '0' && c <= '9' { has_digit = true }
+    }
+    seg.len() >= 12 || has_digit
+}
+
+priv fn browser_network_has_digit_run(seg: str, needed: u64) -> bool {
+    let run: u64 = 0
+    for i in 0..seg.len() {
+        let c = seg.byte(i)
+        if c >= '0' && c <= '9' {
+            run += 1
+            if run >= needed { return true }
+        } else {
+            run = 0
+        }
+    }
+    false
+}
+
+priv fn browser_network_is_mixed_token(seg: str) -> bool {
+    let has_upper = false
+    let has_lower = false
+    let has_digit = false
+    let dots: u64 = 0
+    for i in 0..seg.len() {
+        let c = seg.byte(i)
+        if c >= 'A' && c <= 'Z' { has_upper = true }
+        else if c >= 'a' && c <= 'z' { has_lower = true }
+        else if c >= '0' && c <= '9' { has_digit = true }
+        else if c == '.' { dots += 1 }
+    }
+    if dots >= 2 && seg.len() >= 16 { return true }
+    let has_letter = has_upper || has_lower
+    if seg.len() >= 16 && has_letter && has_digit { return true }
+    if seg.len() >= 10 && has_upper && has_lower && has_digit { return true }
+    if seg.contains("_") || seg.contains("-") {
+        let start: u64 = 0
+        for i in 0..=seg.len() {
+            let split = i == seg.len() || seg.byte(i) == '_' || seg.byte(i) == '-'
+            if split {
+                let piece_len = i - start
+                if piece_len >= 8 {
+                    let p_letter = false
+                    let p_digit = false
+                    for j in start..i {
+                        let ch = seg.byte(j)
+                        if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') { p_letter = true }
+                        else if ch >= '0' && ch <= '9' { p_digit = true }
+                    }
+                    if p_letter && p_digit { return true }
+                }
+                start = i + 1
+            }
+        }
+    }
+    false
+}
+
+priv fn browser_network_hide_segment(seg: str, mask_next: bool) -> bool {
+    if mask_next || !slug(seg) || seg.len() > 36 || digits(seg) { return true }
+    if browser_network_is_uuid(seg) || browser_network_is_long_hex(seg) { return true }
+    if browser_network_has_digit_run(seg, 4) || browser_network_secret_prefix(seg) { return true }
+    browser_network_is_mixed_token(seg)
+}
+
+priv fn browser_network_path(raw: str) -> str {
+    if !raw.starts_with("/") || raw.len() > 1024 { return "/" }
+    let label = ""
+    let mask_next = false
+    let count: u64 = 0
+    for part in route_label(raw).split("/") {
+        if part.is_empty() { continue }
+        if count == 12 { break }
+        count += 1
+        let name = lower(part)
+        if browser_network_hide_segment(part, mask_next) {
+            label.push("/:id")
+        } else {
+            label.push("/$part")
+        }
+        mask_next = browser_network_sensitive_segment(name)
+    }
+    first(label, "/")
+}
+
+priv fn browser_network_exclude_prefix(raw: str) -> str fails { Invalid } {
+    if raw.is_empty() || raw.len() > 128 || !raw.starts_with("/") || raw.starts_with("//") {
+        fail Invalid { reason: "Exclude path must be a relative path starting with /" }
+    }
+    if browser_network_has_control_or_space(raw) || raw.contains("?") || raw.contains("#") ||
+       raw.contains("://") || raw.contains("@") || raw.contains("\\") {
+        fail Invalid { reason: "Exclude path cannot contain queries, fragments, credentials or control characters" }
+    }
+    let out = ""
+    let count: u64 = 0
+    for part in raw.split("/") {
+        if part.is_empty() { continue }
+        if part == "." || part == ".." || !slug(part) {
+            fail Invalid { reason: "Exclude path segments must be simple path slugs" }
+        }
+        count += 1
+        if count > 12 { fail Invalid { reason: "Exclude path is too deep" } }
+        out.push("/$part")
+    }
+    first(out, "/")
+}
+
+priv fn browser_network_config_valid(cfg: BrowserNetworkConfig) -> bool {
+    if cfg.sample_pct < 0 || cfg.sample_pct > 100 { return false }
+    if cfg.max_per_minute < 1 || cfg.max_per_minute > BROWSER_NETWORK_MAX_PER_MINUTE_LIMIT { return false }
+    if cfg.exclude_paths.len() > BROWSER_NETWORK_MAX_EXCLUDES { return false }
+    for p in cfg.exclude_paths {
+        let ok: Option<str> = try browser_network_exclude_prefix(p)
+        if ok.is_none() { return false }
+    }
+    true
+}
+
+priv fn browser_network_config(v: std.json.Value) -> BrowserNetworkConfig fails { Invalid } {
+    if !v.is_object() { fail Invalid { reason: "Network tracing configuration must be a JSON object" } }
+    let enabled = false
+    if v.get_view("enabled") is .Some(x) {
+        if !x.is_null() {
+            enabled = x.as_bool() ?? fail Invalid { reason: "enabled must be a boolean" }
+        }
+    }
+    let sample_pct = BROWSER_NETWORK_DEFAULT_SAMPLE_PCT
+    if v.get_view("sample_pct") is .Some(x) {
+        if !x.is_null() {
+            sample_pct = x.as_i64() ?? fail Invalid { reason: "sample_pct must be an integer from 0 to 100" }
+            if sample_pct < 0 || sample_pct > 100 {
+                fail Invalid { reason: "sample_pct must be between 0 and 100" }
+            }
+        }
+    }
+    let max_per_minute = BROWSER_NETWORK_DEFAULT_MAX_PER_MINUTE
+    if v.get_view("max_per_minute") is .Some(x) {
+        if !x.is_null() {
+            max_per_minute = x.as_i64() ?? fail Invalid { reason: "max_per_minute must be an integer from 1 to 600" }
+            if max_per_minute < 1 || max_per_minute > BROWSER_NETWORK_MAX_PER_MINUTE_LIMIT {
+                fail Invalid { reason: "max_per_minute must be between 1 and 600" }
+            }
+        }
+    }
+    let excludes: Vec<str> = []
+    if v.get_view("exclude_paths") is .Some(x) {
+        if !x.is_null() {
+            if !x.is_array() { fail Invalid { reason: "exclude_paths must be an array of path prefixes" } }
+            let raw_list = items(field(v, "exclude_paths"))
+            if raw_list.len() > BROWSER_NETWORK_MAX_EXCLUDES {
+                fail Invalid { reason: "At most 16 exclude_paths are allowed" }
+            }
+            for item in raw_list {
+                let s = item.as_str() ?? fail Invalid { reason: "exclude_paths entries must be strings" }
+                let clean = browser_network_exclude_prefix(s)?
+                if !excludes.contains(clean) { excludes.push(clean) }
+            }
+        }
+    }
+    BrowserNetworkConfig { enabled, sample_pct, max_per_minute, exclude_paths: excludes }
+}
+
+priv fn browser_network_method(raw: str) -> str fails { Invalid } {
+    match raw {
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" => raw.clone()
+        _ => fail Invalid { reason: "Unsupported HTTP method for browser network tracing" }
+    }
+}
+
+priv fn browser_network_traceparent(raw: str) -> (str, str) fails { Invalid } {
+    if raw.len() != 55 { fail Invalid { reason: "Invalid W3C traceparent length" } }
+    if !raw.starts_with("00-") || raw.byte(35) != '-' || raw.byte(52) != '-' {
+        fail Invalid { reason: "Invalid W3C traceparent format" }
+    }
+    let trace_id = raw[3..35].clone()
+    let span_id = raw[36..52].clone()
+    let flags = raw[53..55].clone()
+    if !valid_id(trace_id, 32) || !valid_id(span_id, 16) ||
+       !browser_network_is_lower_hex(flags.byte(0)) || !browser_network_is_lower_hex(flags.byte(1)) {
+        fail Invalid { reason: "Invalid W3C traceparent identifiers" }
+    }
+    (trace_id, span_id)
+}
+
+priv fn browser_network_forbidden_key(key: str) -> bool {
+    let k = lower(key)
+    names(
+        "headers request_headers response_headers body request_body response_body query url href credentials cookie cookies authorization auth text page_text html form form_data payload stack message error_message"
+    ).contains(k)
+}
+
+priv fn browser_network_str_field(v: std.json.Value, key: str, required: bool) -> str fails { Invalid } {
+    let .Some(x) = v.get_view(key) else {
+        if required { fail Invalid { reason: "Missing required field $key" } }
+        return ""
+    }
+    if x.is_null() {
+        if required { fail Invalid { reason: "Missing required field $key" } }
+        return ""
+    }
+    x.as_str() ?? fail Invalid { reason: "Field $key must be a string" }
+}
+
+priv fn browser_network_bool_field(v: std.json.Value, key: str) -> bool fails { Invalid } {
+    let .Some(x) = v.get_view(key) else { return false }
+    if x.is_null() { return false }
+    x.as_bool() ?? fail Invalid { reason: "Field $key must be a boolean" }
+}
+
+priv fn browser_network_target_valid(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 1024 || !raw.starts_with("/") || raw.starts_with("//") { return false }
+    if browser_network_has_control_or_space(raw) { return false }
+    if raw.contains("?") || raw.contains("#") || raw.contains("://") || raw.contains("@") || raw.contains("\\") {
+        return false
+    }
+    for part in raw.split("/") {
+        if part == "." || part == ".." { return false }
+    }
+    true
+}
+
+priv fn browser_network_validate(v: std.json.Value, t: i64, enabled: bool = true) -> BrowserNetworkRequest fails { Invalid } {
+    if !enabled { fail Invalid { reason: "Browser network tracing is disabled for this site" } }
+    let .Object { keys, values: _ } = v else {
+        fail Invalid { reason: "Browser network event must be a JSON object" }
+    }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if browser_network_forbidden_key(key) {
+            fail Invalid { reason: "Forbidden field $key in browser network event" }
+        }
+    }
+    let kind = browser_network_str_field(v, "kind", true)?
+    if kind != "request" { fail Invalid { reason: "Expected browser network event kind request" } }
+    let session = browser_network_str_field(v, "session", true)?
+    if !valid_id(session, 32) { fail Invalid { reason: "Invalid browser session" } }
+    let method = browser_network_method(browser_network_str_field(v, "method", true)?)?
+    let raw_target = browser_network_str_field(v, "target", true)?
+    if !browser_network_target_valid(raw_target) {
+        fail Invalid { reason: "Browser request target must be a sanitized relative path without query, fragment or credentials" }
+    }
+    let target = browser_network_path(raw_target)
+    let raw_page = browser_network_str_field(v, "path", false)?
+    if !raw_page.is_empty() && (raw_page.len() > 1024 || browser_network_has_control_or_space(raw_page)) {
+        fail Invalid { reason: "Invalid page path" }
+    }
+    let page_path = if raw_page.is_empty() { "/" } else { browser_network_path(raw_page) }
+    let transport = browser_network_str_field(v, "transport", true)?
+    if transport != "fetch" && transport != "xhr" {
+        fail Invalid { reason: "Browser request transport must be fetch or xhr" }
+    }
+    let outcome = browser_network_str_field(v, "outcome", true)?
+    if !names("ok http_error network_error abort timeout opaque_redirect").contains(outcome) {
+        fail Invalid { reason: "Invalid browser request outcome" }
+    }
+    let .Some(status_view) = v.get_view("status") else {
+        fail Invalid { reason: "Missing required field status" }
+    }
+    let status = status_view.as_i64() ?? fail Invalid { reason: "status must be an integer" }
+    let status_ok = match outcome {
+        "ok" => status >= 100 && status <= 399
+        "http_error" => status >= 400 && status <= 599
+        _ => status == 0
+    }
+    if !status_ok {
+        fail Invalid { reason: "Browser request status does not match outcome" }
+    }
+    let .Some(dur_view) = v.get_view("duration_ms") else {
+        fail Invalid { reason: "Missing required field duration_ms" }
+    }
+    let duration_ms = dur_view.as_f64() ?? (if dur_view.as_i64() is .Some(n) { n.to_f64() } else { -1.0 })
+    if !std.f64.is_finite(duration_ms) || duration_ms < 0.0 || duration_ms > BROWSER_NETWORK_MAX_DURATION_MS {
+        fail Invalid { reason: "duration_ms must be between 0 and 3600000" }
+    }
+    let trace_id = browser_network_str_field(v, "trace_id", false)?
+    if !trace_id.is_empty() && !valid_id(trace_id, 32) {
+        fail Invalid { reason: "Invalid trace_id" }
+    }
+    let span_id = browser_network_str_field(v, "span_id", false)?
+    if !span_id.is_empty() && (!valid_id(span_id, 16) || trace_id.is_empty()) {
+        fail Invalid { reason: "Invalid span_id" }
+    }
+    let propagated = browser_network_bool_field(v, "propagated")?
+    if propagated && (trace_id.is_empty() || span_id.is_empty()) {
+        fail Invalid { reason: "Propagated browser requests require valid trace_id and span_id" }
+    }
+    let redirected = browser_network_bool_field(v, "redirected")?
+    let at_ms = t
+    if v.get_view("at_ms") is .Some(time_view) {
+        if !time_view.is_null() {
+            let raw_time = time_view.as_i64() ?? fail Invalid { reason: "at_ms must be an integer" }
+            if raw_time >= t - 5 * MINUTE && raw_time <= t && raw_time > 0 { at_ms = raw_time }
+        }
+    }
+    let ref_raw = browser_network_str_field(v, "referrer_host", false)?
+    let referrer_host = if !ref_raw.is_empty() && !ref_raw.contains(":") && site_origin("https://$ref_raw") {
+        ref_raw
+    } else {
+        ""
+    }
+    let dev_raw = browser_network_str_field(v, "device", false)?
+    let device = if dev_raw == "mobile" || dev_raw == "desktop" { dev_raw } else { "" }
+    BrowserNetworkRequest {
+        session, method, target, page_path, status, duration_ms, transport, outcome,
+        trace_id, span_id, propagated, redirected, at_ms,
+        campaign: browser_tag(browser_network_str_field(v, "campaign", false)?),
+        ekg_link: browser_tag(browser_network_str_field(v, "ekg_link", false)?),
+        utm_source: browser_tag(browser_network_str_field(v, "utm_source", false)?),
+        utm_medium: browser_tag(browser_network_str_field(v, "utm_medium", false)?),
+        plan: browser_tag(browser_network_str_field(v, "plan", false)?),
+        variant: browser_tag(browser_network_str_field(v, "variant", false)?),
+        user: browser_tag(browser_network_str_field(v, "user", false)?),
+        visitor: browser_tag(browser_network_str_field(v, "visitor", false)?),
+        group: browser_tag(browser_network_str_field(v, "group", false)?),
+        referrer_host, device,
+    }
+}
+
+priv fn browser_network_level(req: BrowserNetworkRequest) -> str {
+    if req.outcome == "network_error" || req.outcome == "timeout" || req.status >= 500 {
+        "error"
+    } else if req.status >= 400 {
+        "warn"
+    } else {
+        "info"
+    }
+}
+
+priv fn browser_network_error_type(req: BrowserNetworkRequest) -> str {
+    if req.outcome == "network_error" || req.outcome == "timeout" || req.outcome == "abort" {
+        req.outcome.clone()
+    } else if req.status >= 400 {
+        "${req.status}"
+    } else {
+        ""
+    }
+}
+
+priv fn browser_network_signal_from_request(site: BrowserSite, req: BrowserNetworkRequest) -> Signal fails { Invalid } {
+    let origin_parts = site.origin.split("/")
+    if origin_parts.len() < 3 || origin_parts[2].is_empty() {
+        fail Invalid { reason: "Invalid browser site origin" }
+    }
+    let attrs = std.json.object()
+    attrs.push("browser.site", quoted(site.code))
+    attrs.push("host", quoted(origin_parts[2]))
+    attrs.push("page.path", quoted(req.page_path))
+    attrs.push("http.request.method", quoted(req.method))
+    attrs.push("url.path", quoted(req.target))
+    if req.status > 0 { attrs.push("http.response.status_code", std.json.Value.from_i64(req.status)) }
+    attrs.push("browser.network.transport", quoted(req.transport))
+    attrs.push("browser.network.outcome", quoted(req.outcome))
+    attrs.push("browser.network.propagated", .Bool(req.propagated))
+    if req.redirected { attrs.push("browser.network.redirected", .Bool(true)) }
+    let err_type = browser_network_error_type(req)
+    if !err_type.is_empty() { attrs.push("error.type", quoted(err_type)) }
+    if !req.ekg_link.is_empty() { attrs.push("ekg_link", quoted(req.ekg_link)) }
+    if !req.utm_source.is_empty() { attrs.push("utm_source", quoted(req.utm_source)) }
+    if !req.utm_medium.is_empty() { attrs.push("utm_medium", quoted(req.utm_medium)) }
+    if !req.plan.is_empty() { attrs.push("plan", quoted(req.plan)) }
+    if !req.variant.is_empty() { attrs.push("variant", quoted(req.variant)) }
+    if !req.user.is_empty() { attrs.push("user.id", quoted(req.user)) }
+    if !req.visitor.is_empty() { attrs.push("visitor.id", quoted(req.visitor)) }
+    if !req.group.is_empty() { attrs.push("group.id", quoted(req.group)) }
+    if !req.referrer_host.is_empty() { attrs.push("referrer_host", quoted(req.referrer_host)) }
+    if !req.device.is_empty() { attrs.push("device", quoted(req.device)) }
+    let sample = Signal {
+        project: site.project.clone(),
+        at_ms: req.at_ms,
+        kind: "request",
+        source: "browser.${site.code}",
+        name: "${req.method} ${req.target}",
+        level: browser_network_level(req),
+        value: req.duration_ms,
+        unit: "ms",
+        trace_id: req.trace_id.clone(),
+        span_id: req.span_id.clone(),
+        parent_id: "",
+        session_id: "b_${req.session}",
+        campaign: req.campaign.clone(),
+        attrs: attrs.finish().encode(),
+    }
+    if !valid_signal(sample) { fail Invalid { reason: "Invalid browser network signal" } }
+    sample
+}
+
+priv fn browser_network_signal(site: BrowserSite, v: std.json.Value, t: i64, enabled: bool = true) -> Signal fails { Invalid } {
+    let req = browser_network_validate(v, t, enabled)?
+    browser_network_signal_from_request(site, req)?
+}
+
+priv fn browser_network_script(cfg: BrowserNetworkConfig,revision:i64=0,paths:Vec<str> = []) -> str {
+    if !cfg.enabled || !browser_network_config_valid(cfg) || cfg.sample_pct <= 0 { return "" }
+    let clean_excludes: Vec<str> = []
+    for p in cfg.exclude_paths {
+        let norm = browser_network_exclude_prefix(p) ?? continue
+        if !clean_excludes.contains(norm) { clean_excludes.push(norm) }
+    }
+    for path in paths {
+        let validated=browser_network_exclude_prefix(path) ?? return ""
+        if validated=="/" || validated!=path {return ""}
+    }
+    let excludes_json = std.json.encode(clean_excludes)
+    let head = ";(() => {\n  const samplePct = ${cfg.sample_pct}, maxPerMin = ${cfg.max_per_minute}, excludes = $excludes_json\n  const networkRevision = $revision, tracePaths = ${std.json.encode(paths)}\n"
+    let body = r#"  const guard = Symbol.for('ekg.net.v1')
+  if (typeof window === 'undefined' || window[guard]) return
+  try { Object.defineProperty(window, guard, { value: 1 }) } catch { return }
+  const hasCrypto = typeof crypto === 'object' && crypto !== null && typeof crypto.getRandomValues === 'function'
+  if (!hasCrypto) return
+  const methods = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'])
+  const traceHdr = /^(traceparent|tracestate|b3|x-b3-traceid|x-b3-spanid|x-b3-sampled|sentry-trace|x-datadog-trace-id|x-datadog-parent-id|x-amzn-trace-id|x-cloud-trace-context|uber-trace-id|newrelic)$/i
+  const tpRe = /^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$/
+  const sensRe = /^(reset|recover|confirm|auth|activate|otp|password|passwd|token|tokens|invite|invitation|magic|magic-link|magic_link|verify|callback|session|sessions|share|unsubscribe|secret|secrets|key|keys|apikey|api-key|oauth|sso|csrf|nonce|ticket|grant|jwt|bearer|signed|presigned|webhook|webhooks|credential|credentials|download)$/i
+  const prefRe = /^(sk_|pk_|rk_|whsec_|ghp_|gho_|ghu_|ghs_|xox|ak_|tok_|ses_|sess_|usr_|ord_|cus_|sub_|inv_|key_|sec_|acct_|req_|pay_|pi_)./i
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+  const slugRe = /^[A-Za-z0-9_.-]{1,64}$/
+  const hexRe = /^[0-9a-f]+$/i
+  const hideSeg = (x, mask) => {
+    if (mask || !slugRe.test(x) || x === '.' || x === '..' || x.length > 36 || /^\d+$/.test(x)) return true
+    if (uuidRe.test(x) || (x.length >= 8 && hexRe.test(x) && (x.length >= 12 || /\d/.test(x)))) return true
+    if (/\d{4,}/.test(x) || x.startsWith('eyJ') || prefRe.test(x)) return true
+    if (x.length >= 16 && (x.match(/\./g) || []).length >= 2) return true
+    const hasL = /[A-Za-z]/.test(x), hasD = /\d/.test(x)
+    if (x.length >= 16 && hasL && hasD) return true
+    if (x.length >= 10 && /[A-Z]/.test(x) && /[a-z]/.test(x) && hasD) return true
+    if (x.includes('_') || x.includes('-')) {
+      for (const p of x.split(/[_-]/)) {
+        if (p.length >= 8 && /[A-Za-z]/.test(p) && /\d/.test(p)) return true
+      }
+    }
+    return false
+  }
+  const cleanPath = raw => {
+    let mask = false
+    const parts = String(raw || '/').split(/[?#]/)[0].split('/').filter(Boolean).slice(0, 12).map(x => {
+      const hide = hideSeg(x, mask)
+      mask = sensRe.test(x)
+      return hide ? ':id' : x
+    })
+    return '/' + parts.join('/')
+  }
+  const nowMs = () => (typeof performance === 'object' && performance !== null && typeof performance.now === 'function') ? performance.now() : Date.now()
+  const clampMs = ms => Number.isFinite(ms) && ms >= 0 ? Math.min(3600000, Math.round(ms)) : 0
+  const randHex = n => {
+    const buf = new Uint8Array(n)
+    for (let attempt = 0; attempt < 4; attempt++) {
+      crypto.getRandomValues(buf)
+      let nz = false, hex = ''
+      for (let i = 0; i < n; i++) {
+        if (buf[i] !== 0) nz = true
+        hex += buf[i].toString(16).padStart(2, '0')
+      }
+      if (nz) return hex
+    }
+    return ''
+  }
+  const sampled = () => {
+    if (samplePct >= 100) return true
+    const u = new Uint32Array(1)
+    crypto.getRandomValues(u)
+    return (u[0] / 4294967296) * 100 < samplePct
+  }
+  let scriptPath = ''
+  try { scriptPath = new URL('v1.js', endpoint).pathname } catch {}
+  const isCollector = u => u.origin === endpoint.origin && (u.pathname === endpoint.pathname || (scriptPath && u.pathname === scriptPath))
+  const isExcluded = pathname => {
+    for (const p of excludes) {
+      if (p === '/' || pathname === p || pathname.startsWith(p + '/')) return true
+    }
+    return false
+  }
+  const mayTrace = path => tracePaths.some(p => path === p || path.startsWith(p + '/')) &&
+    !path.includes('%') && !path.includes('//') && !path.split('/').some(seg => sensRe.test(seg))
+  const capture = () => ({ sessionId:state.id, actor:identity, pagePath:route })
+  const skipInject = new Set()
+  const rememberSkip = p => {
+    if (typeof p !== 'string' || !p) return
+    if (skipInject.size >= 64 && !skipInject.has(p)) {
+      const first = skipInject.values().next().value
+      if (first !== undefined) skipInject.delete(first)
+    }
+    skipInject.add(p)
+  }
+  let sent = [], inflight = 0, depth = 0
+  const takeSlot = () => {
+    const t = Date.now()
+    sent = sent.filter(x => t - x < 60000)
+    if (sent.length >= maxPerMin || !sampled()) return false
+    sent.push(t)
+    return true
+  }
+  const record = rec => {
+    if (blocked() || !alive() || rec.sessionId !== state.id || rec.actor !== identity) return
+    depth++
+    try {
+      const extra = {
+        path: rec.pagePath,
+        network_revision: networkRevision,
+        method: rec.method,
+        target: rec.target,
+        status: rec.status,
+        duration_ms: rec.duration_ms,
+        transport: rec.transport,
+        outcome: rec.outcome,
+        propagated: Boolean(rec.propagated)
+      }
+      if (rec.trace_id) extra.trace_id = rec.trace_id
+      if (rec.span_id && rec.trace_id) extra.span_id = rec.span_id
+      if (rec.redirected) extra.redirected = true
+      emit('request', undefined, extra, false)
+    } catch {}
+    finally { depth-- }
+  }
+  const isCustomIter = h => typeof h === 'object' && h !== null &&
+    !(typeof Headers === 'function' && h instanceof Headers) &&
+    !Array.isArray(h) && !(h instanceof Map) &&
+    typeof h[Symbol.iterator] === 'function'
+  const inspectHdrs = h => {
+    let found = false, trace_id, span_id
+    if (!h || isCustomIter(h)) return { found, trace_id, span_id, unsafe: isCustomIter(h) }
+    const visit = (k, v) => {
+      const low = String(k).toLowerCase()
+      if (traceHdr.test(low)) {
+        found = true
+        if (low === 'traceparent' && typeof v === 'string') {
+          const m = tpRe.exec(v.trim())
+          if (m && !/^0+$/.test(m[1]) && !/^0+$/.test(m[2])) { trace_id = m[1]; span_id = m[2] }
+        }
+      }
+    }
+    try {
+      if (typeof Headers === 'function' && h instanceof Headers) h.forEach((v, k) => visit(k, v))
+      else if (Array.isArray(h)) { for (const p of h) if (Array.isArray(p) && p.length >= 2) visit(p[0], p[1]) }
+      else if (h instanceof Map) { h.forEach((v, k) => visit(k, v)) }
+      else if (typeof h === 'object') { for (const k of Object.keys(h)) visit(k, h[k]) }
+    } catch { return { found: true, trace_id: undefined, span_id: undefined, unsafe: true } }
+    return { found, trace_id, span_id, unsafe: false }
+  }
+  const isPlainInit = init => {
+    if (init == null) return true
+    if (typeof init !== 'object') return false
+    const proto = Object.getPrototypeOf(init)
+    return proto === Object.prototype || proto === null
+  }
+  const parseSameOrigin = raw => {
+    try {
+      const u = new URL(String(raw), document.baseURI)
+      if ((u.protocol !== 'http:' && u.protocol !== 'https:') || u.origin !== location.origin) return null
+      if (u.username || u.password || isCollector(u) || isExcluded(u.pathname)) return null
+      return u
+    } catch { return null }
+  }
+  if (typeof window.fetch === 'function') {
+    const origFetch = window.fetch
+    const wrappedFetch = function(input, init) {
+      if (depth > 0 || blocked() || !alive() || inflight >= 32 || input == null) return origFetch.apply(this, arguments)
+      const isReq = typeof Request === 'function' && input instanceof Request
+      if (isReq && input.bodyUsed) return origFetch.apply(this, arguments)
+      if (!isReq && typeof input !== 'string' && !(input instanceof URL)) return origFetch.apply(this, arguments)
+      const rawUrl = isReq ? input.url : (input instanceof URL ? input.href : input)
+      const u = parseSameOrigin(rawUrl)
+      if (!u) return origFetch.apply(this, arguments)
+      const method = (init && init.method != null ? String(init.method) : (isReq ? input.method : 'GET')).toUpperCase()
+      if (!methods.has(method)) return origFetch.apply(this, arguments)
+      if (!takeSlot()) return origFetch.apply(this, arguments)
+      const target = cleanPath(u.pathname)
+      const mode = (init && init.mode != null ? String(init.mode) : (isReq ? String(input.mode || '') : '')).toLowerCase()
+      const hasInitHdrs = init != null && init.headers != null
+      const reqHdr = isReq ? inspectHdrs(input.headers) : { found: false, trace_id: undefined, span_id: undefined, unsafe: false }
+      const initHdr = hasInitHdrs ? inspectHdrs(init.headers) : { found: false, trace_id: undefined, span_id: undefined, unsafe: false }
+      const effectiveHdr = hasInitHdrs ? initHdr : reqHdr
+      const streamBody = (isReq && input.body !== null) ||
+        (init != null && typeof ReadableStream === 'function' && init.body instanceof ReadableStream)
+      let canInject = mayTrace(u.pathname) && !skipInject.has(u.pathname) && mode !== 'no-cors' && mode !== 'navigate' &&
+        !streamBody && !reqHdr.found && !initHdr.found && !reqHdr.unsafe && !initHdr.unsafe && isPlainInit(init)
+      let trace_id = effectiveHdr.trace_id, span_id = effectiveHdr.span_id, propagated = false
+      let callArgs = arguments
+      if (canInject) {
+        const tid = randHex(16), sid = randHex(8)
+        if (tid && sid) {
+          try {
+            const h = new Headers(hasInitHdrs ? init.headers : (isReq ? input.headers : undefined))
+            if (!h.has('traceparent')) {
+              h.set('traceparent', '00-' + tid + '-' + sid + '-01')
+              const nextInit = init == null ? { headers: h } : Object.assign({}, init, { headers: h })
+              callArgs = [input, nextInit]
+              trace_id = tid; span_id = sid; propagated = true
+            }
+          } catch {}
+        }
+      }
+      const t0 = nowMs(), context = capture()
+      inflight++
+      let promise
+      try {
+        promise = origFetch.apply(this, callArgs)
+      } catch (err) {
+        inflight--
+        const name = err && typeof err.name === 'string' ? err.name : ''
+        const outcome = name === 'AbortError' ? 'abort' : (name === 'TimeoutError' ? 'timeout' : 'network_error')
+        record({ ...context, method, target, status: 0, duration_ms: clampMs(nowMs() - t0), transport: 'fetch', outcome, trace_id, span_id, propagated, redirected: false })
+        throw err
+      }
+      if (!promise || typeof promise.then !== 'function') {
+        inflight--
+        return promise
+      }
+      promise.then(res => {
+        inflight--
+        const dur = clampMs(nowMs() - t0)
+        let redirected = Boolean(res && res.redirected)
+        let crossRedirect = false
+        try {
+          if (res && res.url) {
+            const finalU = new URL(res.url)
+            if (finalU.origin !== location.origin) {
+              crossRedirect = true
+              redirected = true
+              rememberSkip(u.pathname)
+            }
+          }
+        } catch {}
+        let status = 0, outcome = 'network_error'
+        const rtype = res && typeof res.type === 'string' ? res.type : ''
+        if (rtype === 'opaqueredirect' || rtype === 'opaque') {
+          status = 0
+          outcome = 'opaque_redirect'
+          redirected = true
+          rememberSkip(u.pathname)
+        } else if (res && Number.isInteger(res.status) && res.status >= 100 && res.status <= 599) {
+          status = res.status
+          outcome = res.status >= 400 ? 'http_error' : 'ok'
+        }
+        record({ ...context, method, target, status, duration_ms: dur, transport: 'fetch', outcome, trace_id, span_id, propagated, redirected: redirected || crossRedirect })
+      }, err => {
+        inflight--
+        const dur = clampMs(nowMs() - t0)
+        const name = err && typeof err.name === 'string' ? err.name : ''
+        const outcome = name === 'AbortError' ? 'abort' : (name === 'TimeoutError' ? 'timeout' : 'network_error')
+        record({ ...context, method, target, status: 0, duration_ms: dur, transport: 'fetch', outcome, trace_id, span_id, propagated, redirected: false })
+      })
+      return promise
+    }
+    try { window.fetch = wrappedFetch } catch {}
+  }
+  const xProto = typeof XMLHttpRequest === 'function' ? XMLHttpRequest.prototype : null
+  if (xProto && typeof xProto.open === 'function' && typeof xProto.send === 'function' && typeof xProto.setRequestHeader === 'function') {
+    const origOpen = xProto.open, origSetHeader = xProto.setRequestHeader, origSend = xProto.send
+    const xhrMeta = new WeakMap(), xhrActive = new WeakMap()
+    const wrappedOpen = function(method, url) {
+      const prev = xhrActive.get(this)
+      if (prev && !prev.done) {
+        prev.finish(this.readyState === 4 ? '' : 'abort')
+      }
+      xhrActive.delete(this)
+      xhrMeta.delete(this)
+      const res = origOpen.apply(this, arguments)
+      try {
+        const m = typeof method === 'string' ? method.toUpperCase() : ''
+        const hasCreds = arguments.length >= 4 && ((arguments[3] != null && arguments[3] !== '') || (arguments[4] != null && arguments[4] !== ''))
+        if (!hasCreds && methods.has(m) && url != null) {
+          const u = parseSameOrigin(url instanceof URL ? url.href : String(url))
+          if (u) {
+            xhrMeta.set(this, { method: m, rawPath: u.pathname, target: cleanPath(u.pathname), hasTrace: false, trace_id: undefined, span_id: undefined })
+          }
+        }
+      } catch {}
+      return res
+    }
+    const wrappedSetHeader = function(name, value) {
+      try {
+        const meta = xhrMeta.get(this)
+        if (meta && typeof name === 'string') {
+          const low = name.toLowerCase()
+          if (traceHdr.test(low)) {
+            meta.hasTrace = true
+            if (low === 'traceparent' && typeof value === 'string') {
+              const m = tpRe.exec(value.trim())
+              if (m && !/^0+$/.test(m[1]) && !/^0+$/.test(m[2])) { meta.trace_id = m[1]; meta.span_id = m[2] }
+            }
+          }
+        }
+      } catch {}
+      return origSetHeader.apply(this, arguments)
+    }
+    const wrappedSend = function() {
+      const meta = xhrMeta.get(this)
+      if (!meta || depth > 0 || blocked() || !alive() || inflight >= 32 || !takeSlot()) {
+        return origSend.apply(this, arguments)
+      }
+      let trace_id = meta.trace_id, span_id = meta.span_id, propagated = false
+      if (!meta.hasTrace && mayTrace(meta.rawPath) && !skipInject.has(meta.rawPath) && this.readyState === 1) {
+        const tid = randHex(16), sid = randHex(8)
+        if (tid && sid) {
+          try {
+            origSetHeader.call(this, 'traceparent', '00-' + tid + '-' + sid + '-01')
+            trace_id = tid; span_id = sid; propagated = true
+          } catch {}
+        }
+      }
+      const xhr = this, t0 = nowMs(), context = capture()
+      inflight++
+      const state = { done: false, finish: null }
+      const cleanup = () => {
+        try {
+          xhr.removeEventListener('abort', onAbort)
+          xhr.removeEventListener('timeout', onTimeout)
+          xhr.removeEventListener('error', onError)
+          xhr.removeEventListener('load', onLoad)
+          xhr.removeEventListener('loadend', onEnd)
+        } catch {}
+      }
+      const finish = forced => {
+        if (state.done) return
+        if (!forced && xhr.readyState !== 4) return
+        state.done = true
+        if (xhrActive.get(xhr) === state) xhrActive.delete(xhr)
+        inflight--
+        cleanup()
+        const dur = clampMs(nowMs() - t0)
+        let redirected = false
+        try {
+          if (xhr.responseURL) {
+            const finalU = new URL(xhr.responseURL)
+            if (finalU.origin !== location.origin) {
+              rememberSkip(meta.rawPath)
+              redirected = true
+            } else if (finalU.pathname !== meta.rawPath) {
+              redirected = true
+            }
+          }
+        } catch {}
+        let status = 0, outcome = forced
+        if (!outcome) {
+          const st = Number(xhr.status)
+          if (Number.isInteger(st) && st >= 100 && st <= 599) {
+            status = st
+            outcome = st >= 400 ? 'http_error' : 'ok'
+          } else {
+            outcome = 'network_error'
+          }
+        }
+        record({ ...context, method: meta.method, target: meta.target, status, duration_ms: dur, transport: 'xhr', outcome, trace_id, span_id, propagated, redirected })
+      }
+      state.finish = finish
+      const onAbort = () => { if (xhrActive.get(xhr) === state) finish('abort') }
+      const onTimeout = () => { if (xhrActive.get(xhr) === state) finish('timeout') }
+      const onError = () => { if (xhrActive.get(xhr) === state) finish('network_error') }
+      const onLoad = () => { if (xhrActive.get(xhr) === state) finish('') }
+      const onEnd = () => { if (xhrActive.get(xhr) === state) finish('') }
+      xhrActive.set(xhr, state)
+      try {
+        xhr.addEventListener('abort', onAbort)
+        xhr.addEventListener('timeout', onTimeout)
+        xhr.addEventListener('error', onError)
+        xhr.addEventListener('load', onLoad)
+        xhr.addEventListener('loadend', onEnd)
+      } catch {
+        xhrActive.delete(xhr)
+        inflight--
+        return origSend.apply(this, arguments)
+      }
+      try {
+        return origSend.apply(this, arguments)
+      } catch (err) {
+        if (!state.done) {
+          state.done = true
+          if (xhrActive.get(xhr) === state) xhrActive.delete(xhr)
+          inflight--
+          cleanup()
+          record({ ...context, method: meta.method, target: meta.target, status: 0, duration_ms: clampMs(nowMs() - t0), transport: 'xhr', outcome: 'network_error', trace_id, span_id, propagated, redirected: false })
+        }
+        throw err
+      }
+    }
+    try {
+      xProto.open = wrappedOpen
+      xProto.setRequestHeader = wrappedSetHeader
+      xProto.send = wrappedSend
+    } catch {}
+  }
+})();"#
+    "$head$body"
+}

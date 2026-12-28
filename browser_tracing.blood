@@ -1,0 +1,83 @@
+namespace ekg
+
+@derive(std.Json)
+priv struct BrowserTracing {
+    code:str="", mode:str="off", revision:i64=0, changed_ms:i64=0,
+    settings:BrowserNetworkConfig=BrowserNetworkConfig {}, trace_paths:Vec<str> = [],
+}
+
+priv fn browser_tracing(site:BrowserSite) -> BrowserTracing needs {sql.Db} fails {sql.Error} {
+    let off=BrowserTracing {code:site.code.clone()}
+    let raw=sql"SELECT policy FROM browser_tracing WHERE code=${site.code}".scalar_opt<str>()? ?? return off
+    let saved:BrowserTracing=std.json.decode(raw) ?? return off
+    if saved.code!=site.code || !browser_network_config_valid(saved.settings) || saved.revision<=0 {return off}
+    saved
+}
+
+priv fn matches_browser_prefix(path:str,prefixes:Vec<str>) -> bool {
+    for p in prefixes {if p=="/" || path==p || path.starts_with("$p/") {return true}}
+    false
+}
+
+priv fn tracing_policy(code:str,v:std.json.Value) -> BrowserTracing fails {Invalid} {
+    let mode=get(v,"mode")
+    if mode=="off" {return BrowserTracing {code:code.clone()}}
+    if mode!="observe" && mode!="trace" {fail Invalid {reason:"Choose off, observe or trace for browser requests"}}
+    let cfg=browser_network_config(v)?
+    if cfg.sample_pct==0 {fail Invalid {reason:"Choose a sampling percentage from 1 to 100, or switch the mode off"}}
+    cfg.enabled=true
+    let paths:Vec<str> = []
+    for raw in items(field(v,"trace_paths")) {
+        let s=raw.as_str() ?? fail Invalid {reason:"Each trace path must be a plain same-origin API prefix"}
+        let prefix=browser_network_exclude_prefix(s.trim()) ?? fail Invalid {reason:"Use static path prefixes such as /api, without queries or fragments"}
+        if prefix=="/" || browser_network_path(prefix)!=prefix || matches_browser_prefix(prefix,cfg.exclude_paths) {
+            fail Invalid {reason:"Choose a static API prefix outside the excluded paths. The root path is too broad."}
+        }
+        for part in prefix.split("/") {
+            if browser_network_sensitive_segment(lower(part)) {
+                fail Invalid {reason:"Keep authentication and sensitive routes out of automatic header propagation"}
+            }
+        }
+        if !paths.contains(prefix) {paths.push(prefix)}
+    }
+    if mode=="trace" && (paths.is_empty() || paths.len()>16) {
+        fail Invalid {reason:"Choose 1–16 same-origin API prefixes in trace_paths. Exclude redirect and sign-in endpoints."}
+    }
+    if mode=="observe" && !paths.is_empty() { fail Invalid {reason:"Use trace mode to add headers, or clear trace_paths for observation only"} }
+    BrowserTracing {code:code.clone(),mode,settings:cfg,trace_paths:paths}
+}
+
+priv fn change_browser_tracing(cfg:Settings,project:str,v:std.json.Value,t:i64) -> BrowserTracing
+    needs {sql.Db} fails {sql.Error,Invalid} {
+    if cfg.demo {fail Invalid {reason:"Configure request collection on a private collector"}}
+    if !(field(v,"confirm").as_bool() is .Some(true)) { fail Invalid {reason:"Review the site, visitor consent and API paths before confirming"} }
+    let site=browser_site(project,get(v,"code"))?
+    let policy=tracing_policy(site.code,v)?
+    let revision=integer(v,"revision",0)
+    if revision<0 || revision>=MAX_TIME {fail Invalid {reason:"Use the revision from ekg browser requests"}}
+    policy.revision=revision+1
+    policy.changed_ms=t
+    let encoded=std.json.encode(policy)
+    sql.tx_write({mut tx =>
+        let actual=tx.scalar_opt<i64>(sql"SELECT revision FROM browser_tracing WHERE code=${site.code}")? ?? 0
+        if revision!=actual {
+            fail Invalid {reason:"The request settings changed. Read ekg browser requests and review the latest revision."}
+        }
+        let _=tx.exec(sql"""
+            INSERT INTO browser_tracing(code,policy,revision,changed_ms)
+            VALUES(${site.code},$encoded,${policy.revision},$t)
+            ON CONFLICT(code) DO UPDATE SET policy=excluded.policy,revision=excluded.revision,changed_ms=excluded.changed_ms
+            """)?
+    })?
+    policy
+}
+
+// A stale script may still submit page views. Drop only the request entries
+// after an owner changes the sampling, paths, or propagation setting.
+priv fn browser_request_event(site:BrowserSite,input:std.json.Value,t:i64,policy:BrowserTracing) -> Option<Signal> fails {Invalid} {
+    if !policy.settings.enabled || policy.revision<=0 || integer(input,"network_revision",0)!=policy.revision {return .None}
+    let req=browser_network_validate(input,t)?
+    if matches_browser_prefix(req.target,policy.settings.exclude_paths) {return .None}
+    if req.propagated && (policy.mode!="trace" || !matches_browser_prefix(req.target,policy.trace_paths)) {return .None}
+    .Some(browser_network_signal_from_request(site,req)?)
+}
