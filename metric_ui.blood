@@ -1,0 +1,232 @@
+namespace ekg
+
+@derive(sql.Row)
+priv struct MetricInstrument {source:str,name:str,unit:str,total:i64,samples:i64,last_ms:i64}
+
+priv fn metric_href(c:Panel,q:MetricQuery) -> str {
+    let href=link(c,"metrics")
+    for (k,v) in [("source",q.source.clone()),("name",q.name.clone()),("unit",q.unit.clone()),
+            ("attr_key",q.attr_key.clone()),("attr_val",q.attr_val.clone()),("group_by",q.group_by.clone()),
+            ("series_id",q.series_id.clone()),("after_series",q.after_series.clone())] {
+        if !v.is_empty() {href.push("&$k=${url(v)}")}
+    }
+    href
+}
+
+priv fn instrument_list(c:Panel) -> str needs {sql.Db} fails {sql.Error} {
+    let source=param(c.pairs,"source")
+    let q=param(c.pairs,"q")
+    let filter=sql"project=${c.project} AND kind='metric' AND at_ms>=${c.w.start} AND at_ms<${c.w.end}"
+    if !source.is_empty() {filter=sql"$filter AND source=$source"}
+    if !q.is_empty() {filter=sql"$filter AND instr(lower(name),lower($q))>0"}
+    let instruments=sql"""
+        SELECT source,name,unit,count(DISTINCT series_id) AS total,count(*) AS samples,max(at_ms) AS last_ms
+        FROM signals JOIN metric_keys ON signal_id=id WHERE $filter
+        GROUP BY source,name,unit ORDER BY last_ms DESC,name,source,unit LIMIT 301
+        """.query_as<MetricInstrument>()?
+    let rows=""
+    for i in 0..std.num.min<u64>(300,instruments.len()) {
+        let s=instruments[i]
+        let to=metric_href(c,MetricQuery {name:s.name.clone(),source:s.source.clone(),unit:s.unit.clone()})
+        rows.push("""
+            <tr><td class="event">${anchor(to,s.name)}</td><td>${esc(s.source)}</td><td>${esc(first(s.unit,"—"))}</td>
+            <td>${s.total}</td><td>${s.samples}</td><td>${ago(c.t,s.last_ms)}</td><td><a href="${attr(to)}" aria-label="Inspect ${attr(s.name)}">Inspect →</a></td></tr>
+            """)
+    }
+    let help=if instruments.len()>300 {"Showing the most recent 300 instruments. Narrow the service or metric name."}
+             else {"Choose a metric to inspect labels, rates, distributions and trace examples."}
+    let control="""
+        <form method="get" class="card filters stack">
+        ${hidden("project",c.project)}${hidden("range",c.range)}
+        <div class="row">${field_input("q",q,"Find a metric")}${field_input("source",source,"Exact service")}
+        <button class="primary">Search</button>${anchor(link(c,"metrics"),"Clear")}</div><small>$help</small></form>
+        """
+    let list=table("Instrument|Service|Unit|Series|Samples|Last seen|Open",rows,"No samples in this window. Check the service filter, time range and OTLP exporter.")
+    "$control${box("Metric instruments",list,anchor(link(c,"infra"),"Infrastructure →"))}"
+}
+
+priv fn measurement(v:f64) -> str {
+    if v>=1.0e12 || v<= -1.0e12 || (v!=0.0 && v> -0.0001 && v<0.0001) {return "$v"}
+    if v==v.to_i64().to_f64() {return fmt(v,0)}
+    if v<1.0 && v> -1.0 {return fmt(v,4)}
+    fmt(v,2)
+}
+
+priv fn measured(v:Option<f64>) -> str {
+    if v is .Some(n) {return measurement(n)}
+    "—"
+}
+
+priv fn metric_quantile_label(p:Option<MetricQuantile>) -> str {
+    let .Some(q)=p else {return "—"}
+    if q.value is .Some(v) {return "≈ ${measurement(v)}"}
+    if q.upper_unbounded && q.lower_bound is .Some(a) {return "> ${measurement(a)}"}
+    if q.lower_unbounded && q.upper_bound is .Some(b) {return "≤ ${measurement(b)}"}
+    "—"
+}
+
+priv fn metric_fact(label:str,value:str) -> str {
+    """
+        <div><small>${esc(label)}</small><b>${esc(value)}</b></div>
+        """
+}
+
+priv fn metric_facts(r:MetricReduction) -> str {
+    let facts=""
+    if r.gauge is .Some(g) {
+        facts.push(metric_fact("Latest",measurement(g.last)))
+        facts.push(metric_fact("Mean",measurement(g.avg)))
+        facts.push(metric_fact("Low",measurement(g.min)))
+        facts.push(metric_fact("High",measurement(g.max)))
+    }
+    if r.counter is .Some(counter) {
+        facts.push(metric_fact("Rate · ${r.rate_unit}",measured(counter.rate_per_sec)))
+        facts.push(metric_fact("Window change",measured(counter.total_delta)))
+        facts.push(metric_fact("Resets","${counter.reset_count}"))
+        facts.push(metric_fact("Covered","${fmt(100.0*r.coverage.coverage_ratio,1)}%"))
+    }
+    if r.histogram is .Some(h) {
+        facts.push(metric_fact("Observations","${h.count}"))
+        facts.push(metric_fact("Mean",measured(h.mean)))
+        if r.kind!=.Summary {
+            facts.push(metric_fact("p50",metric_quantile_label(h.p50)))
+            facts.push(metric_fact("p95",metric_quantile_label(h.p95)))
+            facts.push(metric_fact("p99",metric_quantile_label(h.p99)))
+        }
+    }
+    if facts.is_empty() {return ""}
+    """
+        <div class="metric-facts">$facts</div>
+        """
+}
+
+priv fn metric_plot(c:Panel,report:MetricReport,line:MetricLine) -> str {
+    let rate=line.reduction.counter.is_some()
+    let use_p95=for b in line.intervals {if b.p95.is_some() {break true}} else {false}
+    let mode=if rate {"Rate per second"} else if use_p95 {"Estimated p95"} else {"Mean"}
+    let points:Vec<TrendPoint> = []
+    let jumps:Vec<TrendJump> = []
+    let lo=1.0e110
+    let hi= -1.0e110
+    for b in line.intervals {
+        let n=if rate {b.rate_per_sec} else if use_p95 {b.p95} else {b.mean}
+        let .Some(value)=n else {continue}
+        for ex in line.exemplars {
+            if ex.retained && ex.slot==b.slot {
+                let hint="Open trace for ${measurement(ex.value)} ${line.unit} at ${date_time(ex.at_ms)} UTC · $mode ${measurement(value)}"
+                jumps.push(TrendJump {slot:b.slot,href:filtered(c,"trace","trace_id",ex.trace_id),label:hint})
+            }
+        }
+        lo=std.num.min<f64>(lo,value)
+        hi=std.num.max<f64>(hi,value)
+        points.push(TrendPoint {source:"",name:"",unit:"",slot:b.slot,samples:b.samples.to_i64(),
+            at_ms:report.window.start+b.slot*report.bucket_ms,low:value,high:value,mean:value,latest:value})
+    }
+    if points.is_empty() {return "<small>No plottable intervals in this window.</small>"}
+    let note=if jumps.is_empty() {"Gaps mark missing estimates"} else {"Select a gold point to open its trace"}
+    """
+        <div class="metric-chart">
+        <div class="between"><small>$mode per interval</small><small>$note</small></div>
+        <div class="plotted"><div class="scale"><small>${measurement(hi)}</small><small>${measurement(lo)}</small></div>
+        ${trend_svg(points,report.buckets,false,true,mode,jumps)}</div>
+        <div class="between"><small>${date_time(report.window.start)} UTC</small><small>${date_time(report.window.end)} UTC</small></div>
+        </div>
+        """
+}
+
+priv fn metric_dimensions(c:Panel,q:MetricQuery,line:MetricLine) -> str {
+    let chips=""
+    for label in line.labels {
+        let text="${label.key} = ${label.value}"
+        if label.clipped || label.value.is_empty() || metric_reserved(label.key) {
+            chips.push("<span>${esc(text)}${if label.clipped {"…"} else {""}}</span>")
+        } else {
+            let filter=MetricQuery {attr_key:label.key.clone(),attr_val:label.value.clone(),series_id:"",after_series:"",..q.clone()}
+            chips.push(anchor(metric_href(c,filter),text))
+        }
+    }
+    if line.labels_omitted>0 {chips.push("<small>${line.labels_omitted} omitted</small>")}
+    if chips.is_empty() {return ""}
+    """
+        <div class="row metric-labels">$chips</div>
+        """
+}
+
+priv fn metric_evidence(c:Panel,line:MetricLine) -> str {
+    let notes=""
+    for item in line.reduction.caveats {notes.push("<li>${esc(item.message)}</li>")}
+    let out=""
+    if !notes.is_empty() {
+        out.push("""
+            <details class="metric-notes"><summary>Coverage notes · ${line.reduction.caveats.len()}</summary><ul>$notes</ul></details>
+            """)
+    }
+    if !line.exemplars.is_empty() {
+        let rows=""
+        for x in line.exemplars {
+            let target=filtered(c,"trace","trace_id",x.trace_id)
+            let item=if x.retained {anchor(target,"${short(x.trace_id,16)} ↗")} else {"${esc(short(x.trace_id,16))} · no local spans"}
+            rows.push("""
+                <tr><td>${date_time(x.at_ms)}</td><td>${measurement(x.value)}</td>
+                <td>$item</td><td>${esc(first(x.span_id,"—"))}</td></tr>
+                """)
+        }
+        out.push(box("Trace examples · highest readings",table("Time · UTC|Reading|Trace|Span",rows,"")))
+    }
+    out
+}
+
+priv fn metric_line_ui(c:Panel,q:MetricQuery,report:MetricReport,line:MetricLine) -> str {
+    let r=line.reduction
+    let status=match r.status { .Ok=>"ok", .Partial=>"partial", .InsufficientData=>"insufficient data", .Invalid=>"invalid" }
+    let kind=match r.kind {
+        .HandBuilt | .Gauge => "gauge"
+        .Histogram => "histogram"
+        .ExponentialHistogram => "exponential histogram"
+        .Sum => if r.is_monotonic is .Some(true) {"counter"} else {"sum"}
+        .Summary => "summary"
+        _ => "metric"
+    }
+    let temp=match r.temporality { .Cumulative=>"cumulative ", .Delta=>"delta ", _=>"" }
+    let head=if q.group_by.is_empty() {line.source.clone()} else {"${q.group_by} · ${line.group.clone() ?? "missing"}"}
+    let one=MetricQuery {series_id:line.series_id.clone(),after_series:"",..q.clone()}
+    let more=if q.series_id.is_empty() {anchor(metric_href(c,one),"Isolate series")}
+             else {anchor(metric_href(c,MetricQuery {series_id:"",..q.clone()}),"Show related series")}
+    let unit=if line.unit.is_empty() {""} else {" · ${esc(line.unit)}"}
+    let prior=if r.coverage.prior_used {" · prior reading included"} else {""}
+    let body="""
+        <div class="pad stack measurement">
+        <div class="row"><b>${esc(head)}</b>${badge(status)}<small>$temp$kind$unit</small><span class="space"></span>
+        <small>${counted(line.samples,"sample")}$prior</small></div>
+        ${metric_dimensions(c,q,line)}${metric_facts(r)}${metric_plot(c,report,line)}${metric_evidence(c,line)}
+        <div class="between"><small>${esc(line.source)} · series ${short(line.series_id,12)}</small>$more</div>
+        </div>
+        """
+    box(report.name,body)
+}
+
+priv fn metric_explorer(c:Panel) -> str needs {sql.Db} fails {sql.Error,Invalid} {
+    let name=param(c.pairs,"name")
+    if name.is_empty() {return instrument_list(c)?}
+    let q=MetricQuery {name,source:param(c.pairs,"source"),unit:param(c.pairs,"unit"),
+        attr_key:param(c.pairs,"attr_key"),attr_val:param(c.pairs,"attr_val"),group_by:param(c.pairs,"group_by"),
+        series_id:param(c.pairs,"series_id"),after_series:param(c.pairs,"after_series"),limit:4,buckets:48}
+    let r=metric_query(c.project,c.w,q)?
+    let samples="${filtered(c,"explore","source",q.source)}&kind=metric&name=${url(q.name)}&attr_key=${url(q.attr_key)}&attr_val=${url(q.attr_val)}"
+    let all=metric_href(c,MetricQuery {name:q.name.clone(),source:q.source.clone(),unit:q.unit.clone()})
+    let out="""
+        <form class="card filters stack" method="get">
+        ${hidden("project",c.project)}${hidden("range",c.range)}${hidden("name",q.name)}${hidden("source",q.source)}${hidden("unit",q.unit)}
+        <div class="row">${anchor(link(c,"metrics"),"← Instruments")}<span class="space"></span>${anchor(samples,"Inspect raw samples →")}</div>
+        <div class="row">${field_input("attr_key",q.attr_key,"Label key")}${field_input("attr_val",q.attr_val,"Label value")}
+        ${field_input("group_by",q.group_by,"Highlight label")}<button class="primary">Apply</button>${anchor(all,"Clear")}</div>
+        <small>Select a label to filter. Each chart follows one series.</small></form>
+        """
+    for line in r.items {out.push(metric_line_ui(c,q,r,line))}
+    if r.items.is_empty() {out.push(box(q.name,empty_state("No matching series. Try another label or a wider time range.")))}
+    let page=""
+    if !q.after_series.is_empty() {page.push(anchor(metric_href(c,MetricQuery {after_series:"",..q.clone()}),"← First page"))}
+    if r.next_after_series is .Some(last) {page.push(anchor(metric_href(c,MetricQuery {after_series:last.clone(),..q.clone()}),"Next series →"))}
+    if !page.is_empty() {out.push("<div class=\"row\">$page</div>")}
+    out
+}

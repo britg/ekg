@@ -20,7 +20,7 @@ priv struct MetricLine {
     series_id:str, source:str, unit:str, samples:i64,
     labels:Vec<MetricLabel> = [], labels_omitted:i64=0,
     group:Option<str> = .None, reduction:MetricReduction,
-    intervals:Vec<MetricInterval> = [], exemplars:Vec<MetricExemplar> = [],
+    intervals:Vec<MetricInterval> = [], exemplars:Vec<MetricExample> = [],
 }
 
 @derive(std.Json)
@@ -102,13 +102,23 @@ priv fn metric_labels(mut line:MetricLine,s:Signal,group_by:str) {
     line.labels.sort_by {a,b => a.key.cmp(b.key)}
 }
 
-priv fn metric_exemplars(rows:Vec<Signal>) -> Vec<MetricExemplar> {
-    let result:Vec<MetricExemplar> = []
-    let i=rows.len()
-    while i>0 && result.len()<8 {
-        i-=1
-        if !rows[i].attrs.contains("\"otel.exemplars\"") {continue}
-        let v=std.json.Value.parse(rows[i].attrs) ?? continue
+@derive(std.Json)
+priv struct MetricExample {
+    at_ms:i64, sample_ms:i64, slot:i64, trace_id:str, span_id:str, value:f64, retained:bool=false,
+}
+
+@derive(sql.Row)
+priv struct MetricTraceId { trace_id:str }
+
+// Rank the largest exemplar in each interval and keep eight distinct slots.
+// Chart position follows the export, even when an exemplar predates the interval.
+priv fn metric_exemplars(tx:sql.Tx,project:str,rows:Vec<Signal>,w:Window,step:i64) -> Vec<MetricExample>
+    needs {sql.Db} fails {sql.Error} {
+    let peaks:Vec<MetricExample> = []
+    for row in rows {
+        if !row.attrs.contains("\"otel.exemplars\"") {continue}
+        let v=std.json.Value.parse(row.attrs) ?? continue
+        let slot=(row.at_ms-w.start)/step
         for x in items(field(v,"otel.exemplars")) {
             let trace_id=get(x,"trace_id")
             let span_id=get(x,"span_id")
@@ -116,9 +126,24 @@ priv fn metric_exemplars(rows:Vec<Signal>) -> Vec<MetricExemplar> {
             let value=decimal(x,"value",1.0e110)
             if !valid_id(trace_id,32) || (!span_id.is_empty() && !valid_id(span_id,16)) {continue}
             if at_ms<=0 || at_ms>MAX_TIME || !mr_is_valid_f64(value) {continue}
-            result.push(MetricExemplar {trace_id,span_id,at_ms,value})
-            if result.len()==8 {break}
+            let item=MetricExample {trace_id,span_id,at_ms,value,sample_ms:row.at_ms,slot}
+            if peaks.is_empty() || peaks[peaks.len()-1].slot!=slot {peaks.push(item)}
+            else {
+                let last=peaks.len()-1
+                if value>=peaks[last].value {peaks[last]=item}
+            }
         }
+    }
+    if peaks.is_empty() {return []}
+    peaks.sort_by {a,b => if a.value==b.value {b.at_ms.cmp(a.at_ms)} else {descending(a.value,b.value)}}
+    let result=peaks.slice(0,std.num.min<u64>(8,peaks.len()))
+    let ids=sql"NULL"
+    for x in result {ids=sql"$ids,${x.trace_id}"}
+    let matches=tx.query_as<MetricTraceId>(sql"""
+        SELECT DISTINCT trace_id FROM signals WHERE project=$project AND trace_id IN ($ids) AND kind='span'
+        """)?
+    for x in mut result {
+        for m in matches {if m.trace_id==x.trace_id {x.retained=true}}
     }
     result
 }
@@ -164,7 +189,7 @@ priv fn metric_line(tx:sql.Tx,project:str,w:Window,p:MetricPartition,step:i64,gr
         """)?
     let line=MetricLine {series_id:p.series_id.clone(),source:rows[0].source.clone(),unit:rows[0].unit.clone(),
         samples:p.samples,reduction:metric_reduce_window(rows,w,prior),
-        intervals:metric_intervals(rows,w,step,prior),exemplars:metric_exemplars(rows)}
+        intervals:metric_intervals(rows,w,step,prior),exemplars:metric_exemplars(tx,project,rows,w,step)?}
     metric_labels(mut line,rows[0],group_by)
     line
 }

@@ -624,6 +624,25 @@ Use active IDs returned for your project and the latest revision. Review `previe
 
 The default host mode `EKG_PUBLIC_STATUS=pages` allows explicitly published pages. Set `0` to disable all anonymous status routes, as in the Compose example. `1` also publishes **every active monitor name and result in the default project** on `/status` and `/status.json`. Keep it off for curated pages. Restart after changing host settings. Serve via HTTPS and set `EKG_ORIGIN` when sharing externally. A collector on loopback is reachable only from its host.
 
+## Inspect a metric by label
+
+Ask your agent “Which host saw the latency spike, and can I open an example trace?” In **Metrics**, choose an instrument, then select a label such as `host.name`. Gold chart points open example traces stored in this project. Each series keeps its own resource, scope, service, unit, instrument and point attributes. A chart can show the same service on several hosts without mixing their counters.
+
+```sh
+ekg metrics --project shop --range 1h
+ekg metric query --project shop --name http.server.request.duration --source web --range 1h --group-by region
+ekg metric query --project shop --name orders --attr-key region --attr-val west --range 24h
+```
+
+Use `ekg_metrics` to discover names. For a rate or percentile, call `ekg_metric_query` in the observe profile. `group_by` highlights a dimension on each series. Follow `next_after_series` with `after_series` and preserve the returned window with `from_ms` and `to_ms`. The start is inclusive and the end is exclusive. To isolate one line, use `series_id`.
+
+- **Gauges** show the latest value, sample mean and range. A cumulative up/down sum also behaves as a gauge.
+- **Counters** report change, resets, an observed rate per second and coverage. An earlier reading can supply the starting value. Inspect `caveats` for partial windows, gaps, overlap, resets and missing start times.
+- **Histograms** combine compatible buckets before estimating percentiles. The response includes bounds. A missing estimate remains empty. Summary quantiles cannot be combined across exports.
+- **Exemplars** keep the time, numeric reading and trace and span IDs. Extra filtered attributes are discarded. The report selects up to eight intervals with the highest example readings. A link opens an example from the interval, which can differ from its estimated p95. An unretained trace may have been sampled out or expired.
+
+The default is six series and 24 intervals. Request up to 24 series per page and 120 intervals over 30 days. A single series above 100,000 points or 48 MB of estimated input needs a narrower window. ekg indexes retained metrics on the first start after upgrade.
+
 ## Inspect infrastructure
 
 ```sh
