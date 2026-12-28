@@ -1,0 +1,401 @@
+namespace ekg
+
+priv const INBOX_DEFAULT_PAGES: i64 = 4
+priv const INBOX_MAX_PAGES: i64 = 10
+priv const INBOX_MAX_WALK_PAGES: u64 = 100
+priv const INBOX_CLAIM_TTL: i64 = 2 * MINUTE
+priv const INBOX_MAX_ANCHORS: u64 = 50
+
+priv struct InboxCursor {
+    kind: str = "",
+    token: str = "",
+    page: i64 = 0,
+}
+
+priv struct InboxNext {
+    cursor: Option<InboxCursor> = .None,
+    unsupported_overflow: bool = false,
+    warning: str = "",
+    nested_warning: str = "",
+    error: str = "",
+}
+
+priv struct InboxRunAuth {
+    owner_id: str = "",
+    bsky_jwt: str = "",
+    x_owner_id: str = "",
+}
+
+@derive(sql.Row)
+priv struct InboxSyncState {
+    feed_id: i64 = 0,
+    project: str = "",
+    account: str = "",
+    track_id: i64 = 0,
+    binding: str = "",
+    cred_digest: str = "",
+    remote_id: str = "",
+    head_id: str = "",
+    head_created_ms: i64 = 0,
+    head_anchors: str = "[]",
+    pending_head_id: str = "",
+    pending_head_created_ms: i64 = 0,
+    pending_head_anchors: str = "[]",
+    walk_started_ms: i64 = 0,
+    walk_backfill: i64 = 0,
+    cursor_kind: str = "",
+    cursor_token: str = "",
+    cursor_page: i64 = 0,
+    seen_cursors: str = "[]",
+    nested_truncated: i64 = 0,
+    nested_warning: str = "",
+    pages_fetched: i64 = 0,
+    continuation: str = "",
+    warning: str = "",
+    claim_token: str = "",
+    claim_until_ms: i64 = 0,
+    updated_ms: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct InboxFeedStatus {
+    id: i64, project: str, account: str, track_id: i64, minutes: i64,
+    checked_ms: i64, success_ms: i64, next_ms: i64, status: i64, error: str,
+    received: i64, added: i64, truncated: i64,
+    pages: i64 = 0,
+    resumable: bool = false,
+    continuation: str = "",
+    warning: str = "",
+}
+
+priv fn inbox_cursor_empty(c: InboxCursor) -> bool {
+    c.kind.is_empty() || (c.token.is_empty() && c.page <= 0)
+}
+
+priv fn inbox_cursor_key(c: InboxCursor) -> str {
+    if inbox_cursor_empty(c) { return "" }
+    content_digest(launch_tuple(["inbox-cursor-v1", c.kind.clone(), c.token.clone(), "${c.page}"]))
+}
+
+priv fn inbox_account_binding(project: str, a: Account) -> str {
+    let mg = if a.managed { "1" } else { "0" }
+    let rn = if a.renewable { "1" } else { "0" }
+    let ro = if a.read_only { "1" } else { "0" }
+    let pc = if a.page_comments { "1" } else { "0" }
+    let mc = if a.member_comments { "1" } else { "0" }
+    content_digest(launch_tuple([
+        "inbox-bind-v1", project.clone(), launch_binding(a),
+        a.subject_id.clone(), mg, rn, ro, pc, mc,
+    ]))
+}
+
+// Keep OAuth access-token refresh from invalidating saved cursors by binding
+// managed renewable accounts to grant_identity; static tokens and new logins
+// bind by digest and clear inbox_sync_state on replacement.
+priv fn inbox_cred_digest(a: Account) -> str {
+    if a.managed && a.renewable && !a.grant_identity.is_empty() {
+        return content_digest(launch_tuple(["inbox-grant-v1", a.id.clone(), a.grant_identity.clone()]))
+    }
+    content_digest(launch_tuple(["inbox-cred-v1", a.id.clone(), a.secret.clone()]))
+}
+
+priv fn inbox_cursor_kind(a: Account, tracked: bool) -> str {
+    if !tracked {
+        return match a.network {
+            "mastodon" | "bluesky" | "github" | "x" | "hn" => a.network.clone()
+            _ => ""
+        }
+    }
+    match a.network {
+        "wordpress" | "devto" | "hn" | "instagram" | "facebook" | "threads" | "youtube" | "linkedin" | "upload-post" => a.network.clone()
+        _ => ""
+    }
+}
+
+priv fn inbox_supports_continuation(a: Account, tracked: bool) -> bool {
+    !inbox_cursor_kind(a, tracked).is_empty()
+}
+
+// Only stop early at a prior completed boundary when the provider endpoint
+// guarantees reverse-chronological ordering.
+priv fn inbox_is_newest_first(a: Account, tracked: bool) -> bool {
+    if !tracked {
+        return names("mastodon bluesky github x hn").contains(a.network)
+    }
+    names("wordpress hn facebook threads youtube").contains(a.network)
+}
+
+priv fn inbox_expected_origin(a: Account, tracked: bool) -> str {
+    match a.network {
+        "mastodon" | "wordpress" => origin_of(a.base) ?? ""
+        "bluesky" => {
+            if tracked { origin_of(bsky_public_root(a)) ?? "" }
+            else { origin_of(first(a.base, "https://bsky.social")) ?? "" }
+        }
+        "github" => "https://api.github.com"
+        "hn" => "https://hn.algolia.com"
+        "x" => "https://api.x.com"
+        "youtube" => "https://www.googleapis.com"
+        "instagram" | "facebook" | "threads" => origin_of(graph_root(a)) ?? ""
+        "linkedin" => "https://api.linkedin.com"
+        "devto" => "https://dev.to"
+        "upload-post" => "https://api.upload-post.com"
+        _ => ""
+    }
+}
+
+priv fn inbox_next_cursor(a: Account, remote: str, res: Reply, data: std.json.Value, page: CommentPage, current: InboxCursor) -> InboxNext {
+    let tracked = !remote.is_empty()
+    let origin = inbox_expected_origin(a, tracked)
+    if !inbox_supports_continuation(a, tracked) {
+        if page.more {
+            return InboxNext {
+                unsupported_overflow: true,
+                warning: "More comments may exist at the provider, but this feed does not support resumable pagination.",
+            }
+        }
+        return InboxNext {}
+    }
+    match a.network {
+        "mastodon" => {
+            let .Some(href) = link_rel_url(res.link, "next") else { return InboxNext {} }
+            if !same_origin(origin, href) {
+                return InboxNext { error: "Provider returned a cross-origin pagination URL." }
+            }
+            let max_id = query_param(href, "max_id") ?? ""
+            if !opaque_cursor_ok(max_id) || !slug(max_id) {
+                return InboxNext { error: "Provider returned an invalid Mastodon pagination cursor." }
+            }
+            InboxNext { cursor: .Some(InboxCursor { kind: "mastodon", token: max_id }) }
+        }
+        "bluesky" => {
+            let token = get(data, "cursor").trim()
+            if token.is_empty() { return InboxNext {} }
+            if !opaque_cursor_ok(token) {
+                return InboxNext { error: "Bluesky returned an invalid pagination cursor." }
+            }
+            InboxNext { cursor: .Some(InboxCursor { kind: "bluesky", token }) }
+        }
+        "github" => {
+            let .Some(href) = link_rel_url(res.link, "next") else { return InboxNext {} }
+            if !same_origin(origin, href) {
+                return InboxNext { error: "Provider returned a cross-origin pagination URL." }
+            }
+            if query_param(href, "after") is .Some(after) && !after.is_empty() {
+                if !opaque_cursor_ok(after) {
+                    return InboxNext { error: "GitHub returned an invalid pagination cursor." }
+                }
+                return InboxNext { cursor: .Some(InboxCursor { kind: "github", token: after }) }
+            }
+            let raw_page = query_param(href, "page") ?? ""
+            if !digits(raw_page) {
+                return InboxNext { error: "GitHub returned an invalid pagination page." }
+            }
+            let cur_page = if current.page > 0 { current.page } else { 1 }
+            let next_page = std.num.parse_i64(raw_page) ?? 0
+            if next_page <= cur_page || next_page > 1000 {
+                return InboxNext { error: "GitHub returned a repeated or out-of-range pagination page." }
+            }
+            InboxNext { cursor: .Some(InboxCursor { kind: "github", page: next_page }) }
+        }
+        "x" => {
+            let token = get(field(data, "meta"), "next_token").trim()
+            if token.is_empty() { return InboxNext {} }
+            if !opaque_cursor_ok(token) {
+                return InboxNext { error: "X returned an invalid pagination token." }
+            }
+            InboxNext { cursor: .Some(InboxCursor { kind: "x", token }) }
+        }
+        "youtube" => {
+            let token = get(data, "nextPageToken").trim()
+            let nested_note = if page.nested_truncated {
+                "Some nested YouTube replies exceeded the inline reply limit and could not be resumed."
+            } else { "" }
+            if token.is_empty() {
+                return InboxNext { nested_warning: nested_note }
+            }
+            if !opaque_cursor_ok(token) {
+                return InboxNext { error: "YouTube returned an invalid pagination token." }
+            }
+            InboxNext { cursor: .Some(InboxCursor { kind: "youtube", token }), nested_warning: nested_note }
+        }
+        "instagram" | "facebook" | "threads" => {
+            let paging = field(data, "paging")
+            let next_url = get(paging, "next").trim()
+            if next_url.is_empty() { return InboxNext {} }
+            if !same_origin(origin, next_url) {
+                return InboxNext { error: "Provider returned a cross-origin pagination URL." }
+            }
+            let after = first(get(field(paging, "cursors"), "after").trim(), query_param(next_url, "after") ?? "")
+            if !opaque_cursor_ok(after) {
+                return InboxNext { error: "Provider returned an invalid pagination cursor." }
+            }
+            InboxNext { cursor: .Some(InboxCursor { kind: a.network.clone(), token: after }) }
+        }
+        "wordpress" => {
+            let headers = field(data, "headers")
+            let link_hdr = first(first(get(headers, "Link"), get(headers, "link")), res.link)
+            if link_rel_url(link_hdr, "next") is .Some(href) && !same_origin(origin, href) {
+                return InboxNext { error: "Provider returned a cross-origin pagination URL." }
+            }
+            let cur_page = if current.page > 0 { current.page } else { 1 }
+            let total_pages = wp_total_pages(data)
+            if total_pages <= 0 { total_pages = res.wp_total_pages }
+            if total_pages <= 0 {
+                let total = wp_total(data)
+                if total > cur_page * 50 || (cur_page == 1 && total > page.raw_count) {
+                    return InboxNext {
+                        unsupported_overflow: true,
+                        warning: "WordPress did not report X-WP-TotalPages; older comments may remain at the provider.",
+                    }
+                }
+                return InboxNext {}
+            }
+            if cur_page >= total_pages { return InboxNext {} }
+            if cur_page >= 1000 {
+                return InboxNext { unsupported_overflow: true, warning: "Reached the WordPress pagination limit; older comments may remain." }
+            }
+            InboxNext { cursor: .Some(InboxCursor { kind: "wordpress", page: cur_page + 1 }) }
+        }
+        "hn" => {
+            let cur_page = if current.kind == "hn" { current.page } else { 0 }
+            let nb_pages = integer(data, "nbPages", 0)
+            let nb_hits = integer(data, "nbHits", 0)
+            if cur_page + 1 < nb_pages && cur_page + 1 < 1000 {
+                return InboxNext { cursor: .Some(InboxCursor { kind: "hn", page: cur_page + 1 }) }
+            }
+            if nb_pages > 0 && nb_hits > nb_pages * 50 {
+                return InboxNext {
+                    unsupported_overflow: true,
+                    warning: "Hacker News Algolia capped this search at ${nb_pages * 50} results; older comments may remain.",
+                }
+            }
+            InboxNext {}
+        }
+        "linkedin" => {
+            let paging = field(data, "paging")
+            let cur_start = if current.kind == "linkedin" && current.page > 0 { current.page } else { 0 }
+            let next_href = ""
+            for entry in items(field(paging, "links")) {
+                if lower(get(entry, "rel")) == "next" {
+                    next_href = get(entry, "href").trim()
+                    break
+                }
+            }
+            if !next_href.is_empty() {
+                let same = if next_href.starts_with("/") && !next_href.starts_with("//") {
+                    no_lines(next_href) && !next_href.contains(" ") && !next_href.contains("\\")
+                } else {
+                    same_origin(origin, next_href)
+                }
+                if !same { return InboxNext { error: "Provider returned a cross-origin pagination URL." } }
+                if query_param(next_href, "paginationToken") is .Some(tok) && !tok.is_empty() {
+                    if !opaque_cursor_ok(tok) { return InboxNext { error: "LinkedIn returned an invalid pagination token." } }
+                    return InboxNext { cursor: .Some(InboxCursor { kind: "linkedin", token: tok }) }
+                }
+                let raw_start = query_param(next_href, "start") ?? ""
+                if !digits(raw_start) { return InboxNext { error: "LinkedIn returned an invalid pagination offset." } }
+                let next_start = std.num.parse_i64(raw_start) ?? 0
+                if next_start <= cur_start || next_start > 50000 {
+                    return InboxNext { error: "LinkedIn returned a repeated or out-of-range pagination offset." }
+                }
+                return InboxNext { cursor: .Some(InboxCursor { kind: "linkedin", page: next_start }) }
+            }
+            let total = integer(paging, "total", 0)
+            if total > cur_start + 50 && page.raw_count >= 50 {
+                return InboxNext {
+                    unsupported_overflow: true,
+                    warning: "LinkedIn reported more comments without a pagination link; older comments may remain.",
+                }
+            }
+            InboxNext {}
+        }
+        "devto" => {
+            let cur_page = if current.page > 0 { current.page } else { 1 }
+            let nested_note = if page.nested_truncated {
+                "Some deeply nested DEV replies exceeded the per-page limit and could not be resumed."
+            } else { "" }
+            if page.raw_count >= 50 && cur_page < 1000 {
+                return InboxNext {
+                    cursor: .Some(InboxCursor { kind: "devto", page: cur_page + 1 }),
+                    nested_warning: nested_note,
+                }
+            }
+            if page.raw_count >= 50 && cur_page >= 1000 {
+                return InboxNext {
+                    unsupported_overflow: true,
+                    warning: "Reached the DEV pagination limit; older comments may remain.",
+                    nested_warning: nested_note,
+                }
+            }
+            InboxNext { nested_warning: nested_note }
+        }
+        "upload-post" => {
+            let pag = field(data, "pagination")
+            let has_next_opt = field(pag, "has_next").as_bool()
+            if has_next_opt is .Some(false) { return InboxNext {} }
+            let has_next = has_next_opt ?? false
+            let token = first(get(pag, "next_cursor").trim(), first(get(pag, "cursor").trim(), get(pag, "after").trim()))
+            if !has_next && token.is_empty() { return InboxNext {} }
+            if token.is_empty() {
+                return InboxNext {
+                    unsupported_overflow: true,
+                    warning: "Upload-Post reported more comments without a continuation cursor; older comments may remain.",
+                }
+            }
+            if !opaque_cursor_ok(token) {
+                return InboxNext { error: "Upload-Post returned an invalid pagination cursor." }
+            }
+            InboxNext { cursor: .Some(InboxCursor { kind: "upload-post", token }) }
+        }
+        _ => InboxNext {}
+    }
+}
+
+priv fn clear_inbox_sync_state(tx: sql.Tx, account: str, project: str = "") needs { sql.Db } fails { sql.Error } {
+    let scope = sql"account=$account AND ($project='' OR project=$project)"
+    let _ = tx.exec(sql"DELETE FROM inbox_sync_state WHERE $scope")?
+}
+
+// Release stale in-flight feed claims after a collector restart without
+// discarding saved continuation cursors, clearing stale in-progress warnings
+// and distinguishing resumable progress from a first-page retry.
+priv fn recover_inbox_syncs() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx =>
+        let _ = tx.exec(sql"""
+            UPDATE inbox_feeds SET status=0,
+                truncated=CASE WHEN EXISTS (
+                    SELECT 1 FROM inbox_sync_state s
+                    WHERE s.feed_id=inbox_feeds.id AND s.cursor_kind<>''
+                      AND (s.cursor_token<>'' OR s.cursor_page>0)
+                ) THEN 1 ELSE truncated END,
+                error=CASE
+                    WHEN error<>'' THEN error
+                    WHEN EXISTS (
+                        SELECT 1 FROM inbox_sync_state s
+                        WHERE s.feed_id=inbox_feeds.id AND s.cursor_kind<>''
+                          AND (s.cursor_token<>'' OR s.cursor_page>0)
+                    ) THEN 'Interrupted during sync; saved progress can resume.'
+                    ELSE 'Interrupted during sync; run Refresh to retry.'
+                END,
+                next_ms=CASE WHEN minutes>0 THEN 1 ELSE 0 END
+            WHERE status=-1
+            """)?
+        let _ = tx.exec(sql"""
+            UPDATE inbox_sync_state SET
+                claim_token='',claim_until_ms=0,
+                continuation='paused',
+                warning='Interrupted mid-sync; saved progress will resume on the next refresh.'
+            WHERE cursor_kind<>'' AND (cursor_token<>'' OR cursor_page>0)
+              AND (claim_token<>'' OR continuation<>'paused' OR warning='Importing older comments…')
+            """)?
+        let _ = tx.exec(sql"""
+            UPDATE inbox_sync_state SET
+                claim_token='',claim_until_ms=0,
+                continuation=CASE WHEN continuation='paused' OR warning='Importing older comments…' THEN 'error' ELSE continuation END,
+                warning=CASE WHEN warning='Importing older comments…' THEN '' ELSE warning END
+            WHERE NOT (cursor_kind<>'' AND (cursor_token<>'' OR cursor_page>0))
+              AND (claim_token<>'' OR warning='Importing older comments…' OR continuation='paused')
+            """)?
+    })?
+}

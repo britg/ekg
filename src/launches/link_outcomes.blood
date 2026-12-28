@@ -1,0 +1,215 @@
+namespace ekg
+
+@derive(std.Json)
+priv struct OutcomeTrace {
+    trace_id:str,span_id:str,request_id:i64,signal_id:i64,at_ms:i64,source:str,version:str,environment:str,
+}
+
+@derive(std.Json)
+priv struct LinkOutcome {
+    code:str,campaign:str,source:str,link_mode:str,redirect_active:Option<bool>,
+    post_id:Option<i64>,launch_id:Option<i64>,network:str,post_state:str,sent_ms:Option<i64>,
+    clicks:Option<i64>,site:str="",sessions:i64=0,pageviews:i64=0,events:i64=0,goal_events:i64=0,goal_sessions:i64=0,
+    conversion_pct:Option<f64> = .None,requests:i64=0,script_errors:i64=0,request_errors:i64=0,
+    linked_requests:i64=0,linked_failures:i64=0,affected_sessions:i64=0,affected_without_goal:i64=0,
+    before_delivery_sessions:i64=0,unmatched_activity:i64=0,error_trace:Option<OutcomeTrace> = .None,
+}
+
+@derive(std.Json)
+priv struct LinkOutcomes {
+    project:str,window:Window,goal:str,site:str,campaign:str,items:Vec<LinkOutcome>,offset:i64,more:bool,
+    next:Vec<AuditStep>=[],
+    method:str="Standalone links and confirmed launch deliveries, newest first. Clicks are retained redirects in the window. Direct posts have null clicks. Visits require a tagged page on the destination origin with matching code, campaign and compatible UTM source. Count subsequent tagged activity per website session and code in the window. Activity before a post was delivered is excluded. before_delivery_sessions counts tagged sessions observed before that cutoff. The goal is an exact browser event. Affected sessions had a script error, failed request or linked backend error. A browser request can link to a backend span within five minutes, including across the window boundary. Each linked request counts once, even with multiple failing spans. Browser input is untrusted. Tags can be shared or tested before delivery and cannot prove that a post caused a visit.",
+}
+
+@derive(Copy)
+priv struct OutcomeVisit {
+    index:u64,goal:bool=false,affected:bool=false,
+}
+
+priv struct OutcomeWork {
+    links:Vec<LinkOutcome> = [],
+    origins:Vec<str> = [],
+    codes:std.Map<str,u64> = std.Map.new<str,u64>(),
+    seen:std.Map<str,u64> = std.Map.new<str,u64>(),
+    visits:Vec<OutcomeVisit> = [],
+    early:std.Set<str> = std.Set.new<str>(),
+    requests:std.Map<i64,u64> = std.Map.new<i64,u64>(),
+}
+
+priv fn add_outcome_link(mut state:OutcomeWork,l:OutcomeSource) {
+    let redirect=l.link_mode=="redirect"
+    state.codes.insert(l.code.clone(),state.links.len())
+    state.origins.push(origin_of(l.destination) ?? "")
+    state.links.push(LinkOutcome {
+        code:l.code.clone(),campaign:l.campaign.clone(),source:l.source.clone(),link_mode:l.link_mode.clone(),
+        redirect_active:if redirect {.Some(l.active==1)} else {.None},
+        clicks:if redirect {.Some(0)} else {.None},
+        post_id:if l.post_id>0 {.Some(l.post_id)} else {.None},launch_id:if l.launch_id>0 {.Some(l.launch_id)} else {.None},
+        network:l.network.clone(),post_state:l.post_state.clone(),sent_ms:if l.sent_ms>0 {.Some(l.sent_ms)} else {.None},
+    })
+}
+
+priv fn add_outcome_event(mut state:OutcomeWork,sources:Vec<OutcomeSource>,e:OutcomeEvent,goal:str) {
+    let index=state.codes.get(e.code) ?? return
+    let src=sources[index]
+    if e.campaign!=src.campaign || (!e.channel.is_empty() && e.channel!=src.source) || state.origins[index]!=e.origin {return}
+    let key="$index ${e.site} ${e.session_id}"
+    if src.sent_ms>e.at_ms {
+        if e.kind=="pageview" && !state.early.contains(key) {
+            state.early.insert(key)
+            state.links[index].before_delivery_sessions+=1
+        }
+        return
+    }
+    let vi=state.seen.get(key) ?? state.visits.len()
+    if vi==state.visits.len() {
+        if e.kind!="pageview" {
+            state.links[index].unmatched_activity+=1
+            return
+        }
+        state.seen.insert(key,vi)
+        state.visits.push(OutcomeVisit {index})
+        state.links[index].sessions+=1
+        if state.links[index].site.is_empty() {state.links[index].site=e.site.clone()}
+        else if state.links[index].site!=e.site {state.links[index].site="(multiple)"}
+    }
+    if e.kind=="pageview" {state.links[index].pageviews+=1}
+    if e.kind=="event" {
+        state.links[index].events+=1
+        if e.name==goal {
+            state.links[index].goal_events+=1
+            state.visits[vi].goal=true
+        }
+    }
+    if e.kind=="request" {
+        state.links[index].requests+=1
+        state.requests.insert(e.id,vi)
+        if e.level=="error" {
+            state.links[index].request_errors+=1
+            state.visits[vi].affected=true
+        }
+    }
+    if e.kind=="log" && (e.level=="error" || e.level=="fatal") {
+        state.links[index].script_errors+=1
+        state.visits[vi].affected=true
+    }
+}
+
+priv fn add_outcome_spans(mut state:OutcomeWork,graph:BrowserEdges) {
+    for b in graph.parents {
+        let vi=state.requests.get(b.id) ?? continue
+        let i=state.visits[vi].index
+        let delivered=state.links[i].sent_ms ?? 0
+        if (graph.linked_at.get(b.id) ?? -1)<delivered {continue}
+        state.links[i].linked_requests+=1
+        let s=graph.failed.get_view(b.id) ?? continue
+        if s.at_ms<delivered {continue}
+        state.links[i].linked_failures+=1
+        state.visits[vi].affected=true
+        if !valid_id(s.trace_id,32) || !valid_id(s.span_id,16) {continue}
+        if state.links[i].error_trace is .Some(prior) {
+            if prior.at_ms>s.at_ms || prior.at_ms==s.at_ms && prior.signal_id>s.id {continue}
+        }
+        state.links[i].error_trace=.Some(OutcomeTrace {
+            trace_id:s.trace_id.clone(),span_id:s.span_id.clone(),request_id:b.id,signal_id:s.id,
+            source:sanitize_issue_text(s.source,128),version:sanitize_issue_text(s.version,128),
+            environment:sanitize_issue_text(s.environment,128),at_ms:s.at_ms,
+        })
+    }
+}
+
+priv fn fill_outcomes(mut state:OutcomeWork,tx:sql.Tx,project:str,w:Window,q:OutcomeQuery,sources:Vec<OutcomeSource>)
+    needs {sql.Db} fails {sql.Error,Invalid} {
+    if sources.is_empty() {return}
+    for source in sources {add_outcome_link(mut state,source)}
+    let codes=outcome_codes(sources)
+    let clicks=tx.query_as<RedirectCount>(sql"""
+        SELECT s.name AS code,s.source,s.campaign,count(*) AS clicks FROM signals s
+        LEFT JOIN launch_items i ON i.code=s.name
+        LEFT JOIN posts p ON p.id=i.post_id AND p.project=s.project
+        WHERE s.project=$project AND s.kind='click' AND s.at_ms>=${w.start} AND s.at_ms<${w.end}
+          AND s.name IN ($codes) AND coalesce(p.sent_ms,0)<=s.at_ms
+        GROUP BY s.name,s.source,s.campaign
+        """)?
+    for row in clicks {
+        let i=state.codes.get(row.code) ?? continue
+        if state.links[i].clicks.is_some() && state.links[i].source==row.source && state.links[i].campaign==row.campaign {
+            state.links[i].clicks=.Some(row.clicks)
+        }
+    }
+    let scope=tagged_visits(project,w,codes,q)
+    for e in outcome_events(tx,scope)? {add_outcome_event(mut state,sources,e,q.goal)}
+    if !state.requests.is_empty() {
+        let filter=sql"at_ms>=${w.start} AND at_ms<${w.end} AND json_extract(attrs,'$$.ekg_link') IN ($codes)"
+        if !q.site.is_empty() {filter=sql"$filter AND source=${"browser.${q.site}"}"}
+        // Limit browser requests to the report window. Allow for clock skew on their spans.
+        let extended=Window {start:w.start-5*MINUTE,end:w.end+5*MINUTE}
+        add_outcome_spans(mut state,scoped_edges(tx,project,extended,filter,true)?)
+    }
+    for visit in state.visits {
+        let i=visit.index
+        if visit.goal {state.links[i].goal_sessions+=1}
+        if visit.affected {
+            state.links[i].affected_sessions+=1
+            if !visit.goal {state.links[i].affected_without_goal+=1}
+        }
+    }
+    for i in 0..state.links.len() {
+        state.links[i].conversion_pct=product_rate(state.links[i].goal_sessions,state.links[i].sessions)
+    }
+}
+
+priv fn next_link_outcomes(project:str,v:std.json.Value,w:Window,scope:ToolScope) -> LinkOutcomes
+    needs {sql.Db} fails {sql.Error,Invalid} {
+    let from=v.get_view("from_ms").is_some()
+    let until=v.get_view("to_ms").is_some()
+    if from!=until || (from && v.get_view("range").is_some()) {
+        fail Invalid {reason:"Choose a range or supply both from_ms and to_ms for a fixed window."}
+    }
+    let q=outcome_query(v)?
+    let report=link_outcomes(project,agent_report_window(v,w)?,q)?
+    let plan=NextCalls {scope:scope.clone(),project:project.clone(),range:"",ops:operations()}
+    for item in report.items {
+        let .Some(trace)=item.error_trace else {continue}
+        let span=std.json.object()
+        span.push("trace_id",quoted(trace.trace_id))
+        span.push("span_id",quoted(trace.span_id))
+        let prior=plan.calls.len()
+        offer(mut plan,"inspect_span","Inspect the linked backend failure for ${item.code}.",span.finish())
+        if plan.calls.len()==prior {
+            offer(mut plan,"trace","Follow the failed request for ${item.code} through the backend.",audit_arg("trace_id",trace.trace_id))
+        }
+        if plan.calls.len()>=3 {break}
+    }
+    if report.more && q.offset+q.limit<=1000000 {
+        let args=std.json.object()
+        if v is .Object {keys,values} {
+            for i in 0..keys.len() {
+                if !names("range project from_ms to_ms offset").contains(keys[i]) {args.push(keys[i],values[i])}
+            }
+        }
+        args.push("from_ms",std.json.Value.from_i64(report.window.start))
+        args.push("to_ms",std.json.Value.from_i64(report.window.end))
+        args.push("offset",std.json.Value.from_i64(q.offset+q.limit))
+        offer(mut plan,"link_outcomes","Read the next page with the same filters and observation window.",args.finish())
+    }
+    if report.items.is_empty() {
+        offer(mut plan,"launches_list","Check which launch posts reached a confirmed delivery.")
+        offer(mut plan,"links_list","Check the campaign, source and code of each standalone link.")
+    }
+    report.next=plan.calls
+    report
+}
+
+priv fn link_outcomes(project:str,w:Window,q:OutcomeQuery) -> LinkOutcomes needs {sql.Db} fails {sql.Error,Invalid} {
+    sql.tx_with(.ReadOnly,{mut tx =>
+        let sources=outcome_sources(tx,project,q)?
+        let more=sources.len()>q.limit.to_u64()
+        if more {sources.truncate(q.limit.to_u64())}
+        let state=OutcomeWork {}
+        fill_outcomes(mut state,tx,project,w,q,sources)?
+        LinkOutcomes {project:project.clone(),window:w,goal:q.goal.clone(),site:q.site.clone(),campaign:q.campaign.clone(),
+            items:state.links,offset:q.offset,more}
+    })?
+}
