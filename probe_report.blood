@@ -1,0 +1,101 @@
+namespace ekg
+
+// Only expose which content checks are enabled. A URL or expected value can
+// contain private information, so neither belongs in agent responses.
+@derive(std.Json)
+priv struct MonitorReport {
+    id:i64,project:str,name:str,every_s:i64,active:i64,next_ms:i64,checked_ms:i64,status:i64,
+    state:str,failures:i64,success_streak:i64,expected_status:str,timeout_ms:i64,
+    failure_threshold:i64,success_threshold:i64,max_latency_ms:i64,
+    requires_text:bool,forbids_text:bool,checks_json:bool,
+}
+
+@derive(sql.Row,std.Json)
+priv struct ProbeSample {
+    at_ms:i64,elapsed_ms:f64,status:i64,ok:bool,state:str,reason:str,trace_id:str,
+}
+
+@derive(std.Json)
+priv struct MonitorDetail {
+    monitor:MonitorReport,
+    recent:Vec<ProbeSample>,
+}
+
+priv fn monitor_summary(m:Monitor,state:ProbePolicyState,t:i64) -> MonitorReport {
+    let p=state.policy
+    let status=if m.active!=1 {"paused"} else if m.checked_ms==0 {"pending"}
+        else if m.checked_ms+30000+m.every_s*2000<t {"stale"}
+        else if state.success_streak>0 && m.failures>=p.failure_threshold {"recovering"}
+        else {probe_health_state(m.failures,p)}
+    MonitorReport {
+        id:m.id,project:m.project.clone(),name:m.name.clone(),every_s:m.every_s,active:m.active,
+        next_ms:m.next_ms,checked_ms:m.checked_ms,status:m.status,state:status,failures:m.failures,
+        success_streak:state.success_streak,expected_status:first(p.expected_status,"200-399"),
+        timeout_ms:p.timeout_ms,failure_threshold:p.failure_threshold,success_threshold:p.success_threshold,
+        max_latency_ms:p.max_latency_ms,requires_text:!p.body_contains.is_empty(),
+        forbids_text:!p.body_absent.is_empty(),checks_json:!p.json_pointer.is_empty(),
+    }
+}
+
+priv fn monitor_list(project:str,t:i64) -> Vec<MonitorReport> needs {sql.Db} fails {sql.Error} {
+    let rows:Vec<MonitorReport> = []
+    for m in monitors(project)? {rows.push(monitor_summary(m,load_probe_state(m.id)?,t))}
+    rows
+}
+
+priv fn monitor_detail(project:str,id:i64,t:i64,limit:i64) -> MonitorDetail needs {sql.Db} fails {sql.Error,Invalid} {
+    sql.tx_with(.ReadOnly,{mut tx =>
+        let m=tx.query_opt<Monitor>(sql"SELECT * FROM monitors WHERE project=$project AND id=$id")?
+            ?? fail Invalid {reason:"Unknown monitor in this project"}
+        let report=monitor_summary(m,load_probe_state_in(tx,id)?,t)
+        let recent=tx.query_as<ProbeSample>(sql"""
+            SELECT at_ms,value AS elapsed_ms,coalesce(json_extract(attrs,'$$.status'),0) AS status,
+                level NOT IN ('error','fatal') AS ok,
+                coalesce(json_extract(attrs,'$$."probe.state"'),'') AS state,
+                coalesce(json_extract(attrs,'$$."probe.reason"'),CASE WHEN level='error' THEN 'failed' ELSE 'ok' END) AS reason,
+                trace_id
+            FROM signals WHERE project=$project AND kind='check' AND source=${m.name}
+                AND json_extract(attrs,'$$.monitor_id')=$id ORDER BY at_ms DESC,id DESC LIMIT $limit
+            """)?
+        MonitorDetail {monitor:report,recent}
+    })?
+}
+
+// A replacement restarts observation. An outstanding incident still needs
+// successful checks under the new policy before it can resolve.
+priv fn replace_probe_policy(project:str,id:i64,v:std.json.Value,t:i64) -> MonitorReport
+    needs {sql.Db} fails {sql.Error,Invalid} {
+    let policy=parse_probe_policy(field(v,"policy"))?
+    let every=integer(v,"every_s",0)
+    if v.get_view("every_s").is_some() && (every<10 || every>86400) {fail Invalid {reason:"Choose a check interval between 10 and 86400 seconds"}}
+    sql.tx_write({mut tx =>
+        let m=tx.query_opt<Monitor>(sql"SELECT * FROM monitors WHERE project=$project AND id=$id")?
+            ?? fail Invalid {reason:"Unknown monitor in this project"}
+        let inc="Uptime · ${m.name}"
+        let open=tx.scalar<i64>(sql"SELECT count(*) FROM incidents WHERE project=$project AND name=$inc AND closed_ms=0")?>0
+        let failures=if open {policy.failure_threshold} else {0}
+        let interval=if every>0 {every} else {m.every_s}
+        save_probe_policy_tx(tx,id,policy,t)?
+        let updated=tx.returning_one<Monitor>(sql"""
+            UPDATE monitors SET failures=$failures,every_s=$interval,next_ms=$t,
+                checked_ms=CASE WHEN $failures>0 THEN checked_ms ELSE 0 END,
+                status=CASE WHEN $failures>0 THEN status ELSE 0 END
+            WHERE id=$id AND project=$project RETURNING *
+            """)?
+        monitor_summary(updated,ProbePolicyState {policy},t)
+    })?
+}
+
+priv fn probe_policy_schema() -> std.json.Value {
+    std.json.Value.parse(r#"{
+        "expected_status":{"oneOf":[{"type":"integer","minimum":100,"maximum":599},{"type":"string","maxLength":64}],"description":"HTTP status or up to eight comma-separated codes and inclusive ranges. Default 200-399."},
+        "timeout_ms":{"type":"integer","minimum":100,"maximum":9000,"default":9000},
+        "max_latency_ms":{"type":"integer","minimum":0,"maximum":9000,"description":"Zero disables this check. Cannot exceed timeout_ms."},
+        "failure_threshold":{"type":"integer","minimum":1,"maximum":20,"default":2},
+        "success_threshold":{"type":"integer","minimum":1,"maximum":20,"default":1},
+        "body_contains":{"type":"string","maxLength":256},
+        "body_absent":{"type":"string","maxLength":256},
+        "json_pointer":{"type":"string","maxLength":256,"description":"RFC 6901 path such as /checks/0/ok. Requires json_equals."},
+        "json_equals":{"type":["string","number","boolean","null"],"description":"Exact JSON primitive to require at json_pointer."}
+    }"#) ?? .Null
+}

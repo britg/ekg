@@ -1,0 +1,748 @@
+namespace ekg
+
+priv const PROBE_METHOD: str = "GET"
+priv const PROBE_DEFAULT_STATUS_MIN: i64 = 200
+priv const PROBE_DEFAULT_STATUS_MAX: i64 = 399
+priv const PROBE_MIN_STATUS: i64 = 100
+priv const PROBE_MAX_STATUS: i64 = 599
+priv const PROBE_MAX_STATUS_RANGES: u64 = 8
+priv const PROBE_MAX_STATUS_SPEC_LEN: u64 = 64
+
+priv const PROBE_MIN_TIMEOUT_MS: i64 = 100
+priv const PROBE_DEFAULT_TIMEOUT_MS: i64 = 9000
+priv const PROBE_MAX_TIMEOUT_MS: i64 = 9000
+
+priv const PROBE_MIN_STREAK: i64 = 1
+priv const PROBE_DEFAULT_FAILURE_THRESHOLD: i64 = 2
+priv const PROBE_DEFAULT_SUCCESS_THRESHOLD: i64 = 1
+priv const PROBE_MAX_STREAK: i64 = 20
+
+priv const PROBE_MAX_TEXT_LEN: u64 = 256
+priv const PROBE_MAX_JSON_POINTER_LEN: u64 = 256
+priv const PROBE_MAX_JSON_DEPTH: u64 = 8
+priv const PROBE_MAX_JSON_NUMBER_LEN: u64 = 64
+priv const PROBE_MAX_BODY_BYTES: u64 = 1_048_576
+priv const PROBE_MAX_JSON_BYTES: u64 = 262_144
+priv const PROBE_MAX_SAFE_INT: i64 = 9_007_199_254_740_991
+priv const PROBE_CURL_TIMEOUT_CODE: i32 = 28
+
+@derive(Copy, std.Eq, std.Json)
+priv struct ProbeStatusRange {
+    min: i64,
+    max: i64,
+}
+
+@derive(std.Eq, std.Json)
+priv enum ProbeJsonPrimitive {
+    Null,
+    Bool { value: bool },
+    Number { text: str },
+    Text { value: str },
+}
+
+@derive(std.Eq, std.Json)
+priv struct ProbePolicy {
+    expected_status: str = "",
+    timeout_ms: i64 = PROBE_DEFAULT_TIMEOUT_MS,
+    failure_threshold: i64 = PROBE_DEFAULT_FAILURE_THRESHOLD,
+    success_threshold: i64 = PROBE_DEFAULT_SUCCESS_THRESHOLD,
+    max_latency_ms: i64 = 0,
+    body_contains: str = "",
+    body_absent: str = "",
+    json_pointer: str = "",
+    json_equals: Option<ProbeJsonPrimitive> = .None,
+}
+
+@derive(std.Eq, std.Json)
+priv struct ProbePolicyState {
+    policy: ProbePolicy = ProbePolicy {},
+    success_streak: i64 = 0,
+}
+
+@derive(std.Eq, std.Json)
+priv struct ProbeDecision {
+    ok: bool,
+    status: i64,
+    reason_code: str,
+    reason_message: str,
+    level: str,
+    failures: i64,
+    successes: i64,
+    state: str,
+    should_transition: bool,
+    incident_active: bool,
+}
+
+@derive(sql.Row)
+priv struct ProbePolicyRow {
+    monitor_id: i64,
+    expected_status: str,
+    timeout_ms: i64,
+    failure_threshold: i64,
+    success_threshold: i64,
+    max_latency_ms: i64,
+    body_contains: str,
+    body_absent: str,
+    json_pointer: str,
+    json_equals_kind: str,
+    json_equals_value: str,
+    success_streak: i64,
+    updated_ms: i64,
+}
+
+priv enum ProbeJsonLookup {
+    Missing,
+    NotPrimitive,
+    Found { value: ProbeJsonPrimitive },
+}
+
+priv fn default_probe_policy() -> ProbePolicy {
+    ProbePolicy {}
+}
+
+priv fn probe_policy_is_default(p: ProbePolicy) -> bool {
+    p == default_probe_policy()
+}
+
+priv fn probe_outgoing(address: str, headers: Vec<str>, policy: ProbePolicy) -> Outgoing {
+    let timeout_ms = std.num.clamp<i64>(policy.timeout_ms, PROBE_MIN_TIMEOUT_MS, PROBE_MAX_TIMEOUT_MS)
+    Outgoing { method: PROBE_METHOD, address: address.clone(), headers: headers.clone(), timeout_ms }
+}
+
+priv fn probe_health_state(failures: i64, policy: ProbePolicy) -> str {
+    let limit = std.num.clamp<i64>(policy.failure_threshold, PROBE_MIN_STREAK, PROBE_MAX_STREAK)
+    if failures >= limit { "incident" } else if failures > 0 { "watch" } else { "healthy" }
+}
+
+priv fn probe_component_status(failures: i64, policy: ProbePolicy) -> str {
+    let limit = std.num.clamp<i64>(policy.failure_threshold, PROBE_MIN_STREAK, PROBE_MAX_STREAK)
+    if failures >= limit { "outage" } else if failures > 0 { "degraded" } else { "operational" }
+}
+
+priv fn parse_status_code(raw: str) -> i64 fails { Invalid } {
+    if raw.len() != 3 {
+        fail Invalid { reason: "Expected a 3-digit HTTP status code between 100 and 599" }
+    }
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c < '0' || c > '9' {
+            fail Invalid { reason: "Expected a 3-digit HTTP status code between 100 and 599" }
+        }
+    }
+    let code = std.num.parse_i64(raw) ?? fail Invalid { reason: "Expected a 3-digit HTTP status code between 100 and 599" }
+    if code < PROBE_MIN_STATUS || code > PROBE_MAX_STATUS {
+        fail Invalid { reason: "HTTP status codes must be between 100 and 599" }
+    }
+    code
+}
+
+priv fn parse_status_ranges(spec: str) -> Vec<ProbeStatusRange> fails { Invalid } {
+    let trimmed = spec.trim()
+    if trimmed.is_empty() {
+        return [ProbeStatusRange { min: PROBE_DEFAULT_STATUS_MIN, max: PROBE_DEFAULT_STATUS_MAX }]
+    }
+    if trimmed.len() > PROBE_MAX_STATUS_SPEC_LEN || !no_lines(trimmed) {
+        fail Invalid { reason: "expected_status must be a single-line status code or range list up to 64 bytes" }
+    }
+    let ranges: Vec<ProbeStatusRange> = []
+    for raw_part in trimmed.split(",") {
+        let part = raw_part.trim()
+        if part.is_empty() {
+            fail Invalid { reason: "expected_status cannot contain empty entries" }
+        }
+        if ranges.len() >= PROBE_MAX_STATUS_RANGES {
+            fail Invalid { reason: "expected_status allows at most 8 status codes or ranges" }
+        }
+        let bounds = part.split("-")
+        if bounds.len() == 1 {
+            let code = parse_status_code(bounds[0])?
+            ranges.push(ProbeStatusRange { min: code, max: code })
+        } else if bounds.len() == 2 {
+            let lo = parse_status_code(bounds[0])?
+            let hi = parse_status_code(bounds[1])?
+            if lo > hi {
+                fail Invalid { reason: "expected_status range start cannot exceed range end" }
+            }
+            ranges.push(ProbeStatusRange { min: lo, max: hi })
+        } else {
+            fail Invalid { reason: "Use exact status codes or lo-hi ranges separated by commas" }
+        }
+    }
+    ranges
+}
+
+priv fn normalize_expected_status(spec: str) -> str fails { Invalid } {
+    if spec.trim().is_empty() { return "" }
+    let ranges = parse_status_ranges(spec)?
+    let out: Vec<str> = []
+    for r in ranges {
+        if r.min == r.max { out.push("${r.min}") } else { out.push("${r.min}-${r.max}") }
+    }
+    std.text.join(out, ",")
+}
+
+priv fn probe_status_range_bodyless(r: ProbeStatusRange) -> bool {
+    r.max < 200 || (r.min == 204 && r.max == 204) || (r.min == 304 && r.max == 304)
+}
+
+priv fn probe_ranges_all_bodyless(ranges: [ProbeStatusRange]) -> bool {
+    if ranges.is_empty() { return false }
+    for r in ranges {
+        if !probe_status_range_bodyless(r) { return false }
+    }
+    true
+}
+
+priv fn probe_status_matches(spec: str, status: i64) -> bool {
+    if status < PROBE_MIN_STATUS || status > PROBE_MAX_STATUS { return false }
+    if spec.is_empty() {
+        return status >= PROBE_DEFAULT_STATUS_MIN && status <= PROBE_DEFAULT_STATUS_MAX
+    }
+    let ranges = parse_status_ranges(spec) ?? return false
+    for r in ranges {
+        if status >= r.min && status <= r.max { return true }
+    }
+    false
+}
+
+priv fn parse_json_pointer(ptr: str) -> Vec<str> fails { Invalid } {
+    if ptr.len() > PROBE_MAX_JSON_POINTER_LEN || !no_lines(ptr) {
+        fail Invalid { reason: "json_pointer must be a single-line RFC 6901 pointer up to 256 bytes" }
+    }
+    if !ptr.starts_with("/") {
+        fail Invalid { reason: "json_pointer must start with '/'" }
+    }
+    let segments: Vec<str> = []
+    let current = std.bytes.Bytes.new()
+    let i: u64 = 1
+    while i < ptr.len() {
+        let c = ptr.byte(i)
+        if c == '/' {
+            let seg = current.to_str() ?? fail Invalid { reason: "Invalid UTF-8 in json_pointer" }
+            segments.push(seg)
+            current.clear()
+            if segments.len() >= PROBE_MAX_JSON_DEPTH {
+                fail Invalid { reason: "json_pointer depth cannot exceed 8 segments" }
+            }
+            i += 1
+        } else if c == '~' {
+            if i + 1 >= ptr.len() {
+                fail Invalid { reason: "Invalid escape in json_pointer; use ~0 or ~1" }
+            }
+            let next = ptr.byte(i + 1)
+            if next == '0' {
+                current.push_byte('~')
+            } else if next == '1' {
+                current.push_byte('/')
+            } else {
+                fail Invalid { reason: "Invalid escape in json_pointer; use ~0 or ~1" }
+            }
+            i += 2
+        } else {
+            current.push_byte(c)
+            i += 1
+        }
+    }
+    let last = current.to_str() ?? fail Invalid { reason: "Invalid UTF-8 in json_pointer" }
+    segments.push(last)
+    if segments.len() > PROBE_MAX_JSON_DEPTH {
+        fail Invalid { reason: "json_pointer depth cannot exceed 8 segments" }
+    }
+    segments
+}
+
+priv fn parse_json_array_index(seg: str) -> Option<u64> {
+    if seg.is_empty() { return .None }
+    if seg == "0" { return .Some(0u64) }
+    if seg.byte(0) < '1' || seg.byte(0) > '9' { return .None }
+    for i in 1..seg.len() {
+        let c = seg.byte(i)
+        if c < '0' || c > '9' { return .None }
+    }
+    try { .Some(std.num.parse_u64(seg)?) } catch { std.Malformed | std.Overflow => .None }
+}
+
+priv fn probe_json_primitive_from_value(v: std.json.Value) -> Option<ProbeJsonPrimitive> {
+    match v {
+        .Null => .Some(.Null)
+        .Bool { value } => .Some(.Bool { value })
+        .Number { value } => .Some(.Number { text: value.text.clone() })
+        .Str { value } => .Some(.Text { value: value.clone() })
+        .List { .. } | .Object { .. } => .None
+    }
+}
+
+priv fn validate_json_primitive(p: ProbeJsonPrimitive) fails { Invalid } {
+    match p {
+        .Null | .Bool { .. } => {}
+        .Number { text } => {
+            if text.is_empty() || text.len() > PROBE_MAX_JSON_NUMBER_LEN || !no_lines(text) {
+                fail Invalid { reason: "json_equals number is out of supported bounds" }
+            }
+            let n = std.num.parse_f64(text) ?? fail Invalid { reason: "json_equals number is not finite" }
+            if !std.f64.is_finite(n) {
+                fail Invalid { reason: "json_equals number is not finite" }
+            }
+        }
+        .Text { value } => {
+            if value.len() > PROBE_MAX_TEXT_LEN || !no_lines(value) {
+                fail Invalid { reason: "json_equals string must be single-line and up to 256 bytes" }
+            }
+        }
+    }
+}
+
+priv fn resolve_json_pointer(v: std.json.Value, segments: [str], idx: u64) -> ProbeJsonLookup {
+    if idx >= segments.len() {
+        return match probe_json_primitive_from_value(v) {
+            .Some(value) => .Found { value }
+            .None => .NotPrimitive
+        }
+    }
+    let seg = segments[idx]
+    if v.is_object() {
+        if v.get_view(seg) is .Some(child) {
+            return resolve_json_pointer(child, segments, idx + 1)
+        }
+        return .Missing
+    }
+    if v.is_array() {
+        let .Some(pos) = parse_json_array_index(seg) else { return .Missing }
+        if v.at_view(pos) is .Some(child) {
+            return resolve_json_pointer(child, segments, idx + 1)
+        }
+        return .Missing
+    }
+    .Missing
+}
+
+priv fn json_numbers_equal(a: str, b: str) -> bool {
+    if a == b { return true }
+    let ia: Option<i64> = try { .Some(std.num.parse_i64(a)?) } catch { std.Malformed | std.Overflow => .None }
+    let ib: Option<i64> = try { .Some(std.num.parse_i64(b)?) } catch { std.Malformed | std.Overflow => .None }
+    if ia is .Some(x) && ib is .Some(y) { return x == y }
+    if ia is .Some(x) && (x > PROBE_MAX_SAFE_INT || x < -PROBE_MAX_SAFE_INT) { return false }
+    if ib is .Some(y) && (y > PROBE_MAX_SAFE_INT || y < -PROBE_MAX_SAFE_INT) { return false }
+    // Above the exact-integer range, two different decimal strings can
+    // round to the same f64. Only the exact spelling can match in that case.
+    let fa = std.num.parse_f64(a) ?? return false
+    let fb = std.num.parse_f64(b) ?? return false
+    let max=PROBE_MAX_SAFE_INT.to_f64()
+    std.f64.is_finite(fa) && std.f64.is_finite(fb) && fa<=max && fa>= -max && fa == fb
+}
+
+priv fn json_primitives_equal(actual: ProbeJsonPrimitive, expected: ProbeJsonPrimitive) -> bool {
+    match actual {
+        .Null => expected is .Null
+        .Bool { value: a } => if expected is .Bool { value: b } { a == b } else { false }
+        .Number { text: a } => if expected is .Number { text: b } { json_numbers_equal(a, b) } else { false }
+        .Text { value: a } => if expected is .Text { value: b } { a == b } else { false }
+    }
+}
+
+priv fn validate_probe_policy(policy: ProbePolicy) fails { Invalid } {
+    let ranges = parse_status_ranges(policy.expected_status)?
+    if policy.timeout_ms < PROBE_MIN_TIMEOUT_MS || policy.timeout_ms > PROBE_MAX_TIMEOUT_MS {
+        fail Invalid { reason: "timeout_ms must be between 100 and 9000" }
+    }
+    if policy.failure_threshold < PROBE_MIN_STREAK || policy.failure_threshold > PROBE_MAX_STREAK {
+        fail Invalid { reason: "failure_threshold must be between 1 and 20" }
+    }
+    if policy.success_threshold < PROBE_MIN_STREAK || policy.success_threshold > PROBE_MAX_STREAK {
+        fail Invalid { reason: "success_threshold must be between 1 and 20" }
+    }
+    if policy.max_latency_ms < 0 || policy.max_latency_ms > PROBE_MAX_TIMEOUT_MS {
+        fail Invalid { reason: "max_latency_ms must be between 0 and 9000" }
+    }
+    if policy.max_latency_ms > 0 && policy.max_latency_ms > policy.timeout_ms {
+        fail Invalid { reason: "max_latency_ms cannot exceed timeout_ms" }
+    }
+    if !policy.body_contains.is_empty() && (policy.body_contains.len() > PROBE_MAX_TEXT_LEN || !no_lines(policy.body_contains)) {
+        fail Invalid { reason: "body_contains must be single-line text up to 256 bytes" }
+    }
+    if !policy.body_absent.is_empty() && (policy.body_absent.len() > PROBE_MAX_TEXT_LEN || !no_lines(policy.body_absent)) {
+        fail Invalid { reason: "body_absent must be single-line text up to 256 bytes" }
+    }
+    if !policy.body_contains.is_empty() && !policy.body_absent.is_empty() &&
+       policy.body_contains.contains(policy.body_absent) {
+        fail Invalid { reason: "body_contains and body_absent conflict" }
+    }
+    if policy.json_pointer.is_empty() {
+        if policy.json_equals.is_some() {
+            fail Invalid { reason: "Set json_pointer when json_equals is provided" }
+        }
+    } else {
+        let _ = parse_json_pointer(policy.json_pointer)?
+        let .Some(expected) = policy.json_equals else {
+            fail Invalid { reason: "Set json_equals when json_pointer is provided" }
+        }
+        validate_json_primitive(expected)?
+    }
+    if (!policy.body_contains.is_empty() || !policy.json_pointer.is_empty()) &&
+       probe_ranges_all_bodyless(ranges.view_of()) {
+        fail Invalid { reason: "Body and JSON assertions conflict with bodyless expected_status codes" }
+    }
+}
+
+priv fn probe_policy_key(k: str) -> bool {
+    names("method expected_status timeout_ms failure_threshold success_threshold max_latency_ms body_contains body_absent json_pointer json_equals").contains(k)
+}
+
+priv fn read_probe_int(v: std.json.Value, key: str, lo: i64, hi: i64, fallback: i64) -> i64 fails { Invalid } {
+    let .Some(raw) = v.get_view(key) else { return fallback }
+    if raw.is_null() { return fallback }
+    let .Some(n) = raw.as_i64() else { fail Invalid { reason: "Expected integer for $key" } }
+    if n < lo || n > hi { fail Invalid { reason: "$key must be between $lo and $hi" } }
+    n
+}
+
+priv fn read_probe_str(v: std.json.Value, key: str) -> str fails { Invalid } {
+    let .Some(raw) = v.get_view(key) else { return "" }
+    if raw.is_null() { return "" }
+    raw.as_str() ?? fail Invalid { reason: "Expected string for $key" }
+}
+
+priv fn parse_probe_policy_fields(v: std.json.Value) -> ProbePolicy fails { Invalid } {
+    if v.get_view("method") is .Some(raw) && !raw.is_null() {
+        let m = raw.as_str() ?? fail Invalid { reason: "Probe monitors only support GET requests" }
+        let norm = lower(m.trim())
+        if !norm.is_empty() && norm != "get" {
+            fail Invalid { reason: "Probe monitors only support GET requests" }
+        }
+    }
+    let expected_status = ""
+    if v.get_view("expected_status") is .Some(raw) && !raw.is_null() {
+        if raw.as_i64() is .Some(code) {
+            if code < PROBE_MIN_STATUS || code > PROBE_MAX_STATUS {
+                fail Invalid { reason: "HTTP status codes must be between 100 and 599" }
+            }
+            expected_status = "$code"
+        } else if raw.as_str() is .Some(s) {
+            expected_status = normalize_expected_status(s)?
+        } else {
+            fail Invalid { reason: "expected_status must be an HTTP status code or comma-separated ranges" }
+        }
+    }
+    let timeout_ms = read_probe_int(v, "timeout_ms", PROBE_MIN_TIMEOUT_MS, PROBE_MAX_TIMEOUT_MS, PROBE_DEFAULT_TIMEOUT_MS)?
+    let failure_threshold = read_probe_int(v, "failure_threshold", PROBE_MIN_STREAK, PROBE_MAX_STREAK, PROBE_DEFAULT_FAILURE_THRESHOLD)?
+    let success_threshold = read_probe_int(v, "success_threshold", PROBE_MIN_STREAK, PROBE_MAX_STREAK, PROBE_DEFAULT_SUCCESS_THRESHOLD)?
+    let max_latency_ms = read_probe_int(v, "max_latency_ms", 0, PROBE_MAX_TIMEOUT_MS, 0)?
+    let body_contains = read_probe_str(v, "body_contains")?
+    let body_absent = read_probe_str(v, "body_absent")?
+    let json_pointer = read_probe_str(v, "json_pointer")?
+    let json_equals: Option<ProbeJsonPrimitive> = .None
+    if v.get_view("json_equals") is .Some(raw) {
+        if raw.is_null() {
+            if !json_pointer.is_empty() { json_equals = .Some(.Null) }
+        } else {
+            let parsed = probe_json_primitive_from_value(raw) ??
+                fail Invalid { reason: "json_equals must be a JSON primitive (string, number, boolean, or null)" }
+            json_equals = .Some(parsed)
+        }
+    }
+    let policy = ProbePolicy {
+        expected_status,
+        timeout_ms,
+        failure_threshold,
+        success_threshold,
+        max_latency_ms,
+        body_contains,
+        body_absent,
+        json_pointer,
+        json_equals,
+    }
+    validate_probe_policy(policy)?
+    policy
+}
+
+priv fn parse_probe_policy(v: std.json.Value) -> ProbePolicy fails { Invalid } {
+    if v.is_null() { return default_probe_policy() }
+    let .Object { keys, values: _ } = v else {
+        fail Invalid { reason: "Probe policy must be a JSON object" }
+    }
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if !probe_policy_key(k) { fail Invalid { reason: "Unknown probe policy field" } }
+        if seen.contains(k) { fail Invalid { reason: "Duplicate probe policy field" } }
+        seen.push(k.clone())
+    }
+    parse_probe_policy_fields(v)?
+}
+
+priv fn parse_monitor_probe_policy(v: std.json.Value) -> ProbePolicy fails { Invalid } {
+    if v.is_null() { return default_probe_policy() }
+    let .Object { keys, values: _ } = v else {
+        fail Invalid { reason: "Monitor payload must be a JSON object" }
+    }
+    let has_nested = false
+    let has_flat = false
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k == "policy" {
+            if seen.contains(k) { fail Invalid { reason: "Duplicate policy field" } }
+            seen.push(k.clone())
+            has_nested = true
+        } else if probe_policy_key(k) {
+            if seen.contains(k) { fail Invalid { reason: "Duplicate probe policy field" } }
+            seen.push(k.clone())
+            has_flat = true
+        }
+    }
+    if has_nested && has_flat {
+        fail Invalid { reason: "Specify probe policy fields either inside policy or at top level, not both" }
+    }
+    if has_nested {
+        let nested = v.get_view("policy") ?? return default_probe_policy()
+        return parse_probe_policy(nested)?
+    }
+    parse_probe_policy_fields(v)?
+}
+
+priv fn evaluate_probe_outcome(policy: ProbePolicy, reply: Reply, elapsed_ms: f64) -> (bool, str, str) {
+    if reply.status == 0 || reply.error != 0 {
+        if reply.error == PROBE_CURL_TIMEOUT_CODE {
+            return (false, "transport_timeout", "Probe request timed out")
+        }
+        return (false, "transport_error", "Probe transport error")
+    }
+    if !probe_status_matches(policy.expected_status, reply.status) {
+        return (false, "unexpected_status", "HTTP status did not match policy")
+    }
+    if reply.invalid_text && (!policy.body_contains.is_empty() || !policy.body_absent.is_empty() || !policy.json_pointer.is_empty()) {
+        return (false,"body_invalid_encoding","Expected a UTF-8 response body")
+    }
+    if !policy.body_contains.is_empty() || !policy.body_absent.is_empty() {
+        if reply.body.len() > PROBE_MAX_BODY_BYTES {
+            return (false, "body_too_large", "Response body exceeded inspection limit")
+        }
+        if !policy.body_contains.is_empty() && !reply.body.contains(policy.body_contains) {
+            return (false, "body_missing_text", "Response body did not contain required text")
+        }
+        if !policy.body_absent.is_empty() && reply.body.contains(policy.body_absent) {
+            return (false, "body_forbidden_text", "Response body contained forbidden text")
+        }
+    }
+    if !policy.json_pointer.is_empty() {
+        if reply.body.len() > PROBE_MAX_JSON_BYTES {
+            return (false, "body_too_large", "Response body exceeded inspection limit")
+        }
+        let segments = parse_json_pointer(policy.json_pointer) ??
+            return (false, "policy_invalid", "Probe policy configuration is invalid")
+        let .Some(expected) = policy.json_equals else {
+            return (false, "policy_invalid", "Probe policy configuration is invalid")
+        }
+        let doc = std.json.Value.parse(reply.body) ??
+            return (false, "body_invalid_json", "Response body was not valid JSON")
+        match resolve_json_pointer(doc, segments.view_of(), 0) {
+            .Missing => return (false, "json_pointer_missing", "Expected JSON field was not found")
+            .NotPrimitive => return (false, "json_value_not_primitive", "Expected JSON field was not a primitive value")
+            .Found { value } => {
+                if !json_primitives_equal(value, expected) {
+                    return (false, "json_value_mismatch", "Expected JSON field did not match policy")
+                }
+            }
+        }
+    }
+    if policy.max_latency_ms > 0 {
+        let limit = policy.max_latency_ms.to_f64()
+        if !std.f64.is_finite(elapsed_ms) || elapsed_ms > limit {
+            return (false, "latency_exceeded", "Probe latency exceeded policy limit")
+        }
+    }
+    (true, "ok", "Probe succeeded")
+}
+
+priv fn decide_probe(
+    policy: ProbePolicy,
+    reply: Reply,
+    elapsed_ms: f64,
+    previous_failures: i64,
+    previous_successes: i64 = 0,
+) -> ProbeDecision {
+    let (ok, reason_code, reason_message) = evaluate_probe_outcome(policy, reply, elapsed_ms)
+    let status = if reply.error != 0 { 0 } else { reply.status }
+    let fail_limit = std.num.clamp<i64>(policy.failure_threshold, PROBE_MIN_STREAK, PROBE_MAX_STREAK)
+    let rec_limit = std.num.clamp<i64>(policy.success_threshold, PROBE_MIN_STREAK, PROBE_MAX_STREAK)
+    let prev_fail = std.num.max<i64>(previous_failures, 0)
+    let prev_succ = std.num.max<i64>(previous_successes, 0)
+    if !ok {
+        let failures = if prev_fail >= std.i64.MAX - 1 { prev_fail } else { prev_fail + 1 }
+        let incident_active = failures >= fail_limit
+        return ProbeDecision {
+            ok: false,
+            status,
+            reason_code,
+            reason_message,
+            level: "error",
+            failures,
+            successes: 0,
+            state: if incident_active { "incident" } else { "watch" },
+            should_transition: incident_active,
+            incident_active,
+        }
+    }
+    if prev_fail >= fail_limit {
+        let next_succ = if prev_succ >= std.i64.MAX - 1 { prev_succ } else { prev_succ + 1 }
+        if next_succ < rec_limit {
+            return ProbeDecision {
+                ok: true,
+                status,
+                reason_code,
+                reason_message,
+                level: "info",
+                failures: prev_fail,
+                successes: next_succ,
+                state: "recovering",
+                should_transition: false,
+                incident_active: true,
+            }
+        }
+    }
+    ProbeDecision {
+        ok: true,
+        status,
+        reason_code,
+        reason_message,
+        level: "info",
+        failures: 0,
+        successes: 0,
+        state: "healthy",
+        should_transition: true,
+        incident_active: false,
+    }
+}
+
+priv fn encode_probe_json_primitive(p: Option<ProbeJsonPrimitive>) -> (str, str) {
+    match p {
+        .None => ("", "")
+        .Some(.Null) => ("null", "")
+        .Some(.Bool { value }) => ("bool", if value { "true" } else { "false" })
+        .Some(.Number { text }) => ("number", text.clone())
+        .Some(.Text { value }) => ("text", value.clone())
+    }
+}
+
+priv fn decode_probe_json_primitive(kind: str, raw: str) -> Option<ProbeJsonPrimitive> {
+    match kind {
+        "" => .None
+        "null" => .Some(.Null)
+        "bool" => if raw == "true" { .Some(.Bool { value: true }) } else if raw == "false" { .Some(.Bool { value: false }) } else { .None }
+        "number" => .Some(.Number { text: raw.clone() })
+        "text" => .Some(.Text { value: raw.clone() })
+        _ => .None
+    }
+}
+
+priv fn probe_state_from_row(row: ProbePolicyRow) -> ProbePolicyState {
+    let policy = ProbePolicy {
+        expected_status: row.expected_status.clone(),
+        timeout_ms: row.timeout_ms,
+        failure_threshold: row.failure_threshold,
+        success_threshold: row.success_threshold,
+        max_latency_ms: row.max_latency_ms,
+        body_contains: row.body_contains.clone(),
+        body_absent: row.body_absent.clone(),
+        json_pointer: row.json_pointer.clone(),
+        json_equals: decode_probe_json_primitive(row.json_equals_kind, row.json_equals_value),
+    }
+    let valid = try { validate_probe_policy(policy)?; true } catch { Invalid { .. } => false }
+    if !valid { return ProbePolicyState {} }
+    ProbePolicyState { policy, success_streak: std.num.max<i64>(row.success_streak, 0) }
+}
+
+priv fn migrate_probe_policies() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+        CREATE TABLE IF NOT EXISTS probe_policies (
+            monitor_id INTEGER PRIMARY KEY REFERENCES monitors(id) ON DELETE CASCADE,
+            expected_status TEXT NOT NULL DEFAULT '',
+            timeout_ms INTEGER NOT NULL DEFAULT 9000,
+            failure_threshold INTEGER NOT NULL DEFAULT 2,
+            success_threshold INTEGER NOT NULL DEFAULT 1,
+            max_latency_ms INTEGER NOT NULL DEFAULT 0,
+            body_contains TEXT NOT NULL DEFAULT '',
+            body_absent TEXT NOT NULL DEFAULT '',
+            json_pointer TEXT NOT NULL DEFAULT '',
+            json_equals_kind TEXT NOT NULL DEFAULT '',
+            json_equals_value TEXT NOT NULL DEFAULT '',
+            success_streak INTEGER NOT NULL DEFAULT 0,
+            updated_ms INTEGER NOT NULL DEFAULT 0
+        );
+        """)?
+}
+
+priv fn save_probe_policy_tx(tx: sql.Tx, monitor_id: i64, policy: ProbePolicy, t: i64)
+    needs { sql.Db } fails { sql.Error, Invalid } {
+    if monitor_id <= 0 { fail Invalid { reason: "Invalid monitor id" } }
+    validate_probe_policy(policy)?
+    let expected_status = normalize_expected_status(policy.expected_status)?
+    let normalized = ProbePolicy { expected_status, ..policy.clone() }
+    if probe_policy_is_default(normalized) {
+        let _ = tx.exec(sql"DELETE FROM probe_policies WHERE monitor_id=$monitor_id")?
+        return
+    }
+    let (kind, raw_val) = encode_probe_json_primitive(normalized.json_equals)
+    let _ = tx.exec(sql"""
+        INSERT INTO probe_policies(
+            monitor_id,expected_status,timeout_ms,failure_threshold,success_threshold,
+            max_latency_ms,body_contains,body_absent,json_pointer,
+            json_equals_kind,json_equals_value,success_streak,updated_ms)
+        VALUES(
+            $monitor_id,${normalized.expected_status},${normalized.timeout_ms},
+            ${normalized.failure_threshold},${normalized.success_threshold},
+            ${normalized.max_latency_ms},${normalized.body_contains},${normalized.body_absent},
+            ${normalized.json_pointer},$kind,$raw_val,0,$t)
+        ON CONFLICT(monitor_id) DO UPDATE SET
+            expected_status=excluded.expected_status,
+            timeout_ms=excluded.timeout_ms,
+            failure_threshold=excluded.failure_threshold,
+            success_threshold=excluded.success_threshold,
+            max_latency_ms=excluded.max_latency_ms,
+            body_contains=excluded.body_contains,
+            body_absent=excluded.body_absent,
+            json_pointer=excluded.json_pointer,
+            json_equals_kind=excluded.json_equals_kind,
+            json_equals_value=excluded.json_equals_value,
+            success_streak=0,
+            updated_ms=excluded.updated_ms
+        """)?
+}
+
+priv fn save_probe_policy(monitor_id: i64, policy: ProbePolicy, t: i64)
+    needs { sql.Db } fails { sql.Error, Invalid } {
+    sql.tx_write({ mut tx => save_probe_policy_tx(tx, monitor_id, policy, t)? })?
+}
+
+priv fn load_probe_state_in(tx: sql.Tx, monitor_id: i64) -> ProbePolicyState needs { sql.Db } fails { sql.Error } {
+    if monitor_id <= 0 { return ProbePolicyState {} }
+    let row = tx.query_opt<ProbePolicyRow>(sql"SELECT * FROM probe_policies WHERE monitor_id=$monitor_id")?
+        ?? return ProbePolicyState {}
+    probe_state_from_row(row)
+}
+
+priv fn load_probe_state(monitor_id: i64) -> ProbePolicyState needs { sql.Db } fails { sql.Error } {
+    if monitor_id <= 0 { return ProbePolicyState {} }
+    let row = sql"SELECT * FROM probe_policies WHERE monitor_id=$monitor_id".query_opt<ProbePolicyRow>()?
+        ?? return ProbePolicyState {}
+    probe_state_from_row(row)
+}
+
+priv fn load_probe_policy_in(tx: sql.Tx, monitor_id: i64) -> ProbePolicy needs { sql.Db } fails { sql.Error } {
+    load_probe_state_in(tx, monitor_id)?.policy
+}
+
+priv fn load_probe_policy(monitor_id: i64) -> ProbePolicy needs { sql.Db } fails { sql.Error } {
+    load_probe_state(monitor_id)?.policy
+}
+
+priv fn update_probe_success_streak_tx(tx: sql.Tx, monitor_id: i64, streak: i64) needs { sql.Db } fails { sql.Error } {
+    if monitor_id <= 0 { return }
+    let next = std.num.max<i64>(streak, 0)
+    let _ = tx.exec(sql"UPDATE probe_policies SET success_streak=$next WHERE monitor_id=$monitor_id")?
+}
+
+priv fn delete_probe_policy_tx(tx: sql.Tx, monitor_id: i64) needs { sql.Db } fails { sql.Error } {
+    if monitor_id <= 0 { return }
+    let _ = tx.exec(sql"DELETE FROM probe_policies WHERE monitor_id=$monitor_id")?
+}

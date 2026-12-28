@@ -51,10 +51,14 @@ priv fn add_monitor(project: str, v: std.json.Value, t: i64) -> Monitor needs { 
         fail Invalid { reason: "Choose HTTPS or an explicit loopback port" }
     }
     if every < 10 || every > 86400 { fail Invalid { reason: "Choose a check interval between 10 and 86400 seconds" } }
-    let m = sql"""
-        INSERT OR IGNORE INTO monitors(project,name,url,every_s,next_ms) VALUES($project,$name,$address,$every,$t) RETURNING *
-        """.returning_opt<Monitor>()?
-    m ?? fail Invalid { reason: "Monitor name already in use" }
+    let policy=parse_monitor_probe_policy(v)?
+    sql.tx_write({mut tx =>
+        let row=tx.returning_opt<Monitor>(sql"""
+            INSERT OR IGNORE INTO monitors(project,name,url,every_s,next_ms) VALUES($project,$name,$address,$every,$t) RETURNING *
+            """)? ?? fail Invalid {reason:"Monitor name already in use"}
+        save_probe_policy_tx(tx,row.id,policy,t)?
+        row
+    })?
 }
 
 priv fn define_rule(project: str, v: std.json.Value, t: i64) -> Rule fails { Invalid } {
@@ -113,7 +117,14 @@ priv fn change_watch(project: str, kind: str, id: i64, action: str, t: i64, noti
         let name = tx.scalar_opt<str>(sql"SELECT name FROM $table WHERE project=$project AND id=$id")? ??
             fail Invalid { reason: "Unknown monitor or rule" }
         if action == "delete" {
+            if kind=="monitors" {delete_probe_policy_tx(tx,id)?}
             let _ = tx.exec(sql"DELETE FROM $table WHERE project=$project AND id=$id")?
+        } else if kind=="monitors" {
+            let _=tx.exec(sql"""
+                UPDATE monitors SET active=$active,next_ms=$t,status=0,checked_ms=0,failures=0
+                WHERE project=$project AND id=$id AND active<>$active
+                """)?
+            if active==0 {update_probe_success_streak_tx(tx,id,0)?}
         } else {
             let _ = tx.exec(sql"UPDATE $table SET active=$active,next_ms=$t WHERE project=$project AND id=$id")?
         }
@@ -131,16 +142,19 @@ priv fn check_one(t: i64, notify: bool) -> bool needs { sql.Db, std.sys.Clock, s
     let trace_id = short(ids,32)
     let span_id = if ids.len() >= 48 { ids[32..48].clone() } else { "" }
     let headers: Vec<str> = if ids.is_empty() { [] } else { ["traceparent: 00-$trace_id-$span_id-01"] }
+    let state=load_probe_state(m.id)?
     let start = std.sys.Clock.now()
-    let result = Transport.send(Outgoing { address: m.url.clone(), headers, timeout_ms: 9000 })
+    let result = Transport.send(probe_outgoing(m.url,headers,state.policy))
     let elapsed = (std.sys.Clock.now() - start).to_f64() / 1_000_000.0
-    let ok = result.status >= 200 && result.status < 400
-    let status = result.status
-    let failures = if ok { 0 } else { m.failures + 1 }
-    let level = if ok { "info" } else { "error" }
-    let detail = if status == 0 { "Transport error ${result.error}" } else { "HTTP $status" }
+    let decision=decide_probe(state.policy,result,elapsed,m.failures,state.success_streak)
+    let status=decision.status
+    let failures=decision.failures
+    let level=decision.level
+    let detail=if status==0 {decision.reason_message.clone()} else if !decision.ok {
+        "HTTP $status · ${decision.reason_message}"
+    } else {"HTTP $status"}
     let attrs = """
-        {"status":$status,"error":${result.error},"monitor_id":${m.id}}
+        {"status":$status,"error":${result.error},"monitor_id":${m.id},"probe.state":${j(decision.state)},"probe.reason":${j(decision.reason_code)}}
         """
     sql.tx_write({ mut tx =>
         let n = tx.exec(sql"""
@@ -151,7 +165,10 @@ priv fn check_one(t: i64, notify: bool) -> bool needs { sql.Db, std.sys.Clock, s
             insert_batch(mut tx,[Signal {project:m.project.clone(),at_ms:t,kind:"check",source:m.name.clone(),
                 name:detail.clone(),level:level.clone(),value:elapsed,unit:"ms",trace_id:trace_id.clone(),span_id:span_id.clone(),
                 attrs:attrs.clone()}],t)?
-            if ok || failures >= 2 { transition(tx, m.project, "Uptime · ${m.name}", detail, !ok, t, notify,WatchScope { source:m.name.clone(),monitor_id:m.id })? }
+            update_probe_success_streak_tx(tx,m.id,decision.successes)?
+            if decision.should_transition {
+                transition(tx,m.project,"Uptime · ${m.name}",detail,decision.incident_active,t,notify,WatchScope {source:m.name.clone(),monitor_id:m.id})?
+            }
         }
     })?
     true

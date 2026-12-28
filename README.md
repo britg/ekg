@@ -547,6 +547,25 @@ CI can POST a marker to `/api/events` using an ingest key and `X-Ekg-Project`.
 
 **Release health** compares versions by first observation in the selected window. Each root or server span counts once for its own service. The rollout chart includes unversioned requests for that environment in the denominator. A marker never assigns traffic to a release. Inspect the interval and request counts before comparing versions with different exposure. Session percentages require session IDs. Fatal signals provide a proxy for crashes. Error-free sessions exclude both errors and fatal signals. New issues use the earliest retained failure with the same service, environment and name.
 
+## Check HTTP responses
+
+Ask your agent “Watch our API every minute. Expect HTTP 200, a true ready flag and a response within 800 ms. Open an incident after three failures and recover after two passes.” Open **Uptime & alerts**, expand **Response and recovery conditions**, or provide the same `policy` object to `ekg_monitor_add`.
+
+```sh
+ekg monitors add --project shop --name api --url https://api.example.org/health --every-s 60 \
+  --policy '{"expected_status":200,"timeout_ms":2500,"max_latency_ms":800,"json_pointer":"/ready","json_equals":true,"failure_threshold":3,"success_threshold":2}'
+ekg monitors get --project shop --id 1
+```
+
+Each probe sends a GET with a `traceparent`. The detail page shows recent check durations, failure reasons, recovery progress and links to retained traces. Use HTTPS or an explicit loopback port. Redirects count by status and are never followed. Without conditions, success means HTTP 200–399. Two consecutive failures open an incident and one success closes it.
+
+- Specify `expected_status` as a code or up to eight comma-separated codes and ranges, such as `"200-204,304"`.
+- Set `timeout_ms` from 100 to 9000 and `max_latency_ms` to a value within that timeout. Zero disables the latency assertion.
+- Use `body_contains` and `body_absent` for case-sensitive text. Text checks require valid UTF-8 and inspect bodies up to 1 MiB. JSON checks accept up to 256 KiB. Pair an [RFC 6901 JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) with a string, number, boolean or null. A missing field fails even when expecting null.
+- Choose 1–20 consecutive failures or successes. Every sample counts toward uptime. A recovering monitor remains in outage until it meets the success threshold.
+
+Keep credentials out of the URL and conditions. The private database stores their configuration. Monitor results omit the address, response body, expected text and JSON path and value. To replace **all** conditions use `ekg monitors policy --project shop --id 1 --policy '{"expected_status":204}' --confirm`. An empty object restores defaults. Changing the policy keeps an open incident active until the new check confirms recovery.
+
 ## Catch a missed job
 
 Ask your agent “Monitor our nightly backup. Give it ten minutes of grace and alert if it runs for more than an hour.” The setup and observe MCP profiles include `ekg_heartbeat_add`. The collector must stay running with background jobs enabled. Choose **Reliability → Job heartbeats** to create a job, inspect its latest reports or change its schedule.
@@ -646,7 +665,7 @@ A new route defaults to `incidents` only. Omitting `--topics` on an existing rou
 
 | Topic | When a notification is queued |
 | --- | --- |
-| `incidents` | An eligible monitor, rule or SLO opens, escalates or recovers |
+| `incidents` | An eligible monitor, job heartbeat, rule or SLO opens, escalates or recovers |
 | `publishing` | A delivery fails, becomes uncertain or leaves a thread paused after a confirmed send |
 | `auth` | A credential is rejected, expires or approaches a known expiry. Renewable grants use the refresh deadline with seven days of warning. LinkedIn access-only grants also warn a week ahead. Other grants use a one-day warning. Choose a different account to receive its notices. |
 | `inbox` | Each sync that discovers new replies or mentions produces one count and a link to the latest item. The initial import skips items older than 24 hours or without a timestamp. Subsequent syncs skip known timestamps older than 24 hours. |
