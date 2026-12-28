@@ -1,0 +1,101 @@
+namespace ekg
+
+test "metric rules compare counter rates with the previous window and survive a restart" {
+    provide {std.sys.Host,sql.sqlite.Memory} {
+        migrate()?
+        let t=10*HOUR
+        let v=std.json.Value.parse(r#"{"name":"Orders doubled","metric":"metric_rate","source":"svc","signal_name":"orders","unit":"orders","compare_to":"previous","change_mode":"percent","minutes":1,"threshold":80,"min_samples":2,"attr_key":"env","attr_val":"prod"}"#)?
+        let r=add_rule("test",v,t)?
+        let prod=r#"{"otel.type":"sum","aggregationTemporality":2,"isMonotonic":true,"env":"prod"}"#
+        let canary=r#"{"otel.type":"sum","aggregationTemporality":2,"isMonotonic":true,"env":"dev"}"#
+        let data:Vec<Signal> = []
+        let levels:Vec<(i64,f64)> = [(120,70.0),(90,100.0),(60,130.0),(30,190.0),(0,250.0)]
+        for (offset,level) in levels {
+            data.push(mr_test_sig(t-offset*1000,"orders",level,"orders",prod))
+            data.push(mr_test_sig(t-offset*1000,"orders",0.0,"orders",canary))
+            data.push(mr_test_sig(t-offset*1000,"orders",0.0,"kg",prod))
+        }
+        record(data)?
+        migrate()?
+        let restored=rules("test")?[0]
+        assert restored.id==r.id && restored.unit=="orders" && restored.attr_val=="prod"
+        let x=rule_inputs(restored,t)?
+        assert x.sample_count==2 && x.baseline_count==2
+        assert mr_test_approx(x.current_value ?? -1.0,2.0,1.0e-9)
+        assert mr_test_approx(x.baseline_value ?? -1.0,1.0,1.0e-9)
+        assert mr_test_approx(x.value ?? -1.0,100.0,1.0e-9)
+        assert evaluate_one(t,false)?
+        let history=rule_history("test",r.id,5)?
+        assert history.len()==1 && history[0].firing && history[0].action=="opened"
+        assert incidents("test")?.len()==1
+        let mixed=rule_inputs(Rule {unit:"",..r.clone()},t)?
+        assert mixed.value.is_none() && mixed.reason=="metric_incompatible"
+        let wrong=rule_inputs(Rule {metric:"metric_p95",no_data:"zero",..r.clone()},t)?
+        assert wrong.value.is_none() && wrong.reason=="metric_incompatible"
+        let no_unit=std.json.Value.parse(r#"{"name":"no","metric":"errors","unit":"ms","threshold":1}"#)?
+        assert (try define_rule("test",no_unit,t)).is_err()
+    }
+}
+
+test "metric rule sample gates use histogram observations instead of export counts" {
+    provide {std.sys.Host,sql.sqlite.Memory} {
+        migrate()?
+        let t=HOUR
+        let v=std.json.Value.parse(r#"{"name":"Slow reads","metric":"metric_p95","source":"svc","signal_name":"elapsed","minutes":1,"threshold":24,"unit":"ms","min_samples":900}"#)?
+        let r=define_rule("test",v,t)?
+        record([
+            mr_test_sig(t-1,"elapsed",0.0,"ms",r#"{"otel.type":"histogram","aggregationTemporality":1,"startTimeUnixNano":"3540000000000","pod":"canary","count":10,"sum":750,"min":60,"max":90,"explicitBounds":[10,50,100],"bucketCounts":[0,0,10,0]}"#),
+            mr_test_sig(t-1,"elapsed",0.0,"ms",r#"{"otel.type":"histogram","aggregationTemporality":1,"startTimeUnixNano":"3540000000000","pod":"main","count":990,"sum":7350,"min":1,"max":95,"explicitBounds":[10,50,100],"bucketCounts":[900,80,10,0]}"#),
+        ])?
+        let x=rule_inputs(r,t)?
+        assert x.sample_count==1000 && x.value==.Some(35.0)
+        let thin=rule_inputs(Rule {min_samples:1001,..r.clone()},t)?
+        assert thin.value.is_none() && thin.reason=="insufficient_samples"
+        let count=rule_inputs(Rule {metric:"metric_count",..r.clone()},t)?
+        assert count.value==.Some(1000.0)
+        let mean=rule_inputs(Rule {metric:"metric_mean",..r.clone()},t)?
+        assert mr_test_approx(mean.value ?? 0.0,8.1,1.0e-9)
+        record([mr_test_sig(t-5,"elapsed",0.0,"ms",r#"{"otel.type":"histogram","aggregationTemporality":1,"startTimeUnixNano":"3540000000000","pod":"old","count":1,"sum":40,"explicitBounds":[55],"bucketCounts":[1,0]}"#)])?
+        let invalid=rule_inputs(Rule {no_data:"zero",min_samples:0,..r},t)?
+        assert invalid.value.is_none() && invalid.reason=="metric_incompatible"
+    }
+}
+
+test "metric rules keep absent replicas distinct from real zero and isolate a campaign" {
+    provide {std.sys.Host,sql.sqlite.Memory} {
+        migrate()?
+        let t=HOUR
+        let v=std.json.Value.parse(r#"{"name":"Inventory","metric":"metric_sum_latest","source":"svc","signal_name":"inventory","minutes":5,"threshold":1,"direction":"below","campaign":"spring"}"#)?
+        let r=define_rule("test",v,t)?
+        let regular=mr_test_sig(t-30,"inventory",0.0,"units",r#"{"otel.type":"gauge","pod":"main"}"#)
+        let replaced=Signal {campaign:"spring",..regular.clone()}
+        record([replaced,Signal {at_ms:t-10,campaign:"fall",value:500.0,..regular.clone()}])?
+        let result=rule_inputs(r,t)?
+        assert result.value==.Some(0.0) && result.sample_count==1
+        record([Signal {campaign:"spring",attrs:r#"{"otel.type":"gauge","pod":"old","flags":1}"#,..regular}])?
+        let partial=rule_inputs(r,t)?
+        assert partial.reason=="metric_incomplete" && partial.value.is_none() && partial.current_value==.Some(0.0)
+        let absent=rule_inputs(Rule {campaign:"not-yet",no_data:"alert",..r},t)?
+        assert absent.reason=="missing_alert" && absent.value.is_none()
+    }
+}
+
+test "metric rule raw readings, instrument list and trends exclude no-recorded-value exports" {
+    provide {std.sys.Host,sql.sqlite.Memory} {
+        migrate()?
+        let t=HOUR
+        record([mr_test_sig(t-5000,"load",14.0,"%",r#"{"otel.type":"gauge"}"#),
+                mr_test_sig(t-4000,"load",0.0,"%",r#"{"otel.type":"gauge","flags":1}"#)])?
+        let args=std.json.Value.parse(r#"{"name":"Load","metric":"metric_avg","source":"svc","signal_name":"load","unit":"%","threshold":10}"#)?
+        let r=define_rule("test",args,t)?
+        for metric in ["metric_latest","metric_avg","metric_sum","metric_gauge_avg","metric_max","metric_min","metric_sum_latest"] {
+            let x=rule_inputs(Rule {metric:metric.clone(),..r.clone()},t)?
+            assert x.current_value==.Some(14.0) && x.sample_count==1
+        }
+        let w=Window {start:t-MINUTE,end:t}
+        let overview=series("test",w,"metric")?
+        assert overview.len()==1 && overview[0].latest==14.0 && overview[0].samples==1
+        let points=series_points("test",w,SeriesKey {kind:"metric",name:"load"},2)?
+        assert points.len()==1 && points[0].mean==14.0
+    }
+}

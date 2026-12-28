@@ -1,12 +1,20 @@
 namespace ekg
 
 @derive(sql.Row,Copy)
+priv struct RawMeasurement { value:Option<f64>, sample_count:i64 }
+
 priv struct RuleMeasurement {
-    value:Option<f64> = .None,sample_count:i64=0,
+    value:Option<f64> = .None,sample_count:i64=0, blocked:str="", partial:bool=false, unit:str="",
+}
+
+priv fn raw_measurement(query:sql.Query) -> RuleMeasurement needs {sql.Db} fails {sql.Error} {
+    let row=query.query_one<RawMeasurement>()?
+    RuleMeasurement {value:row.value,sample_count:row.sample_count}
 }
 
 priv fn evaluate_window(rule:Rule,w:Window) -> Option<f64> needs { sql.Db } fails { sql.Error } {
-    measure_rule(rule,w)?.value
+    let x=measure_rule(rule,w)?
+    if x.blocked.is_empty() {x.value} else {.None}
 }
 
 priv fn measure_series(base:sql.Query,ordered:sql.Query,reverse:sql.Query,delta:bool) -> RuleMeasurement needs { sql.Db } fails { sql.Error } {
@@ -14,11 +22,13 @@ priv fn measure_series(base:sql.Query,ordered:sql.Query,reverse:sql.Query,delta:
     let value=if delta {
         sql"CASE WHEN count(*)>=2 THEN $latest-(SELECT value $base ORDER BY $ordered LIMIT 1) END"
     } else { latest }
-    sql"SELECT $value AS value,count(*) AS sample_count $base".query_one<RuleMeasurement>()?
+    raw_measurement(sql"SELECT $value AS value,count(*) AS sample_count $base")?
 }
 
 priv fn measure_rule(rule:Rule,w:Window) -> RuleMeasurement needs { sql.Db } fails { sql.Error } {
     let metric=rule.metric
+    let stat=metric_rule_stat(metric)
+    if !stat.is_empty() {return rank_measurement(rule,w,stat)?}
     let conditions=signal_where(rule_filter(rule,w))
     if metric=="post_total" || metric=="post_delta" {
         let base=sql"""
@@ -30,10 +40,14 @@ priv fn measure_rule(rule:Rule,w:Window) -> RuleMeasurement needs { sql.Db } fai
     }
     if metric.starts_with("metric_") || metric.starts_with("social_") {
         let kind=if metric.starts_with("metric_") {"metric"} else {"social"}
+        if kind=="metric" {
+            conditions=sql"$conditions AND ${recorded_metric()}"
+            if !rule.unit.is_empty() {conditions=sql"$conditions AND unit=${rule.unit}"}
+        }
         let query=sql"FROM signals WHERE $conditions AND kind=$kind"
         if metric=="metric_avg" || metric=="metric_sum" {
             let value=if metric=="metric_avg" {sql"avg(value)"} else {sql"sum(value)"}
-            return sql"SELECT $value AS value,count(*) AS sample_count $query".query_one<RuleMeasurement>()?
+            return raw_measurement(sql"SELECT $value AS value,count(*) AS sample_count $query")?
         }
         return measure_series(query,sql"at_ms,id",sql"at_ms DESC,id DESC",metric=="social_delta")?
     }
@@ -46,16 +60,16 @@ priv fn measure_rule(rule:Rule,w:Window) -> RuleMeasurement needs { sql.Db } fai
     let with_entry = if entry_default { sql"WITH ${local_server_children_cte_sql(rule.project, w.start, w.end)}" } else { sql"" }
     let from = if entry_default { sql"FROM signals LEFT JOIN local_children lc ON lc.child_id=signals.id" } else { sql"FROM signals" }
     if metric=="error_pct" {
-        return sql"""
+        return raw_measurement(sql"""
             $with_entry SELECT 100.0*count(*) FILTER (WHERE level IN ('error','fatal'))/nullif(count(*),0) AS value,
                 count(*) AS sample_count $from WHERE $conditions
-            """.query_one<RuleMeasurement>()?
+            """)?
     }
     if metric=="uptime_pct" {
-        return sql"""
+        return raw_measurement(sql"""
             SELECT 100.0*count(*) FILTER (WHERE level!='error')/nullif(count(*),0) AS value,
                 count(*) AS sample_count FROM signals WHERE $conditions AND kind='check'
-            """.query_one<RuleMeasurement>()?
+            """)?
     }
     conditions = match metric {
         "errors" => sql"$conditions AND level IN ('error','fatal')"
@@ -94,10 +108,18 @@ priv fn rule_inputs(r:Rule, t:i64) -> Evaluation needs {sql.Db} fails {sql.Error
     let window=Window {start:t-r.minutes*MINUTE+edge,end:t+1}
     let current=measure_rule(r,window)?
     let sample=Evaluation {at_ms:t,current_value:current.value,sample_count:current.sample_count}
+    if !current.blocked.is_empty() {sample.reason=current.blocked.clone();return sample}
+    if current.partial {sample.reason="partial_coverage"}
     if offset>0 {
         let base=measure_rule(r,Window {start:window.start-offset,end:window.end-offset})?
         sample.baseline_value=base.value
         sample.baseline_count=base.sample_count
+        if !base.blocked.is_empty() {sample.reason=base.blocked.clone();return sample}
+        if base.value.is_some() && current.value.is_some() && base.unit!=current.unit {
+            sample.reason="metric_unit_changed"
+            return sample
+        }
+        if base.partial {sample.reason="partial_coverage"}
         if base.value.is_none() || base.sample_count<r.min_samples {
             sample.reason="insufficient_baseline"
             return sample
