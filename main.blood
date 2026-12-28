@@ -13,6 +13,7 @@ priv struct Settings {
     binary: str = "ekg",
     read_key: str = "",
     port: u16 = 7331,
+    grpc_port:u16=0,grpc_origin:str="",
     external: bool = false,
     db: str = "ekg.sqlite",
     owner_key: str = "",
@@ -40,6 +41,12 @@ priv fn configuration(demo: bool, managed: bool) -> Settings needs { std.sys.Env
     let port = std.num.parse_u64(first(env("EKG_PORT"), "7331")) ?? 0
     if port == 0 || port > 65535 { fail Invalid { reason: "EKG_PORT must be 1–65535" } }
     if demo { return Settings { demo: true, port: port.to_u16(), project: "orbit", accounts: demo_accounts() } }
+    let grpc_port=std.num.parse_u64(first(env("EKG_GRPC_PORT"),"0")) ?? 65536
+    if grpc_port>65535 || grpc_port==port {fail Invalid {reason:"Set EKG_GRPC_PORT to a different port from EKG_PORT (1–65535) or 0 to disable."}}
+    let grpc_origin=env("EKG_GRPC_ORIGIN")
+    if !grpc_origin.is_empty() && (grpc_port==0 || !grpc_origin_valid(grpc_origin)) {
+        fail Invalid {reason:"EKG_GRPC_ORIGIN needs EKG_GRPC_PORT and a lowercase HTTPS origin without a trailing slash."}
+    }
     let home = home_dir()?
     let (owner_key, ingest_key, read_key) = if managed { credentials(home)? } else {
         (env("EKG_TOKEN"), env("EKG_INGEST_TOKEN"), env("EKG_READ_TOKEN"))
@@ -74,7 +81,7 @@ priv fn configuration(demo: bool, managed: bool) -> Settings needs { std.sys.Env
     if mode!="0" && mode!="pages" && mode!="1" { fail Invalid { reason:"EKG_PUBLIC_STATUS must be 0, pages or 1" } }
     let absolute_home=absolute_data_path(home)?
     let fallback_db = std.path.join(absolute_home, "ekg.sqlite")
-    Settings { home:absolute_home, read_key, alerts, jobs_paused:pause=="1",public_status:mode=="1",allow_pages:mode!="0", port: port.to_u16(), external: listen == "0.0.0.0", db: absolute_data_path(first(env("EKG_DB"), fallback_db))?,
+    Settings { home:absolute_home, read_key, alerts, grpc_port:grpc_port.to_u16(),grpc_origin, jobs_paused:pause=="1",public_status:mode=="1",allow_pages:mode!="0", port: port.to_u16(), external: listen == "0.0.0.0", db: absolute_data_path(first(env("EKG_DB"), fallback_db))?,
                owner_key, ingest_key, project, origin, retention, accounts: load_accounts()? }
 }
 
@@ -86,6 +93,10 @@ priv fn serve(cfg: Settings) needs { sql.Db, std.sys.Fs, Transport, std.tasks.Ta
     let addr = if cfg.external { http.ANY_ADDR } else { http.LOOPBACK }
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
+    let grpc_opt:Option<GrpcHandle> = if cfg.grpc_port>0 {
+        .Some(grpc_bind(GrpcConfig {addr,port:cfg.grpc_port})?)
+    } else {.None}
+    defer grpc_release_opt(move grpc_opt)
     if !cfg.demo {register_collector(cfg)?}
     defer {if !cfg.demo {let _=sql"DELETE FROM collector_runs WHERE instance=${cfg.instance}".exec() ?? 0}}
     let location = if cfg.external { "0.0.0.0" } else { "127.0.0.1" }
@@ -97,10 +108,11 @@ priv fn serve(cfg: Settings) needs { sql.Db, std.sys.Fs, Transport, std.tasks.Ta
     let (server,handle)=http.BoundServer.bind(move options)?
     defer handle.release()
     std.sys.Stdio.eprintln("ekg $VERSION · $mode · http://$location:${cfg.port}")
+    if cfg.grpc_port>0 {std.sys.Stdio.eprintln("ekg · OTLP/gRPC · h2c $location:${cfg.grpc_port} · use a TLS proxy outside the host")}
     provide { App(cfg) } {
         if cfg.jobs_paused {
             std.sys.Stdio.eprintln("ekg · automatic delivery, sync, monitoring and cleanup are paused")
-            serve_requests(cfg,signals,move server)?
+            collect_requests(cfg,signals,move server,handle,grpc_opt)?
             return
         }
         scope {
@@ -114,7 +126,7 @@ priv fn serve(cfg: Settings) needs { sql.Db, std.sys.Fs, Transport, std.tasks.Ta
             defer std.tasks.Task.cancel(move digests)
             let watcher = fork { observe(cfg) }
             defer std.tasks.Task.cancel(move watcher)
-            serve_requests(cfg,signals,move server)?
+            collect_requests(cfg,signals,move server,handle,grpc_opt)?
         }
     }
 }
@@ -203,6 +215,7 @@ priv fn usage() -> str {
       ekg version   print the build version
 
     Configure EKG_DB, EKG_PORT, EKG_PROJECT, EKG_INGEST_TOKEN and EKG_RETENTION_DAYS.
+    Use EKG_GRPC_PORT=4317 for OTLP/gRPC on a second listener. Default is off.
     Documentation at https://github.com/britg/ekg
 
     """
@@ -276,7 +289,8 @@ pub fn main() -> u8 {
             let labels=OtelLabels {source:first(selected,cfg.project),version:option(args,"--version"),environment:option(args,"--environment")}
             check_otel_labels(labels) catch {Invalid {reason} => {std.sys.Stdio.eprintln("ekg · $reason");return 2}}
             if selected.is_empty() {labels.source=""}
-            std.sys.Stdio.write_out(otel_env(cfg, cfg.project, args.contains("--json"), args.contains("--reveal"),labels)) ?? return 1
+            let protocol=exporter_protocol(cfg,option(args,"--protocol")) catch {Invalid {reason} => {std.sys.Stdio.eprintln("ekg · $reason");return 2}}
+            std.sys.Stdio.write_out(otel_env(cfg, cfg.project, args.contains("--json"), args.contains("--reveal"),labels,protocol)) ?? return 1
             return 0
         }
         try {
@@ -320,7 +334,7 @@ pub fn main() -> u8 {
                 }
             }
         } catch {
-            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("ekg · cannot start the server, check EKG_PORT"); return 1 }
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("ekg · cannot start the server, check EKG_PORT and EKG_GRPC_PORT"); return 1 }
             _ => { std.sys.Stdio.eprintln("ekg · startup failed, check the database path and permissions"); return 1 }
         }
         0

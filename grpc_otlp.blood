@@ -1,0 +1,109 @@
+namespace ekg
+
+priv const GRPC_PATH_TRACES: str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export"
+priv const GRPC_PATH_LOGS: str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export"
+priv const GRPC_PATH_METRICS: str = "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export"
+
+priv struct GrpcJob {
+    conn_idx: u64,
+    conn_gen: u64,
+    stream: u32,
+    kind: str,
+    project: str,
+    payload: Vec<u8>,
+    deadline_ns: Option<u64>,
+}
+
+priv struct GrpcReply {
+    conn_idx: u64,
+    conn_gen: u64,
+    stream: u32,
+    status: grpc.Status,
+    body: Vec<u8>,
+}
+
+priv fn grpc_otlp_kind(path: str) -> Option<str> {
+    match path {
+        "/opentelemetry.proto.collector.trace.v1.TraceService/Export" => .Some("traces")
+        "/opentelemetry.proto.collector.logs.v1.LogsService/Export" => .Some("logs")
+        "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export" => .Some("metrics")
+        _ => .None
+    }
+}
+
+priv fn grpc_parse_bearer(raw: str) -> Option<str> {
+    if raw.len() < 8 { return .None }
+    let bytes: [u8] = raw
+    if !std.bytes.eq_ignore_ascii_case(bytes, 0u64, 6u64, "bearer") { return .None }
+    if bytes[6] != ' ' { return .None }
+    let start: u64 = 7u64
+    while start < bytes.len && bytes[start] == ' ' { start += 1u64 }
+    if start >= bytes.len { return .None }
+    for i in start..bytes.len {
+        let b: u8 = bytes[i]
+        if b <= ' ' || b >= 127u8 { return .None }
+    }
+    .Some(raw[start..raw.len()].clone())
+}
+
+// Authorize OTLP/gRPC calls using owner or ingest Bearer keys only (never read_key).
+priv fn grpc_authorize_metadata(cfg: Settings, meta: grpc.Metadata) -> bool {
+    if cfg.demo { return true }
+    let auths = meta.get_all("authorization")
+    if auths.len() != 1u64 { return false }
+    let .Some(tok) = grpc_parse_bearer(auths[0]) else { return false }
+    key_matches(tok, cfg.owner_key) || key_matches(tok, cfg.ingest_key)
+}
+
+priv fn grpc_resolve_project(cfg: Settings, meta: grpc.Metadata) -> str fails { grpc.Status } {
+    let projs = meta.get_all("x-ekg-project")
+    if projs.len() > 1u64 {
+        fail grpc.Status.invalid_argument("Duplicate x-ekg-project metadata")
+    }
+    let requested = if projs.len() == 1u64 { projs[0].clone() } else { "" }
+    let project = first(requested, cfg.project)
+    if !slug(project) {
+        fail grpc.Status.invalid_argument("Invalid project name")
+    }
+    project
+}
+
+// Reuses ekg's protobuf decoder, OTLP normalization/redaction, and transactional
+// ingest_rules + signal storage pipeline on a collector-owned worker task.
+priv fn grpc_ingest_otlp(kind: str, project: str, payload: [u8], deadline_ns: Option<u64>) -> grpc.Status
+    needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    if deadline_ns is .Some(dl) && std.sys.Clock.now() >= dl {
+        return grpc.Status.deadline_exceeded("Deadline exceeded")
+    }
+    let root = protobuf(kind, payload) catch {
+        proto.Error { .. } => return grpc.Status.invalid_argument("Malformed protobuf")
+    }
+    let t = now()
+    let batch = otel_batch(kind, root, project, t) catch {
+        Invalid { reason } => return grpc.Status.invalid_argument(reason)
+    }
+    if deadline_ns is .Some(dl) && std.sys.Clock.now() >= dl {
+        return grpc.Status.deadline_exceeded("Deadline exceeded")
+    }
+    let _ = receive_signals(project, batch, t) catch {
+        e => {
+            std.sys.Stdio.eprintln("ekg · grpc request failed ($e)")
+            return grpc.Status.unavailable("Storage unavailable")
+        }
+    }
+    grpc.Status.ok()
+}
+
+priv fn grpc_worker_loop(
+    jobs: std.sync.Channel<GrpcJob>,
+    replies: std.sync.Channel<GrpcReply>,
+    wake: std.sys.Waker,
+) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    while true {
+        let job = jobs.recv() ?? break
+        let GrpcJob { conn_idx, conn_gen, stream, kind, project, payload, deadline_ns } = move job
+        let status = grpc_ingest_otlp(kind, project, payload.view_of(), deadline_ns)
+        let _ = replies.send(GrpcReply { conn_idx, conn_gen, stream, status, body: [] })
+        wake.wake()
+    }
+}

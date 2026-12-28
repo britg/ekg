@@ -28,9 +28,23 @@ curl --fail https://ekg.example.org/healthz
 
 The collector initializes separate keys under `/data/.ekg` on first start. The database is `/data/ekg.sqlite`. Production retains both inside the `collector` volume. Caddy keeps its own state in `caddy-data` and `caddy-config`. Preserve those volumes across upgrades.
 
+### Optional OTLP over gRPC
+
+Use both files to serve gRPC and HTTP on the same HTTPS hostname. Run these commands from `deploy`.
+
+```sh
+docker compose -f compose.yaml -f compose.grpc.yaml up --build --wait -d
+docker compose -f compose.yaml -f compose.grpc.yaml exec -T ekg ekg doctor --json
+docker compose -f compose.yaml -f compose.grpc.yaml exec -T ekg ekg otel --stack python --protocol grpc --source api
+```
+
+Use the two `-f` arguments together for subsequent Compose operations. Caddy routes the trace, log and metric Export methods over HTTP/2 to an internal listener. Only Caddy publishes host ports. Export to `https://ekg.example.org` without a path, set `OTEL_EXPORTER_OTLP_PROTOCOL=grpc` and supply the ingest key through a secret manager. Use lowercase metadata names, for example `authorization=Bearer%20<ingest-key>,x-ekg-project=orbit`. The normal HTTP collector and browser endpoint remain available. Use the HTTP health check for readiness.
+
+For standalone deployments, `EKG_GRPC_PORT=4317` enables cleartext HTTP/2 on the same bind address as HTTP. The default is loopback. For remote clients keep this port private behind a trusted TLS proxy with gRPC support and set `EKG_GRPC_ORIGIN=https://ekg.example.org` before starting ekg. Never expose the cleartext port to the public internet. The listener accepts unary OTLP exports with identity or gzip compression. Leave `EKG_GRPC_PORT` unset to disable gRPC.
+
 ### Sign in and connect an agent
 
-On your private terminal run `docker compose exec -T ekg ekg key owner`, then use that key to sign in at your hostname. For an agent, transfer the reader key directly into the client's secret store. Connect to `https://ekg.example.org/mcp` or `/mcp/pulse`. Use the owner key only for intended changes. Export the ingest key from the secret store into the app's instrumentation environment. Send OTLP/HTTP to the same HTTPS origin and select a project with `X-Ekg-Project`.
+On your private terminal run `docker compose exec -T ekg ekg key owner`, then use that key to sign in at your hostname. For an agent, transfer the reader key directly into the client's secret store. Start on `https://ekg.example.org/mcp/setup`. Use `/mcp/pulse` for daily checks or `/mcp` for the full tool catalog. Use the owner key only for intended changes. Export the ingest key from the secret store into the app's instrumentation environment. Send OTLP/HTTP to the same HTTPS origin and select a project with `X-Ekg-Project`.
 
 Agents should keep key output out of chat, terminal captures and command arguments. On the collector host, an interactive Bash session can connect a private account after registration.
 

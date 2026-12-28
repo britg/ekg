@@ -2,22 +2,30 @@ namespace ekg
 
 @derive(sql.Row)
 priv struct CollectorRun {
-    instance:str,port:i64,pid:i64,mode:str,url:str,paused:i64,version:str,started_ms:i64,stop_requested:i64,
+    instance:str,port:i64,grpc_port:i64=0,grpc_origin:str="",pid:i64,mode:str,url:str,paused:i64,version:str,started_ms:i64,stop_requested:i64,
 }
 
 @derive(std.Json)
 priv struct CollectorStatus {
     running:bool=false,same_database:bool=false,http_status:i64=0,mode:str="",pid:i64=0,port:i64=0,
-    version:str="",started_ms:i64=0,stopping:bool=false,action:str="",url:str="",note:str="",jobs_paused:bool=false,
+    grpc_port:i64=0,grpc_endpoint:str="",version:str="",started_ms:i64=0,stopping:bool=false,action:str="",url:str="",note:str="",jobs_paused:bool=false,
 }
 
 priv fn register_collector(cfg:Settings) needs {sql.Db,std.sys.Process,std.sys.Clock} fails {sql.Error} {
     let mode=if cfg.background {"background"} else {"foreground"}
     let paused:i64=if cfg.jobs_paused {1} else {0}
-    let _=sql"""
-        INSERT OR REPLACE INTO collector_runs(slot,instance,port,pid,mode,url,paused,version,started_ms,stop_requested)
-        VALUES(1,${cfg.instance},${cfg.port.to_i64()},${std.sys.Process.pid().to_i64()},$mode,${base_url(cfg)},$paused,$VERSION,${now()},0)
-        """.exec()?
+    let pid=std.sys.Process.pid().to_i64()
+    let started=now()
+    sql.tx_write({mut tx =>
+        let _=tx.exec(sql"""
+            INSERT OR REPLACE INTO collector_grpc(slot,instance,port,origin)
+            VALUES(1,${cfg.instance},${cfg.grpc_port.to_i64()},${cfg.grpc_origin})
+            """)?
+        let _=tx.exec(sql"""
+            INSERT OR REPLACE INTO collector_runs(slot,instance,port,pid,mode,url,paused,version,started_ms,stop_requested)
+            VALUES(1,${cfg.instance},${cfg.port.to_i64()},$pid,$mode,${base_url(cfg)},$paused,$VERSION,$started,0)
+            """)?
+    })?
 }
 
 priv fn serve_tick(cfg:Settings) -> http.TickAction needs {sql.Db} {
@@ -28,6 +36,8 @@ priv fn serve_tick(cfg:Settings) -> http.TickAction needs {sql.Db} {
 
 priv fn note_listener(mut setup:Readiness,status:CollectorStatus) {
     setup.http_running=status.running && status.same_database && !status.stopping
+    setup.grpc_port=status.grpc_port
+    setup.grpc_endpoint=status.grpc_endpoint.clone()
     setup.listener_mode=status.mode.clone()
     setup.listener_note=status.note.clone()
     setup.collector_version=status.version.clone()
@@ -38,7 +48,7 @@ priv fn setup_readiness(cfg:Settings,project:str,t:i64) -> Readiness
     needs {sql.Db,std.sys.Fs,Transport,std.sys.Random} fails {sql.Error,Invalid} {
     let state=if cfg.demo || !cfg.instance.is_empty() {
         let mode=if cfg.demo {"demo"} else if cfg.background {"background"} else {"foreground"}
-        CollectorStatus {running:true,same_database:true,mode,version:VERSION.clone(),url:base_url(cfg),jobs_paused:cfg.jobs_paused}
+        CollectorStatus {running:true,same_database:true,mode,grpc_port:cfg.grpc_port.to_i64(),grpc_endpoint:grpc_endpoint(cfg),version:VERSION.clone(),url:base_url(cfg),jobs_paused:cfg.jobs_paused}
     } else if collector_run()?.is_none() {
         CollectorStatus {note:"No collector has registered for this database."}
     } else {collector_status(cfg)?}
@@ -51,6 +61,8 @@ priv fn listener_settings(cfg:Settings,status:CollectorStatus) -> Settings {
     let active=cfg.clone()
     if status.same_database && status.running {
         active.jobs_paused=status.jobs_paused
+        active.grpc_port=status.grpc_port.to_u16()
+        active.grpc_origin=if status.grpc_endpoint.starts_with("https://") {status.grpc_endpoint.clone()} else {""}
         if status.url!=base_url(cfg) { active.origin=status.url.clone() }
     }
     active
@@ -62,7 +74,10 @@ priv fn listener_proof(instance:str,nonce:str) -> str {
 }
 
 priv fn collector_run() -> Option<CollectorRun> needs {sql.Db} fails {sql.Error} {
-    sql"SELECT * FROM collector_runs WHERE slot=1".query_opt<CollectorRun>()?
+    sql"""
+        SELECT r.*,coalesce(g.port,0) AS grpc_port,coalesce(g.origin,'') AS grpc_origin
+        FROM collector_runs r LEFT JOIN collector_grpc g ON r.instance=g.instance AND r.slot=g.slot WHERE r.slot=1
+        """.query_opt<CollectorRun>()?
 }
 
 priv fn collector_status(cfg:Settings) -> CollectorStatus needs {sql.Db,Transport,std.sys.Random} fails {sql.Error,Invalid} {
@@ -74,6 +89,10 @@ priv fn collector_status(cfg:Settings) -> CollectorStatus needs {sql.Db,Transpor
     if row is .Some(r) {
         if r.port==status.port && reply.status==200 && reply.body.trim()=="ok ${listener_proof(r.instance,nonce)}" {
             status.running=true
+            if r.grpc_port>0 && r.grpc_port<=65535 {
+                status.grpc_port=r.grpc_port
+                status.grpc_endpoint=first(r.grpc_origin,"http://127.0.0.1:${r.grpc_port}")
+            }
             status.same_database=true
             status.mode=r.mode.clone()
             status.version=r.version.clone()
@@ -84,6 +103,9 @@ priv fn collector_status(cfg:Settings) -> CollectorStatus needs {sql.Db,Transpor
             status.stopping=r.stop_requested==1
             if status.stopping {status.note="The collector is draining requests."}
             else if r.version!=VERSION {status.note="The collector and CLI versions differ. Restart the collector after an upgrade."}
+            else if status.grpc_port!=cfg.grpc_port.to_i64() || r.grpc_origin!=cfg.grpc_origin {
+                status.note="The collector has different gRPC settings. Use its reported grpc_endpoint or restart it to apply changes."
+            }
             else if cfg.jobs_paused!=status.jobs_paused || status.url!=base_url(cfg) {
                 status.note="The collector started with a different origin or pause setting. Review its settings before a restart."
             }
