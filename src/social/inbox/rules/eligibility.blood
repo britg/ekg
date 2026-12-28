@@ -1,0 +1,252 @@
+namespace ekg
+
+priv fn inbox_rule_reply_limit(network: str, platform: str) -> u64 {
+    if social_comment_supported(network) {
+        return social_comment_limit(network)
+    }
+    let effective = if !platform.is_empty() { platform } else { network }
+    scheduled_edit_suggested_limit(effective, false)
+}
+
+priv fn inbox_rule_normalize_reply_text(raw_text: str) -> str fails { Invalid } {
+    if raw_text.contains("\u{0}") {
+        fail Invalid { reason: "Reply text must not include NUL bytes" }
+    }
+    if raw_text.len() > INBOX_RULE_MAX_REPLY_BYTES {
+        fail Invalid { reason: "Reply text must be plain text from 1 to $INBOX_RULE_MAX_REPLY_BYTES bytes" }
+    }
+    let normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n").trim()
+    if normalized.is_empty() {
+        fail Invalid { reason: "Reply text must be plain text from 1 to $INBOX_RULE_MAX_REPLY_BYTES bytes" }
+    }
+    normalized
+}
+
+priv fn inbox_rule_check_reply_text(network: str, platform: str, raw_text: str) -> InboxRuleReplyPreview fails { Invalid } {
+    let normalized = inbox_rule_normalize_reply_text(raw_text)?
+    let effective = if !platform.is_empty() { platform } else { network }
+    let warnings: Vec<str> = []
+    let valid = true
+    let characters = if !effective.is_empty() {
+        publish_count(effective, normalized)
+    } else {
+        std.text.grapheme_count(normalized)
+    }
+    let suggested_limit = inbox_rule_reply_limit(network, platform)
+    if social_comment_supported(network) {
+        let probe = Account { id: "preview", network: network.clone() }
+        let checked = try validate_first_comment_text(probe, normalized)
+        if checked is .Err(Invalid { reason }) {
+            valid = false
+            warnings.push(reason)
+        }
+    } else {
+        if suggested_limit > 0 && characters > suggested_limit {
+            warnings.push("Over the typical $suggested_limit character limit. Check this account's limits.")
+        }
+        if effective == "bluesky" && normalized.len() > INBOX_RULE_BLUESKY_MAX_BYTES {
+            valid = false
+            warnings.push("Reply exceeds Bluesky's $INBOX_RULE_BLUESKY_MAX_BYTES-byte record limit.")
+        }
+    }
+    InboxRuleReplyPreview { text: normalized, characters, suggested_limit, valid, warnings }
+}
+
+priv fn inbox_rule_token_expired(a: Account, t: i64) -> bool {
+    a.expired || (a.expires_ms > 0 && a.expires_ms <= t &&
+        (!a.renewable || (a.refresh_expires_ms > 0 && a.refresh_expires_ms <= t)))
+}
+
+priv fn inbox_rule_account_identity_conflict(a: Account) -> bool {
+    let platform = inbox_actor_platform(a)
+    if platform.is_empty() { return false }
+    if a.network == "upload-post" { return false }
+    if a.network == "linkedin" {
+        let sub = inbox_safe_token(a.subject_id, 64)
+        if !a.subject_id.is_empty() && !linkedin_valid_person_id(sub) { return true }
+        if !sub.is_empty() && a.actor.starts_with("urn:li:person:") && a.actor != "urn:li:person:$sub" {
+            return true
+        }
+        return false
+    }
+    if !a.subject_id.is_empty() {
+        let norm_sub = inbox_normalize_author_id(platform, a.subject_id)
+        if norm_sub.is_empty() { return true }
+        if names("youtube bluesky x instagram facebook threads").contains(platform) {
+            let norm_act = inbox_normalize_author_id(platform, a.actor)
+            if !norm_act.is_empty() && norm_sub != norm_act { return true }
+        }
+    }
+    false
+}
+
+priv fn inbox_rule_owner_evidence(project: str, connected_acct: Option<Account>, salt: Option<InboxAuthorSalt>) -> InboxRuleOwnerEvidence {
+    let .Some(a) = connected_acct else {
+        let stored_self = if salt is .Some(s) { s.self_key.clone() } else { "" }
+        return InboxRuleOwnerEvidence {
+            verified: false, state: "disconnected", salt_usable: salt.is_some(), self_key: stored_self, warning: "",
+        }
+    }
+    if inbox_rule_account_identity_conflict(a) {
+        return InboxRuleOwnerEvidence {
+            verified: false, state: "conflicting", salt_usable: false, self_key: "",
+            warning: "Connected account credentials conflict with the configured profile identity. Reconnect and re-sync the inbox before enabling a rule.",
+        }
+    }
+    let .Some(s) = salt else {
+        return InboxRuleOwnerEvidence {
+            verified: false, state: "unverified", salt_usable: false, self_key: "",
+            warning: "Account owner identity is not verified yet. Run an authenticated inbox sync so self-comments can be recognized.",
+        }
+    }
+    let binding = launch_binding(a)
+    if s.binding != binding {
+        return InboxRuleOwnerEvidence {
+            verified: false, state: "conflicting", salt_usable: false, self_key: "",
+            warning: "Stored inbox author identity belongs to a different account configuration. Run an authenticated inbox sync to refresh owner identity.",
+        }
+    }
+    if s.self_key.is_empty() {
+        return InboxRuleOwnerEvidence {
+            verified: false, state: "unverified", salt_usable: true, self_key: "",
+            warning: "Account owner identity is not verified yet. Run an authenticated inbox sync so self-comments can be recognized.",
+        }
+    }
+    let canonical = inbox_account_canonical_id(a)
+    if !canonical.is_empty() {
+        let expected = inbox_opaque_key(project, a, s.salt, canonical)
+        if expected != s.self_key {
+            return InboxRuleOwnerEvidence {
+                verified: false, state: "conflicting", salt_usable: false, self_key: "",
+                warning: "Stored owner identity conflicts with the current account credentials. Run an authenticated inbox sync to refresh owner identity.",
+            }
+        }
+    }
+    InboxRuleOwnerEvidence {
+        verified: true, state: "verified", salt_usable: true, self_key: s.self_key.clone(), warning: "",
+    }
+}
+
+priv fn inbox_rule_platform_restrictions(
+    meta: Option<Account>,
+    network: str,
+    platform: str,
+    tracked: Option<Tracked>,
+    mut reasons: Vec<str>,
+    mut warnings: Vec<str>,
+) -> (bool, bool, bool, bool) {
+    if meta is .Some(a) {
+        let profile_inbox = listens(a, false)
+        let post_inbox = listens(a, true)
+        let can_draft = draft_capable(a)
+        let platform_can_reply = reply_capable(a)
+        if !platform_can_reply {
+            warnings.push("Open conversations on ${post_platform(a)} to reply. This account cannot send inbox replies in ekg.")
+        }
+        if tracked.is_some() && !post_inbox {
+            platform_can_reply = false
+            warnings.push("This profile does not support tracked-post comments.")
+        }
+        if social_comment_supported(a.network) {
+            let check = try social_comment_account_check(a)
+            if check is .Err(Invalid { reason }) {
+                platform_can_reply = false
+                warnings.push(reason)
+            }
+        }
+        if !platform_can_reply {
+            inbox_rule_push_unique(mut reasons, "account_cannot_reply")
+        }
+        return (profile_inbox, post_inbox, can_draft, platform_can_reply)
+    }
+    if network.is_empty() { return (false, false, false, false) }
+    let channel = if network == "upload-post" { platform.clone() } else { "" }
+    let probe = Account { id: "preview", network: network.clone(), channel }
+    let profile_inbox = listens(probe, false)
+    let post_inbox = listens(probe, true)
+    let can_draft = draft_capable(probe)
+    let platform_can_reply = reply_capable(probe)
+    let display = if !platform.is_empty() { platform } else { network }
+    if !platform_can_reply {
+        warnings.push("Open conversations on $display to reply. This account cannot send inbox replies in ekg.")
+    }
+    if tracked.is_some() && !post_inbox {
+        platform_can_reply = false
+        warnings.push("This profile does not support tracked-post comments.")
+    }
+    if !platform_can_reply {
+        inbox_rule_push_unique(mut reasons, "account_cannot_reply")
+    }
+    (profile_inbox, post_inbox, can_draft, platform_can_reply)
+}
+
+priv fn inbox_rule_account_capability(
+    connected_acct: Option<Account>,
+    meta_acct: Option<Account>,
+    disabled: bool,
+    network: str,
+    platform: str,
+    tracked: Option<Tracked>,
+    owner: InboxRuleOwnerEvidence,
+    t: i64,
+) -> InboxRuleCapability {
+    let reasons: Vec<str> = []
+    let warnings: Vec<str> = []
+    if tracked is .Some(tp) && tp.active == 0 {
+        inbox_rule_push_unique(mut reasons, "tracking_inactive")
+        warnings.push("Tracking is stopped for post #${tp.id}. Resume tracking before enabling a rule.")
+    }
+    let (profile_inbox, post_inbox, can_draft, platform_can_reply) = inbox_rule_platform_restrictions(
+        meta_acct, network, platform, tracked, mut reasons, mut warnings,
+    )
+    let .Some(a) = connected_acct else {
+        inbox_rule_push_unique(mut reasons, "account_disconnected")
+        if disabled {
+            warnings.push("Account is disabled. Reconnect before enabling a rule.")
+        } else {
+            warnings.push("Account is disconnected or its network changed. Reconnect before enabling a rule.")
+        }
+        return InboxRuleCapability {
+            connected: false, disabled, profile_inbox, post_inbox, can_reply: false,
+            can_draft, can_publish: false, has_credentials: false, read_only: false, expired: false,
+            owner_verified: false, owner_identity_state: owner.state.clone(), reasons, warnings,
+        }
+    }
+    let expired = inbox_rule_token_expired(a, t)
+    let unauthorized = a.sync.status == 401 || a.sync.status == 403
+    let has_credentials = !a.secret.is_empty() && !expired && !unauthorized
+    let can_publish = publish_capable(a) && !expired && !unauthorized
+    let reply_ok = platform_can_reply && can_publish && member_comment_access(a) && facebook_comments(a)
+    if a.network == "facebook" {
+        let fb = try facebook_oauth_require_read(a)
+        if fb is .Err(Invalid { reason }) {
+            reply_ok = false
+            if !warnings.contains(reason) { warnings.push(reason) }
+        }
+    }
+    if platform_can_reply {
+        if expired || unauthorized {
+            warnings.push(reconnect_hint(a))
+        } else if a.read_only {
+            warnings.push("This login is read-only. Reconnect with publishing access to reply.")
+        } else if !member_comment_access(a) {
+            warnings.push("Reconnect this LinkedIn member with publishing and comments access before replying.")
+        } else if !facebook_comments(a) {
+            warnings.push("Reconnect this Facebook Page with comment access before replying.")
+        } else if !can_publish {
+            warnings.push(publishing_hint(a))
+        }
+    }
+    if !reply_ok {
+        inbox_rule_push_unique(mut reasons, "account_cannot_reply")
+    }
+    if !owner.verified {
+        inbox_rule_push_unique(mut reasons, "uncertain_account")
+        if !owner.warning.is_empty() { warnings.push(owner.warning.clone()) }
+    }
+    InboxRuleCapability {
+        connected: true, disabled: false, profile_inbox, post_inbox, can_reply: reply_ok, can_draft, can_publish,
+        has_credentials, read_only: a.read_only, expired,
+        owner_verified: owner.verified, owner_identity_state: owner.state.clone(), reasons, warnings,
+    }
+}

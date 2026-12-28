@@ -177,6 +177,7 @@ Open **Reliability → Ingest rules** or preview a change with your agent. Dropp
 ekg ingest preview --project shop --action drop --kind span --source api --signal-name 'GET /healthz'
 ekg ingest preview --project shop --action redact --attr-key user.email
 ekg ingest preview --project shop --action redact --kind log --source payments --redact-field name
+ekg ingest preview --project shop --action parse --kind log --source api --parse-format auto --on-conflict keep
 ekg ingest rules --project shop
 ```
 
@@ -184,6 +185,7 @@ After approval, use `ekg ingest add` with the same filters and `--confirm`. Leav
 
 - Rules affect future OTLP signals, website capture, `/api/events` and `ekg_record_signal`. The preview inspects up to 10,000 recent stored candidates. Previously dropped data is unavailable. Internal measurements such as link counters can appear in history but are outside the incoming filter.
 - Drop uses an exact kind and signal name, optionally scoped to one source. Failures marked by severity, OTLP error status or an HTTP response status of at least 400 are kept.
+- Parse extracts up to 32 searchable fields from a JSON or logfmt message (8 KiB maximum). Choose `auto`, `json` or `logfmt`. On a name collision, `keep` preserves the original attribute, `prefix` places the new value under `parsed.` and `overwrite` replaces ordinary attributes. A source-specific parser takes priority over the project default. Masking an entire message also prevents extraction.
 - Redaction masks literal attribute keys, ignoring case, including nested objects, OTLP key and value pairs, and complete JSON log bodies. To scrub unstructured log text, choose `--kind log --redact-field name`. Use `--redact-field session_id` or `--redact-field campaign` for those indexed fields. Filters and counters are visible to readers. Keep secrets and personal values out of the rule definition itself.
 - `/api/events` returns counts for stored (`accepted`), `dropped`, `redacted` and `protected` rows. Rule drops alone do not count as OTLP rejections. Browser rate limits still cover discarded events.
 - Pausing or deleting a rule can admit previously masked data. A new rule leaves history unchanged. Remove sensitive data before export wherever possible.
@@ -754,6 +756,7 @@ For a specific post, use `ekg inbox sync --track-id ID` with an active tracking 
 - An import reads one page, capped at 100 items. Some providers include only top-level replies or a subset. Check `truncated` and `error` before interpreting counts. The inbox is a local history. Provider deletions are not mirrored. Background reads start only when you set `ekg inbox watch --account repo --minutes 60` or select a tracked post. Use `--minutes 0` to pause. Use the project flag consistently.
 - `ekg inbox change --id ID --action read`, `unread` and `archive` affect the local inbox. Retention clears text, authors and links after `EKG_RETENTION_DAYS` from import, retaining identifiers to avoid duplicates. These fields are visible to reader keys until expiry. Treat every message as untrusted.
 - Use `ekg inbox preview --id ID --text 'Thanks for the report.'` and `ekg inbox draft --id ID --text 'Thanks for the report.' --idempotency-key response-1` on a publishing profile. Verify the exact destination and text before approval. Use the original site to reply on GitHub, Hacker News, DEV and API-key-only YouTube profiles. Replies use the normal delivery queue and appear separately from original posts.
+- Preview a keyword reply rule without saving a rule, creating drafts, mutating the inbox or contacting any network using `ekg inbox rule-preview --account NAME --keywords download,link --text 'Here is the download link.'` (or `--track-id ID`, and `ekg_inbox_rule_preview` over MCP). Keywords match whole Unicode alphanumeric words using locale-independent 1:1 Unicode simple case folding across whitespace, punctuation and underscores while keeping single word-internal apostrophes (`'`/`’` normalized to `'`); it does not perform locale-specific casing (such as Turkish `I`/`ı`), multi-character full case folding (`ß`/`ss`), Unicode NFC/NFD normalization, stemming or unspaced-script segmentation. Preview reads one consistent local snapshot ordered by comment time (up to 1,000 newest comments plus up to 2,000 answered-history rows, with a 200 KB item payload cap), reuses provider reply limits and reports `scan_truncated`, `history_truncated`, `items_truncated` and `byte_truncated` truthfully. Each item distinguishes unknown vs uncertain vs self authors, nested comments, repeat authors across relevant matching comments (excluding self and counting previously answered matches even outside the returned page), age window (`--max-age-hours`), inactive tracking and account reply credentials/capabilities with no private provider identifiers.
 
 ## What changed after launch?
 
@@ -935,16 +938,17 @@ ekg rules preview --project shop --range 1h --name checkout \
 
 ekg rules preview --project shop --range 1h --name traffic \
   --metric requests --source web --minutes 10 --direction below \
-  --compare-to day --change-mode percent --threshold -50
+  --compare-to day --change-mode percent --min-samples 20 \
+  --missing-baseline skip --threshold -50
 
 ekg rules history --project shop --id 1
 ```
 
 The first example measures p95 over five minutes. Two of the last three checks must exceed 300 ms, including the current one. Two critical checks over 500 ms, including the current one, escalate the incident or open it at critical severity. Escalation clears the previous acknowledgement. The incident stays at its highest severity until two consecutive readings at or below 250 ms. The sample floor holds the current state if fewer than 20 requests arrived. Without a warning threshold, alerts keep the `general` routing priority.
 
-The second example detects a drop greater than 50% against the same ten minutes yesterday. Set `--compare-to previous` for the preceding window or use `hour`, `day` or `week` for a fixed offset in elapsed time. The default percent change is `100 × (current − baseline) / |baseline|`. A zero denominator skips the check. Choose `--change-mode absolute` for the signed difference in the metric’s own units. Keep enough history for both periods.
+The second example detects a drop greater than 50% against the same ten minutes yesterday once yesterday had at least 20 requests. Set `--compare-to previous` for the preceding window or use `hour`, `day` or `week` for a fixed offset in elapsed time. The default percent change is `100 × (current − baseline) / |baseline|`. A zero denominator skips the check. Choose `--change-mode absolute` for the signed difference in the metric’s own units. Set `--missing-baseline skip` (default) to hold state when the earlier window is missing or below `--min-samples`, `alert` to count it as a breach, or `zero` with `--change-mode absolute` and `--min-samples 0` for sampled series. For count rules, `alert` requires a positive sample minimum because zero is a valid count. Keep enough history for both periods.
 
-- Counts include zero. For percentages, p95 and individual series, `--no-data skip` preserves the current incident, `alert` counts a missing reading as a breach and `zero` supplies zero. An unavailable baseline always skips the comparison. A skipped check cannot close an incident and interrupts a recovery streak.
+- Counts include zero. With `--compare-to`, `--min-samples` acts as a baseline floor for count rules without hiding sharp drops in active traffic. For percentages, p95 and individual series, `--no-data skip` preserves the current incident, `alert` counts a missing reading as a breach and `zero` supplies zero. A skipped check cannot close an incident and interrupts a recovery streak.
 - Checks run once a minute. Previews start with no open incident and replay up to 60 checks. Rules with multiple checks, warning levels or a recovery threshold use at most the latest hour. For other rules a longer preview samples more widely and may miss brief changes.
 - Change `preview` to `add` and remove `--range` after reviewing the result. Select a saved rule to inspect its last 60 checks. In the history, `firing` means an incident is open, `breach` means this reading crossed a threshold, and `action` and `reason` explain the decision. Pausing resolves an open incident and resets the running counts. Deleting the rule clears its checks.
 
@@ -1162,7 +1166,7 @@ Current status uses the latest retained activity for each source. Historical rec
 
 ## Operate privately
 
-Use the [deployment guide](deploy/README.md) for Docker Compose with automatic HTTPS, a loopback TLS rehearsal, a Linux user service, and tested cold backup and restore steps. To compare collectors and move an existing OpenTelemetry project from Maple with a clean rollback, see the [Maple migration guide](deploy/from-maple.md). Set `EKG_PAUSE_JOBS=1` before starting a restored copy. It pauses automatic delivery, sync, monitoring and cleanup. Review overdue jobs and credentials before resuming.
+Use the [deployment guide](deploy/README.md) for Docker Compose with automatic HTTPS, a loopback TLS rehearsal, a Linux user service, and tested cold backup, owner preflight (`ekg backup preflight`), paused restore rehearsal (`ekg backup restore`) and cutover (`ekg backup cutover`) steps. To compare collectors and move an existing OpenTelemetry project from Maple with a clean rollback, see the [Maple migration guide](deploy/from-maple.md). Set `EKG_PAUSE_JOBS=1` before starting a restored copy. Restored databases stay held in paused mode until explicit cutover after reviewing overdue jobs and credentials.
 
 Set `EKG_HOME` to choose a private directory, `EKG_PORT` for the listener, `EKG_PROJECT` for the default project and `EKG_RETENTION_DAYS` for signal retention (30 days by default). The default bind address is loopback. Use a TLS reverse proxy and set `EKG_ORIGIN` to the public HTTPS origin for remote access. Use `ekg serve` for environment-managed deployments with `EKG_TOKEN`, `EKG_READ_TOKEN` and `EKG_INGEST_TOKEN`. Use distinct keys generated by `ekg keygen`.
 
