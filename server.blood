@@ -1,0 +1,153 @@
+namespace ekg
+
+@derive(Copy, std.Json)
+priv struct Receipt { accepted: u64 }
+
+priv fn url(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out
+}
+
+priv fn redirect(location: str) -> http.Response {
+    http.Response.empty(303).with_header("Location", location)
+}
+
+priv fn secure(move res: http.Response) -> http.Response {
+    res.with_header("X-Content-Type-Options", "nosniff")
+       .with_header("Referrer-Policy", "no-referrer")
+       .with_header("Cache-Control", "no-store")
+       .with_header("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+}
+
+priv fn key_matches(key: str, expected: str) -> bool {
+    !expected.is_empty() && std.crypto.ct_eq(key, expected)
+}
+
+priv fn sign_in(cfg: Settings, req: http.Request, t: i64) -> http.Response
+    needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let form = http.Form.parse(std.text.from_utf8_slice(req.body_bytes()) ?? "")
+    if !key_matches(param(form, "token"), cfg.owner_key) { return login_page(true) }
+    let id = token() ?? return http.Response.status(503)
+    let csrf = token() ?? return http.Response.status(503)
+    let _ = sql"INSERT INTO sessions(id,csrf,expires_ms) VALUES($id,$csrf,${t + DAY})".exec()?
+    let cookie = http.Cookie.format("ekg_session", id, http.CookieOptions {
+        max_age: .Some(86400), secure: !cfg.origin.is_empty(), same_site: .Strict,
+    }) ?? return http.Response.status(503)
+    redirect("/").with_header("Set-Cookie", cookie)
+}
+
+priv fn write_batch(kind: str, project: str, body: [u8], binary: bool, t: i64) -> http.Response
+    needs { sql.Db } fails { sql.Error, Invalid } {
+    let root = if binary {
+        protobuf(kind, body) ?? fail Invalid { reason: "Malformed protobuf" }
+    } else {
+        std.json.Value.parse_bytes(body) ?? fail Invalid { reason: "Malformed JSON" }
+    }
+    let batch = if kind == "events" { generic_batch(root, project, t)? } else { otel_batch(kind, root, project, t)? }
+    record(batch)?
+    if kind == "events" { return http.Response.json(202, Receipt { accepted: batch.len() }) }
+    if binary { return http.Response.bytes(200, []).with_content_type("application/x-protobuf") }
+    http.Response.text(200, "{}").with_content_type("application/json")
+}
+
+priv fn ingest(req: http.Request, kind: str, project: str, t: i64) -> http.Response
+    needs { sql.Db } fails { sql.Error, Invalid } {
+    let encoding = lower(req.header("content-encoding") ?? "identity")
+    let mime = lower(req.header("content-type") ?? "application/json").split(";")[0].trim()
+    let binary = kind != "events" && (mime == "application/x-protobuf" || mime == "application/protobuf")
+    if !binary && mime != "application/json" { return http.Response.status(415) }
+    if encoding == "gzip" {
+        let data = std.compress.gzip.decompress(req.body_bytes(), MAX_BODY) ?? fail Invalid { reason: "Invalid gzip or decoded body over 4 MiB" }
+        return write_batch(kind, project, data, binary, t)?
+    }
+    if encoding != "identity" { return http.Response.status(415) }
+    write_batch(kind, project, req.body_bytes(), binary, t)?
+}
+
+priv fn make_filter(pairs: [(str, str)], project: str) -> Filter {
+    Filter {
+        project: project.clone(), kind: param(pairs, "kind"), level: param(pairs, "level"),
+        source: param(pairs, "source"), trace: param(pairs, "trace_id"), name: param(pairs, "name"),
+        session: param(pairs, "session_id"), campaign: param(pairs, "campaign"), q: short(param(pairs, "q"), 256),
+        start: std.num.parse_i64(param(pairs, "from")) ?? 0, end: std.num.parse_i64(param(pairs, "to")) ?? MAX_TIME,
+        before: std.num.parse_i64(param(pairs, "before")) ?? 0,
+        limit: std.num.clamp<i64>(std.num.parse_i64(param(pairs, "limit")) ?? 100, 1, 1000),
+    }
+}
+
+priv fn origin_ok(cfg: Settings, req: http.Request) -> bool {
+    let host = lower(req.header("host") ?? "")
+    let origin = req.header("origin") ?? ""
+    if !cfg.origin.is_empty() { return origin.is_empty() || origin == cfg.origin }
+    if cfg.demo && host != "localhost:${cfg.port}" && host != "127.0.0.1:${cfg.port}" &&
+        host != "localhost" && host != "127.0.0.1" { return false }
+    origin.is_empty() || origin == "http://$host"
+}
+
+priv fn answer(cfg: Settings, req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Invalid } {
+    if http.unmatched_response(req) is .Some(answer) { return answer }
+    let route = req.route_id
+    if route == 1 { return http.Response.text(200, "ok\n") }
+    let t = now()
+    let pairs = http.Form.parse(std.text.from_utf8_slice(req.query()) ?? "")
+    let project = first(req.header("x-ekg-project") ?? "", first(param(pairs, "project"), cfg.project))
+    if !slug(project) { return bad("Invalid project name") }
+    let auth = req.bearer() ?? ""
+    let admin = key_matches(auth, cfg.owner_key)
+    if !origin_ok(cfg, req) { return http.Response.status(403) }
+    if route == 2 && !cfg.demo { return sign_in(cfg, req, t)? }
+    let sid = http.Cookie.get(req.header("cookie") ?? "", "ekg_session") ?? ""
+    let csrf = if sid.len() == 64 {
+        sql"SELECT csrf FROM sessions WHERE id=$sid AND expires_ms>$t".scalar_opt<str>()? ?? ""
+    } else { "" }
+    let incoming = route >= 10 && route <= 13
+    let writer = incoming && key_matches(auth, cfg.ingest_key)
+    if !admin && !writer && !cfg.demo && csrf.is_empty() {
+        if route >= 100 { return login_page(false) }
+        return http.Response.error_json(401, "unauthorized", "A valid Bearer key is required")
+    }
+    if !admin && !writer && !cfg.demo && req.method() is .Post {
+        let proof = if route >= 100 || route == 3 {
+            param(http.Form.parse(std.text.from_utf8_slice(req.body_bytes()) ?? ""), "csrf")
+        } else { req.header("x-csrf-token") ?? "" }
+        if !key_matches(proof, csrf) { return http.Response.status(403) }
+    }
+    if route == 3 {
+        let _ = sql"DELETE FROM sessions WHERE id=$sid".exec()?
+        return redirect("/").with_header("Set-Cookie", "ekg_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
+    }
+    if incoming {
+        let kind = match route { 11 => "traces", 12 => "logs", 13 => "metrics", _ => "events" }
+        return ingest(req, kind, project, t)?
+    }
+    let filter = make_filter(pairs, project)
+    if route == 20 { return http.Response.json(200, search(filter)?) }
+    dashboard(cfg, req, filter, pairs, csrf, t)?
+}
+
+priv layer App(cfg: Settings): http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/healthz", 1)?
+        b.add(.Post, "/login", 2)?
+        b.add(.Post, "/logout", 3)?
+        b.add(.Post, "/api/events", 10)?
+        b.add(.Post, "/v1/traces", 11)?
+        b.add(.Post, "/v1/logs", 12)?
+        b.add(.Post, "/v1/metrics", 13)?
+        b.add(.Get, "/api/events", 20)?
+        b.add(.Get, "/", 100)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let result = answer(cfg, req) catch {
+            Invalid { reason } => bad(reason)
+            e => {
+                std.sys.Stdio.eprintln("ekg · request failed ($e)")
+                http.Response.error_json(503, "storage", "Storage unavailable")
+            }
+        }
+        secure(result)
+    }
+}
