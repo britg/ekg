@@ -640,7 +640,7 @@ The default idempotency key is the campaign. Use a different `--idempotency-key`
 
 Run `ekg launch get --project shop --id ID` to inspect the final copy, warnings and proposed times. After explicit approval, `ekg launch schedule` accepts the ID, `--review-token`, `--confirm` and `--delivery slots`, `--delivery time --scheduled-at TIMESTAMP` or `--delivery now`. All posts enter the queue together. Remote platforms can still accept or reject their own deliveries independently.
 
-After a delivery, `ekg launch get` and the Launches page show saved copy, the original links and available delivery receipts. History remains readable after a profile disconnects or the collector origin changes. It has no scheduling token. Use `ekg post receipts` for the full attempt history and create a new launch to publish again.
+Once any post leaves the draft stage, `ekg launch get` and the Launches page show saved copy, the original links and the latest available receipts, including failed attempts. History remains readable after a profile disconnects or the collector origin changes. It has no scheduling token. Use `ekg post receipts` for the full attempt history and create a new launch to publish again.
 
 ### Publish a thread
 
