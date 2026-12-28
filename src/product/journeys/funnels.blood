@@ -10,26 +10,28 @@ priv struct ConversionStage {
 
 @derive(std.Json)
 priv struct FunnelCounts {
-    label:str,entered:i64=0,completed:i64=0,window_open:i64=0,expired:i64=0,excluded:i64=0,
+    label:str,entered:i64=0,inferred:i64=0,completed:i64=0,window_open:i64=0,expired:i64=0,excluded:i64=0,
     saw_error:i64=0,completed_with_error:i64=0,conversion_pct:Option<f64> = .None,
     reached:Vec<i64> = [],
 }
 
 @derive(std.Json)
 priv struct FunnelReport {
-    key_by:str,window_seconds:i64,exclude_errors:bool,breakdown_by:str,ignored_entry_events:i64=0,
+    key_by:str,identity_mode:str="exact",window_seconds:i64,exclude_errors:bool,breakdown_by:str,ignored_entry_events:i64=0,
+    attribution:FunnelAttribution=FunnelAttribution {},
     total:FunnelCounts,stages:Vec<ConversionStage> = [],groups:Vec<FunnelCounts> = [],groups_omitted:u64=0,
-    error_traces:Vec<str> = [],method:str="First matched entry per identity in this range. Session-based results can associate backend errors with a unique propagated browser parent within five minutes. A later signal advances one step. Errors share the selected identity and occur before completion. Recent entries can still convert.",
+    error_traces:Vec<str> = [],method:str="",
 }
 
 priv struct StageTimes { since_start:Vec<i64> = [],since_previous:Vec<i64> = [] }
 
 priv struct FunnelVisit {
-    label:str,times:Vec<i64> = [],errors:Vec<u64> = [],excluded:bool=false,open:bool=false,
+    label:str,times:Vec<i64> = [],errors:Vec<u64> = [],excluded:bool=false,open:bool=false,inferred:bool=false,
 }
 
 priv fn add_visit(mut group:FunnelCounts,visit:FunnelVisit) {
     group.entered+=1
+    if visit.inferred { group.inferred+=1 }
     for i in 0..visit.times.len() { group.reached[i]+=1 }
     if !visit.errors.is_empty() { group.saw_error+=1 }
     if visit.times.len()==group.reached.len() {
@@ -52,6 +54,7 @@ priv fn time_summary(move values:Vec<i64>) -> (Option<f64>,Option<i64>) {
 priv fn count_journeys(mut report:FunnelReport,rows:Vec<ProductMark>,end:i64,limit:u64) fails { Invalid } {
     let n=report.stages.len()
     let groups=std.Map.new<str,u64>()
+    let inferred_sessions=std.Set.new<str>()
     let measures:Vec<StageTimes> = []
     for _ in 0..n { measures.push(StageTimes {}) }
     let i:u64=0
@@ -70,8 +73,15 @@ priv fn count_journeys(mut report:FunnelReport,rows:Vec<ProductMark>,end:i64,lim
         while k<i && !matched_at(rows[k],0) { k+=1 }
         if k>=i { continue }
         let entry=rows[k]
+        let is_inferred=entry.inferred==1
+        if is_inferred {
+            report.attribution.inferred_entries+=1
+            if identified(entry.session_id) { inferred_sessions.insert(entry.session_id.clone()) }
+        } else {
+            report.attribution.exact_entries+=1
+        }
         let deadline=entry.at_ms+report.window_seconds*1000
-        let visit=FunnelVisit {label:entry.label.clone(),times:[entry.at_ms],open:deadline>=end}
+        let visit=FunnelVisit {label:entry.label.clone(),times:[entry.at_ms],open:deadline>=end,inferred:is_inferred}
         k+=1
         while k<i && visit.times.len()<n {
             let event=rows[k]
@@ -103,6 +113,7 @@ priv fn count_journeys(mut report:FunnelReport,rows:Vec<ProductMark>,end:i64,lim
             add_visit(mut report.groups[pos],visit)
         }
     }
+    report.attribution.inferred_sessions=inferred_sessions.len().to_i64()
     report.groups.sort_by { a,b => if a.entered==b.entered { a.label.cmp(b.label) } else { b.entered.cmp(a.entered) } }
     if report.groups.len()>limit {
         report.groups_omitted=report.groups.len()-limit
@@ -132,11 +143,17 @@ priv fn funnel(project:str,w:Window,v:std.json.Value) -> FunnelReport needs { sq
     if inputs.is_empty() || inputs.len()>8 { fail Invalid {reason:"Provide one to eight ordered steps"} }
     let seconds=conversion_seconds(v)?
     let key_by=first(get(v,"key_by"),"session")
+    let identity_mode=parse_identity_mode(v,key_by)?
     let dimension=first(get(v,"breakdown_by"),"none")
     let limit=std.num.clamp<i64>(integer(v,"limit",10),1,50)
     let exclude=field(v,"exclude_errors").as_bool() ?? false
-    let report=FunnelReport {key_by:key_by.clone(),window_seconds:seconds,exclude_errors:exclude,breakdown_by:dimension.clone(),
-        total:FunnelCounts {label:"All",reached:Vec.filled<i64>(inputs.len(),0)}}
+    let report=FunnelReport {
+        key_by:key_by.clone(),identity_mode:identity_mode.clone(),window_seconds:seconds,
+        exclude_errors:exclude,breakdown_by:dimension.clone(),
+        attribution:FunnelAttribution {mode:identity_mode.clone()},
+        total:FunnelCounts {label:"All",reached:Vec.filled<i64>(inputs.len(),0)},
+        method:funnel_method(identity_mode),
+    }
     let steps:Vec<ProductStep> = []
     for input in inputs {
         let step=step_value(input)?
@@ -144,7 +161,19 @@ priv fn funnel(project:str,w:Window,v:std.json.Value) -> FunnelReport needs { sq
         report.stages.push(ConversionStage {position:steps.len()+1,step:step.clone()})
         steps.push(step)
     }
-    let rows=product_marks(project,w,JourneyQuery {steps,key_by,dimension,campaign:get(v,"campaign"),entry_source:get(v,"source"),include_errors:true})?
+    let query=JourneyQuery {steps,key_by:key_by.clone(),dimension,campaign:get(v,"campaign"),entry_source:get(v,"source"),include_errors:true}
+    let candidates=product_marks_query(project,w,query)?
+    let (rows,attribution)=sql.tx_with(.ReadOnly,{ mut tx =>
+        let rows=product_marks_in_tx(tx,project,w,query,candidates)?
+        let attr=FunnelAttribution {mode:identity_mode.clone()}
+        if identity_mode=="session_user" && rows.len()<=100000 {
+            resolve_session_user_attribution(tx,project,w,mut rows,mut attr)?
+        }
+        (rows,attr)
+    })?
+    if rows.len()>100000 { fail Invalid {reason:"Over 100,000 relevant events. Narrow the time range to keep journeys complete."} }
+    report.attribution=attribution
     count_journeys(mut report,rows,w.end,limit.to_u64())?
+    finish_funnel_attribution(mut report)
     report
 }

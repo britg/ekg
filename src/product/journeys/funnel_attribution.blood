@@ -1,0 +1,339 @@
+namespace ekg
+
+@derive(std.Json)
+priv struct FunnelAttribution {
+    mode:str="exact",
+    persisted:bool=false,
+    exact_entries:i64=0,
+    inferred_entries:i64=0,
+    excluded_entries:i64=0,
+    unmatched_entries:i64=0,
+    excluded_shared_session:i64=0,
+    excluded_conflict:i64=0,
+    excluded_logout:i64=0,
+    excluded_cross_project:i64=0,
+    excluded_after_identity:i64=0,
+    inferred_sessions:i64=0,
+    excluded_sessions:i64=0,
+    note:str="",
+}
+
+@derive(sql.Row)
+priv struct SessionIdRow {
+    session_id:str,
+}
+
+@derive(sql.Row)
+priv struct SessionSignal {
+    id:i64,at_ms:i64,session_id:str,kind:str,name:str,
+    attrs_valid:i64,masked:i64,
+    user_id:str,user_alias:str,visitor_id:str,visitor_alias:str,
+    page_path:str,http_route:str,url_path:str,event_name:str,auth_action:str,
+    reset_flag:i64,shared_flag:i64,
+}
+
+priv struct SessionState {
+    cross_project:bool=false,
+    has_logout:bool=false,
+    shared_session:bool=false,
+    conflict:bool=false,
+    user_id:str="",
+    visitor_id:str="",
+    first_user_ms:i64=0,
+    first_user_id:i64=0,
+    confirmed_in_range:bool=false,
+}
+
+priv fn parse_identity_mode(v:std.json.Value,key_by:str) -> str fails { Invalid } {
+    let mode=first(get(v,"identity_mode"),"exact")
+    if mode!="exact" && mode!="session_user" {
+        fail Invalid {reason:"Choose identity_mode exact or session_user"}
+    }
+    if mode=="session_user" && key_by!="user" {
+        fail Invalid {reason:"identity_mode=session_user requires key_by=user"}
+    }
+    mode
+}
+
+priv fn funnel_method(identity_mode:str) -> str {
+    if identity_mode=="session_user" {
+        return "Opt-in session_user attribution for user funnels (query-time only; never persisted). Initially anonymous signals strictly before the first confirmed user in an unambiguous single-user session are attributed in memory to that user. Sessions with cross-project reuse, logout or reset signals, multiple users or visitors, conflicting or masked IDs, or anonymous entries at or after identification are excluded and reported separately. A later signal advances one step. Errors share the selected identity and occur before completion. Recent entries can still convert."
+    }
+    "First matched entry per identity in this range using exact directly tagged IDs. Session-based results can associate backend errors with a unique propagated browser parent within five minutes. A later signal advances one step. Errors share the selected identity and occur before completion. Recent entries can still convert."
+}
+
+priv fn finish_funnel_attribution(mut report:FunnelReport) {
+    let a=report.attribution.clone()
+    if report.identity_mode=="session_user" {
+        a.note="Opt-in session_user attribution active (query-time only; never persisted). Included ${a.inferred_entries} inferred entries from ${a.inferred_sessions} unambiguous sessions alongside ${a.exact_entries} exact entries; excluded ${a.excluded_entries} entry events across ${a.excluded_sessions} ambiguous/disqualified sessions; ${a.unmatched_entries} anonymous entry events had no confirmed session user in range."
+    } else if report.key_by=="user" {
+        a.note="Exact user IDs only. To include initially anonymous entries from unambiguous single-user sessions without persisting identity, opt in with identity_mode=session_user."
+    } else {
+        a.note="Exact identity only. Opt-in anonymous entry attribution (identity_mode=session_user) is available for key_by=user funnels."
+    }
+    report.attribution=a
+}
+
+priv fn is_logout_token(raw:str) -> bool {
+    let s=lower(raw).trim()
+    if s.is_empty() { return false }
+    names("logout log_out log-out logged_out logged-out signout sign_out sign-out signed_out signed-out session_reset session-reset ekg_reset identity_reset account_switch switch_account user_switch switch_user").contains(s)
+}
+
+priv fn is_logout_path(raw:str) -> bool {
+    let cleaned=lower(route_label(raw)).trim()
+    if !cleaned.starts_with("/") { return false }
+    for seg in cleaned.split("/") {
+        if names("logout log_out log-out logged_out logged-out signout sign_out sign-out signed_out signed-out").contains(seg) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_logout_name(raw:str) -> bool {
+    let s=lower(raw).trim()
+    if s.is_empty() { return false }
+    if is_logout_token(s) { return true }
+    if s=="log out" || s=="sign out" || s=="logged out" || s=="signed out" { return true }
+    for part in s.split(" ") {
+        if is_logout_path(part) { return true }
+    }
+    for sep in [".","_","-",":","/"] {
+        for suffix in ["logout","log_out","log-out","logged_out","logged-out","signout","sign_out","sign-out","signed_out","signed-out"] {
+            if s.ends_with("$sep$suffix") { return true }
+        }
+    }
+    for prefix in ["logout.","logout_","logout-","signout.","signout_","signout-","sign_out.","sign_out_","sign_out-","log_out.","log_out_","log_out-"] {
+        if s.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn is_logout_signal(row:SessionSignal) -> bool {
+    if row.reset_flag==1 { return true }
+    if is_logout_name(row.name) || is_logout_path(row.name) { return true }
+    if is_logout_path(row.page_path) || is_logout_path(row.http_route) || is_logout_path(row.url_path) { return true }
+    if is_logout_name(row.event_name) || is_logout_name(row.auth_action) { return true }
+    false
+}
+
+priv fn session_filter(chunk:Vec<str>) -> sql.Query {
+    if chunk.len()==1 { sql"session_id=${chunk[0]}" }
+    else { sql"session_id IN ${sql.list<str>(chunk)}" }
+}
+
+priv fn apply_session_signal(mut state:SessionState,row:SessionSignal,w:Window) {
+    if row.attrs_valid==0 || row.masked==1 { state.conflict=true }
+    if row.shared_flag==1 { state.shared_session=true }
+    if is_logout_signal(row) { state.has_logout=true }
+    if row.user_id=="[invalid]" || row.user_alias=="[invalid]" {
+        state.conflict=true
+    } else if !row.user_id.is_empty() && !row.user_alias.is_empty() && row.user_id!=row.user_alias {
+        state.conflict=true
+    } else {
+        let u=first(row.user_id,row.user_alias)
+        if !u.is_empty() {
+            if !opaque_id(u) { state.conflict=true }
+            else {
+                if state.user_id.is_empty() {
+                    state.user_id=u.clone()
+                    state.first_user_ms=row.at_ms
+                    state.first_user_id=row.id
+                } else if state.user_id!=u {
+                    state.shared_session=true
+                }
+                if row.at_ms>=w.start && row.at_ms<w.end { state.confirmed_in_range=true }
+            }
+        }
+    }
+    if row.visitor_id=="[invalid]" || row.visitor_alias=="[invalid]" {
+        state.conflict=true
+    } else if !row.visitor_id.is_empty() && !row.visitor_alias.is_empty() && row.visitor_id!=row.visitor_alias {
+        state.conflict=true
+    } else {
+        let vis=first(row.visitor_id,row.visitor_alias)
+        if !vis.is_empty() {
+            if !opaque_id(vis) { state.conflict=true }
+            else if state.visitor_id.is_empty() { state.visitor_id=vis.clone() }
+            else if state.visitor_id!=vis { state.shared_session=true }
+        }
+    }
+}
+
+priv fn inspect_session_chunk(tx:sql.Tx,project:str,w:Window,chunk:Vec<str>,index:std.Map<str,u64>,mut states:Vec<SessionState>)
+    needs { sql.Db } fails { sql.Error } {
+    let filter=session_filter(chunk)
+    let foreign=tx.query_as<SessionIdRow>(sql"""
+        SELECT DISTINCT session_id FROM signals WHERE $filter AND project<>$project
+        """)?
+    for row in foreign {
+        if (try index.get(row.session_id)) is .Ok(pos) { states[pos].cross_project=true }
+    }
+    let last_sid=""
+    let last_ms:i64=-1
+    let last_id:i64=0
+    let paged=false
+    while true {
+        let cursor=if !paged { sql"1" } else {
+            sql"(session_id>$last_sid OR (session_id=$last_sid AND (at_ms>$last_ms OR (at_ms=$last_ms AND id>$last_id))))"
+        }
+        let signals=tx.query_as<SessionSignal>(sql"""
+            SELECT id,at_ms,session_id,kind,name,
+                json_valid(attrs) AS attrs_valid,
+                CASE WHEN json_valid(attrs)=1 AND json_type(attrs,'$$."ekg.identity.masked"') IS NOT NULL THEN 1 ELSE 0 END AS masked,
+                CASE WHEN json_valid(attrs)=0 THEN '[invalid]'
+                     WHEN json_type(attrs,'$$."user.id"') IS NULL THEN ''
+                     WHEN json_type(attrs,'$$."user.id"') IN ('text','integer') THEN CAST(json_extract(attrs,'$$."user.id"') AS TEXT)
+                     ELSE '[invalid]' END AS user_id,
+                CASE WHEN json_valid(attrs)=0 THEN '[invalid]'
+                     WHEN json_type(attrs,'$$.user_id') IS NULL THEN ''
+                     WHEN json_type(attrs,'$$.user_id') IN ('text','integer') THEN CAST(json_extract(attrs,'$$.user_id') AS TEXT)
+                     ELSE '[invalid]' END AS user_alias,
+                CASE WHEN json_valid(attrs)=0 THEN '[invalid]'
+                     WHEN json_type(attrs,'$$."visitor.id"') IS NULL THEN ''
+                     WHEN json_type(attrs,'$$."visitor.id"') IN ('text','integer') THEN CAST(json_extract(attrs,'$$."visitor.id"') AS TEXT)
+                     ELSE '[invalid]' END AS visitor_id,
+                CASE WHEN json_valid(attrs)=0 THEN '[invalid]'
+                     WHEN json_type(attrs,'$$.visitor_id') IS NULL THEN ''
+                     WHEN json_type(attrs,'$$.visitor_id') IN ('text','integer') THEN CAST(json_extract(attrs,'$$.visitor_id') AS TEXT)
+                     ELSE '[invalid]' END AS visitor_alias,
+                CASE WHEN json_valid(attrs)=1 AND json_type(attrs,'$$."page.path"')='text' THEN CAST(json_extract(attrs,'$$."page.path"') AS TEXT) ELSE '' END AS page_path,
+                CASE WHEN json_valid(attrs)=1 AND json_type(attrs,'$$."http.route"')='text' THEN CAST(json_extract(attrs,'$$."http.route"') AS TEXT) ELSE '' END AS http_route,
+                CASE WHEN json_valid(attrs)=1 AND json_type(attrs,'$$."url.path"')='text' THEN CAST(json_extract(attrs,'$$."url.path"') AS TEXT) ELSE '' END AS url_path,
+                CASE WHEN json_valid(attrs)=1 AND json_type(attrs,'$$."otel.event_name"')='text' THEN CAST(json_extract(attrs,'$$."otel.event_name"') AS TEXT) ELSE '' END AS event_name,
+                CASE WHEN json_valid(attrs)=1 THEN coalesce(
+                     CASE WHEN json_type(attrs,'$$."auth.action"')='text' THEN CAST(json_extract(attrs,'$$."auth.action"') AS TEXT) END,
+                     CASE WHEN json_type(attrs,'$$."event.action"')='text' THEN CAST(json_extract(attrs,'$$."event.action"') AS TEXT) END,
+                     CASE WHEN json_type(attrs,'$$."auth.event"')='text' THEN CAST(json_extract(attrs,'$$."auth.event"') AS TEXT) END,
+                     CASE WHEN json_type(attrs,'$$."ekg.event"')='text' THEN CAST(json_extract(attrs,'$$."ekg.event"') AS TEXT) END,
+                     '') ELSE '' END AS auth_action,
+                CASE WHEN json_valid(attrs)=1 AND (
+                     json_extract(attrs,'$$."ekg.session.reset"') IN (1,'true','1')
+                     OR json_extract(attrs,'$$."session.reset"') IN (1,'true','1')
+                     OR json_extract(attrs,'$$."auth.logout"') IN (1,'true','1')
+                     OR json_extract(attrs,'$$.logout') IN (1,'true','1')
+                ) THEN 1 ELSE 0 END AS reset_flag,
+                CASE WHEN json_valid(attrs)=1 AND (
+                     json_extract(attrs,'$$."session.shared"') IN (1,'true','1')
+                     OR json_extract(attrs,'$$.shared_session') IN (1,'true','1')
+                ) THEN 1 ELSE 0 END AS shared_flag
+            FROM signals
+            WHERE project=$project AND $filter AND $cursor
+            ORDER BY session_id,at_ms,id LIMIT 8192
+            """)?
+        for sig in signals {
+            last_sid=sig.session_id.clone()
+            last_ms=sig.at_ms
+            last_id=sig.id
+            paged=true
+            if (try index.get(sig.session_id)) is .Ok(pos) {
+                apply_session_signal(mut states[pos],sig,w)
+            }
+        }
+        if signals.len()<8192 { break }
+    }
+}
+
+priv fn resolve_session_user_attribution(tx:sql.Tx,project:str,w:Window,mut rows:Vec<ProductMark>,mut attribution:FunnelAttribution)
+    needs { sql.Db } fails { sql.Error } {
+    let index=std.Map.new<str,u64>()
+    let sessions:Vec<str> = []
+    let states:Vec<SessionState> = []
+    for r in rows {
+        if identified(r.subject) || r.masked_user!=0 || !identified(r.session_id) { continue }
+        if (try index.get(r.session_id)).is_err() {
+            index.insert(r.session_id.clone(),sessions.len())
+            sessions.push(r.session_id.clone())
+            states.push(SessionState {})
+        }
+    }
+    let offset:u64=0
+    while offset<sessions.len() {
+        let stop=std.num.min<u64>(offset+128,sessions.len())
+        let chunk:Vec<str> = []
+        for i in offset..stop { chunk.push(sessions[i].clone()) }
+        inspect_session_chunk(tx,project,w,chunk,index,mut states)?
+        offset=stop
+    }
+    let excluded_set=std.Set.new<str>()
+    let changed=false
+    for r in mut rows {
+        if identified(r.subject) { continue }
+        let is_entry=matched_at(r,0)
+        if r.masked_user!=0 {
+            if is_entry {
+                attribution.excluded_conflict+=1
+                attribution.excluded_entries+=1
+                if identified(r.session_id) { excluded_set.insert(r.session_id.clone()) }
+            }
+            continue
+        }
+        if !identified(r.session_id) {
+            if is_entry { attribution.unmatched_entries+=1 }
+            continue
+        }
+        let pos=index.get(r.session_id) ?? continue
+        let st=states[pos]
+        if st.cross_project {
+            if is_entry {
+                attribution.excluded_cross_project+=1
+                attribution.excluded_entries+=1
+                excluded_set.insert(r.session_id.clone())
+            }
+            continue
+        }
+        if st.has_logout {
+            if is_entry {
+                attribution.excluded_logout+=1
+                attribution.excluded_entries+=1
+                excluded_set.insert(r.session_id.clone())
+            }
+            continue
+        }
+        if st.shared_session {
+            if is_entry {
+                attribution.excluded_shared_session+=1
+                attribution.excluded_entries+=1
+                excluded_set.insert(r.session_id.clone())
+            }
+            continue
+        }
+        if st.conflict {
+            if is_entry {
+                attribution.excluded_conflict+=1
+                attribution.excluded_entries+=1
+                excluded_set.insert(r.session_id.clone())
+            }
+            continue
+        }
+        if st.user_id.is_empty() {
+            if is_entry { attribution.unmatched_entries+=1 }
+            continue
+        }
+        let before_first=r.at_ms<st.first_user_ms || (r.at_ms==st.first_user_ms && r.id<st.first_user_id)
+        if !before_first {
+            if is_entry {
+                attribution.excluded_after_identity+=1
+                attribution.excluded_entries+=1
+                excluded_set.insert(r.session_id.clone())
+            }
+            continue
+        }
+        if !st.confirmed_in_range {
+            if is_entry { attribution.unmatched_entries+=1 }
+            continue
+        }
+        r.subject=st.user_id.clone()
+        r.inferred=1
+        changed=true
+    }
+    attribution.excluded_sessions=excluded_set.len().to_i64()
+    if changed {
+        rows.sort_by { a,b =>
+            if a.subject!=b.subject { a.subject.cmp(b.subject) }
+            else if a.at_ms!=b.at_ms { a.at_ms.cmp(b.at_ms) }
+            else { a.id.cmp(b.id) }
+        }
+    }
+}
