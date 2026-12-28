@@ -1,0 +1,114 @@
+namespace ekg
+
+// The database holds only the digest. A different, owner-only curl header
+// file is created before the transaction commits for each key version.
+priv fn hb_prefix(cfg:Settings) -> str {
+    "heartbeat-${short(content_digest(cfg.db),12)}"
+}
+
+priv fn hb_file(prefix:str,id:i64,version:i64) -> str {
+    "$prefix-$id-v$version.header"
+}
+
+priv fn hb_store_header(prefix:str,row:HeartbeatRow,secret:str) needs {std.sys.Fs} fails {Invalid} {
+    if prefix.is_empty() {return}
+    let path=hb_file(prefix,row.id,row.token_version)
+    let header="Authorization: Bearer $secret"
+    std.sys.Fs.write_atomic(path,"$header\n") ?? fail Invalid {reason:"Cannot write the private heartbeat header in EKG_HOME"}
+    if !std.crypto.ct_eq(read_secret(path)?,header) {
+        fail Invalid {reason:"Could not verify the saved heartbeat header"}
+    }
+}
+
+priv fn hb_private_prefix(cfg:Settings) -> str needs {std.sys.Fs} fails {Invalid} {
+    if cfg.demo || cfg.home.is_empty() {fail Invalid {reason:"Configure job heartbeats on your own collector"}}
+    let meta=std.sys.Fs.lstat(cfg.home) ?? fail Invalid {reason:"Cannot inspect EKG_HOME"}
+    if meta.kind!=.Dir || meta.mode & 18 != 0 {
+        fail Invalid {reason:"Keep EKG_HOME writable only by its owner"}
+    }
+    std.path.join(cfg.home,hb_prefix(cfg))
+}
+
+priv fn hb_config(v:std.json.Value) -> std.json.Value {
+    let obj=std.json.object()
+    for key in names("name source every_s grace_s max_run_s alert_before_first") {
+        if v.get_view(key) is .Some(value) {obj.push(key,value.clone())}
+    }
+    obj.finish()
+}
+
+@derive(std.Json)
+priv struct HeartbeatSetup {
+    heartbeat:Heartbeat,header_file:str,endpoint:str,jobs_paused:bool,
+    guide:str="Use the private header file under EKG_HOME with curl --header @FILE. Never print it or read it into chat. POST to /hb/ok for success or /hb/fail on error. Optionally POST to /hb/start first with the same opaque run_id. Use HTTPS away from loopback. Check ekg_heartbeat_get for the first real receipt.",
+}
+
+priv fn heartbeat_setup(cfg:Settings,h:Heartbeat) -> HeartbeatSetup {
+    HeartbeatSetup {heartbeat:h.clone(),header_file:hb_file(hb_prefix(cfg),h.id,h.token_version),endpoint:"${base_url(cfg)}/hb",jobs_paused:cfg.jobs_paused}
+}
+
+priv fn heartbeat_admin(cfg:Settings,op:str,project:str,id:i64,v:std.json.Value,t:i64)
+    -> str needs {sql.Db,std.sys.Fs,std.sys.Random} fails {sql.Error,Invalid} {
+    let notify=!cfg.alerts.is_empty()
+    let prefix=hb_private_prefix(cfg)?
+    if op=="heartbeat_add" {
+        let saved=add_heartbeat(project,hb_config(v),t,prefix)?
+        return std.json.encode(heartbeat_setup(cfg,saved.heartbeat))
+    }
+    if op=="heartbeat_update" {
+        let saved=update_heartbeat(project,id,hb_config(v),t,notify)?
+        return std.json.encode(heartbeat_setup(cfg,saved))
+    }
+    let action=if op=="heartbeat_rotate" {"rotate"} else {get(v,"action")}
+    if op=="heartbeat_change" && action=="rotate" {fail Invalid {reason:"Use heartbeat rotate to replace a job key"}}
+    let change=change_heartbeat(project,id,action,t,notify,prefix)?
+    if change.deleted || action=="rotate" {
+        let old=change.heartbeat.token_version - (if change.deleted {0} else {1})
+        std.sys.Fs.remove(hb_file(prefix,id,old)) ?? ()
+    }
+    if change.deleted {return r#"{"deleted":true}"#}
+    std.json.encode(heartbeat_setup(cfg,change.heartbeat))
+}
+
+@derive(sql.Row,std.Json)
+priv struct HeartbeatEvent {
+    at_ms:i64, outcome:str, run_id:str, duration_ms:Option<i64>, exit_code:Option<i64>,
+}
+
+priv fn heartbeat_events(project:str,id:i64,limit:i64) -> Vec<HeartbeatEvent> needs {sql.Db} fails {sql.Error} {
+    sql"""
+        SELECT e.at_ms,json_extract(s.attrs,'$$."heartbeat.outcome"') AS outcome,
+            coalesce(json_extract(s.attrs,'$$."heartbeat.run_id"'),'') AS run_id,
+            json_extract(s.attrs,'$$."heartbeat.duration_ms"') AS duration_ms,
+            json_extract(s.attrs,'$$."heartbeat.exit_code"') AS exit_code
+        FROM heartbeat_events e CROSS JOIN signals s ON s.id=e.signal_id
+        WHERE e.heartbeat_id=$id AND s.project=$project AND s.kind='heartbeat'
+        ORDER BY e.at_ms DESC,e.signal_id DESC LIMIT $limit
+        """.query_as<HeartbeatEvent>()?
+}
+
+priv fn heartbeat_report(cfg:Settings,project:str,id:i64,limit:i64) -> str needs {sql.Db} fails {sql.Error,Invalid} {
+    let h=heartbeat_get(project,id)?
+    let setup=heartbeat_setup(cfg,h)
+    let events=heartbeat_events(project,id,limit)?
+    """
+    {"heartbeat":${std.json.encode(h)},"endpoint":${j(setup.endpoint)},"header_file":${j(setup.header_file)},"jobs_paused":${cfg.jobs_paused},"guide":${j(setup.guide)},"recent":${std.json.encode(events)}}
+    """
+}
+
+// Slow outbound HTTP probes must not delay cron deadlines.
+priv fn heartbeat_watch(cfg:Settings) needs {sql.Db,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks} {
+    if cfg.demo {return}
+    while true {
+        let t=now()
+        let due=sql"SELECT id FROM heartbeats WHERE active=1 AND next_eval_ms>0 AND next_eval_ms<=$t LIMIT 1".scalar_opt<i64>() catch {
+            e=>{std.sys.Stdio.eprintln("ekg · heartbeat schedule unavailable ($e)");.None}
+        }
+        let busy=if due.is_some() {
+            evaluate_heartbeat_one(t,!cfg.alerts.is_empty()) catch {
+                e=>{std.sys.Stdio.eprintln("ekg · heartbeat evaluation failed ($e)");false}
+            }
+        } else {false}
+        std.tasks.sleep(std.time.millis(if busy {10} else {1000})) ?? return
+    }
+}

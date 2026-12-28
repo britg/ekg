@@ -547,6 +547,55 @@ CI can POST a marker to `/api/events` using an ingest key and `X-Ekg-Project`.
 
 **Release health** compares versions by first observation in the selected window. Each root or server span counts once for its own service. The rollout chart includes unversioned requests for that environment in the denominator. A marker never assigns traffic to a release. Inspect the interval and request counts before comparing versions with different exposure. Session percentages require session IDs. Fatal signals provide a proxy for crashes. Error-free sessions exclude both errors and fatal signals. New issues use the earliest retained failure with the same service, environment and name.
 
+## Catch a missed job
+
+Ask your agent “Monitor our nightly backup. Give it ten minutes of grace and alert if it runs for more than an hour.” The setup and observe MCP profiles include `ekg_heartbeat_add`. The collector must stay running with background jobs enabled. Choose **Reliability → Job heartbeats** to create a job, inspect its latest reports or change its schedule.
+
+```sh
+ekg heartbeat add --project shop --name backup --source storage --every-s 86400 --grace-s 600 --max-run-s 3600 --confirm
+ekg heartbeats --project shop
+ekg heartbeat get --project shop --id 1
+```
+
+Use the returned `header_file` in the collector’s `EKG_HOME`. It contains the job’s private Bearer header. Keep it out of code, command arguments, agent context and logs. For a remote job, transfer only that file via a secret manager, keep it readable only by the job owner, and use the HTTPS origin of the collector. The key can report only this job’s progress. It grants no access to read or ingest other project data.
+
+Send a POST to `/hb/ok` after success or `/hb/fail` after failure. To measure runtime, send `/hb/start` first and use one opaque ID per run. This example leaves the actual job in control of the process exit code. Replace the header file name and job command.
+
+```sh
+base=http://127.0.0.1:7331/hb
+file="${EKG_HOME:-$HOME/.ekg}/HEADER_FILE"
+run="backup-$(date -u +%s)-$$"
+
+report() {
+  curl --disable --fail --silent --show-error --max-time 10 \
+    --header "@$file" --header 'Content-Type: application/json' \
+    --data "$2" "$base/$1" >/dev/null
+}
+
+report start "{\"run_id\":\"$run\"}" || echo 'Could not report the start' >&2
+if ./backup
+then
+  report ok "{\"run_id\":\"$run\"}" || echo 'Could not report success' >&2
+else
+  code=$?
+  report fail "{\"run_id\":\"$run\",\"exit_code\":$code}" || echo 'Could not report failure' >&2
+  exit "$code"
+fi
+```
+
+By default ekg waits for a first report. Add `--alert-before-first` to start the deadline at creation. Each success sets the next deadline to the interval plus grace. A start does not extend an existing deadline. `--max-run-s` adds an independent timeout after a start. Missed, timed-out and failed jobs open incidents. A success resolves them. Use the source for maintenance silences. Generic `heartbeat` events in `/api/events` do not count as authenticated reports.
+
+Use `ekg_heartbeat_get` to verify the real run. The receiver accepts empty bodies or up to 16 KiB of JSON and caps reports at 120 per minute per job. A completion can include `duration_ms` and `exit_code`. Matching start times take precedence. The most recent 256 run IDs guard against repeated or superseded results. A conflict returns HTTP 409. For overlapping runs the latest start wins.
+
+```sh
+ekg heartbeat update --project shop --id 1 --grace-s 900 --confirm
+ekg heartbeat change --project shop --id 1 --action pause --confirm
+ekg heartbeat change --project shop --id 1 --action resume --confirm
+ekg heartbeat rotate --project shop --id 1 --confirm
+```
+
+Pause closes an open incident and rejects reports until resume. Rotation revokes the old key immediately. Update the job with the new file path and remove old copies. Deleting a monitor revokes its key and removes its run index. Collected signals follow the usual retention period.
+
 ## Investigate an incident
 
 ```sh
