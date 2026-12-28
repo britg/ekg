@@ -1,0 +1,102 @@
+namespace ekg
+
+// Do not include user data in collector diagnostics. They often end up in
+// application logs that are themselves sent back to the collector.
+priv fn otel_reason(kind:str,invalid:u64,fields:u64) -> str {
+    let message=""
+    if invalid>0 {
+        message.push(match kind {
+            "traces" => "Check span identifiers, names and start/end timestamps."
+            "metrics" => "Check metric point types. A recorded gauge or sum needs one numeric value."
+            _ => "Check that every log record is an object."
+        })
+    }
+    if fields>0 {
+        if !message.is_empty() {message.push(" ")}
+        message.push("Check for missing, out-of-range or oversized fields. Use at most 64 KiB of attributes per signal.")
+    }
+    message
+}
+
+priv fn otel_count_key(kind:str) -> str {
+    match kind {"traces"=>"rejectedSpans", "logs"=>"rejectedLogRecords", _=>"rejectedDataPoints"}
+}
+
+priv fn otel_json(kind:str,b:OtelBatch) -> str {
+    let rejected=b.invalid+b.fields
+    if rejected==0 {return "{}"}
+    let key=otel_count_key(kind)
+    // Protobuf JSON represents int64 counts as decimal strings.
+    let msg=otel_reason(kind,b.invalid,b.fields)
+    """
+    {"partialSuccess":{"$key":"$rejected","errorMessage":${j(msg)}}}
+    """
+}
+
+// The three stable OTLP response messages use the same wire fields.
+priv fn otel_binary(kind:str,b:OtelBatch) -> Vec<u8> {
+    let rejected=b.invalid+b.fields
+    if rejected==0 {return []}
+    let details=proto.Writer.new()
+    details.int64(1,rejected.to_i64())
+    details.string(2,otel_reason(kind,b.invalid,b.fields))
+    let response=proto.Writer.new()
+    response.message(1,details.view_of())
+    response.finish()
+}
+
+priv fn otel_failure(req:http.Request,status:u16,message:str) -> http.Response {
+    let code:u32=match status {
+        401=>16
+        403=>7
+        503=>14
+        _=>3
+    }
+    let mime=lower(req.header("content-type") ?? "").split(";")[0].trim()
+    if mime=="application/x-protobuf" || mime=="application/protobuf" {
+        let body=proto.Writer.new()
+        body.uint32(1,code)
+        body.string(2,message)
+        return http.Response.bytes(status,body.finish()).with_content_type("application/x-protobuf")
+    }
+    http.Response.text(status,"{\"code\":$code,\"message\":${j(message)}}").with_content_type("application/json")
+}
+
+@derive(sql.Row,std.Json)
+priv struct OtelTotals {
+    transport:str,kind:str,batches:i64,partial_batches:i64,stored:i64,filtered:i64,
+    rejected:i64,invalid_records:i64,invalid_fields:i64,last_ms:i64,last_partial_ms:i64,
+}
+
+// Roll up counts only, in the same transaction as the signals they describe.
+// Operator drop rules filter valid records. They are not protocol rejections.
+priv fn store_otlp(project:str,kind:str,transport:str,b:OtelBatch,t:i64)
+    needs {sql.Db} fails {sql.Error} {
+    if b.signals.is_empty() {return}
+    sql.tx_write({mut tx =>
+        let intake=ingest_external(mut tx,project,b.signals,t)?
+        let bad=if b.invalid+b.fields>0 {1i64} else {0i64}
+        let _=tx.exec(sql"""
+            INSERT INTO otlp_receipts(project,minute_ms,transport,kind,batches,partial_batches,
+                stored,filtered,invalid_records,invalid_fields,last_ms,last_partial_ms)
+            VALUES($project,${t-t%MINUTE},$transport,$kind,1,$bad,${intake.accepted.to_i64()},${intake.dropped.to_i64()},
+                ${b.invalid.to_i64()},${b.fields.to_i64()},$t,${bad*t})
+            ON CONFLICT(project,minute_ms,transport,kind) DO UPDATE SET
+                batches=batches+1,partial_batches=partial_batches+excluded.partial_batches,
+                stored=stored+excluded.stored,filtered=filtered+excluded.filtered,
+                invalid_records=invalid_records+excluded.invalid_records,invalid_fields=invalid_fields+excluded.invalid_fields,
+                last_ms=max(last_ms,excluded.last_ms),last_partial_ms=max(last_partial_ms,excluded.last_partial_ms)
+            """)?
+    })?
+}
+
+priv fn otel_totals(project:str,t:i64) -> Vec<OtelTotals> needs {sql.Db} fails {sql.Error} {
+    sql"""
+        SELECT transport,kind,sum(batches) AS batches,sum(partial_batches) AS partial_batches,
+            sum(stored) AS stored,sum(filtered) AS filtered,sum(invalid_records+invalid_fields) AS rejected,
+            sum(invalid_records) AS invalid_records,sum(invalid_fields) AS invalid_fields,
+            max(last_ms) AS last_ms,max(last_partial_ms) AS last_partial_ms
+        FROM otlp_receipts WHERE project=$project AND minute_ms>${t-DAY} AND minute_ms<=$t
+        GROUP BY transport,kind ORDER BY rejected DESC,transport,kind
+        """.query_as<OtelTotals>()?
+}

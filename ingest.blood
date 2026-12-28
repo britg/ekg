@@ -119,20 +119,24 @@ priv fn attr_value(v: std.json.Value, depth: u64) -> std.json.Value {
     .Null
 }
 
-priv fn add_attrs(mut obj: std.json.ObjectBuilder, node: std.json.Value, metric:bool=false) {
+priv fn add_attrs(mut obj: std.json.ObjectBuilder, node: std.json.Value, metric:bool=false, log:bool=false) {
     for p in items(field(node, "attributes")) {
         let k = get(p, "key")
         if metric && metric_reserved(k) { k="label.$k" }
+        if log && (k=="otel.event_name" || k=="otel.log.body" || k=="otel.flags" ||
+                   k=="otel.severity_number" || k=="otel.observed_ns" || k=="otel.dropped_attributes_count") {
+            k="attribute.$k"
+        }
         if !k.is_empty() { obj.push(k, attr_value(field(p, "value"), 0)) }
     }
 }
 
-priv fn attrs_for(resource: std.json.Value, scope: std.json.Value, v: std.json.Value, metric:bool=false) -> std.json.ObjectBuilder {
+priv fn attrs_for(resource: std.json.Value, scope: std.json.Value, v: std.json.Value, metric:bool=false, log:bool=false) -> std.json.ObjectBuilder {
     let obj = std.json.object()
-    add_attrs(mut obj, resource,metric)
+    add_attrs(mut obj, resource,metric,log)
     if !get(scope, "name").is_empty() { obj.push("otel.scope.name", field(scope, "name")) }
     if !get(scope, "version").is_empty() { obj.push("otel.scope.version", field(scope, "version")) }
-    add_attrs(mut obj, v,metric)
+    add_attrs(mut obj, v,metric,log)
     obj
 }
 
@@ -147,10 +151,29 @@ priv fn otel_base(project: str, at: i64, v: std.json.Value, attrs: std.json.Valu
     }
 }
 
-priv fn push_signal(mut out: Vec<Signal>, move s: Signal) fails { Invalid } {
-    if out.len() >= MAX_BATCH { fail Invalid { reason: "Too many signals" } }
-    if !valid_signal(s) { fail Invalid { reason: "Invalid or oversized OTLP field" } }
-    out.push(move s)
+// A malformed request fails before storage. A valid request can contain
+// individually invalid records. Keep the original input order and count all
+// records, including rejected points, against the same batch limit.
+priv struct OtelBatch {
+    signals:Vec<Signal> = [], invalid:u64=0, fields:u64=0,
+}
+
+priv fn otel_accept(mut batch:OtelBatch,move s:Signal) {
+    if valid_signal(s) {batch.signals.push(move s)}
+    else {batch.fields+=1}
+}
+
+priv fn otel_room(batch:OtelBatch,n:u64) fails {Invalid} {
+    if batch.signals.len()+batch.invalid+batch.fields+n>MAX_BATCH {
+        fail Invalid {reason:"Too many signals. Split the request into batches of at most $MAX_BATCH records."}
+    }
+}
+
+priv fn otel_array(v:std.json.Value,key:str) -> Vec<std.json.Value> fails {Invalid} {
+    if !v.is_object() {fail Invalid {reason:"Expected an OTLP object"}}
+    let .Some(raw)=v.get_view(key) else {return []}
+    if !raw.is_array() {fail Invalid {reason:"Expected an array for OTLP $key"}}
+    items(raw)
 }
 
 priv fn log_level(v: std.json.Value) -> str {
@@ -171,12 +194,25 @@ priv fn nano_ms(v: std.json.Value, key: str, fallback: i64) -> i64 {
 }
 
 priv fn decode_log(project: str, resource: std.json.Value, scope: std.json.Value, v: std.json.Value, t: i64) -> Signal {
-    let obj = attrs_for(resource, scope, v)
-    if v.get_view("severityText") is .Some(text) { obj.push("severity", text) }
-    let body = clean_value("", attr_value(field(v, "body"), 0), 0)
-    let at = nano_ms(v, "timeUnixNano", nano_ms(v, "observedTimeUnixNano", t))
-    let base = otel_base(project, at, v, obj.finish())
-    Signal { kind: "log", level: log_level(v), name: short(first(string(body), first(get(v, "eventName"), "(empty log)")), 8192), ..base }
+    let obj=attrs_for(resource,scope,v,false,true)
+    if v.get_view("severityText") is .Some(text) {obj.push("severity",text)}
+    let event=string(clean_value("",field(v,"eventName"),0))
+    if !event.is_empty() {obj.push("otel.event_name",quoted(event))}
+    for (key,target) in [("flags","otel.flags"),("droppedAttributesCount","otel.dropped_attributes_count"),
+            ("observedTimeUnixNano","otel.observed_ns"),("severityNumber","otel.severity_number")] {
+        let n=integer(v,key,0)
+        if n>0 && (key=="observedTimeUnixNano" || n<=4_294_967_295) {obj.push(target,std.json.Value.from_i64(n))}
+    }
+    let body=clean_value("",attr_value(field(v,"body"),0),0)
+    let rendered=string(body)
+    if body.is_object() || body.is_array() {
+        obj.push("otel.log.body",body)
+        // Never store a truncated JSON fragment outside the redaction tree.
+        if rendered.len()>8192 {rendered=first(event,"(structured log)")}
+    }
+    let at=nano_ms(v,"timeUnixNano",nano_ms(v,"observedTimeUnixNano",t))
+    let base=otel_base(project,at,v,obj.finish())
+    Signal {kind:"log",level:log_level(v),name:short(first(rendered,first(event,"(empty log)")),8192),..base}
 }
 
 priv fn valid_id(id: str, size: u64) -> bool {
@@ -213,10 +249,22 @@ priv fn decode_span(project: str, resource: std.json.Value, scope: std.json.Valu
     }
 }
 
-priv fn decode_metric(mut out: Vec<Signal>, project: str, resource: std.json.Value, scope: std.json.Value, v: std.json.Value, t: i64) fails { Invalid } {
+priv fn decode_metric(mut batch: OtelBatch, project: str, resource: std.json.Value, scope: std.json.Value, v: std.json.Value, t: i64) fails { Invalid } {
+    if !v.is_object() {fail Invalid {reason:"Expected an OTLP metric object"}}
+    let kind_found=false
     for typ in ["gauge", "sum", "histogram", "exponentialHistogram", "summary"] {
         let .Some(data) = v.get_view(typ) else { continue }
-        for pt in items(field(data, "dataPoints")) {
+        if kind_found {fail Invalid {reason:"Use exactly one data type per OTLP metric"}}
+        kind_found=true
+        let points=otel_array(data,"dataPoints")?
+        otel_room(batch,points.len())?
+        for pt in points {
+            if !pt.is_object() {batch.invalid+=1;continue}
+            if (typ=="sum" || typ=="gauge") && integer(pt,"flags",0)%2==0 {
+                let has_double=!field(pt,"asDouble").is_null()
+                let has_int=!field(pt,"asInt").is_null()
+                if has_double==has_int {batch.invalid+=1;continue}
+            }
             let obj = attrs_for(resource, scope, pt,true)
             obj.push("otel.type", quoted(typ))
             for key in ["aggregationTemporality", "isMonotonic"] {
@@ -229,35 +277,52 @@ priv fn decode_metric(mut out: Vec<Signal>, project: str, resource: std.json.Val
             add_exemplars(mut obj,pt)
             let count = decimal(pt, "count", 0.0)
             let mean = if count > 0.0 { decimal(pt, "sum", 0.0) / count } else { 0.0 }
-            let val = decimal(pt, "asDouble", decimal(pt, "asInt", mean))
+            let val=if pt.get_view("asDouble").is_some() {decimal(pt,"asDouble",1.0e110)}
+                else if pt.get_view("asInt").is_some() {decimal(pt,"asInt",1.0e110)}
+                else {mean}
             let base = otel_base(project, nano_ms(pt, "timeUnixNano", t), pt, obj.finish())
-            push_signal(mut out, Signal { kind: "metric", name: get(v, "name"), value: val, unit: get(v, "unit"), ..base })?
+            otel_accept(mut batch, Signal { kind: "metric", name: get(v, "name"), value: val, unit: get(v, "unit"), ..base })
         }
     }
 }
 
-priv fn otel_batch(kind: str, root: std.json.Value, project: str, t: i64) -> Vec<Signal> fails { Invalid } {
-    let suffix = if kind == "traces" { "Spans" } else if kind == "metrics" { "Metrics" } else { "Logs" }
-    let key = if kind == "traces" { "spans" } else if kind == "metrics" { "metrics" } else { "logRecords" }
-    let groups = field(root, "resource$suffix")
-    if !root.is_object() || (!groups.is_array() && root.len() > 0) {
-        fail Invalid { reason: "Expected an OTLP resource$suffix envelope" }
+priv fn otel_decode(kind:str,root:std.json.Value,project:str,t:i64) -> OtelBatch fails {Invalid} {
+    let suffix=if kind=="traces" {"Spans"} else if kind=="metrics" {"Metrics"} else {"Logs"}
+    let key=if kind=="traces" {"spans"} else if kind=="metrics" {"metrics"} else {"logRecords"}
+    if !root.is_object() || (root.len()>0 && !field(root,"resource$suffix").is_array()) {
+        fail Invalid {reason:"Expected an OTLP resource$suffix envelope"}
     }
-    let out: Vec<Signal> = []
-    for group in items(groups) {
-        let resource = field(group, "resource")
-        for set in items(field(group, "scope$suffix")) {
-            let scope = field(set, "scope")
-            for v in items(field(set, key)) {
-                if kind == "traces" {
-                    push_signal(mut out, decode_span(project, resource, scope, v)?)?
-                } else if kind == "logs" {
-                    push_signal(mut out, decode_log(project, resource, scope, v, t))?
+    let batch=OtelBatch {}
+    for group in otel_array(root,"resource$suffix")? {
+        let resource=field(group,"resource")
+        if !resource.is_null() && !resource.is_object() {fail Invalid {reason:"Expected an OTLP resource object"}}
+        for set in otel_array(group,"scope$suffix")? {
+            let scope=field(set,"scope")
+            if !scope.is_null() && !scope.is_object() {fail Invalid {reason:"Expected an OTLP scope object"}}
+            let records=otel_array(set,key)?
+            if kind!="metrics" {otel_room(batch,records.len())?}
+            for v in records {
+                if kind=="metrics" {
+                    decode_metric(mut batch,project,resource,scope,v,t)?
+                } else if !v.is_object() {
+                    batch.invalid+=1
+                } else if kind=="traces" {
+                    let s=decode_span(project,resource,scope,v) catch {
+                        Invalid {..}=>{batch.invalid+=1;continue}
+                    }
+                    otel_accept(mut batch,move s)
                 } else {
-                    decode_metric(mut out, project, resource, scope, v, t)?
+                    otel_accept(mut batch,decode_log(project,resource,scope,v,t))
                 }
             }
         }
     }
-    out
+    if batch.signals.is_empty() && batch.invalid+batch.fields>0 {
+        fail Invalid {reason:otel_reason(kind,batch.invalid,batch.fields)}
+    }
+    batch
+}
+
+priv fn otel_batch(kind:str,root:std.json.Value,project:str,t:i64) -> Vec<Signal> fails {Invalid} {
+    otel_decode(kind,root,project,t)?.signals
 }

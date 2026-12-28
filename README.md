@@ -126,6 +126,22 @@ Use the returned `local_setup` in a private shell. The gRPC endpoint accepts una
 
 **How requests are counted** — a server span whose upstream parent is outside this project's stored trace counts once. Internal framework startup and Node DNS or socket client spans stay in the trace explorer. In the span explorer, use `span_scope=project` for request entries or `root` to inspect strict roots. The setup probe counts as traffic. It does not create a human session.
 
+### Check what the exporter delivered
+
+Open **Collector** or ask “Did any of yesterday’s logs get rejected, or did our rules filter them out?” Run `ekg ingest freshness --project shop` without a source, or call `ekg_ingest_freshness`. The `otlp_24h` list groups acknowledged nonempty exports by signal and transport over the current minute and 1,439 preceding minutes.
+
+- `stored` counts saved spans, log records or metric points. `filtered` counts valid records dropped by the project’s ingest rules. `rejected` counts invalid records from partly accepted batches. Each row includes the partial batch count, the latest occurrence and separate invalid-record and field-limit counts. These project totals are omitted for a source-filtered query.
+- A mixed batch gets [OTLP partial success](https://opentelemetry.io/docs/specs/otlp/). HTTP returns 200 and gRPC returns OK. Read `partialSuccess.errorMessage` and `rejectedSpans`, `rejectedLogRecords` or `rejectedDataPoints` in JSON, or the corresponding protobuf fields. Fix the invalid records. **Replaying the whole batch can duplicate accepted records.**
+- A malformed envelope, a batch over 4,096 records or an entirely invalid batch fails as a unit. Check exporter errors for requests that failed in full. They do not appear in `otlp_24h`. The separate `/api/events` endpoint keeps its all-or-nothing validation.
+
+For a structured [OpenTelemetry log](https://opentelemetry.io/docs/specs/otel/logs/data-model/), filter on the event class and inspect the body separately.
+
+```sh
+ekg search --project shop --kind log --event-name cart.changed --range 1h
+```
+
+Use **Logs → Log event name** to run the same search. `otel.event_name` keeps the event name when a message is present. Maps and arrays retain their structure in `otel.log.body`. Long structured bodies use a short summary in the signal list. Standard and project redaction rules apply before storage. Original text in unstructured messages can contain personal data.
+
 ## Read the evidence
 
 Ask “Does my project have life?” or call `ekg_diagnose` for the project and range. Check `coverage` before treating activity as demand. Non-production tags and loopback website activity are labeled separately. One session shows observed activity. Two distinct sessions with events, views or tracked clicks, or an incoming conversation, count as active. A session alone cannot establish a returning person.
@@ -159,7 +175,7 @@ After approval, use `ekg ingest add` with the same filters and `--confirm`. Leav
 - Rules affect future OTLP signals, website capture, `/api/events` and `ekg_record_signal`. The preview inspects up to 10,000 recent stored candidates. Previously dropped data is unavailable. Internal measurements such as link counters can appear in history but are outside the incoming filter.
 - Drop uses an exact kind and signal name, optionally scoped to one source. Failures marked by severity, OTLP error status or an HTTP response status of at least 400 are kept.
 - Redaction masks literal attribute keys, ignoring case, including nested objects, OTLP key and value pairs, and complete JSON log bodies. To scrub unstructured log text, choose `--kind log --redact-field name`. Use `--redact-field session_id` or `--redact-field campaign` for those indexed fields. Filters and counters are visible to readers. Keep secrets and personal values out of the rule definition itself.
-- `/api/events` returns counts for stored (`accepted`), `dropped`, `redacted` and `protected` rows. OTLP keeps its normal success response. Browser rate limits still cover discarded events.
+- `/api/events` returns counts for stored (`accepted`), `dropped`, `redacted` and `protected` rows. Rule drops alone do not count as OTLP rejections. Browser rate limits still cover discarded events.
 - Pausing or deleting a rule can admit previously masked data. A new rule leaves history unchanged. Remove sensitive data before export wherever possible.
 
 ## Connect a website
@@ -870,7 +886,7 @@ ekg trace --project shop --trace-id TRACE_ID --only-errors
 ```
 
 - All conditions in `any_span` must match the **same** retained span within the project, trace and time window. The selected row itself may qualify. Set `"negated":true` inside `any_span` to exclude matching traces. Neither form includes records without a trace ID. Sampling or retention can hide a match.
-- `min_level` is inclusive. Use it in place of `level`. `otel_status` follows the SDK status, which can be unset for an HTTP failure. `event_name` matches one exact, case-sensitive event on a span.
+- `min_level` is inclusive. Use it in place of `level`. `otel_status` follows the SDK status, which can be unset for an HTTP failure. With `kind=log`, `event_name` selects a log event type. Otherwise it selects a span containing the named event. In `any_span` it always refers to a span event. Both matches are exact and case-sensitive.
 - Combine up to six attribute tests per group. `equals` compares a scalar’s text, `contains` ignores ASCII case, `in` accepts up to 16 choices, `exists` requires a non-null value, and `gte` or `lte` compares numbers and numeric JSON strings. Negating a test includes missing values. Keys such as `http.route` refer to literal attribute names.
 - For repeatable paging use inclusive `from_ms` and `to_ms` bounds instead of a moving `range`. Pass `next_before` as `before` with the same filters. Search defaults to all retained signals and facets to 24 hours. Trace `--only-errors` keeps the full timing analysis.
 
