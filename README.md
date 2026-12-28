@@ -32,6 +32,8 @@ Use `ekg down` to stop a background collector. Start it again after a reboot or 
 
 ### Build from source
 
+The [source guide](src/README.md) maps the collector, agent tools, dashboard and social integrations to their directories. The executable starts in [`src/main.blood`](src/main.blood).
+
 Build with [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Git, Make and Clang 16 or newer. Outbound HTTPS uses the host libcurl. Ubuntu builds need `libcurl4-openssl-dev`.
 
 ```sh
@@ -89,7 +91,7 @@ ekg call ekg_diagnose '{"project":"shop","range":"24h"}'
 
 ## Send the first signals
 
-Start an instrumented server with these variables in the same private shell. The collector accepts OTLP/HTTP protobuf or JSON with optional gzip or deflate compression at `/v1/traces`, `/v1/logs` and `/v1/metrics`. Run one real request, allow time for the SDK to flush and look for the trace. Keep shell tracing disabled when handling keys.
+Start an instrumented server with these variables in the same private shell. The collector accepts OTLP/HTTP `application/x-protobuf` (`application/protobuf`) or `application/json` at `/v1/traces`, `/v1/logs` and `/v1/metrics` (with optional trailing `/`), with a single `Content-Encoding` of `identity`, `gzip`, `deflate` (RFC 1950 zlib) or `zstd`, up to 4 MiB on the wire and decoded. Unsupported types or encodings return non-retryable `415`, oversized wire or decoded bodies return `413` and malformed compressed payloads return `400`. Run one real request, allow time for the SDK to flush and look for the trace. Keep shell tracing disabled when handling keys.
 
 ```sh
 otel_env=$(ekg env --otel --project shop --source storefront --version v2 --environment development --reveal) &&
@@ -126,7 +128,7 @@ ekg doctor --json
 ekg otel --protocol grpc --project shop --stack python --source storefront
 ```
 
-Use the returned `local_setup` in a private shell. The gRPC endpoint accepts unary Export calls for traces, logs and metrics, including gzip payloads. Omit `/v1` paths and use lowercase metadata keys. Direct HTTP/2 on the host is cleartext. For remote apps set `EKG_GRPC_ORIGIN` to your trusted HTTPS endpoint and keep the direct port on a private network. The [Compose overlay](deploy/README.md#optional-otlp-over-grpc) handles TLS and routes HTTP and gRPC on one hostname.
+Use the returned `local_setup` in a private shell. The gRPC endpoint accepts unary Export calls for traces, logs and metrics with `identity` or `gzip` compression (`grpc-accept-encoding: identity,gzip`) up to 4 MiB decoded. `deflate` and `zstd` are supported on OTLP/HTTP only; unsupported `grpc-encoding` values return non-retryable `UNIMPLEMENTED` with `grpc-accept-encoding: identity,gzip`. Omit `/v1` paths and use lowercase metadata keys. Direct HTTP/2 on the host is cleartext. For remote apps set `EKG_GRPC_ORIGIN` to your trusted HTTPS endpoint and keep the direct port on a private network. The [Compose overlay](deploy/README.md#optional-otlp-over-grpc) handles TLS and routes HTTP and gRPC on one hostname.
 
 **How requests are counted** — a server span whose upstream parent is outside this project's stored trace counts once. Internal framework startup and Node DNS or socket client spans stay in the trace explorer. In the span explorer, use `span_scope=project` for request entries or `root` to inspect strict roots. The setup probe counts as traffic. It does not create a human session.
 
@@ -151,6 +153,10 @@ Use **Logs → Log event name** to run the same search. `otel.event_name` keeps 
 Ask “Does my project have life?” or call `ekg_diagnose` for the project and range. Check `coverage` before treating activity as demand. Non-production tags and loopback website activity are labeled separately. One session shows observed activity. Two distinct sessions with events, views or tracked clicks, or an incoming conversation, count as active. A session alone cannot establish a returning person.
 
 A failing request, check or open incident takes priority over a positive service label. Some signals only confirm instrumentation. Without errors, a period with fewer than 20 requests and fewer than two checks is early evidence. A period with logs or metrics alone is observed. A small sample can put one slow request at p95. Missing uptime and empty prior windows remain explicit. These labels summarize the selected data and provide no guarantee of availability.
+
+In a mixed deployment, read `coverage.production_failed` and `coverage.production_requests` together. A production failure rate of 5% or higher marks the service degraded even if frequent development requests lower the combined rate. Untagged requests and requests with unrecognized environment labels each get their own count and the same 5% failure threshold. With at least 20 healthy production requests, a small untagged or unfamiliar group still gets a sample warning without lowering the project label. Two passing uptime checks also satisfy the sample threshold. Check `coverage.environments` for denominators and the service with the most failures in each group. Check `stalled_services`, `delivery_24h` and `clicks_without_views` before drawing conclusions from a quiet chart. Filtered OTLP data and rejected records are reported separately.
+
+`activity` describes observed project use. `social_trend` describes changes to audience counters. A growing account can coexist with a website that has only observed local traffic.
 
 Social counters compare each account, metric and unit separately. `ekg_social_series` and `ekg_diagnose` return `samples`, `previous_samples`, `baseline`, `baseline_ms`, `baseline_window` and `delta`. For a daily sync that moves from 35 followers yesterday to 42 today, the change is +7 even with only one reading each day. A value of `previous` compares the last reading in each period. A value of `current` compares the first and last in this period when no prior reading exists. A value of `none` means the delta is unknown.
 
@@ -250,7 +256,8 @@ ekg browser tracing --project shop --code store --mode off --revision 2 --confir
 - Reload the instrumented page after saving. Existing tabs can keep their old wrappers until reload. The collector drops request events from old revisions. Visitor privacy signals, the site budget and ingest rules still apply.
 - The browser records sanitized paths, method, outcome, duration, trace context and permitted session tags. It skips request and response bodies and query strings. Keep sensitive text out of paths. Configure backend telemetry redaction separately.
 - Existing trace headers take precedence. Body-bearing `Request` objects, streams and some custom options can be measured without injection. If a tracing SDK already injects headers, use observation first.
-- A linked sample has a retained span with the same trace ID and browser parent in this project. Inspect the session, the matching trace and the service’s own error rate. Browser events are untrusted and stay separate from server request counts.
+- A link requires a propagated request with a unique parent ID in the same project and trace, plus a direct backend span within five minutes. A duplicate parent anywhere in retained data, conflicting session, user or campaign, or a known non-server span prevents the match. Browser input is untrusted and stays separate from server request counts.
+- **Errors** and **Release health** show `browser_linked_spans` when an otherwise anonymous span can be associated with a browser session. Session funnels, paths and retention can use that evidence for error steps. An issue sample marks `browser_linked` when it draws the session or user ID from that request. The match is calculated while reading the report. It never changes the stored span or the user directory.
 
 ## Follow search visits to goals and errors
 
