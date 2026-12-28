@@ -1,0 +1,108 @@
+namespace ekg
+
+@derive(std.Json)
+priv struct OtelLabels { source:str="",version:str="",environment:str="" }
+
+priv fn check_otel_labels(labels:OtelLabels) fails {Invalid} {
+    if !slug(labels.source) || !labels.version.is_empty() && !slug(labels.version) ||
+       !labels.environment.is_empty() && !slug(labels.environment) {
+        fail Invalid {reason:"Use short service, version and environment labels with letters, digits, dots, underscores or hyphens"}
+    }
+}
+
+priv fn export_tags(labels:OtelLabels) -> str {
+    let tags:Vec<str> = []
+    if !labels.version.is_empty() {tags.push("service.version=${labels.version}")}
+    if !labels.environment.is_empty() {tags.push("deployment.environment.name=${labels.environment}")}
+    std.text.join(tags,",")
+}
+
+priv fn label_options(labels:OtelLabels) -> str {
+    let flags="--source ${labels.source}"
+    if !labels.version.is_empty() {flags.push(" --version ${labels.version}")}
+    if !labels.environment.is_empty() {flags.push(" --environment ${labels.environment}")}
+    flags
+}
+
+priv fn proof_args(project:str,labels:OtelLabels,id:str,after:i64) -> std.json.Value {
+    let args=std.json.object()
+    args.push("project",quoted(project))
+    args.push("trace_id",quoted(id))
+    args.push("source",quoted(labels.source))
+    args.push("after",std.json.Value.from_i64(after))
+    if !labels.version.is_empty() {args.push("version",quoted(labels.version))}
+    if !labels.environment.is_empty() {args.push("environment",quoted(labels.environment))}
+    args.finish()
+}
+
+@derive(std.Json)
+priv struct TraceProof {
+    project:str,trace_id:str,source:str,after:i64,
+    verified:bool=false,status:str="pending",span_count:i64=0,matching_service:i64=0,matching_metadata:i64=0,
+    version:str="",environment:str="",span_id:str="",name:str="",at_ms:i64=0,
+    observed_services:Vec<str> = [],notes:Vec<str> = [],next:Vec<AuditStep> = [],
+}
+
+@derive(sql.Row)
+priv struct ProofSpan {
+    source:str,span_id:str,name:str,version:str,environment:str,at_ms:i64,
+}
+
+priv fn verify_trace(project:str,v:std.json.Value) -> TraceProof needs {sql.Db} fails {Invalid,sql.Error} {
+    let id=lower(get(v,"trace_id"))
+    let after=integer(v,"after",-1)
+    let source=get(v,"source")
+    let version=get(v,"version")
+    let environment=get(v,"environment")
+    if !valid_id(id,32) || after<0 || source.trim().is_empty() || source.len()>256 || !no_lines(source) {
+        fail Invalid {reason:"Use trace_id, source and the nonnegative after value returned for this probe by ekg_otel_snippet"}
+    }
+    let rows=sql"""
+        SELECT source,span_id,substr(name,1,300) AS name,${release_version()} AS version,${release_environment()} AS environment,at_ms
+        FROM signals WHERE project=$project AND trace_id=$id AND kind='span' AND id>$after ORDER BY at_ms,id LIMIT 2001
+        """.query_as<ProofSpan>()?
+    let report=TraceProof {project:project.clone(),trace_id:id.clone(),source:source.clone(),after}
+    if rows.len()>2000 {report.notes.push("Checked only the first 2000 new spans for this trace.");rows.truncate(2000)}
+    report.span_count=rows.len().to_i64()
+    for row in rows {
+        if report.observed_services.len()<16 && !report.observed_services.contains(row.source) {report.observed_services.push(row.source.clone())}
+        if row.source!=source {continue}
+        report.matching_service+=1
+        let match_tags=(version.is_empty() || row.version==version) && (environment.is_empty() || row.environment==environment)
+        if match_tags {report.matching_metadata+=1}
+        let usable=match_tags && valid_id(row.span_id,16)
+        if report.matching_service==1 || usable && !report.verified {
+            report.version=short(row.version,128)
+            report.environment=short(row.environment,128)
+            report.at_ms=row.at_ms
+            report.span_id=short(row.span_id,16)
+            report.name=route_label(row.name)
+        }
+        if usable {report.verified=true}
+    }
+    if report.verified {
+        report.status="verified"
+        report.notes.push("A new span for the requested trace, service and supplied resource labels reached this project.")
+        if report.version.is_empty() {report.notes.push("Set service.version to compare releases.")}
+        if report.environment=="(unspecified)" {report.notes.push("Set deployment.environment.name to separate environments.")}
+    } else if rows.is_empty() {
+        report.notes.push("Wait for the SDK to flush and retry this same check. Confirm the HTTP listener, project header, OTLP/HTTP and traceparent propagation. Check sampling and ingest filters. Do not substitute an old span.")
+    } else if report.matching_service==0 {
+        report.status="different_service"
+        report.notes.push("Trace received from another service. Check OTEL_SERVICE_NAME and the requested route.")
+    } else if report.matching_metadata==0 {
+        report.status="different_labels"
+        report.notes.push("The service sent this trace without the expected version or environment. Check OTEL_RESOURCE_ATTRIBUTES in the exporting process.")
+    } else {
+        report.status="invalid_span"
+        report.notes.push("Matched the service but found no valid span ID. Check SDK instrumentation.")
+    }
+    if !rows.is_empty() {
+        let trace=std.json.object()
+        trace.push("project",quoted(project))
+        trace.push("trace_id",quoted(id))
+        report.next.push(AuditStep {tool:"ekg_trace",arguments:trace.finish()})
+    }
+    report.next.push(AuditStep {tool:"ekg_audit_setup",arguments:audit_arg("project",project)})
+    report
+}

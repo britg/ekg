@@ -70,7 +70,7 @@ A profile leaves the underlying credential unchanged. Use a reader key or `--rea
 ```sh
 ekg doctor --json
 ekg tools --json
-ekg otel --stack node --project shop
+ekg otel --stack node --project shop --source storefront --version v2 --environment development
 ekg call ekg_diagnose '{"project":"shop","range":"24h"}'
 ```
 
@@ -79,11 +79,17 @@ ekg call ekg_diagnose '{"project":"shop","range":"24h"}'
 Start an instrumented server with these variables in the same private shell. The exporter supports OTLP/HTTP protobuf or JSON and gzip at `/v1/traces`, `/v1/logs` and `/v1/metrics`. Run one real request, allow time for the SDK to flush and look for the trace. Keep shell tracing disabled when handling keys.
 
 ```sh
-eval "$(ekg env --otel --project shop --reveal)"
-export OTEL_SERVICE_NAME=storefront
-# Start the instrumented application here.
-ekg search --project shop --kind span --limit 5
+eval "$(ekg env --otel --project shop --source storefront --version v2 --environment development --reveal)"
+# Start the instrumented application in this shell.
 ```
+
+In another shell, generate a probe with `ekg otel --stack node --project shop --source storefront --version v2 --environment development`. Use your actual service, version and environment in both commands. The shell form appends to `OTEL_RESOURCE_ATTRIBUTES`. If these keys already exist in your SDK configuration, merge the values there instead.
+
+1. Send the generated `traceparent` to a safe, dynamic route of your application using `request_example`. Change the host, port and path first.
+2. Wait for export, then run the returned `verify` command. An agent can call `ekg_verify_trace` with `verify_call.arguments` unchanged. Only a new span in this project with the expected service, trace and supplied labels can match. A pending result can mean a batch is still buffered. Keep the same probe.
+3. Follow `ekg_trace` and `ekg_audit_setup`. If the app replaces incoming trace context, inspect propagation and sampling. A synthetic event or unrelated request cannot prove this check.
+
+Use `--stack node-esm` for the [OpenTelemetry loader and ESM preload](https://github.com/open-telemetry/opentelemetry-js/blob/main/doc/esm-support.md), or `--stack nextjs` for the [Next.js instrumentation hook](https://nextjs.org/docs/app/guides/open-telemetry). Keep all exporter settings server-side. Python, Go, Rust, Blood and browser setup recipes are available too.
 
 Send product events, such as signups, with a campaign shared by your posts and landing pages.
 
