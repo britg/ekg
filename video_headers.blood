@@ -1,0 +1,148 @@
+namespace ekg
+
+// Read only fixed-size prefixes of the boxes we need. In particular, a moov
+// after a large mdat costs a seek. No user-provided length drives allocation.
+@derive(Copy)
+priv struct IsoBox {start:u64,end:u64}
+
+priv fn iso_child(fd:std.os.Fd,parent:IsoBox,tag:[u8]) -> Option<IsoBox> needs {std.sys.Fs} {
+    let p=parent.start
+    for _ in 0..96 {
+        if p>=parent.end || parent.end-p<8 {return .None}
+        let bytes=std.sys.Fs.read_exact_at(fd,p,std.num.min<u64>(16,parent.end-p)) ?? return .None
+        let h=bytes.view_of()
+        let size=std.bytes.load_u32_be(h,0).to_u64()
+        let skip:u64=8
+        if size==1 {
+            if h.len()<16 {return .None}
+            size=std.bytes.load_u64_be(h,8)
+            skip=16
+        } else if size==0 {size=parent.end-p}
+        if size<skip || size>parent.end-p {return .None}
+        if std.bytes.starts_with(h[4..8],tag) {return .Some(IsoBox {start:p+skip,end:p+size})}
+        p+=size
+    }
+    .None
+}
+
+priv fn iso_prefix(fd:std.os.Fd,b:IsoBox,count:u64) -> Vec<u8> needs {std.sys.Fs} {
+    if b.end<=b.start {return []}
+    std.sys.Fs.read_exact_at(fd,b.start,std.num.min<u64>(count,b.end-b.start)) ?? []
+}
+
+@derive(Copy)
+priv struct MediaTime {ticks:u64,scale:u64}
+
+priv fn iso_time(h:[u8]) -> Option<MediaTime> {
+    if h.len()<20 || h[0]>1 {return .None}
+    let extended=h[0]==1
+    if extended && h.len()<32 {return .None}
+    let at:u64=if extended {20} else {12}
+    let scale=std.bytes.load_u32_be(h,at).to_u64()
+    let ticks=if extended {std.bytes.load_u64_be(h,at+4)} else {std.bytes.load_u32_be(h,at+4).to_u64()}
+    if scale==0 || ticks==0 || !extended && ticks==0xffffffff || ticks>scale*7*86400 {return .None}
+    .Some(MediaTime {ticks,scale})
+}
+
+priv fn movie_duration(time:MediaTime) -> i64 {
+    ((time.ticks*1000+time.scale-1)/time.scale).to_i64()
+}
+
+priv fn iso_rotation(b:[u8],at:u64) -> Option<i64> {
+    if b.len()<at+20 {return .None}
+    let a=std.bytes.load_u32_be(b,at)
+    let x=std.bytes.load_u32_be(b,at+4)
+    let y=std.bytes.load_u32_be(b,at+12)
+    let d=std.bytes.load_u32_be(b,at+16)
+    if x==0 && y==0 {
+        if a==0x10000 && d==0x10000 {return .Some(0)}
+        if a==0xffff0000 && d==0xffff0000 {return .Some(180)}
+    }
+    // Report counter-clockwise degrees in [0,360), matching ffprobe modulo 360.
+    if a==0 && d==0 {
+        if x==0x10000 && y==0xffff0000 {return .Some(270)}
+        if x==0xffff0000 && y==0x10000 {return .Some(90)}
+    }
+    .None
+}
+
+priv fn track_size(h:MediaHeader,b:[u8]) -> MediaHeader {
+    if b.len()<84 || b[0]>1 {return h.clone()}
+    let d:u64=if b[0]==1 {12} else {0}
+    if b.len()<84+d {return h.clone()}
+    let w=std.bytes.load_u16_be(b,76+d).to_i64()
+    let y=std.bytes.load_u16_be(b,80+d).to_i64()
+    let rotation=iso_rotation(b,40+d)
+    let result=MediaHeader {rotation,..h.clone()}
+    if rotation==.Some(90) || rotation==.Some(270) {image_size(result,y,w)} else {image_size(result,w,y)}
+}
+
+priv fn sample_description(fd:std.os.Fd,table:IsoBox) -> Option<str> needs {std.sys.Fs} {
+    let entry=iso_child(fd,table,b"stsd") ?? return .None
+    let b=iso_prefix(fd,entry,16)
+    if b.len()<16 || std.bytes.load_u32_be(b.view_of(),4)<1 {return .None}
+    let n=std.bytes.load_u32_be(b.view_of(),8).to_u64()
+    if n<8 || n>entry.end-entry.start-8 {return .None}
+    let codec=std.text.from_utf8_slice(b[12..16]) ?? return .None
+    if !slug(codec) {return .None}
+    .Some(codec.clone())
+}
+
+priv fn video_frame_rate(fd:std.os.Fd,table:IsoBox,time:MediaTime) -> Option<f64> needs {std.sys.Fs} {
+    let sizes=iso_child(fd,table,b"stsz") ?? return .None
+    let b=iso_prefix(fd,sizes,12)
+    if b.len()<12 {return .None}
+    let count=std.bytes.load_u32_be(b.view_of(),8).to_u64()
+    let rate=count.to_f64()*time.scale.to_f64()/time.ticks.to_f64()
+    if rate>0.0 && rate<=1000.0 {.Some(rate)} else {.None}
+}
+
+priv fn video_track(fd:std.os.Fd,track:IsoBox,clock:Option<MediaTime>) -> Option<MediaHeader> needs {std.sys.Fs} {
+    let media=iso_child(fd,track,b"mdia") ?? return .None
+    let handler=iso_child(fd,media,b"hdlr") ?? return .None
+    let kind=iso_prefix(fd,handler,12)
+    if kind.len()!=12 || !std.bytes.starts_with(kind[8..12],b"vide") {return .None}
+    let record=iso_child(fd,track,b"tkhd") ?? return .None
+    let header=iso_prefix(fd,record,96)
+    let h=track_size(MediaHeader {},header.view_of())
+    if h.width.is_none() || h.height.is_none() {return .None}
+    let timing:Option<MediaTime> = .None
+    if iso_child(fd,media,b"mdhd") is .Some(box) {
+        let info=iso_prefix(fd,box,32)
+        timing=iso_time(info.view_of())
+    }
+    if clock is .Some(movie) {h.duration_ms=.Some(movie_duration(movie))}
+    else if timing is .Some(video) {h.duration_ms=.Some(movie_duration(video))}
+    if iso_child(fd,media,b"minf") is .Some(info) && iso_child(fd,info,b"stbl") is .Some(table) {
+        h.video_codec=sample_description(fd,table)
+        if timing is .Some(time) {h.frame_rate=video_frame_rate(fd,table,time)}
+    }
+    .Some(h)
+}
+
+priv fn video_header(fd:std.os.Fd,size:u64) -> MediaHeader needs {std.sys.Fs} {
+    if size<16 || size>MEDIA_MAX.to_u64() {return MediaHeader {}}
+    let movie=iso_child(fd,IsoBox {start:0,end:size},b"moov") ?? return MediaHeader {}
+    let clock:Option<MediaTime> = .None
+    if iso_child(fd,movie,b"mvhd") is .Some(info) {
+        let header=iso_prefix(fd,info,32)
+        clock=iso_time(header.view_of())
+    }
+    let remaining=movie
+    for _ in 0..16 {
+        let track=iso_child(fd,remaining,b"trak") ?? break
+        if video_track(fd,track,clock) is .Some(video) {return video}
+        remaining.start=track.end
+    }
+    MediaHeader {}
+}
+
+priv fn video_container(mime:str) -> bool {mime=="video/mp4" || mime=="video/quicktime"}
+
+priv fn read_movie_header(path:str,size:u64) -> MediaHeader needs {std.sys.Fs} {
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? return MediaHeader {}
+    defer {std.sys.Fs.close(move fd) ?? ()}
+    let info=std.sys.Fs.stat_fd(fd) ?? return MediaHeader {}
+    if info.kind!=.File || info.len!=size {return MediaHeader {}}
+    video_header(fd,size)
+}
