@@ -643,6 +643,20 @@ ekg post scheduled-edit-preview --project shop --id 42 --text 'Version 2 ships F
 - Reviews expire after ten minutes or one minute before delivery, whichever comes first. A concurrent change invalidates the review. Editing leaves a paused queue paused. If a response is lost, read the post again before deciding what to do.
 - Use this for one standalone post with no attempts. Shared cross-posts, launches, threads, replies, reposts and TikTok have separate approval requirements. **Edit as draft** lets you change more fields on eligible posts and clears the schedule when saved.
 
+### Preview a move from Upload-Post
+
+Export your scheduled queue (`GET /api/uploadposts/schedule`, or a single job from `GET /api/uploadposts/schedule/<job_id>`) and optional execution history (`GET /api/uploadposts/history`) as JSON, then preview the migration offline without network writes:
+
+```sh
+ekg upload-post preview --project shop --export-file schedule.json --history-file history.json
+ekg upload-post migrate --project shop --export-file schedule.json --history-file history.json \
+  --review-token TOKEN --confirm
+```
+
+- `ekg_upload_post_migrate_preview` (CLI `ekg upload-post preview`) maps destination accounts, source IDs, timestamps (preserving explicit UTC offsets and IANA timezones) and media references while reporting unsupported fields and past, already-sent, in-progress, duplicate or missing-account items.
+- `ekg_upload_post_migrate_drafts` (CLI `ekg upload-post migrate`) creates only private, unarmed drafts on explicit confirmation with the preview’s `review_token`. Replaying the same export preserves stable draft identities without duplicating jobs, downloading remote assets or leaking credentials.
+- Cancel each transferred Upload-Post job (`DELETE /api/uploadposts/schedule/<job_id>`) and re-check Upload-Post history before scheduling the matching ekg draft so nothing sends twice.
+
 ### Review several accounts together
 
 Choose **Campaigns → Plan a launch** or ask an agent to run the `announce` prompt. This example uses two connected profiles and places the second link in a Mastodon reply. Both commands leave the posts unpublished.
