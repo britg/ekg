@@ -1,0 +1,546 @@
+namespace ekg
+
+priv const ERROR_POLICY_DEFAULT_MIN_OCCURRENCES: i64 = 1
+priv const ERROR_POLICY_MAX_MIN_OCCURRENCES: i64 = 10000
+priv const ERROR_POLICY_DEFAULT_DAILY_CAP: i64 = 20
+priv const ERROR_POLICY_MAX_DAILY_CAP: i64 = 500
+priv const ERROR_POLICY_MAX_PATTERNS: u64 = 64
+priv const ERROR_POLICY_MAX_PATTERN_LEN: u64 = 128
+priv const ERROR_POLICY_MAX_ROUTES: u64 = 32
+
+@derive(sql.Row)
+priv struct ErrorPolicyRow {
+    project: str,
+    enabled: i64,
+    notify_first_seen: i64,
+    notify_regression: i64,
+    services_json: str,
+    exclude_services_json: str,
+    environments_json: str,
+    exclude_environments_json: str,
+    route_ids_json: str,
+    min_occurrences: i64,
+    daily_cap: i64,
+    cursor_id: i64,
+    baseline_id: i64,
+    activated_ms: i64,
+    dirty: i64,
+    updated_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct ErrorRouteRef {
+    id: i64,
+    project: str,
+    account: str,
+    network: str,
+}
+
+@derive(sql.Row, Copy)
+priv struct ErrorDayBudgetRow {
+    used: i64,
+    capped: i64,
+}
+
+@derive(std.Json)
+priv struct ErrorPolicyRoute {
+    id: i64,
+    account: str,
+    network: str,
+    selected: bool,
+}
+
+@derive(std.Json)
+priv struct ErrorPolicyView {
+    project: str,
+    enabled: bool,
+    notify_first_seen: bool,
+    notify_regression: bool,
+    services: Vec<str>,
+    exclude_services: Vec<str>,
+    environments: Vec<str>,
+    exclude_environments: Vec<str>,
+    route_ids: Vec<i64>,
+    min_occurrences: i64,
+    daily_cap: i64,
+    today_used: i64,
+    today_capped: i64,
+    remaining_today: i64,
+    active_routes: Vec<ErrorPolicyRoute>,
+    updated_ms: i64,
+}
+
+// Call from store.migrate() to create error notification policy and durable queue tables.
+priv fn migrate_error_notifications() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+        CREATE TABLE IF NOT EXISTS error_notification_policies (
+            project TEXT PRIMARY KEY,
+            enabled INTEGER NOT NULL DEFAULT 0,
+            notify_first_seen INTEGER NOT NULL DEFAULT 1,
+            notify_regression INTEGER NOT NULL DEFAULT 1,
+            services_json TEXT NOT NULL DEFAULT '[]',
+            exclude_services_json TEXT NOT NULL DEFAULT '[]',
+            environments_json TEXT NOT NULL DEFAULT '[]',
+            exclude_environments_json TEXT NOT NULL DEFAULT '[]',
+            route_ids_json TEXT NOT NULL DEFAULT '[]',
+            min_occurrences INTEGER NOT NULL DEFAULT 1,
+            daily_cap INTEGER NOT NULL DEFAULT 20,
+            cursor_id INTEGER NOT NULL DEFAULT 0,
+            baseline_id INTEGER NOT NULL DEFAULT 0,
+            activated_ms INTEGER NOT NULL DEFAULT 0,
+            dirty INTEGER NOT NULL DEFAULT 0,
+            updated_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS error_notice_groups (
+            project TEXT NOT NULL,
+            source TEXT NOT NULL,
+            name TEXT NOT NULL,
+            env_key TEXT NOT NULL,
+            seen_count INTEGER NOT NULL DEFAULT 0,
+            first_seen_ms INTEGER NOT NULL DEFAULT 0,
+            first_notified_ms INTEGER NOT NULL DEFAULT 0,
+            first_capped INTEGER NOT NULL DEFAULT 0,
+            reg_epoch INTEGER NOT NULL DEFAULT 0,
+            reg_through_id INTEGER NOT NULL DEFAULT 0,
+            reg_count INTEGER NOT NULL DEFAULT 0,
+            reg_first_ms INTEGER NOT NULL DEFAULT 0,
+            reg_notified_ms INTEGER NOT NULL DEFAULT 0,
+            reg_capped INTEGER NOT NULL DEFAULT 0,
+            last_signal_id INTEGER NOT NULL DEFAULT 0,
+            last_seen_ms INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(project, source, name, env_key)
+        );
+        CREATE INDEX IF NOT EXISTS error_groups_retention ON error_notice_groups(last_seen_ms);
+        CREATE TABLE IF NOT EXISTS error_notice_days (
+            project TEXT NOT NULL,
+            utc_day INTEGER NOT NULL,
+            used INTEGER NOT NULL DEFAULT 0,
+            capped INTEGER NOT NULL DEFAULT 0,
+            updated_ms INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(project, utc_day)
+        );
+        CREATE TABLE IF NOT EXISTS error_notices (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project TEXT NOT NULL,
+            account TEXT NOT NULL,
+            network TEXT NOT NULL,
+            route_id INTEGER NOT NULL,
+            event_key TEXT NOT NULL,
+            transition TEXT NOT NULL,
+            service TEXT NOT NULL,
+            environment TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            level TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            issue_id INTEGER NOT NULL,
+            occurrences INTEGER NOT NULL DEFAULT 1,
+            first_seen_ms INTEGER NOT NULL DEFAULT 0,
+            created_ms INTEGER NOT NULL,
+            next_ms INTEGER NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            state TEXT NOT NULL DEFAULT 'pending',
+            note TEXT NOT NULL DEFAULT '',
+            UNIQUE(route_id, event_key)
+        );
+        CREATE INDEX IF NOT EXISTS error_notices_due ON error_notices(state, next_ms);
+        CREATE INDEX IF NOT EXISTS error_notices_project ON error_notices(project, created_ms DESC);
+        CREATE INDEX IF NOT EXISTS error_signals_cursor ON signals(project, id) WHERE level IN ('error','fatal');
+        """)?
+}
+
+priv fn error_policy_day(t: i64) -> i64 {
+    if t <= 0 { 0 } else { t / DAY }
+}
+
+priv fn normalize_error_env_key(env: str) -> str {
+    let key = lower(env.trim())
+    if key == "(unspecified)" { "" } else { key }
+}
+
+priv fn normalize_error_patterns(values: Vec<str>, field_name: str) -> Vec<str> fails { Invalid } {
+    let seen: Vec<str> = []
+    let out: Vec<str> = []
+    for raw in values {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() { continue }
+        if !no_lines(trimmed) || trimmed.len() > ERROR_POLICY_MAX_PATTERN_LEN {
+            fail Invalid { reason: "$field_name entries must be single-line strings up to $ERROR_POLICY_MAX_PATTERN_LEN bytes" }
+        }
+        let key = lower(trimmed)
+        if seen.contains(key) { continue }
+        if out.len() >= ERROR_POLICY_MAX_PATTERNS {
+            fail Invalid { reason: "$field_name allows at most $ERROR_POLICY_MAX_PATTERNS patterns" }
+        }
+        seen.push(key)
+        out.push(trimmed)
+    }
+    out
+}
+
+priv fn parse_error_patterns_json(raw: str) -> Vec<str> {
+    let parsed = std.json.Value.parse(raw) ?? .Null
+    let out: Vec<str> = []
+    for item in items(parsed) {
+        if item.as_str() is .Some(s) {
+            let trimmed = s.trim()
+            if !trimmed.is_empty() { out.push(trimmed) }
+        }
+    }
+    out
+}
+
+priv fn parse_error_route_ids_json(raw: str) -> Vec<i64> {
+    let parsed = std.json.Value.parse(raw) ?? .Null
+    let out: Vec<i64> = []
+    for item in items(parsed) {
+        if item.as_i64() is .Some(id) && id > 0 && !out.contains(id) { out.push(id) }
+    }
+    out
+}
+
+// Linear-time case-insensitive glob matcher where '*' matches any run of characters.
+priv fn error_glob_match(pattern: str, value: str) -> bool {
+    let pat = lower(pattern.trim())
+    if pat.is_empty() { return false }
+    let val = lower(value.trim())
+    let parts = pat.split("*")
+    if parts.len() == 1 { return val == pat }
+    let first_seg = parts[0]
+    let last_seg = parts[parts.len() - 1]
+    if !val.starts_with(first_seg) || !val.ends_with(last_seg) { return false }
+    if val.len() < first_seg.len() + last_seg.len() { return false }
+    let end = val.len() - last_seg.len()
+    let pos = first_seg.len()
+    let i: u64 = 1
+    while i + 1 < parts.len() {
+        let seg = parts[i]
+        if !seg.is_empty() {
+            let slice: view str = val[pos..end]
+            let found: Option<u64> = try slice.find(seg)
+            let .Some(offset) = found else { return false }
+            pos = pos + offset + seg.len()
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn matches_any_error_pattern(patterns: Vec<str>, value: str) -> bool {
+    for pat in patterns {
+        if error_glob_match(pat, value) { return true }
+    }
+    false
+}
+
+priv fn matches_error_scope(
+    services: Vec<str>,
+    exclude_services: Vec<str>,
+    environments: Vec<str>,
+    exclude_environments: Vec<str>,
+    service: str,
+    environment: str,
+) -> bool {
+    let svc = lower(service.trim())
+    if !services.is_empty() {
+        if svc.is_empty() || !matches_any_error_pattern(services, svc) { return false }
+    }
+    if !svc.is_empty() && !exclude_services.is_empty() && matches_any_error_pattern(exclude_services, svc) {
+        return false
+    }
+    let env = normalize_error_env_key(environment)
+    if !environments.is_empty() {
+        if env.is_empty() || !matches_any_error_pattern(environments, env) { return false }
+    }
+    if !env.is_empty() && !exclude_environments.is_empty() && matches_any_error_pattern(exclude_environments, env) {
+        return false
+    }
+    true
+}
+
+priv fn default_error_policy_row(project: str) -> ErrorPolicyRow {
+    ErrorPolicyRow {
+        project: project.clone(),
+        enabled: 0,
+        notify_first_seen: 1,
+        notify_regression: 1,
+        services_json: "[]",
+        exclude_services_json: "[]",
+        environments_json: "[]",
+        exclude_environments_json: "[]",
+        route_ids_json: "[]",
+        min_occurrences: ERROR_POLICY_DEFAULT_MIN_OCCURRENCES,
+        daily_cap: ERROR_POLICY_DEFAULT_DAILY_CAP,
+        cursor_id: 0,
+        baseline_id: 0,
+        activated_ms: 0,
+        dirty: 0,
+        updated_ms: 0,
+    }
+}
+
+priv fn load_error_policy_row(project: str) -> ErrorPolicyRow needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM error_notification_policies WHERE project=$project".query_opt<ErrorPolicyRow>()?
+        ?? default_error_policy_row(project)
+}
+
+priv fn error_policy_routes_for(project: str) -> Vec<ErrorRouteRef> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT r.id,r.project,r.account,r.network
+        FROM alert_routes r JOIN alert_topics s ON s.route_id=r.id
+        WHERE r.project=$project AND s.topic='errors'
+        ORDER BY r.account,r.id
+        """.query_as<ErrorRouteRef>()?
+}
+
+priv fn error_policy_route_usable(cfg: Settings, project: str, r: ErrorRouteRef) -> bool {
+    if r.project != project { return false }
+    let .Some(a) = account(cfg, project, r.account) else { return false }
+    !cfg.demo && alert_network(a.network) && a.network == r.network && publish_capable(a)
+}
+
+priv fn error_policy_view(cfg: Settings, row: ErrorPolicyRow, t: i64) -> ErrorPolicyView needs { sql.Db } fails { sql.Error } {
+    let day = error_policy_day(t)
+    let budget = sql"""
+        SELECT used,capped FROM error_notice_days WHERE project=${row.project} AND utc_day=$day
+        """.query_opt<ErrorDayBudgetRow>()? ?? ErrorDayBudgetRow { used: 0, capped: 0 }
+    let route_ids = parse_error_route_ids_json(row.route_ids_json)
+    let subscribed = error_policy_routes_for(row.project)?
+    let active_routes: Vec<ErrorPolicyRoute> = []
+    for r in subscribed {
+        if !error_policy_route_usable(cfg, row.project, r) { continue }
+        let selected = route_ids.is_empty() || route_ids.contains(r.id)
+        active_routes.push(ErrorPolicyRoute {
+            id: r.id, account: r.account.clone(), network: r.network.clone(), selected,
+        })
+    }
+    let remaining = std.num.max<i64>(0, row.daily_cap - budget.used)
+    ErrorPolicyView {
+        project: row.project.clone(),
+        enabled: row.enabled == 1,
+        notify_first_seen: row.notify_first_seen == 1,
+        notify_regression: row.notify_regression == 1,
+        services: parse_error_patterns_json(row.services_json),
+        exclude_services: parse_error_patterns_json(row.exclude_services_json),
+        environments: parse_error_patterns_json(row.environments_json),
+        exclude_environments: parse_error_patterns_json(row.exclude_environments_json),
+        route_ids,
+        min_occurrences: row.min_occurrences,
+        daily_cap: row.daily_cap,
+        today_used: budget.used,
+        today_capped: budget.capped,
+        remaining_today: remaining,
+        active_routes,
+        updated_ms: row.updated_ms,
+    }
+}
+
+priv fn error_policy_get(cfg: Settings, project: str, t: i64) -> ErrorPolicyView
+    needs { sql.Db } fails { sql.Error, Invalid } {
+    if !slug(project) { fail Invalid { reason: "Use a project slug of 1–64 letters, digits, dots, dashes or underscores" } }
+    let row = load_error_policy_row(project)?
+    error_policy_view(cfg, row, t)?
+}
+
+// MCP/CLI-ready get entrypoint accepting std.json.Value.
+priv fn error_policy_get_json(cfg: Settings, v: std.json.Value, t: i64) -> str
+    needs { sql.Db } fails { sql.Error, Invalid } {
+    if !v.is_null() {
+        let .Object { keys, values } = v else { fail Invalid { reason: "Expected a JSON object" } }
+        for i in 0..keys.len() {
+            if keys[i] != "project" {
+                fail Invalid { reason: "Unknown argument ${keys[i]} for error_policy_get" }
+            }
+            if !values[i].is_str() { fail Invalid { reason: "Expected string for project" } }
+        }
+    }
+    let project = first(get(v, "project"), cfg.project)
+    std.json.encode(error_policy_get(cfg, project, t)?)
+}
+
+priv fn read_error_pattern_array(v: std.json.Value, key: str) -> Option<Vec<str>> fails { Invalid } {
+    let .Some(raw) = v.get_view(key) else { return .None }
+    if !raw.is_array() { fail Invalid { reason: "Expected array of strings for $key" } }
+    let list: Vec<str> = []
+    for item in items(raw.to_owned()) {
+        let .Some(text) = item.as_str() else {
+            fail Invalid { reason: "Expected array of strings for $key" }
+        }
+        list.push(text)
+    }
+    .Some(normalize_error_patterns(list, key)?)
+}
+
+priv fn read_error_route_id_array(v: std.json.Value) -> Option<Vec<i64>> fails { Invalid } {
+    let .Some(raw) = v.get_view("route_ids") else { return .None }
+    if !raw.is_array() { fail Invalid { reason: "Expected array of positive integer route_ids" } }
+    let out: Vec<i64> = []
+    for item in items(raw.to_owned()) {
+        let .Some(id) = item.as_i64() else {
+            fail Invalid { reason: "Expected array of positive integer route_ids" }
+        }
+        if id <= 0 { fail Invalid { reason: "Each route_id must be a positive integer" } }
+        if !out.contains(id) {
+            if out.len() >= ERROR_POLICY_MAX_ROUTES {
+                fail Invalid { reason: "Select at most $ERROR_POLICY_MAX_ROUTES alert routes" }
+            }
+            out.push(id)
+        }
+    }
+    .Some(out)
+}
+
+priv fn read_error_policy_bool(v: std.json.Value, key: str) -> Option<bool> fails { Invalid } {
+    let .Some(raw) = v.get_view(key) else { return .None }
+    let .Some(flag) = raw.as_bool() else { fail Invalid { reason: "Expected boolean for $key" } }
+    .Some(flag)
+}
+
+priv fn read_error_policy_int(v: std.json.Value, key: str, lo: i64, hi: i64) -> Option<i64> fails { Invalid } {
+    let .Some(raw) = v.get_view(key) else { return .None }
+    let .Some(n) = raw.as_i64() else { fail Invalid { reason: "Expected integer for $key" } }
+    if n < lo || n > hi { fail Invalid { reason: "$key must be between $lo and $hi" } }
+    .Some(n)
+}
+
+priv fn validate_error_policy_keys(v: std.json.Value) fails { Invalid } {
+    let .Object { keys, values: _ } = v else { fail Invalid { reason: "Expected a JSON object" } }
+    let allowed = names("project enabled notify_first_seen notify_regression services exclude_services environments exclude_environments route_ids min_occurrences daily_cap confirm")
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if !allowed.contains(k) { fail Invalid { reason: "Unknown argument $k for error_policy_set" } }
+        if seen.contains(k) { fail Invalid { reason: "Duplicate argument $k for error_policy_set" } }
+        seen.push(k.clone())
+    }
+}
+
+priv fn error_policy_set(cfg: Settings, project: str, v: std.json.Value, t: i64, read_only: bool = false)
+    -> ErrorPolicyView needs { sql.Db } fails { sql.Error, Invalid } {
+    if read_only { fail Invalid { reason: "Updating error notification policy requires owner access" } }
+    if !slug(project) { fail Invalid { reason: "Use a project slug of 1–64 letters, digits, dots, dashes or underscores" } }
+    validate_error_policy_keys(v)?
+    let confirmed = read_error_policy_bool(v, "confirm")? ?? false
+    if !confirmed {
+        fail Invalid { reason: "Set confirm=true only after approving error notification policy changes for this project" }
+    }
+    let req_enabled = read_error_policy_bool(v, "enabled")?
+    let req_first = read_error_policy_bool(v, "notify_first_seen")?
+    let req_reg = read_error_policy_bool(v, "notify_regression")?
+    let req_services = read_error_pattern_array(v, "services")?
+    let req_ex_services = read_error_pattern_array(v, "exclude_services")?
+    let req_envs = read_error_pattern_array(v, "environments")?
+    let req_ex_envs = read_error_pattern_array(v, "exclude_environments")?
+    let req_routes = read_error_route_id_array(v)?
+    let req_min = read_error_policy_int(v, "min_occurrences", 1, ERROR_POLICY_MAX_MIN_OCCURRENCES)?
+    let req_cap = read_error_policy_int(v, "daily_cap", 1, ERROR_POLICY_MAX_DAILY_CAP)?
+
+    let saved = sql.tx_write({ mut tx =>
+        let base = tx.query_opt<ErrorPolicyRow>(sql"SELECT * FROM error_notification_policies WHERE project=$project")?
+            ?? default_error_policy_row(project)
+        let next_enabled: i64 = match req_enabled { .Some(b) => if b { 1 } else { 0 }, .None => base.enabled }
+        if cfg.demo && next_enabled == 1 {
+            fail Invalid { reason: "Live error notifications are disabled in the demo" }
+        }
+        let next_first: i64 = match req_first { .Some(b) => if b { 1 } else { 0 }, .None => base.notify_first_seen }
+        let next_reg: i64 = match req_reg { .Some(b) => if b { 1 } else { 0 }, .None => base.notify_regression }
+        let next_services = match req_services { .Some(xs) => std.json.encode(xs), .None => base.services_json.clone() }
+        let next_ex_services = match req_ex_services { .Some(xs) => std.json.encode(xs), .None => base.exclude_services_json.clone() }
+        let next_envs = match req_envs { .Some(xs) => std.json.encode(xs), .None => base.environments_json.clone() }
+        let next_ex_envs = match req_ex_envs { .Some(xs) => std.json.encode(xs), .None => base.exclude_environments_json.clone() }
+        let next_min = req_min ?? base.min_occurrences
+        let next_cap = req_cap ?? base.daily_cap
+
+        let next_route_ids = match req_routes {
+            .Some(ids) => {
+                for rid in ids {
+                    let route = tx.query_opt<ErrorRouteRef>(sql"""
+                        SELECT id,project,account,network FROM alert_routes WHERE id=$rid
+                        """)? ?? fail Invalid { reason: "Alert route #$rid does not exist in project $project" }
+                    if route.project != project {
+                        fail Invalid { reason: "Alert route #$rid does not belong to project $project" }
+                    }
+                    let subscribed = tx.scalar<i64>(sql"""
+                        SELECT count(*) FROM alert_topics WHERE route_id=$rid AND topic='errors'
+                        """)?
+                    if subscribed == 0 {
+                        fail Invalid { reason: "Alert route #$rid is not subscribed to the errors topic" }
+                    }
+                    if !error_policy_route_usable(cfg, project, route) {
+                        fail Invalid { reason: "Alert route #$rid destination is unavailable or cannot send alerts" }
+                    }
+                }
+                ids
+            }
+            .None => parse_error_route_ids_json(base.route_ids_json)
+        }
+        let next_routes_json = std.json.encode(next_route_ids)
+
+        // Advance cursor & baseline on disabled -> enabled so historical signals never backfill-alert.
+        let enabling = base.enabled == 0 && next_enabled == 1
+        let max_signal = if enabling {
+            tx.scalar<i64>(sql"SELECT coalesce(max(id),0) FROM signals WHERE project=$project")?
+        } else { 0 }
+        let next_cursor = if enabling { max_signal } else { base.cursor_id }
+        let next_baseline = if enabling { max_signal } else { base.baseline_id }
+        let next_activated = if enabling { t } else { base.activated_ms }
+        let next_dirty: i64 = if next_enabled == 0 { 0 } else if enabling { 0 } else { base.dirty }
+
+        let _ = tx.exec(sql"""
+            INSERT INTO error_notification_policies(
+                project,enabled,notify_first_seen,notify_regression,
+                services_json,exclude_services_json,environments_json,exclude_environments_json,
+                route_ids_json,min_occurrences,daily_cap,cursor_id,baseline_id,activated_ms,dirty,updated_ms)
+            VALUES($project,$next_enabled,$next_first,$next_reg,
+                $next_services,$next_ex_services,$next_envs,$next_ex_envs,
+                $next_routes_json,$next_min,$next_cap,$next_cursor,$next_baseline,$next_activated,$next_dirty,$t)
+            ON CONFLICT(project) DO UPDATE SET
+                enabled=excluded.enabled,
+                notify_first_seen=excluded.notify_first_seen,
+                notify_regression=excluded.notify_regression,
+                services_json=excluded.services_json,
+                exclude_services_json=excluded.exclude_services_json,
+                environments_json=excluded.environments_json,
+                exclude_environments_json=excluded.exclude_environments_json,
+                route_ids_json=excluded.route_ids_json,
+                min_occurrences=excluded.min_occurrences,
+                daily_cap=excluded.daily_cap,
+                cursor_id=excluded.cursor_id,
+                baseline_id=excluded.baseline_id,
+                activated_ms=excluded.activated_ms,
+                dirty=excluded.dirty,
+                updated_ms=excluded.updated_ms
+            """)?
+
+        if next_enabled == 0 {
+            let _ = tx.exec(sql"""
+                UPDATE error_notices SET state='cancelled',note='Error notifications disabled'
+                WHERE project=$project AND state='pending'
+                """)?
+        } else if !next_route_ids.is_empty() {
+            let pending = tx.query_as<ErrorRouteRef>(sql"""
+                SELECT DISTINCT route_id AS id,project,account,network
+                FROM error_notices WHERE project=$project AND state='pending'
+                """)?
+            for p in pending {
+                if !next_route_ids.contains(p.id) {
+                    let _ = tx.exec(sql"""
+                        UPDATE error_notices SET state='cancelled',note='Route removed from error policy'
+                        WHERE project=$project AND route_id=${p.id} AND state='pending'
+                        """)?
+                }
+            }
+        }
+        tx.query_one<ErrorPolicyRow>(sql"SELECT * FROM error_notification_policies WHERE project=$project")?
+    })?
+    error_policy_view(cfg, saved, t)?
+}
+
+// MCP/CLI-ready set entrypoint accepting std.json.Value.
+priv fn error_policy_set_json(cfg: Settings, v: std.json.Value, t: i64, read_only: bool = false) -> str
+    needs { sql.Db } fails { sql.Error, Invalid } {
+    if v.get_view("project") is .Some(p) && !p.is_str() {
+        fail Invalid { reason: "Expected string for project" }
+    }
+    let project = first(get(v, "project"), cfg.project)
+    std.json.encode(error_policy_set(cfg, project, v, t, read_only)?)
+}

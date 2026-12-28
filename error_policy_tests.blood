@@ -1,0 +1,195 @@
+namespace ekg
+
+priv fn error_test_settings() -> Settings {
+    Settings {
+        origin: "https://collector.example",
+        accounts: [
+            Account { id: "ops-hook", network: "webhook", base: "https://ops.example/error-hook", secret: "webhook-secret-xyz" },
+            Account { id: "ops-slack", network: "slack", channel: "C99", secret: "slack-secret-xyz" },
+            Account { id: "other-hook", network: "webhook", project: "other", base: "https://other.example/hook", secret: "other-secret-xyz" },
+            Account { id: "retry-hook", network: "webhook", base: "https://ops.example/error-retry" },
+            Account { id: "unauth-hook", network: "webhook", base: "https://ops.example/error-unauth", secret: "stale-token-xyz" },
+        ],
+    }
+}
+
+priv fn subscribe_errors_route(cfg: Settings, project: str, account_id: str, t: i64)
+    -> AlertRoute needs { sql.Db } fails { sql.Error, Invalid } {
+    let topics=std.json.Value.parse(r#"["incidents","errors"]"#) ?? fail Invalid {reason:"Invalid topics"}
+    add_alert_route(cfg,project,account_id,t,"",topics)?
+}
+
+test "error policy defaults off, scopes by project, enforces permissions and validates fields" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        migrate_error_notifications()?
+        let cfg = error_test_settings()
+        let t: i64 = 1_700_000_000_000
+
+        let def = error_policy_get(cfg, "shop", t)?
+        assert !def.enabled && def.notify_first_seen && def.notify_regression
+        assert def.min_occurrences == 1 && def.daily_cap == 20 && def.today_used == 0 && def.remaining_today == 20
+        assert def.services.is_empty() && def.environments.is_empty() && def.route_ids.is_empty()
+
+        // Read-only callers cannot modify policy.
+        let enable_req = std.json.Value.parse(r#"{"enabled":true,"confirm":true}"#)?
+        let ro_res: Option<ErrorPolicyView> = try error_policy_set(cfg, "shop", enable_req, t, true)
+        assert ro_res.is_none()
+
+        // Missing or false confirm is rejected.
+        let no_confirm = std.json.Value.parse(r#"{"enabled":true}"#)?
+        let false_confirm = std.json.Value.parse(r#"{"enabled":true,"confirm":false}"#)?
+        let r1: Option<ErrorPolicyView> = try error_policy_set(cfg, "shop", no_confirm, t)
+        let r2: Option<ErrorPolicyView> = try error_policy_set(cfg, "shop", false_confirm, t)
+        assert r1.is_none() && r2.is_none()
+
+        // Demo mode blocks enabling live error notifications.
+        let demo_cfg = Settings { demo: true, ..cfg.clone() }
+        let demo_res: Option<ErrorPolicyView> = try error_policy_set(demo_cfg, "shop", enable_req, t)
+        assert demo_res.is_none()
+
+        // Unknown keys and invalid bounds fail closed.
+        for bad in [
+            r#"{"enabled":true,"unknown_key":1,"confirm":true}"#,
+            r#"{"min_occurrences":0,"confirm":true}"#,
+            r#"{"min_occurrences":10001,"confirm":true}"#,
+            r#"{"daily_cap":0,"confirm":true}"#,
+            r#"{"daily_cap":501,"confirm":true}"#,
+            r#"{"environments":"production","confirm":true}"#,
+            r#"{"services":[123],"confirm":true}"#,
+        ] {
+            let parsed = std.json.Value.parse(bad)?
+            let res: Option<ErrorPolicyView> = try error_policy_set(cfg, "shop", parsed, t)
+            assert res.is_none()
+        }
+
+        // Valid partial updates normalize patterns and preserve omitted fields.
+        let first = std.json.Value.parse(r#"{
+            "enabled":true,
+            "environments":[" Production ","production","staging"],
+            "exclude_environments":["Development","dev"],
+            "services":["api","checkout-*","API"],
+            "exclude_services":["checkout-sandbox"],
+            "min_occurrences":3,
+            "daily_cap":15,
+            "confirm":true
+        }"#)?
+        let saved = error_policy_set(cfg, "shop", first, t)?
+        assert saved.enabled && saved.notify_first_seen && saved.notify_regression
+        assert saved.environments.len() == 2 && saved.environments[0] == "Production" && saved.environments[1] == "staging"
+        assert saved.exclude_environments.len() == 2
+        assert saved.services.len() == 2 && saved.services[0] == "api" && saved.services[1] == "checkout-*"
+        assert saved.min_occurrences == 3 && saved.daily_cap == 15
+
+        // Partial update keeps previous filters and switches.
+        let second = std.json.Value.parse(r#"{"notify_first_seen":false,"confirm":true}"#)?
+        let updated = error_policy_set(cfg, "shop", second, t + 1000)?
+        assert updated.enabled && !updated.notify_first_seen && updated.notify_regression
+        assert updated.min_occurrences == 3 && updated.daily_cap == 15 && updated.environments.len() == 2
+
+        // Other projects stay default off and isolated.
+        assert !error_policy_get(cfg, "other", t)?.enabled
+
+        // JSON MCP/CLI wrappers work cleanly.
+        let raw_get = error_policy_get_json(cfg, std.json.Value.parse(r#"{"project":"shop"}"#)?, t)?
+        let decoded = std.json.Value.parse(raw_get)?
+        assert get(decoded, "project") == "shop" && integer(decoded, "daily_cap", 0) == 15
+        let raw_set = error_policy_set_json(cfg, std.json.Value.parse(r#"{"project":"shop","daily_cap":25,"confirm":true}"#)?, t + 2000)?
+        assert integer(std.json.Value.parse(raw_set)?, "daily_cap", 0) == 25
+    }
+}
+
+test "error policy rejects cross-project routes, unsubscribed routes and unknown route ids" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        migrate_error_notifications()?
+        let cfg = error_test_settings()
+        let t: i64 = 1_700_000_000_000
+
+        let shop_route = subscribe_errors_route(cfg, "shop", "ops-hook", t)?
+        let unsubscribed = add_alert_route(cfg, "shop", "ops-slack", t)?
+        let foreign_route = subscribe_errors_route(cfg, "other", "other-hook", t)?
+
+        // Cross-project route rejected even when policy is disabled.
+        let cross_off = std.json.Value.parse("""
+            {"enabled":false,"route_ids":[${foreign_route.id}],"confirm":true}
+            """)?
+        let res_cross_off: Option<ErrorPolicyView> = try error_policy_set(cfg, "shop", cross_off, t)
+        assert res_cross_off.is_none()
+
+        // Mixed own + cross-project route rejected atomically.
+        let cross_mix = std.json.Value.parse("""
+            {"enabled":true,"route_ids":[${shop_route.id},${foreign_route.id}],"confirm":true}
+            """)?
+        let res_cross_mix: Option<ErrorPolicyView> = try error_policy_set(cfg, "shop", cross_mix, t)
+        assert res_cross_mix.is_none()
+
+        // Same-project route without opt-in 'errors' topic is rejected.
+        let no_topic = std.json.Value.parse("""
+            {"enabled":true,"route_ids":[${unsubscribed.id}],"confirm":true}
+            """)?
+        let res_no_topic: Option<ErrorPolicyView> = try error_policy_set(cfg, "shop", no_topic, t)
+        assert res_no_topic.is_none()
+
+        // Unknown route id is rejected.
+        let missing = std.json.Value.parse(r#"{"enabled":true,"route_ids":[99999],"confirm":true}"#)?
+        let res_missing: Option<ErrorPolicyView> = try error_policy_set(cfg, "shop", missing, t)
+        assert res_missing.is_none()
+
+        // Valid same-project route with 'errors' topic succeeds.
+        let valid = std.json.Value.parse("""
+            {"enabled":true,"route_ids":[${shop_route.id}],"confirm":true}
+            """)?
+        let saved = error_policy_set(cfg, "shop", valid, t)?
+        assert saved.enabled && saved.route_ids.len() == 1 && saved.route_ids[0] == shop_route.id
+        assert saved.active_routes.len() == 1 && saved.active_routes[0].account == "ops-hook"
+    }
+}
+
+test "error scope glob matching handles wildcards, exclusions and unspecified environments" {
+    assert error_glob_match("production", "Production")
+    assert error_glob_match("checkout-*", "checkout-api")
+    assert error_glob_match("*-worker-*", "eu-worker-01")
+    assert !error_glob_match("checkout-*", "billing-api")
+
+    // Non-empty environments fails closed for unspecified/empty environment.
+    assert matches_error_scope(["api-*"], ["api-sandbox"], ["prod*"], ["prod-dev"], "api-web", "production")
+    assert !matches_error_scope(["api-*"], ["api-sandbox"], ["prod*"], ["prod-dev"], "api-sandbox", "production")
+    assert !matches_error_scope(["api-*"], [], ["production"], [], "api-web", "")
+    assert !matches_error_scope(["api-*"], [], ["production"], [], "api-web", "(unspecified)")
+    assert !matches_error_scope([], [], [], ["development", "dev"], "api-web", "development")
+    assert matches_error_scope([], [], [], ["development", "dev"], "api-web", "")
+}
+
+test "error policy UI panel renders safely and form values round-trip" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        migrate_error_notifications()?
+        let cfg = error_test_settings()
+        let t: i64 = 1_700_000_000_000
+        let route = subscribe_errors_route(cfg, "shop", "ops-hook", t)?
+
+        let pairs: Vec<(str, str)> = [
+            ("enabled", "true"),
+            ("notify_first_seen", "true"),
+            ("notify_regression", "false"),
+            ("environments", "production, staging"),
+            ("exclude_environments", "development"),
+            ("services", "api, worker-*"),
+            ("exclude_services", "worker-test"),
+            ("route_ids", "${route.id}"),
+            ("min_occurrences", "2"),
+            ("daily_cap", "12"),
+            ("confirm", "true"),
+        ]
+        let parsed = error_policy_form_values(pairs, "shop")?
+        let saved = error_policy_set(cfg, "shop", parsed, t)?
+        assert saved.enabled && saved.notify_first_seen && !saved.notify_regression
+        assert saved.min_occurrences == 2 && saved.daily_cap == 12 && saved.route_ids == [route.id]
+
+        let c = Panel { page: "alerts", project: "shop", range: "24h", w: Window { start: t - DAY, end: t }, t, csrf: "csrf-tok", demo: false }
+        let html = error_policy_panel(cfg, c)?
+        assert html.contains("error_policy_set") && html.contains("ops-hook") && html.contains("production, staging")
+        assert !html.contains("webhook-secret-xyz")
+    }
+}
