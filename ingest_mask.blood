@@ -1,14 +1,23 @@
 namespace ekg
 
-priv fn preserve_signal(s:Signal) -> bool {
+priv fn preserve_signal_parsed(s:Signal,data:std.json.Value,attrs_ok:bool) -> bool {
     if names("error err fatal critical panic emergency alert").contains(lower(s.level)) { return true }
     if s.attrs=="{}" { return false }
-    let data=std.json.Value.parse(s.attrs) ?? return true
+    if !attrs_ok { return true }
     for item in items(field(data,"otel.events")) { if lower(get(item,"name"))=="exception" { return true } }
     let status=field(data,"otel.status")
     integer(data,"http.response.status_code",0)>=400 || integer(data,"http.status_code",0)>=400 ||
         integer(status,"code",0)==2 || lower(get(status,"code"))=="status_code_error" ||
         !field(data,"exception.type").is_null() || !field(data,"exception.message").is_null()
+}
+
+priv fn redact_rule_targets(r:IngestRule) -> Vec<str> {
+    match r.redact_field {
+        "name" => names("otel.event_name otel.log.body")
+        "session_id" => names("session.id session_id parsed.session.id parsed.session_id")
+        "campaign" => names("utm.campaign campaign utm_campaign parsed.utm.campaign parsed.campaign parsed.utm_campaign")
+        _ => if r.attr_key.is_empty() { [] } else { [r.attr_key.clone(),"parsed.${r.attr_key}"] }
+    }
 }
 
 priv fn mask_tree(v:std.json.Value,targets:Vec<str>,mut hits:i64,depth:u64,prefix:str="") -> std.json.Value {
@@ -35,62 +44,77 @@ priv fn mask_tree(v:std.json.Value,targets:Vec<str>,mut hits:i64,depth:u64,prefi
     v.clone()
 }
 
-priv fn redact_signal(mut s:Signal,r:IngestRule) -> bool {
+priv fn redact_signal_in_pipeline(mut s:Signal,mut attrs_val:std.json.Value,attrs_ok:bool,mut attrs_dirty:bool,
+    mut name_json_state:i64,mut name_json_val:std.json.Value,mut name_json_dirty:bool,
+    r:IngestRule,hit_in_parse:bool) -> bool {
     let hits:i64=0
-    let fields:Vec<str> = if r.attr_key.is_empty() { [] } else { [r.attr_key.clone(),"parsed.${r.attr_key}"] }
+    let fields=redact_rule_targets(r)
     match r.redact_field {
         "name" => {
-            if s.name!="[redacted]" {hits+=1}
+            if s.name!="[redacted]" { hits+=1 }
             s.name="[redacted]"
-            if s.kind!="log" {return hits>0}
-            fields=names("otel.event_name otel.log.body")
+            name_json_dirty=false
+            if s.kind!="log" { return hits>0 }
         }
         "session_id" => {
-            fields=names("session.id session_id parsed.session.id parsed.session_id")
             if !s.session_id.is_empty() { hits+=1; s.session_id="" }
         }
         "campaign" => {
-            fields=names("utm.campaign campaign utm_campaign parsed.utm.campaign parsed.campaign parsed.utm_campaign")
             if !s.campaign.is_empty() { hits+=1; s.campaign="" }
         }
         _ => ()
     }
-    if s.attrs!="{}" {
-        let data=std.json.Value.parse(s.attrs) ?? std.json.Value.Null
+    if attrs_ok && !fields.is_empty() && attrs_val.len()>0 {
         let count:i64=0
-        let masked=mask_tree(data,fields,mut count,0)
+        let masked=mask_tree(attrs_val,fields,mut count,0)
         if count>0 {
-            let result=masked.encode()
-            s.attrs=if result.len()>65536 { "{}" } else { result }
+            let old_event_name=if s.kind=="log" && r.attr_key=="otel.event_name" { get(attrs_val,"otel.event_name") } else { "" }
+            attrs_val=masked
+            attrs_dirty=true
             hits+=count
-            // OTLP projects these attribute values onto separate indexed columns.
-            if r.attr_key=="session.id" || r.attr_key=="session_id" { s.session_id="" }
-            if names("utm.campaign campaign utm_campaign").contains(r.attr_key) { s.campaign="" }
             if r.attr_key=="service.name" { s.source="[redacted]" }
             if r.attr_key=="page.path" && s.kind=="pageview" { s.name="[redacted]" }
             if s.kind=="log" && (r.attr_key=="otel.log.body" ||
-                r.attr_key=="otel.event_name" && get(data,"otel.event_name")==s.name) {s.name="[redacted]"}
-        }
-    }
-    if s.kind=="log" && !fields.is_empty() && s.name!="[redacted]" {
-        let trimmed=s.name.trim()
-        let json_handled=false
-        if trimmed.starts_with("{") || trimmed.starts_with("[") {
-            let data=std.json.Value.parse(trimmed) ?? std.json.Value.Null
-            if data.is_object() || data.is_array() {
-                json_handled=true
-                let count:i64=0
-                let masked=mask_tree(data,fields,mut count,0)
-                if count>0 {
-                    let body=masked.encode()
-                    s.name=if body.len()>8192 { "[redacted]" } else { body }
-                    hits+=count
-                }
+                r.attr_key=="otel.event_name" && old_event_name==s.name) {
+                s.name="[redacted]"
+                name_json_dirty=false
             }
         }
-        if !json_handled && s.name.contains("=") {
+        if count>0 || hit_in_parse {
+            // OTLP and log parsing project these attribute values onto indexed columns.
+            if r.attr_key=="session.id" || r.attr_key=="session_id" { s.session_id="" }
+            if names("utm.campaign campaign utm_campaign").contains(r.attr_key) { s.campaign="" }
+        }
+    } else if hit_in_parse {
+        if r.attr_key=="session.id" || r.attr_key=="session_id" { s.session_id="" }
+        if names("utm.campaign campaign utm_campaign").contains(r.attr_key) { s.campaign="" }
+    }
+    if s.kind=="log" && !fields.is_empty() && s.name!="[redacted]" {
+        if name_json_state==0 {
+            let trimmed=s.name.trim()
+            if trimmed.starts_with("{") || trimmed.starts_with("[") {
+                let parsed=std.json.Value.parse(trimmed) ?? std.json.Value.Null
+                if parsed.is_object() || parsed.is_array() {
+                    name_json_state=1
+                    name_json_val=parsed
+                } else {
+                    name_json_state=2
+                }
+            } else {
+                name_json_state=2
+            }
+        }
+        if name_json_state==1 {
             let count:i64=0
-            let body=redact_logfmt_name(s.name,fields,false,mut count)
+            let masked=mask_tree(name_json_val,fields,mut count,0)
+            if count>0 {
+                name_json_val=masked
+                name_json_dirty=true
+                hits+=count
+            }
+        } else if s.name.contains("=") {
+            let count:i64=0
+            let body=mask_logfmt_best_effort(s.name,fields,mut count)
             if count>0 {
                 s.name=body
                 hits+=count

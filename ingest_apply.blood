@@ -3,9 +3,154 @@ namespace ekg
 @derive(std.Json,Copy)
 priv struct Intake {accepted:u64=0,dropped:u64=0,redacted:u64=0,protected:u64=0}
 
+@derive(Copy)
+priv struct PipelineRuleEvent {
+    matched:bool=false,
+    affected:bool=false,
+    protected:bool=false,
+}
+
+priv struct PipelineResult {
+    signal:Signal,
+    dropped:bool=false,
+    masked:bool=false,
+    protected:bool=false,
+    final_error:bool=false,
+    parse_rule_index:i64=-1,
+    parse_outcome:ParseOutcome=ParseOutcome {},
+    rule_events:Vec<PipelineRuleEvent> = [],
+}
+
 priv fn ingest_scope(r:IngestRule,s:Signal) -> bool {
     (r.kind.is_empty() || r.kind==s.kind) && (r.source.is_empty() || r.source==s.source) &&
         (r.signal_name.is_empty() || r.signal_name==s.name)
+}
+
+priv fn evaluate_ingest_pipeline(original:Signal,rules:Vec<IngestRule>) -> PipelineResult {
+    let current=original.clone()
+    let rule_events:Vec<PipelineRuleEvent> = []
+    let matched_in_parse:Vec<bool> = []
+    for _ in 0..rules.len() {
+        rule_events.push(PipelineRuleEvent {})
+        matched_in_parse.push(false)
+    }
+    let attrs_val=std.json.object().finish()
+    let attrs_ok=true
+    if original.attrs!="{}" {
+        let parsed=std.json.Value.parse(original.attrs) ?? std.json.Value.Null
+        if parsed.is_object() { attrs_val=parsed } else { attrs_ok=false }
+    }
+    let original_error=preserve_signal_parsed(original,attrs_val,attrs_ok)
+    let body_redacted=false
+    let redact_indices:Vec<u64> = []
+    let body_redact_indices:Vec<u64> = []
+    let drop_indices:Vec<u64> = []
+    let specific_parse:i64 = -1
+    let generic_parse:i64 = -1
+    for i in 0..rules.len() {
+        let r=rules[i]
+        if !ingest_scope(r,original) { continue }
+        if r.action=="parse" {
+            if !r.source.is_empty() {
+                if specific_parse<0 { specific_parse=i.to_i64() }
+            } else if generic_parse<0 {
+                generic_parse=i.to_i64()
+            }
+        } else if r.action=="redact" {
+            if masks_log_body(r) {
+                body_redacted=true
+                body_redact_indices.push(i)
+            } else {
+                redact_indices.push(i)
+            }
+        } else if r.action=="drop" {
+            drop_indices.push(i)
+        }
+    }
+    let parse_rule_index:i64 = if original.kind=="log" && !body_redacted {
+        if specific_parse>=0 { specific_parse } else { generic_parse }
+    } else { -1 }
+    let parse_outcome=ParseOutcome {}
+    let masked=false
+    if parse_rule_index>=0 && attrs_ok {
+        let redact_targets:Vec<RedactTarget> = []
+        for idx in redact_indices {
+            let keys=redact_rule_targets(rules[idx])
+            if !keys.is_empty() { redact_targets.push(RedactTarget {rule_index:idx,keys}) }
+        }
+        let existing_agent_ctx=json_has_agent_context(attrs_val,"",0)
+        let pidx=parse_rule_index.to_u64()
+        parse_outcome=parse_log_signal_in_pipeline(mut current,mut attrs_val,rules[pidx],
+            redact_targets,existing_agent_ctx,mut matched_in_parse)
+        rule_events[pidx].matched=true
+        if parse_outcome.affected { rule_events[pidx].affected=true }
+        if parse_outcome.redacted>0 || parse_outcome.body_masked { masked=true }
+        for idx in redact_indices {
+            if matched_in_parse[idx] {
+                rule_events[idx].matched=true
+                rule_events[idx].affected=true
+                masked=true
+            }
+        }
+    }
+    let attrs_dirty=false
+    let name_json_state:i64=0
+    let name_json_val=std.json.Value.Null
+    let name_json_dirty=false
+    for idx in body_redact_indices {
+        if redact_signal_in_pipeline(mut current,mut attrs_val,attrs_ok,mut attrs_dirty,
+            mut name_json_state,mut name_json_val,mut name_json_dirty,rules[idx],false) {
+            rule_events[idx].matched=true
+            rule_events[idx].affected=true
+            masked=true
+        }
+    }
+    for idx in redact_indices {
+        if redact_signal_in_pipeline(mut current,mut attrs_val,attrs_ok,mut attrs_dirty,
+            mut name_json_state,mut name_json_val,mut name_json_dirty,rules[idx],matched_in_parse[idx]) {
+            rule_events[idx].matched=true
+            rule_events[idx].affected=true
+            masked=true
+        }
+    }
+    if attrs_dirty {
+        let encoded=attrs_val.encode()
+        if encoded.len()>65536 {
+            current.attrs="{}"
+            attrs_val=std.json.object().finish()
+        } else {
+            current.attrs=encoded
+        }
+    }
+    if name_json_dirty && current.name!="[redacted]" {
+        let body=name_json_val.encode()
+        current.name=if body.len()>MAX_PARSE_BYTES { "[redacted]" } else { body }
+    }
+    let final_error=original_error || preserve_signal_parsed(current,attrs_val,attrs_ok)
+    let dropped=false
+    let protected=false
+    for idx in drop_indices {
+        rule_events[idx].matched=true
+        if final_error {
+            protected=true
+            rule_events[idx].protected=true
+        } else {
+            dropped=true
+            rule_events[idx].affected=true
+        }
+    }
+    if dropped {
+        for i in 0..rules.len() {
+            if rules[i].action!="drop" {
+                rule_events[i]=PipelineRuleEvent {}
+            }
+        }
+        masked=false
+        protected=false
+    }
+    PipelineResult {
+        signal:current,dropped,masked,protected,final_error,parse_rule_index,parse_outcome,rule_events,
+    }
 }
 
 // Only externally supplied batches enter here. The rule set, the modified
@@ -21,44 +166,17 @@ priv fn ingest_external(mut tx:sql.Tx,project:str,batch:Vec<Signal>,t:i64) -> In
     let kept:Vec<Signal> = []
     let receipt=Intake {}
     for original in batch {
-        let current=original.clone()
-        let drop=false
-        let masked=false
-        let protected=false
-        let body_redacted=body_redacted_by(rules,original)
-        if original.kind=="log" && !body_redacted {
-            let handled=false
-            for specific in [true,false] {
-                for rule in mut rules {
-                    if rule.action!="parse" || rule.source.is_empty()==specific || !ingest_scope(rule,original) { continue }
-                    if handled { continue }
-                    handled=true
-                    rule.matched+=1
-                    let outcome=parse_log_signal(mut current,rule,[])
-                    if outcome.affected { rule.affected+=1 }
-                    if outcome.redacted>0 { masked=true }
-                }
-            }
+        let res=evaluate_ingest_pipeline(original,rules)
+        for i in 0..rules.len() {
+            let ev=res.rule_events[i]
+            if ev.matched { rules[i].matched+=1 }
+            if ev.affected { rules[i].affected+=1 }
+            if ev.protected { rules[i].protected+=1 }
         }
-        for rule in mut rules {
-            if rule.action!="redact" || !ingest_scope(rule,original) { continue }
-            if redact_signal(mut current,rule) {
-                rule.matched+=1
-                rule.affected+=1
-                masked=true
-            }
-        }
-        let keep_error=preserve_signal(original) || preserve_signal(current)
-        for rule in mut rules {
-            if rule.action!="drop" || !ingest_scope(rule,original) { continue }
-            rule.matched+=1
-            if keep_error { protected=true; rule.protected+=1 }
-            else { drop=true;rule.affected+=1 }
-        }
-        if drop { receipt.dropped+=1;continue }
-        if masked { receipt.redacted+=1 }
-        if protected { receipt.protected+=1 }
-        kept.push(move current)
+        if res.dropped { receipt.dropped+=1;continue }
+        if res.masked { receipt.redacted+=1 }
+        if res.protected { receipt.protected+=1 }
+        kept.push(move res.signal)
     }
     for rule in rules {
         if rule.matched==0 { continue }

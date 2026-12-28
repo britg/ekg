@@ -61,6 +61,11 @@ priv fn define_ingest_rule(project:str,v:std.json.Value) -> IngestRule fails { I
     r
 }
 
+priv fn same_rule_key(a:IngestRule,b:IngestRule) -> bool {
+    a.action==b.action && a.kind==b.kind && a.source==b.source && a.signal_name==b.signal_name &&
+        a.attr_key==b.attr_key && a.redact_field==b.redact_field
+}
+
 priv fn ingest_rules(project:str) -> Vec<IngestRule> needs { sql.Db } fails { sql.Error } {
     sql"SELECT * FROM ingest_rules WHERE project=$project ORDER BY id".query_as<IngestRule>()?
 }
@@ -101,7 +106,7 @@ priv fn change_ingest_rule(project:str,id:i64,action:str) -> str needs { sql.Db 
 priv fn ingest_preview(r:IngestRule,w:Window) -> IngestPreview needs { sql.Db } fails { sql.Error } {
     let report=IngestPreview {rule:r.clone(),window:w}
     if r.action=="parse" {
-        report.note="Examines up to 10000 recent stored logs without writes or raw values. Parses up to 32 scalar fields per log (depth 4, 8 KiB body, 512 B values). Malformed logs stay readable. Built-in and active project redact rules apply before storage. A rule affects future imports only."
+        report.note="Examines up to 10000 recent stored logs without writes or raw values using active project rules. Parses up to 32 scalar fields per log (depth 4, 8 KiB body, 512 B values). Malformed logs stay readable. Built-in and active project redact rules apply before storage. A rule affects future imports only."
     }
     let filter=Filter {project:r.project.clone(),kind:r.kind.clone(),source:r.source.clone(),name:r.signal_name.clone(),
         start:w.start,end:w.end-1}
@@ -110,9 +115,18 @@ priv fn ingest_preview(r:IngestRule,w:Window) -> IngestPreview needs { sql.Db } 
     let key_index:Map<str,u64> = Map.new()
     let keys:Vec<ParseKeyPreview> = []
     sql.tx({ mut tx =>
-        let redacts:Vec<IngestRule> = if r.action=="parse" {
-            tx.query_as<IngestRule>(sql"SELECT * FROM ingest_rules WHERE project=${r.project} AND active=1 AND action='redact' ORDER BY id")?
-        } else { [] }
+        let effective=tx.query_as<IngestRule>(sql"SELECT * FROM ingest_rules WHERE project=${r.project} AND active=1 ORDER BY id")?
+        let candidate_idx=effective.len()
+        for i in 0..effective.len() {
+            if same_rule_key(effective[i],r) {
+                effective[i]=r.clone()
+                candidate_idx=i
+                break
+            }
+        }
+        if candidate_idx==effective.len() {
+            effective.push(r.clone())
+        }
         while true {
             let rows=tx.query_as<Signal>(sql"""
                 SELECT * FROM signals WHERE $condition AND id<$before
@@ -122,38 +136,37 @@ priv fn ingest_preview(r:IngestRule,w:Window) -> IngestPreview needs { sql.Db } 
             for row in rows {
                 if report.sampled>=10000 { report.truncated=true; return }
                 report.sampled+=1
-                let error=preserve_signal(row)
-                let copy=row.clone()
+                let res=evaluate_ingest_pipeline(row,effective)
+                let ev=res.rule_events[candidate_idx]
+                if !ev.matched { continue }
+                report.matched+=1
+                if res.final_error { report.errors_matched+=1 }
                 if r.action=="parse" {
-                    report.matched+=1
-                    if body_redacted_by(redacts,row) {
-                        if error { report.errors_matched+=1 }
-                        continue
-                    }
-                    let outcome=parse_log_signal(mut copy,r,redacts)
-                    if error || preserve_signal(copy) { report.errors_matched+=1 }
-                    if outcome.malformed { report.malformed+=1 }
-                    if outcome.affected { report.affected+=1 }
-                    report.conflicts+=outcome.conflicts
-                    report.redacted_fields+=outcome.redacted
-                    for f in outcome.fields {
-                        let pos=key_index.get(f.key) ?? keys.len()
-                        if pos==keys.len() {
-                            if keys.len()>=128 { continue }
-                            key_index.insert(f.key.clone(),pos)
-                            keys.push(ParseKeyPreview {key:f.key.clone()})
+                    if res.parse_rule_index==candidate_idx.to_i64() {
+                        if res.parse_outcome.malformed { report.malformed+=1 }
+                        if ev.affected { report.affected+=1 }
+                        report.conflicts+=res.parse_outcome.conflicts
+                        report.redacted_fields+=res.parse_outcome.redacted
+                        for f in res.parse_outcome.fields {
+                            let pos=key_index.get(f.key) ?? keys.len()
+                            if pos==keys.len() {
+                                if keys.len()>=128 { continue }
+                                key_index.insert(f.key.clone(),pos)
+                                keys.push(ParseKeyPreview {key:f.key.clone()})
+                            }
+                            keys[pos].count+=1
+                            if f.conflict { keys[pos].conflicts+=1 }
+                            if f.redacted { keys[pos].redacted+=1 }
                         }
-                        keys[pos].count+=1
-                        if f.conflict { keys[pos].conflicts+=1 }
-                        if f.redacted { keys[pos].redacted+=1 }
                     }
                     continue
                 }
-                if r.action=="redact" && !redact_signal(mut copy,r) { continue }
-                report.matched+=1
-                if error { report.errors_matched+=1 }
-                if error && r.action=="drop" { report.protected+=1 }
-                else { report.affected+=1 }
+                if r.action=="drop" {
+                    if ev.protected { report.protected+=1 }
+                    else if ev.affected { report.affected+=1 }
+                    continue
+                }
+                if ev.affected { report.affected+=1 }
             }
             if rows.len()<128 { break }
             before=rows[rows.len()-1].id

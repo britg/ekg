@@ -15,11 +15,18 @@ priv struct ParseKeyPreview {
     redacted: i64 = 0,
 }
 
+priv struct RedactTarget {
+    rule_index: u64,
+    keys: Vec<str>,
+}
+
 priv struct ParsedPair {
     key: str,
     value: std.json.Value,
     val_start: u64 = 0,
     val_end: u64 = 0,
+    was_quoted: bool = false,
+    redacted: bool = false,
 }
 
 priv struct ParseFieldSummary {
@@ -32,6 +39,7 @@ priv struct ParseOutcome {
     parsed: bool = false,
     malformed: bool = false,
     affected: bool = false,
+    body_masked: bool = false,
     conflicts: i64 = 0,
     redacted: i64 = 0,
     fields: Vec<ParseFieldSummary> = [],
@@ -41,27 +49,61 @@ priv fn masks_log_body(r: IngestRule) -> bool {
     r.action == "redact" && (r.redact_field == "name" || r.attr_key == "otel.log.body")
 }
 
-priv fn body_redacted_by(rules: Vec<IngestRule>, s: Signal) -> bool {
-    for r in rules {
-        if masks_log_body(r) && ingest_scope(r, s) { return true }
-    }
-    false
-}
-
-priv fn rule_masks_key(rules: Vec<IngestRule>, s: Signal, key: str) -> bool {
-    let k = lower(key)
-    for r in rules {
-        if r.action != "redact" || !ingest_scope(r, s) { continue }
-        if !r.attr_key.is_empty() && (r.attr_key == k || "parsed.${r.attr_key}" == k) { return true }
-        if r.redact_field == "session_id" && names("session.id session_id parsed.session.id parsed.session_id").contains(k) { return true }
-        if r.redact_field == "campaign" && names("utm.campaign campaign utm_campaign parsed.utm.campaign parsed.campaign parsed.utm_campaign").contains(k) { return true }
-    }
-    false
-}
-
 priv fn reserved_log_attr(key: str) -> bool {
     let k = lower(key)
     k == "service.name" || k.starts_with("otel.")
+}
+
+priv fn is_agent_context_key(key: str) -> bool {
+    let k = lower(key)
+    k.starts_with("gen_ai.") || k.starts_with("openinference.") || k.starts_with("llm.") ||
+        k.starts_with("ai.") || k.starts_with("mcp.") || k == "embedding.model_name" ||
+        k == "reranker.model_name" || k.starts_with("decision.")
+}
+
+priv fn json_has_agent_context(v: std.json.Value, prefix: str, depth: u64) -> bool {
+    if depth >= 16 { return false }
+    let .Object { keys, values } = v else { return false }
+    for i in 0..keys.len() {
+        let seg = keys[i].trim()
+        if seg.is_empty() { continue }
+        let full = if prefix.is_empty() { seg.clone() } else { "$prefix.$seg" }
+        if is_agent_context_key(full) { return true }
+        if values[i].is_object() && json_has_agent_context(values[i], full, depth + 1) { return true }
+    }
+    false
+}
+
+priv fn is_builtin_sensitive_pair(key: str, val: std.json.Value, agent: bool) -> bool {
+    let k = lower(key)
+    if usage_counter(k) && token_count(val) >= 0 { return false }
+    sensitive(key) || (agent && agent_payload(key))
+}
+
+priv fn targets_contain_key(targets: Vec<RedactTarget>, k: str, full: str) -> bool {
+    for t in targets {
+        if (!k.is_empty() && t.keys.contains(k)) || (!full.is_empty() && t.keys.contains(full)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mark_redact_targets(targets: Vec<RedactTarget>, k: str, full: str, mut matched_rules: Vec<bool>) -> bool {
+    let hit = false
+    for t in targets {
+        if (!k.is_empty() && t.keys.contains(k)) || (!full.is_empty() && t.keys.contains(full)) {
+            matched_rules[t.rule_index] = true
+            hit = true
+        }
+    }
+    hit
+}
+
+priv fn next_char_boundary(s: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < s.len() && !s.is_char_boundary(i) { i += 1 }
+    i
 }
 
 priv fn logfmt_key_ok(key: str) -> bool {
@@ -108,7 +150,7 @@ priv fn ascii_float_token(raw: str) -> bool {
 }
 
 priv fn parse_logfmt_scalar(raw: str, was_quoted: bool) -> std.json.Value {
-    if was_quoted { return quoted(short(raw, MAX_PARSE_VALUE_BYTES)) }
+    if was_quoted { return quoted(raw) }
     if raw == "true" { return .Bool(true) }
     if raw == "false" { return .Bool(false) }
     if ascii_int_token(raw) {
@@ -121,7 +163,41 @@ priv fn parse_logfmt_scalar(raw: str, was_quoted: bool) -> std.json.Value {
             return std.json.Value.from_f64(f)
         }
     }
-    quoted(short(raw, MAX_PARSE_VALUE_BYTES))
+    quoted(raw)
+}
+
+priv fn logfmt_format_value(val: str, was_quoted: bool) -> str {
+    let quote = was_quoted || val.is_empty()
+    if !quote {
+        for i in 0..val.len() {
+            let b = val.byte(i)
+            if b <= 32 || b == '"' || b == '\\' || b == '=' {
+                quote = true
+                break
+            }
+        }
+    }
+    if !quote { return val.clone() }
+    let out = "\""
+    let start: u64 = 0
+    for i in 0..val.len() {
+        let b = val.byte(i)
+        if b == '"' || b == '\\' || b == '\n' || b == '\r' || b == '\t' {
+            if i > start { out.push(val[start..i]) }
+            match b {
+                '"' => out.push("\\\"")
+                '\\' => out.push("\\\\")
+                '\n' => out.push("\\n")
+                '\r' => out.push("\\r")
+                '\t' => out.push("\\t")
+                _ => ()
+            }
+            start = i + 1
+        }
+    }
+    if start < val.len() { out.push(val[start..val.len()]) }
+    out.push("\"")
+    out
 }
 
 priv fn parse_logfmt_pairs(raw: str) -> Option<Vec<ParsedPair>> {
@@ -158,30 +234,33 @@ priv fn parse_logfmt_pairs(raw: str) -> Option<Vec<ParsedPair>> {
             while i < end {
                 let chunk_start = i
                 while i < end && raw.byte(i) != '"' && raw.byte(i) != '\\' { i += 1 }
-                if i > chunk_start && val.len() < MAX_PARSE_VALUE_BYTES + 8 {
-                    val.push(raw[chunk_start..i])
-                }
+                if i > chunk_start { val.push(raw[chunk_start..i]) }
                 if i >= end { break }
                 if raw.byte(i) == '"' { i += 1; closed = true; break }
                 i += 1
                 if i >= end { return .None }
                 let esc = raw.byte(i)
-                i += 1
-                if val.len() < MAX_PARSE_VALUE_BYTES + 8 {
+                if esc < 128 {
+                    let esc_start = i
+                    i += 1
                     match esc {
                         '"' => val.push("\"")
                         '\\' => val.push("\\")
                         'n' => val.push("\n")
                         'r' => val.push("\r")
                         't' => val.push("\t")
-                        _ => val.push(raw[i - 1..i])
+                        _ => val.push(raw[esc_start..i])
                     }
+                } else {
+                    let esc_start = i
+                    i = next_char_boundary(raw, i)
+                    val.push(raw[esc_start..i])
                 }
             }
             if !closed { return .None }
             let val_end = i
             if i < end && raw.byte(i) != ' ' && raw.byte(i) != '\t' { return .None }
-            pairs.push(ParsedPair { key, value: parse_logfmt_scalar(val, true), val_start, val_end })
+            pairs.push(ParsedPair { key, value: parse_logfmt_scalar(val, true), val_start, val_end, was_quoted: true })
         } else {
             while i < end && raw.byte(i) != ' ' && raw.byte(i) != '\t' {
                 if raw.byte(i) == '"' { return .None }
@@ -189,43 +268,84 @@ priv fn parse_logfmt_pairs(raw: str) -> Option<Vec<ParsedPair>> {
             }
             let val_end = i
             let val = raw[val_start..val_end].clone()
-            pairs.push(ParsedPair { key, value: parse_logfmt_scalar(val, false), val_start, val_end })
+            pairs.push(ParsedPair { key, value: parse_logfmt_scalar(val, false), val_start, val_end, was_quoted: false })
         }
     }
     if pairs.is_empty() { return .None }
     .Some(pairs)
 }
 
-priv fn mask_logfmt_spans(raw: str, pairs: Vec<ParsedPair>, targets: Vec<str>, mask_sensitive: bool, mut hits: i64) -> str {
+priv fn mask_logfmt_spans(raw: str, mut pairs: Vec<ParsedPair>, targets: Vec<RedactTarget>, agent: bool,
+    mut matched_rules: Vec<bool>, mut built_in_hits: i64, mut project_hits: i64) -> str {
     let out = ""
     let cursor: u64 = 0
-    for p in pairs {
-        let k = lower(p.key)
-        let should_mask = targets.contains(k) || (mask_sensitive && (sensitive(p.key) || query_attribute(p.key)))
-        if should_mask {
-            let current = raw[p.val_start..p.val_end]
-            if current == "[redacted]" || current == "\"[redacted]\"" { continue }
-            out.push(raw[cursor..p.val_start])
-            out.push("[redacted]")
-            cursor = p.val_end
-            hits += 1
+    let body_hits: i64 = 0
+    for idx in 0..pairs.len() {
+        let pkey = pairs[idx].key.clone()
+        let val_start = pairs[idx].val_start
+        let val_end = pairs[idx].val_end
+        let was_quoted = pairs[idx].was_quoted
+        let k = lower(pkey)
+        let current = raw[val_start..val_end]
+        let already_redacted = current == "[redacted]" || current == "\"[redacted]\""
+        if targets_contain_key(targets, k, "") {
+            pairs[idx].value = quoted("[redacted]")
+            pairs[idx].redacted = true
+            if !already_redacted {
+                let _ = mark_redact_targets(targets, k, "", mut matched_rules)
+                out.push(raw[cursor..val_start])
+                out.push(logfmt_format_value("[redacted]", was_quoted))
+                cursor = val_end
+                project_hits += 1
+                body_hits += 1
+            }
             continue
         }
-        if mask_sensitive {
-            if p.value.as_str() is .Some(text) {
-                if text.starts_with("https://") || text.starts_with("http://") || k == "http.target" {
-                    let clean = route_label(text)
-                    if clean != text {
-                        out.push(raw[cursor..p.val_start])
-                        out.push(clean)
-                        cursor = p.val_end
-                        hits += 1
-                    }
+        if usage_counter(k) && token_count(pairs[idx].value) >= 0 { continue }
+        if sensitive(pkey) || (agent && agent_payload(pkey)) {
+            pairs[idx].value = quoted("[redacted]")
+            pairs[idx].redacted = true
+            if !already_redacted {
+                out.push(raw[cursor..val_start])
+                out.push(logfmt_format_value("[redacted]", was_quoted))
+                cursor = val_end
+                built_in_hits += 1
+                body_hits += 1
+            }
+            continue
+        }
+        if query_attribute(pkey) || k == "db.query.summary" {
+            let is_str = pairs[idx].value.is_str()
+            let orig = pairs[idx].value.as_str() ?? ""
+            let shaped = query_shape(orig)
+            pairs[idx].value = quoted(shaped)
+            pairs[idx].redacted = true
+            if !is_str || orig != shaped {
+                out.push(raw[cursor..val_start])
+                out.push(logfmt_format_value(shaped, was_quoted))
+                cursor = val_end
+                built_in_hits += 1
+                body_hits += 1
+            }
+            continue
+        }
+        let maybe_text = pairs[idx].value.as_str()
+        if maybe_text is .Some(text) {
+            if text.starts_with("https://") || text.starts_with("http://") || k == "http.target" {
+                let clean = route_label(text)
+                if clean != text {
+                    pairs[idx].value = quoted(clean)
+                    pairs[idx].redacted = true
+                    out.push(raw[cursor..val_start])
+                    out.push(logfmt_format_value(clean, was_quoted))
+                    cursor = val_end
+                    built_in_hits += 1
+                    body_hits += 1
                 }
             }
         }
     }
-    if hits == 0 { return raw.clone() }
+    if body_hits == 0 { return raw.clone() }
     out.push(raw[cursor..raw.len()])
     if out.len() > MAX_PARSE_BYTES { "[redacted]" } else { out }
 }
@@ -236,6 +356,7 @@ priv fn mask_logfmt_best_effort(raw: str, targets: Vec<str>, mut hits: i64) -> s
     let cursor: u64 = 0
     let i: u64 = 0
     let n = raw.len()
+    let local_hits: i64 = 0
     while i < n {
         while i < n && (raw.byte(i) == ' ' || raw.byte(i) == '\t' || raw.byte(i) == '\r' || raw.byte(i) == '\n') { i += 1 }
         if i >= n { break }
@@ -245,13 +366,19 @@ priv fn mask_logfmt_best_effort(raw: str, targets: Vec<str>, mut hits: i64) -> s
             while i < n && raw.byte(i) != ' ' && raw.byte(i) != '\t' && raw.byte(i) != '\r' && raw.byte(i) != '\n' { i += 1 }
             continue
         }
-        let key = raw[tok_start..i].clone()
+        let key_end = i
         i += 1
         let val_start = i
+        let was_quoted = false
         if i < n && raw.byte(i) == '"' {
+            was_quoted = true
             i += 1
             while i < n {
-                if raw.byte(i) == '\\' && i + 1 < n { i += 2; continue }
+                if raw.byte(i) == '\\' {
+                    i += 1
+                    if i < n { i = next_char_boundary(raw, i) }
+                    continue
+                }
                 if raw.byte(i) == '"' { i += 1; break }
                 i += 1
             }
@@ -259,75 +386,101 @@ priv fn mask_logfmt_best_effort(raw: str, targets: Vec<str>, mut hits: i64) -> s
             while i < n && raw.byte(i) != ' ' && raw.byte(i) != '\t' && raw.byte(i) != '\r' && raw.byte(i) != '\n' { i += 1 }
         }
         let val_end = i
-        if logfmt_key_ok(key) && targets.contains(lower(key)) {
-            let current = raw[val_start..val_end]
-            if current != "[redacted]" && current != "\"[redacted]\"" {
-                out.push(raw[cursor..val_start])
-                out.push("[redacted]")
-                cursor = val_end
-                hits += 1
+        let key_len = key_end - tok_start
+        if key_len > 0 && key_len <= MAX_PARSE_KEY_BYTES {
+            let key = raw[tok_start..key_end].clone()
+            if logfmt_key_ok(key) && targets.contains(lower(key)) {
+                let current = raw[val_start..val_end]
+                if current != "[redacted]" && current != "\"[redacted]\"" {
+                    out.push(raw[cursor..val_start])
+                    out.push(if was_quoted { "\"[redacted]\"" } else { "[redacted]" })
+                    cursor = val_end
+                    local_hits += 1
+                }
             }
         }
     }
-    if hits == 0 { return raw.clone() }
+    if local_hits == 0 { return raw.clone() }
+    hits += local_hits
     out.push(raw[cursor..n])
     if out.len() > MAX_PARSE_BYTES { "[redacted]" } else { out }
 }
 
-priv fn redact_logfmt_name(raw: str, targets: Vec<str>, mask_sensitive: bool, mut hits: i64) -> str {
-    if parse_logfmt_pairs(raw) is .Some(pairs) {
-        return mask_logfmt_spans(raw, pairs, targets, mask_sensitive, mut hits)
-    }
-    if !targets.is_empty() {
-        return mask_logfmt_best_effort(raw, targets, mut hits)
-    }
-    raw.clone()
-}
-
-priv fn clean_log_json(prefix: str, key: str, value: std.json.Value, depth: u64, mut changed: i64) -> std.json.Value {
-    let full = if prefix.is_empty() { key.clone() } else if key.is_empty() { prefix.clone() } else { "$prefix.$key" }
-    if depth < 16 && (usage_counter(key) || usage_counter(full)) && token_count(value) >= 0 {
-        return value.clone()
-    }
-    if depth >= 16 || sensitive(key) || sensitive(full) {
-        if !(value.as_str_view() is .Some("[redacted]")) { changed += 1 }
+priv fn clean_log_json(prefix: str, key: str, value: std.json.Value, depth: u64, agent: bool,
+    targets: Vec<RedactTarget>, mut matched_rules: Vec<bool>, mut built_in_hits: i64, mut project_hits: i64) -> std.json.Value {
+    let k = lower(key.trim())
+    let full = if prefix.is_empty() { k.clone() } else if k.is_empty() { prefix.clone() } else { "$prefix.$k" }
+    if !k.is_empty() && targets_contain_key(targets, k, full) {
+        if !(value.as_str_view() is .Some("[redacted]")) {
+            let _ = mark_redact_targets(targets, k, full, mut matched_rules)
+            project_hits += 1
+        }
         return quoted("[redacted]")
     }
-    if query_attribute(key) || query_attribute(full) || key == "db.query.summary" || full == "db.query.summary" {
+    if depth < 16 && (usage_counter(k) || usage_counter(full)) && token_count(value) >= 0 {
+        return value.clone()
+    }
+    if depth >= 16 || sensitive(k) || sensitive(full) || (agent && (agent_payload(k) || agent_payload(full))) {
+        if !(value.as_str_view() is .Some("[redacted]")) { built_in_hits += 1 }
+        return quoted("[redacted]")
+    }
+    if query_attribute(k) || query_attribute(full) || k == "db.query.summary" || full == "db.query.summary" {
         let shaped = query_shape(value.as_str() ?? "")
-        if !(value.as_str_view() is .Some(orig) && orig == shaped) { changed += 1 }
+        if !(value.as_str_view() is .Some(orig) && orig == shaped) { built_in_hits += 1 }
         return quoted(shaped)
     }
     if value is .Object { keys, values } {
         let obj = std.json.object()
-        let field_key = get(value, "key")
-        let hidden = sensitive(field_key) || query_attribute(field_key)
+        let field_key = get(value, "key").trim()
+        let fk = lower(field_key)
+        let project_hidden = !fk.is_empty() && targets_contain_key(targets, fk, "")
+        let query_hidden = !project_hidden && (query_attribute(fk) || fk == "db.query.summary")
+        let secret_hidden = !project_hidden && !query_hidden && (sensitive(fk) || (agent && agent_payload(fk)))
         for i in 0..keys.len() {
-            if hidden && keys[i] == "value" {
-                if !(values[i].as_str_view() is .Some("[redacted]")) { changed += 1 }
-                obj.push("value", quoted("[redacted]"))
+            let child_key = keys[i]
+            let ck = lower(child_key.trim())
+            if ck == "value" && (project_hidden || query_hidden || secret_hidden) {
+                if project_hidden {
+                    if !(values[i].as_str_view() is .Some("[redacted]")) {
+                        let _ = mark_redact_targets(targets, fk, "", mut matched_rules)
+                        project_hits += 1
+                    }
+                    obj.push(child_key, quoted("[redacted]"))
+                } else if query_hidden {
+                    let shaped = query_shape(values[i].as_str() ?? "")
+                    if !(values[i].as_str_view() is .Some(orig) && orig == shaped) { built_in_hits += 1 }
+                    obj.push(child_key, quoted(shaped))
+                } else {
+                    if !(values[i].as_str_view() is .Some("[redacted]")) { built_in_hits += 1 }
+                    obj.push(child_key, quoted("[redacted]"))
+                }
             } else {
-                obj.push(keys[i], clean_log_json(full, keys[i], values[i], depth + 1, mut changed))
+                obj.push(child_key, clean_log_json(full, child_key, values[i], depth + 1, agent, targets,
+                    mut matched_rules, mut built_in_hits, mut project_hits))
             }
         }
         return obj.finish()
     }
     if value is .List(xs) {
         let out: Vec<std.json.Value> = []
-        for i in 0..xs.len() { out.push(clean_log_json(prefix, key, xs[i], depth + 1, mut changed)) }
+        for i in 0..xs.len() {
+            out.push(clean_log_json(prefix, key, xs[i], depth + 1, agent, targets,
+                mut matched_rules, mut built_in_hits, mut project_hits))
+        }
         return .List(out.items)
     }
     if value.as_str() is .Some(s) {
-        if s.starts_with("https://") || s.starts_with("http://") || key == "http.target" || full == "http.target" {
+        if s.starts_with("https://") || s.starts_with("http://") || k == "http.target" || full == "http.target" {
             let clean = route_label(s)
-            if clean != s { changed += 1 }
+            if clean != s { built_in_hits += 1 }
             return quoted(clean)
         }
     }
     value.clone()
 }
 
-priv fn flatten_json_pairs(v: std.json.Value, prefix: str, depth: u64, mut out: Vec<ParsedPair>) {
+priv fn flatten_json_pairs(v: std.json.Value, prefix: str, depth: u64, agent: bool,
+    targets: Vec<RedactTarget>, mut out: Vec<ParsedPair>) {
     let .Object { keys, values } = v else { return }
     for i in 0..keys.len() {
         let seg = keys[i].trim()
@@ -336,12 +489,18 @@ priv fn flatten_json_pairs(v: std.json.Value, prefix: str, depth: u64, mut out: 
         if full.len() > MAX_PARSE_KEY_BYTES || !allowed_key(full) { continue }
         let val = values[i]
         if val.is_object() {
-            if depth + 1 < MAX_PARSE_DEPTH { flatten_json_pairs(val, full, depth + 1, mut out) }
+            if depth + 1 < MAX_PARSE_DEPTH { flatten_json_pairs(val, full, depth + 1, agent, targets, mut out) }
             continue
         }
         if val.is_null() || val.is_array() { continue }
         let scalar = if val.as_str() is .Some(text) { quoted(short(text, MAX_PARSE_VALUE_BYTES)) } else { val.clone() }
-        out.push(ParsedPair { key: full, value: scalar })
+        let k = lower(full)
+        let seg_k = lower(seg)
+        let is_redacted = targets_contain_key(targets, seg_k, k) ||
+            is_builtin_sensitive_pair(full, scalar, agent) ||
+            query_attribute(full) || k == "db.query.summary" ||
+            (scalar.as_str_view() is .Some("[redacted]"))
+        out.push(ParsedPair { key: full, value: scalar, redacted: is_redacted })
     }
 }
 
@@ -358,23 +517,37 @@ priv fn normalize_parsed_level(raw: str) -> str {
     }
 }
 
-priv fn build_attrs_json(keys: Vec<str>, values: Vec<std.json.Value>) -> str {
-    let obj = std.json.object()
-    for i in 0..keys.len() { obj.push(keys[i], values[i]) }
-    obj.finish().encode()
+priv fn level_rank(level: str) -> i64 {
+    match lower(level.trim()) {
+        "trace" => 1
+        "debug" => 2
+        "info" => 3
+        "warn" | "warning" => 4
+        "error" | "err" | "critical" => 5
+        "fatal" | "panic" | "emergency" | "alert" => 6
+        _ => 0
+    }
 }
 
-priv fn parse_log_signal(mut s: Signal, r: IngestRule, active_redacts: Vec<IngestRule>) -> ParseOutcome {
+priv fn build_attrs_value(keys: Vec<str>, values: Vec<std.json.Value>) -> std.json.Value {
+    let obj = std.json.object()
+    for i in 0..keys.len() { obj.push(keys[i], values[i]) }
+    obj.finish()
+}
+
+priv fn parse_log_signal_in_pipeline(mut s: Signal, mut attrs_val: std.json.Value, r: IngestRule,
+    redact_targets: Vec<RedactTarget>, existing_agent_ctx: bool, mut matched_rules: Vec<bool>) -> ParseOutcome {
     let out = ParseOutcome {}
     if s.kind != "log" || s.name.len() > MAX_PARSE_BYTES { return out }
     let trimmed = s.name.trim()
     if trimmed.is_empty() || trimmed == "(empty log)" || trimmed == "(structured log)" || trimmed == "[redacted]" {
         return out
     }
-    if s.attrs.contains("\"otel.log.body\"") { return out }
+    if attrs_val.get_view("otel.log.body").is_some() { return out }
     let try_json = r.parse_format == "json" || (r.parse_format == "auto" && trimmed.starts_with("{"))
     let pairs: Vec<ParsedPair> = []
-    let body_masked = false
+    let built_in_hits: i64 = 0
+    let project_hits: i64 = 0
     if try_json {
         if !trimmed.starts_with("{") || !trimmed.ends_with("}") {
             out.malformed = true
@@ -385,28 +558,41 @@ priv fn parse_log_signal(mut s: Signal, r: IngestRule, active_redacts: Vec<Inges
             out.malformed = true
             return out
         }
-        let changed: i64 = 0
-        let cleaned = clean_log_json("", "", parsed, 0, mut changed)
-        flatten_json_pairs(cleaned, "", 0, mut pairs)
-        if pairs.is_empty() {
-            out.malformed = true
-            return out
-        }
-        if changed > 0 {
+        let agent = existing_agent_ctx || json_has_agent_context(parsed, "", 0)
+        let cleaned = clean_log_json("", "", parsed, 0, agent, redact_targets,
+            mut matched_rules, mut built_in_hits, mut project_hits)
+        if built_in_hits > 0 || project_hits > 0 {
             let encoded = cleaned.encode()
             s.name = if encoded.len() > MAX_PARSE_BYTES { "[redacted]" } else { encoded }
-            body_masked = true
+            out.body_masked = true
+        }
+        flatten_json_pairs(cleaned, "", 0, agent, redact_targets, mut pairs)
+        if pairs.is_empty() {
+            out.malformed = true
+            out.affected = out.body_masked
+            return out
         }
     } else {
         let .Some(found) = parse_logfmt_pairs(s.name) else {
             out.malformed = true
             return out
         }
-        let hits: i64 = 0
-        let masked_name = mask_logfmt_spans(s.name, found, [], true, mut hits)
-        if hits > 0 {
+        let agent = existing_agent_ctx
+        if !agent {
+            for p in found {
+                if is_agent_context_key(p.key) { agent = true; break }
+            }
+        }
+        let masked_name = mask_logfmt_spans(s.name, mut found, redact_targets, agent,
+            mut matched_rules, mut built_in_hits, mut project_hits)
+        if built_in_hits > 0 || project_hits > 0 {
             s.name = masked_name
-            body_masked = true
+            out.body_masked = true
+        }
+        for i in 0..found.len() {
+            if found[i].value.as_str() is .Some(text) && text.len() > MAX_PARSE_VALUE_BYTES {
+                found[i].value = quoted(short(text, MAX_PARSE_VALUE_BYTES))
+            }
         }
         pairs = move found
     }
@@ -414,48 +600,55 @@ priv fn parse_log_signal(mut s: Signal, r: IngestRule, active_redacts: Vec<Inges
     // Collapse duplicate keys inside the log line (last value wins) up to MAX_PARSE_FIELDS.
     let dedup_keys: Vec<str> = []
     let dedup_vals: Vec<std.json.Value> = []
+    let dedup_redacted: Vec<bool> = []
     let dedup_idx: Map<str, u64> = Map.new()
     for p in pairs {
         let existing_pos: Option<u64> = try dedup_idx.get(p.key)
         if existing_pos is .Some(pos) {
             dedup_vals[pos] = p.value.clone()
+            dedup_redacted[pos] = p.redacted
         } else if dedup_keys.len() < MAX_PARSE_FIELDS {
             dedup_idx.insert(p.key.clone(), dedup_keys.len())
             dedup_keys.push(p.key.clone())
             dedup_vals.push(p.value.clone())
+            dedup_redacted.push(p.redacted)
         }
     }
     let existing_keys: Vec<str> = []
     let existing_vals: Vec<std.json.Value> = []
+    let existing_val_lens: Vec<u64> = []
     let existing_idx: Map<str, u64> = Map.new()
     let has_otel_severity = false
-    if s.attrs != "{}" {
-        let existing_obj = std.json.Value.parse(s.attrs) ?? .Null
-        if existing_obj is .Object { keys, values } {
-            for i in 0..keys.len() {
-                let k = keys[i]
-                if k == "otel.severity_number" || k == "severity" { has_otel_severity = true }
-                existing_idx.insert(k.clone(), existing_keys.len())
-                existing_keys.push(k.clone())
-                existing_vals.push(values[i].clone())
-            }
+    let total_bytes: u64 = 2
+    if attrs_val is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if k == "otel.severity_number" || k == "severity" { has_otel_severity = true }
+            let kl = quoted(k).encode().len()
+            let vl = values[i].encode().len()
+            total_bytes += (if i > 0 { 1 } else { 0 }) + kl + 1 + vl
+            existing_idx.insert(k.clone(), existing_keys.len())
+            existing_keys.push(k.clone())
+            existing_vals.push(values[i].clone())
+            existing_val_lens.push(vl)
         }
     }
-    let original_count = existing_keys.len()
-    let written_keys: Vec<str> = []
-    let written_vals: Vec<std.json.Value> = []
+    let committed_keys: Vec<str> = []
+    let committed_vals: Vec<std.json.Value> = []
     let changed_attrs = false
+    let budget_full = false
     for i in 0..dedup_keys.len() {
         let key = dedup_keys[i]
-        let raw_val = dedup_vals[i]
-        let clean_val = clean_value(key, raw_val, 0)
-        let is_redacted = sensitive(key) || rule_masks_key(active_redacts, s, key) ||
-            (clean_val.as_str_view() is .Some("[redacted]"))
+        let k = lower(key)
+        let clean_val = dedup_vals[i].clone()
+        let is_redacted = dedup_redacted[i]
         let reserved = reserved_log_attr(key)
         let existing_pos: Option<u64> = try existing_idx.get(key)
-        let is_conflict = reserved || existing_pos.is_some()
+        let identity_conflict = ((k == "session.id" || k == "session_id") && !s.session_id.is_empty()) ||
+            ((k == "utm.campaign" || k == "campaign" || k == "utm_campaign") && !s.campaign.is_empty())
+        let is_conflict = reserved || existing_pos.is_some() || identity_conflict
         let final_key = key.clone()
-        let should_write = false
+        let write_mode: i64 = 0 // 0 = skip, 1 = insert, 2 = overwrite existing_pos
         if is_conflict {
             out.conflicts += 1
             if r.on_conflict == "prefix" {
@@ -463,71 +656,100 @@ priv fn parse_log_signal(mut s: Signal, r: IngestRule, active_redacts: Vec<Inges
                 let pref_pos: Option<u64> = try existing_idx.get(prefixed)
                 if prefixed.len() <= MAX_PARSE_KEY_BYTES && allowed_key(prefixed) && pref_pos.is_none() {
                     final_key = prefixed
-                    should_write = true
+                    write_mode = 1
                 }
             } else if r.on_conflict == "overwrite" && !reserved {
-                if existing_pos is .Some(pos) {
-                    existing_vals[pos] = clean_val.clone()
-                    written_keys.push(final_key.clone())
-                    written_vals.push(clean_val.clone())
-                    changed_attrs = true
-                }
+                if existing_pos.is_some() { write_mode = 2 } else { write_mode = 1 }
             }
         } else {
-            should_write = true
+            write_mode = 1
         }
-        if should_write {
-            existing_idx.insert(final_key.clone(), existing_keys.len())
-            existing_keys.push(final_key.clone())
-            existing_vals.push(clean_val.clone())
-            written_keys.push(final_key.clone())
-            written_vals.push(clean_val.clone())
-            changed_attrs = true
+        if final_key != key {
+            let fk = lower(final_key)
+            if targets_contain_key(redact_targets, fk, "") {
+                if !(clean_val.as_str_view() is .Some("[redacted]")) {
+                    let _ = mark_redact_targets(redact_targets, fk, "", mut matched_rules)
+                }
+                clean_val = quoted("[redacted]")
+                is_redacted = true
+            }
         }
-        if is_redacted { out.redacted += 1 }
-        out.fields.push(ParseFieldSummary { key: final_key, conflict: is_conflict, redacted: is_redacted })
+        let fit = true
+        if write_mode == 1 {
+            if budget_full {
+                fit = false
+            } else {
+                let kl = quoted(final_key).encode().len()
+                let vl = clean_val.encode().len()
+                let delta = (if existing_keys.len() > 0 { 1 } else { 0 }) + kl + 1 + vl
+                if total_bytes + delta <= 65536 {
+                    total_bytes += delta
+                    existing_idx.insert(final_key.clone(), existing_keys.len())
+                    existing_keys.push(final_key.clone())
+                    existing_vals.push(clean_val.clone())
+                    existing_val_lens.push(vl)
+                    committed_keys.push(final_key.clone())
+                    committed_vals.push(clean_val.clone())
+                    changed_attrs = true
+                } else {
+                    budget_full = true
+                    fit = false
+                }
+            }
+        } else if write_mode == 2 {
+            if existing_pos is .Some(pos) {
+                let vl = clean_val.encode().len()
+                let old_vl = existing_val_lens[pos]
+                if total_bytes + vl <= 65536 + old_vl {
+                    total_bytes = total_bytes + vl - old_vl
+                    existing_vals[pos] = clean_val.clone()
+                    existing_val_lens[pos] = vl
+                    committed_keys.push(final_key.clone())
+                    committed_vals.push(clean_val.clone())
+                    changed_attrs = true
+                } else {
+                    fit = false
+                }
+            }
+        }
+        if fit {
+            if is_redacted { out.redacted += 1 }
+            out.fields.push(ParseFieldSummary { key: final_key, conflict: is_conflict, redacted: is_redacted })
+        }
     }
+    let attrs_committed = false
     if changed_attrs {
-        let encoded = build_attrs_json(existing_keys, existing_vals)
+        let next_obj = build_attrs_value(existing_keys, existing_vals)
+        let encoded = next_obj.encode()
         if encoded.len() <= 65536 {
             s.attrs = encoded
-        } else {
-            // Keep as many newly added attributes as fit within the 64 KiB attribute budget.
-            let fit_keys: Vec<str> = []
-            let fit_vals: Vec<std.json.Value> = []
-            for i in 0..original_count {
-                fit_keys.push(existing_keys[i].clone())
-                fit_vals.push(existing_vals[i].clone())
+            attrs_val = next_obj
+            attrs_committed = true
+        }
+    }
+    if attrs_committed {
+        for i in 0..committed_keys.len() {
+            let k = lower(committed_keys[i])
+            let v = string(committed_vals[i])
+            if v.is_empty() || v == "[redacted]" || !no_lines(v) { continue }
+            if (k == "session.id" || k == "session_id") && v.len() <= 128 && (s.session_id.is_empty() || r.on_conflict == "overwrite") {
+                s.session_id = v.clone()
             }
-            for i in original_count..existing_keys.len() {
-                fit_keys.push(existing_keys[i].clone())
-                fit_vals.push(existing_vals[i].clone())
-                let candidate = build_attrs_json(fit_keys, fit_vals)
-                if candidate.len() > 65536 {
-                    let _ = fit_keys.pop() ?? ""
-                    let _ = fit_vals.pop() ?? .Null
-                    break
+            if (k == "utm.campaign" || k == "campaign" || k == "utm_campaign") && v.len() <= 128 && (s.campaign.is_empty() || r.on_conflict == "overwrite") {
+                s.campaign = v.clone()
+            }
+            if !has_otel_severity && (k == "level" || k == "severity") {
+                let norm = normalize_parsed_level(v)
+                if !norm.is_empty() {
+                    let cur_rank = level_rank(s.level)
+                    let next_rank = level_rank(norm)
+                    if lower(s.level) == "info" || next_rank > cur_rank {
+                        s.level = norm
+                    }
                 }
             }
-            let fallback = build_attrs_json(fit_keys, fit_vals)
-            if fallback.len() <= 65536 { s.attrs = fallback }
         }
     }
-    for i in 0..written_keys.len() {
-        let k = lower(written_keys[i])
-        let v = string(written_vals[i])
-        if v.is_empty() || v == "[redacted]" || !no_lines(v) { continue }
-        if (k == "session.id" || k == "session_id") && v.len() <= 128 && (s.session_id.is_empty() || r.on_conflict == "overwrite") {
-            s.session_id = v.clone()
-        }
-        if (k == "utm.campaign" || k == "campaign" || k == "utm_campaign") && v.len() <= 128 && (s.campaign.is_empty() || r.on_conflict == "overwrite") {
-            s.campaign = v.clone()
-        }
-        if !has_otel_severity && (k == "level" || k == "severity") {
-            let norm = normalize_parsed_level(v)
-            if !norm.is_empty() { s.level = norm }
-        }
-    }
-    out.affected = changed_attrs || body_masked
+    out.affected = attrs_committed || out.body_masked
     out
 }
