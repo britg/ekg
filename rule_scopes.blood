@@ -1,0 +1,137 @@
+namespace ekg
+
+priv fn rule_metrics() -> Vec<str> {
+    names("error_pct errors p95_ms uptime_pct requests signals events clicks failed_posts heartbeats social logs pageviews metric_latest metric_avg metric_sum social_latest social_delta post_total post_delta")
+}
+
+priv fn rules_query() -> sql.Query {
+    sql"""
+        SELECT r.*,coalesce(s.source,'') AS source,coalesce(s.signal_name,'') AS signal_name,
+            coalesce(s.campaign,'') AS campaign,coalesce(s.attr_key,'') AS attr_key,
+            coalesce(s.attr_val,'') AS attr_val,coalesce(s.group_label,'') AS group_label,
+            coalesce(s.span_scope,'') AS span_scope,coalesce(s.track_id,0) AS track_id
+        FROM rules r LEFT JOIN rule_scopes s ON r.id=s.rule_id
+        """
+}
+
+priv fn rule_filter(rule: Rule, w: Window) -> Filter {
+    Filter { project: rule.project.clone(), source: rule.source.clone(), name: rule.signal_name.clone(),
+        campaign: rule.campaign.clone(), attr_key: rule.attr_key.clone(), attr_val: rule.attr_val.clone(),
+        group_label: rule.group_label.clone(), start:w.start, end:w.end-1 }
+}
+
+priv fn scope_rule(mut r: Rule, v: std.json.Value) fails { Invalid } {
+    r.source = get(v,"source").trim()
+    r.signal_name = get(v,"signal_name").trim()
+    r.campaign = get(v,"campaign").trim()
+    r.attr_key = get(v,"attr_key").trim()
+    r.attr_val = get(v,"attr_val")
+    r.group_label = get(v,"group_label")
+    r.span_scope = get(v,"span_scope")
+    r.track_id = integer(v,"track_id",0)
+    if r.source.len()>256 || r.signal_name.len()>512 || r.campaign.len()>128 || !no_lines(r.source) ||
+       !no_lines(r.signal_name) || !no_lines(r.campaign) || !no_lines(r.attr_val) || !no_lines(r.group_label) {
+        fail Invalid { reason: "Use short, single-line scope values" }
+    }
+    validate_filter(rule_filter(r,Window { start:0,end:1 }))?
+    if !r.span_scope.is_empty() && (!names("root all").contains(r.span_scope) || !names("p95_ms requests error_pct").contains(r.metric)) {
+        fail Invalid { reason: "Set span_scope to root or all for latency, request or request error rate rules" }
+    }
+    if r.metric.starts_with("post_") {
+        if r.track_id<1 || !post_metric_names().contains(r.signal_name) {
+            fail Invalid { reason: "Use a track_id and signal_name from ekg_post_stats" }
+        }
+        if !r.source.is_empty() || !r.campaign.is_empty() || !r.attr_key.is_empty() || !r.group_label.is_empty() {
+            fail Invalid { reason: "A post counter is scoped by tracking id and counter name only" }
+        }
+    } else if r.track_id != 0 { fail Invalid { reason: "Set track_id only for post_total or post_delta" } }
+    if (r.metric.starts_with("metric_") || r.metric.starts_with("social_")) && (r.source.is_empty() || r.signal_name.is_empty()) {
+        fail Invalid { reason: "Choose a source and signal_name to evaluate a single series" }
+    }
+}
+
+priv fn rule_scope_summary(r: Rule) -> str {
+    let target: Vec<str> = []
+    if !r.source.is_empty() { target.push(r.source.clone()) }
+    if r.track_id>0 { target.push("Tracked post #${r.track_id}") }
+    if !r.signal_name.is_empty() { target.push(r.signal_name.clone()) }
+    if !r.campaign.is_empty() { target.push("Campaign ${r.campaign}") }
+    if !r.attr_key.is_empty() { target.push("${r.attr_key}=${first(r.attr_val,"*")}") }
+    if !r.group_label.is_empty() { target.push("Group ${short(r.group_label,100)}") }
+    if r.span_scope == "all" { target.push("All spans") }
+    if target.is_empty() { return "Project" }
+    std.text.join(target," · ")
+}
+
+priv fn scope_fields(r: Rule) -> str {
+    let fields = "${hidden("source",r.source)}${hidden("signal_name",r.signal_name)}${hidden("campaign",r.campaign)}"
+    fields.push("${hidden("attr_key",r.attr_key)}${hidden("attr_val",r.attr_val)}${hidden("group_label",r.group_label)}")
+    fields.push(hidden("span_scope",r.span_scope))
+    if r.track_id>0 { fields.push(hidden("track_id","${r.track_id}")) }
+    fields
+}
+
+@derive(sql.Row,Copy)
+priv struct RuleValue { value: f64 }
+
+priv fn evaluate(rule: Rule, t: i64) -> Option<f64> needs { sql.Db } fails { sql.Error } {
+    let w = Window { start:t-rule.minutes*MINUTE, end:t+1 }
+    let metric = rule.metric
+    let conditions = signal_where(rule_filter(rule,w))
+    if metric == "post_total" || metric == "post_delta" {
+        let query = sql"""
+            SELECT cast(m.total AS REAL) AS value FROM post_metrics m JOIN tracked_posts p ON m.track_id=p.id
+            WHERE p.project=${rule.project} AND m.track_id=${rule.track_id} AND m.name=${rule.signal_name}
+              AND m.at_ms>=${w.start} AND m.at_ms<${w.end}
+            """
+        let last = sql"$query ORDER BY m.at_ms DESC LIMIT 1".scalar_opt<f64>()? ?? return .None
+        if metric == "post_total" { return .Some(last) }
+        let first_two = sql"$query ORDER BY m.at_ms LIMIT 2".query_as<RuleValue>()?
+        if first_two.len()<2 { return .None }
+        return .Some(last-first_two[0].value)
+    }
+    if metric.starts_with("metric_") || metric.starts_with("social_") {
+        let kind = if metric.starts_with("metric_") { "metric" } else { "social" }
+        let query = sql"FROM signals WHERE $conditions AND kind=$kind"
+        if metric == "metric_avg" { return sql"SELECT avg(value) $query".scalar_opt<f64>()? }
+        if metric == "metric_sum" { return sql"SELECT sum(value) $query".scalar_opt<f64>()? }
+        let last = sql"SELECT value $query ORDER BY at_ms DESC,id DESC LIMIT 1".scalar_opt<f64>()? ?? return .None
+        if metric != "social_delta" { return .Some(last) }
+        let base = sql"SELECT value $query ORDER BY at_ms,id LIMIT 2".query_as<RuleValue>()?
+        if base.len()<2 { return .None }
+        return .Some(last-base[0].value)
+    }
+    if names("error_pct requests p95_ms").contains(metric) {
+        conditions = sql"$conditions AND kind='span'"
+        if rule.span_scope != "all" { conditions = sql"$conditions AND parent_id=''" }
+    }
+    if metric == "error_pct" {
+        return sql"""
+            SELECT 100.0*count(*) FILTER (WHERE level IN ('error','fatal'))/nullif(count(*),0) FROM signals WHERE $conditions
+            """.scalar_opt<f64>()?
+    }
+    if metric == "uptime_pct" {
+        return sql"""
+            SELECT 100.0*count(*) FILTER (WHERE level!='error')/nullif(count(*),0) FROM signals WHERE $conditions AND kind='check'
+            """.scalar_opt<f64>()?
+    }
+    conditions = match metric {
+        "errors" => sql"$conditions AND level IN ('error','fatal')"
+        "events" => sql"$conditions AND kind='event'"
+        "logs" => sql"$conditions AND kind='log'"
+        "pageviews" => sql"$conditions AND kind='pageview'"
+        "clicks" => sql"$conditions AND kind='click'"
+        "social" => sql"$conditions AND kind='social'"
+        "failed_posts" => sql"$conditions AND kind='post' AND level='error'"
+        "heartbeats" => sql"$conditions AND kind='heartbeat'"
+        "signals" | "requests" | "p95_ms" => conditions
+        _ => return .None
+    }
+    let n = sql"SELECT count(*) FROM signals WHERE $conditions".scalar<i64>()?
+    if metric == "p95_ms" {
+        if n==0 { return .None }
+        let rank = (n*95+99)/100-1
+        return sql"SELECT value FROM signals WHERE $conditions ORDER BY value LIMIT 1 OFFSET $rank".scalar_opt<f64>()?
+    }
+    .Some(n.to_f64())
+}

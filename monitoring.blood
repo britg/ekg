@@ -10,6 +10,8 @@ priv struct Monitor {
 priv struct Rule {
     id: i64, project: str, name: str, metric: str, direction: str, threshold: f64,
     minutes: i64, next_ms: i64, active: i64,
+    source: str = "", signal_name: str = "", campaign: str = "", attr_key: str = "", attr_val: str = "",
+    group_label: str = "", span_scope: str = "", track_id: i64 = 0,
 }
 
 @derive(sql.Row, std.Json)
@@ -25,7 +27,8 @@ priv fn monitors(project: str) -> Vec<Monitor> needs { sql.Db } fails { sql.Erro
 }
 
 priv fn rules(project: str) -> Vec<Rule> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM rules WHERE project=$project ORDER BY name".query_as<Rule>()?
+    let select = rules_query()
+    sql"$select WHERE r.project=$project ORDER BY r.name".query_as<Rule>()?
 }
 
 priv fn incidents(project: str) -> Vec<Incident> needs { sql.Db } fails { sql.Error } {
@@ -52,49 +55,38 @@ priv fn define_rule(project: str, v: std.json.Value, t: i64) -> Rule fails { Inv
     let metric = get(v, "metric")
     let minutes = integer(v, "minutes", 5)
     let direction = first(get(v, "direction"), "above")
-    let threshold = decimal(v, "threshold", -1.0)
+    let threshold = field(v,"threshold").as_f64() ?? fail Invalid { reason: "Use a numeric threshold" }
+    let signed = metric.starts_with("metric_") || metric == "post_delta" || metric == "social_delta"
     if name.is_empty() || name.len() > 80 || !no_lines(name) { fail Invalid { reason: "Give the rule a short name" } }
     if direction != "above" && direction != "below" { fail Invalid { reason: "Choose above or below" } }
-    if minutes < 1 || minutes > 10080 || !std.f64.is_finite(threshold) || threshold < 0.0 {
-        fail Invalid { reason: "Choose a non-negative threshold and a 1–10080 minute window" }
+    if minutes < 1 || minutes > 10080 || !std.f64.is_finite(threshold) || !signed && threshold < 0.0 {
+        fail Invalid { reason: "Choose a valid threshold and a 1–10080 minute window" }
     }
-    if !(metric == "error_pct" || metric == "errors" || metric == "p95_ms" || metric == "requests" ||
-         metric == "signals" || metric == "events" || metric == "clicks" || metric == "social" ||
-         metric == "uptime_pct" || metric == "failed_posts" || metric == "heartbeats") {
-        fail Invalid { reason: "Unknown alert metric" }
-    }
-    Rule { id: 0, project: project.clone(), name, metric, direction, threshold, minutes, next_ms: t, active: 1 }
+    if !rule_metrics().contains(metric) { fail Invalid { reason: "Unknown alert metric" } }
+    let rule = Rule { id: 0, project: project.clone(), name, metric, direction, threshold, minutes, next_ms: t, active: 1 }
+    scope_rule(mut rule,v)?
+    rule
 }
 
 priv fn add_rule(project: str, v: std.json.Value, t: i64) -> Rule needs { sql.Db } fails { sql.Error, Invalid } {
     let rule = define_rule(project,v,t)?
-    let r = sql"""
-        INSERT OR IGNORE INTO rules(project,name,metric,direction,threshold,minutes,next_ms)
-        VALUES($project,${rule.name},${rule.metric},${rule.direction},${rule.threshold},${rule.minutes},$t) RETURNING *
-        """.returning_opt<Rule>()?
-    r ?? fail Invalid { reason: "Rule name already in use" }
-}
-
-priv fn transition(tx: sql.Tx, project: str, name: str, detail: str, firing: bool, t: i64, notify: bool)
-    needs { sql.Db } fails { sql.Error } {
-    let existing = tx.scalar_opt<i64>(sql"SELECT id FROM incidents WHERE project=$project AND name=$name AND closed_ms=0 LIMIT 1")?
-    if firing == existing.is_some() { return }
-    let id = if existing is .Some(n) {
-        let _ = tx.exec(sql"UPDATE incidents SET closed_ms=$t WHERE id=$n AND closed_ms=0")?
-        n
-    } else {
-        tx.returning_one<Id>(sql"""
-            INSERT INTO incidents(project,name,detail,opened_ms) VALUES($project,$name,$detail,$t) RETURNING id
-            """)?.id
-    }
-    let label = if firing { "opened" } else { "resolved" }
-    let _ = tx.exec(sql"""
-        INSERT OR IGNORE INTO routed_notices(project,account,network,incident_id,transition,created_ms,next_ms)
-        SELECT project,account,network,$id,$label,$t,$t FROM alert_routes WHERE project=$project
-        """)?
-    if notify {
-        let _ = tx.exec(sql"INSERT INTO notices(incident_id,transition,next_ms) VALUES($id,$label,$t)")?
-    }
+    sql.tx_write({ mut tx =>
+        if rule.track_id>0 {
+            let exists = tx.scalar<i64>(sql"SELECT count(*) FROM tracked_posts WHERE project=$project AND id=${rule.track_id}")?
+            if exists == 0 { fail Invalid { reason: "Choose a tracked post in this project" } }
+        }
+        let result = tx.returning_opt<Id>(sql"""
+            INSERT OR IGNORE INTO rules(project,name,metric,direction,threshold,minutes,next_ms)
+            VALUES($project,${rule.name},${rule.metric},${rule.direction},${rule.threshold},${rule.minutes},$t) RETURNING id
+            """)?
+        let id = result ?? fail Invalid { reason: "Rule name already in use" }
+        let _ = tx.exec(sql"""
+            INSERT INTO rule_scopes(rule_id,source,signal_name,campaign,attr_key,attr_val,group_label,span_scope,track_id)
+            VALUES(${id.id},${rule.source},${rule.signal_name},${rule.campaign},${rule.attr_key},${rule.attr_val},
+                   ${rule.group_label},${rule.span_scope},${rule.track_id})
+            """)?
+        Rule { id:id.id, ..rule.clone() }
+    })?
 }
 
 priv fn change_watch(project: str, kind: str, id: i64, action: str, t: i64, notify: bool)
@@ -153,47 +145,22 @@ priv fn check_one(t: i64, notify: bool) -> bool needs { sql.Db, std.sys.Clock, s
                 INSERT INTO signals(project,at_ms,kind,source,name,level,value,unit,trace_id,span_id,parent_id,session_id,campaign,attrs)
                 VALUES(${m.project},$t,'check',${m.name},$detail,$level,$elapsed,'ms',$trace_id,$span_id,'','','',$attrs)
                 """)?
-            if ok || failures >= 2 { transition(tx, m.project, "Uptime · ${m.name}", detail, !ok, t, notify)? }
+            if ok || failures >= 2 { transition(tx, m.project, "Uptime · ${m.name}", detail, !ok, t, notify,WatchScope { source:m.name.clone(),monitor_id:m.id })? }
         }
     })?
     true
 }
 
-priv fn evaluate(rule: Rule, t: i64) -> Option<f64> needs { sql.Db } fails { sql.Error } {
-    let w = Window { start: t - rule.minutes * MINUTE, end: t + 1 }
-    let c = totals(rule.project, w)?
-    let x: f64 = match rule.metric {
-        "requests" => c.requests.to_f64()
-        "signals" => c.signals.to_f64()
-        "errors" => c.errors.to_f64()
-        "events" => c.events.to_f64()
-        "clicks" => c.clicks.to_f64()
-        "social" => c.social.to_f64()
-        "uptime_pct" if c.checks > 0 => percentage(c.checks - c.down, c.checks)
-        "error_pct" if c.requests > 0 => percentage(c.failed, c.requests)
-        "p95_ms" if c.requests > 0 => quantile(rule.project, w, c.requests, 95)?
-        "failed_posts" => sql"""
-            SELECT count(*) FROM signals WHERE project=${rule.project} AND kind='post' AND level='error'
-            AND at_ms>=${w.start} AND at_ms<${w.end}
-            """.scalar<i64>()?.to_f64()
-        "heartbeats" => sql"""
-            SELECT count(*) FROM signals WHERE project=${rule.project} AND kind='heartbeat'
-            AND at_ms>=${w.start} AND at_ms<${w.end}
-            """.scalar<i64>()?.to_f64()
-        _ => return .None
-    }
-    .Some(x)
-}
-
 priv fn evaluate_one(t: i64, notify: bool) -> bool needs { sql.Db } fails { sql.Error } {
-    let .Some(rule) = sql"SELECT * FROM rules WHERE active=1 AND next_ms<=$t ORDER BY next_ms,id LIMIT 1".query_opt<Rule>()? else { return false }
+    let select = rules_query()
+    let .Some(rule) = sql"$select WHERE r.active=1 AND r.next_ms<=$t ORDER BY r.next_ms,r.id LIMIT 1".query_opt<Rule>()? else { return false }
     let value = evaluate(rule, t)?
     sql.tx_write({ mut tx =>
         let n = tx.exec(sql"UPDATE rules SET next_ms=${t + MINUTE} WHERE id=${rule.id} AND active=1 AND next_ms=${rule.next_ms}")?
         if n == 1 && value is .Some(x) {
             let fired = breached(rule,x)
-            let detail = "${rule.metric} ${fmt(x, 2)} · ${rule.direction} ${rule.threshold} over ${rule.minutes}m"
-            transition(tx, rule.project, "Rule · ${rule.name}", detail, fired, t, notify)?
+            let detail = "${rule_scope_summary(rule)} · ${rule.metric} ${fmt(x, 2)} · ${rule.direction} ${rule.threshold} over ${rule.minutes}m"
+            transition(tx, rule.project, "Rule · ${rule.name}", detail, fired, t, notify,WatchScope { source:rule.source.clone(),rule_id:rule.id })?
         }
     })?
     true
@@ -208,6 +175,10 @@ priv fn notify_one(address: str, t: i64) -> bool needs { sql.Db, Transport } fai
         SELECT * FROM notices WHERE state='pending' AND next_ms<=$t ORDER BY next_ms,id LIMIT 1
         """.query_opt<Notice>()? else { return false }
     let incident = sql"SELECT * FROM incidents WHERE id=${task.incident_id}".query_one<Incident>()?
+    if notice_muted(incident,t)? {
+        let _ = sql"UPDATE notices SET next_ms=${t+MINUTE} WHERE id=${task.id} AND state='pending'".exec()?
+        return true
+    }
     let body = """
         {"event":${j(task.transition)},"incident":${std.json.encode(incident)}}
         """

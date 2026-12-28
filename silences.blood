@@ -1,0 +1,154 @@
+namespace ekg
+
+@derive(sql.Row,std.Json)
+priv struct Silence {
+    id: i64, project: str, source: str, rule_id: i64, monitor_id: i64,
+    reason: str, created_ms: i64, starts_ms: i64, until_ms: i64, ended_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct WatchScope { source: str = "", rule_id: i64 = 0, monitor_id: i64 = 0 }
+
+@derive(sql.Row,std.Json)
+priv struct Suppression {
+    incident_id: i64, name: str, silence_id: i64, transition: str, at_ms: i64, resumed_ms: i64,
+}
+
+priv fn silences(project: str, t: i64, limit: i64) -> Vec<Silence> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT * FROM silences WHERE project=$project
+        ORDER BY (ended_ms=0 AND until_ms>$t) DESC,starts_ms DESC,id DESC LIMIT $limit
+        """.query_as<Silence>()?
+}
+
+priv fn suppressions(project: str, limit: i64) -> Vec<Suppression> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT m.*,i.name FROM muted_transitions m JOIN incidents i ON i.id=m.incident_id
+        WHERE i.project=$project ORDER BY m.at_ms DESC,m.incident_id DESC LIMIT $limit
+        """.query_as<Suppression>()?
+}
+
+priv fn add_silence(project: str, v: std.json.Value, t: i64) -> Silence needs { sql.Db, std.sys.Fs } fails { sql.Error,Invalid } {
+    let rule = integer(v,"rule_id",0)
+    let monitor = integer(v,"monitor_id",0)
+    let source = get(v,"source").trim()
+    let reason = get(v,"reason").trim()
+    if reason.is_empty() || reason.len()>256 || !no_lines(reason) { fail Invalid { reason: "Provide a brief reason for muting notifications" } }
+    if !no_lines(source) || source.len()>256 || rule<0 || monitor<0 ||
+       rule>0 && monitor>0 || !source.is_empty() && (rule>0 || monitor>0) {
+        fail Invalid { reason: "Choose only one monitor, rule or source, or omit all three to mute the project" }
+    }
+    if v.get_view("rule_id").is_some() && rule<=0 || v.get_view("monitor_id").is_some() && monitor<=0 {
+        fail Invalid { reason: "Use a positive monitor or rule id" }
+    }
+    let tz = get(v,"timezone")
+    let local = get(v,"scheduled_at")
+    let until = get(v,"until")
+    let start = if local.is_empty() { t } else { local_schedule(local,tz)? }
+    let minutes = integer(v,"minutes",30)
+    if minutes<1 || minutes>10080 || !until.is_empty() && v.get_view("minutes").is_some() {
+        fail Invalid { reason: "Set either minutes (1–10080) or until" }
+    }
+    let end = if until.is_empty() { start+minutes*MINUTE } else { local_schedule(until,tz)? }
+    if start<t-MINUTE || start>t+366*DAY || end<=start || end<=t || end>start+7*DAY || end>MAX_TIME {
+        fail Invalid { reason: "Schedule a future maintenance window, at most one week long, in the next year" }
+    }
+    sql.tx_write({ mut tx =>
+        if rule>0 && tx.scalar<i64>(sql"SELECT count(*) FROM rules WHERE project=$project AND id=$rule")?==0 {
+            fail Invalid { reason: "No rule with that id in this project" }
+        }
+        if monitor>0 && tx.scalar<i64>(sql"SELECT count(*) FROM monitors WHERE project=$project AND id=$monitor")?==0 {
+            fail Invalid { reason: "No monitor with that id in this project" }
+        }
+        tx.returning_one<Silence>(sql"""
+            INSERT INTO silences(project,source,rule_id,monitor_id,reason,created_ms,starts_ms,until_ms)
+            VALUES($project,$source,$rule,$monitor,$reason,$t,$start,$end) RETURNING *
+            """)?
+    })?
+}
+
+priv fn end_silence(project: str,id: i64,t: i64) -> Silence needs { sql.Db } fails { sql.Error,Invalid } {
+    let row = sql"""
+        UPDATE silences SET ended_ms=$t WHERE project=$project AND id=$id AND ended_ms=0 AND until_ms>$t RETURNING *
+        """.returning_opt<Silence>()?
+    row ?? fail Invalid { reason: "Choose an active or scheduled silence in this project" }
+}
+
+priv fn active_silence(tx: sql.Tx, project: str, scope: WatchScope, t: i64)
+    -> Option<Silence> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<Silence>(sql"""
+        SELECT * FROM silences WHERE project=$project AND ended_ms=0 AND starts_ms<=$t AND until_ms>$t
+            AND (source='' OR source=${scope.source}) AND (rule_id=0 OR rule_id=${scope.rule_id})
+            AND (monitor_id=0 OR monitor_id=${scope.monitor_id}) ORDER BY until_ms DESC,id DESC LIMIT 1
+        """)?
+}
+
+priv fn incident_scope(tx: sql.Tx,id: i64) -> WatchScope needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<WatchScope>(sql"SELECT * FROM incident_scopes WHERE incident_id=$id")? ?? WatchScope {}
+}
+
+priv fn notice_muted(i: Incident,t: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx({ mut tx =>
+        active_silence(tx,i.project,incident_scope(tx,i.id)?,t)?.is_some()
+    })?
+}
+
+priv fn queue_change(tx: sql.Tx, project: str, id: i64, label: str, t: i64, notify: bool)
+    needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        INSERT OR IGNORE INTO routed_notices(project,account,network,incident_id,transition,created_ms,next_ms)
+        SELECT project,account,network,$id,$label,$t,$t FROM alert_routes WHERE project=$project
+        """)?
+    if notify {
+        let _ = tx.exec(sql"INSERT OR IGNORE INTO notices(incident_id,transition,next_ms) VALUES($id,$label,$t)")?
+    }
+}
+
+priv fn transition(tx: sql.Tx, project: str, name: str, detail: str, firing: bool, t: i64, notify: bool,
+    target: WatchScope = WatchScope {}) needs { sql.Db } fails { sql.Error } {
+    let current = tx.query_opt<Incident>(sql"SELECT * FROM incidents WHERE project=$project AND name=$name AND closed_ms=0 LIMIT 1")?
+    if !firing && current.is_none() { return }
+    let id: i64 = 0
+    let scope = target.clone()
+    if current is .Some(event) {
+        id = event.id
+        scope = incident_scope(tx,id)?
+        let waiting = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM muted_transitions WHERE incident_id=$id AND transition='opened' AND resumed_ms=0
+            """)? > 0
+        if firing {
+            if !waiting || event.ack_ms>0 || active_silence(tx,project,scope,t)?.is_some() { return }
+            let _ = tx.exec(sql"UPDATE muted_transitions SET resumed_ms=$t WHERE incident_id=$id AND transition='opened'")?
+            queue_change(tx,project,id,"opened",t,notify)?
+            return
+        }
+        let _ = tx.exec(sql"UPDATE incidents SET closed_ms=$t WHERE id=$id AND closed_ms=0")?
+        if waiting {
+            let _ = tx.exec(sql"""
+                INSERT OR IGNORE INTO muted_transitions(incident_id,silence_id,transition,at_ms)
+                SELECT incident_id,silence_id,'resolved',$t FROM muted_transitions WHERE incident_id=$id AND transition='opened'
+                """)?
+            return
+        }
+    } else {
+        id = tx.returning_one<Id>(sql"""
+            INSERT INTO incidents(project,name,detail,opened_ms) VALUES($project,$name,$detail,$t) RETURNING id
+            """)?.id
+        let _ = tx.exec(sql"""
+            INSERT INTO incident_scopes(incident_id,source,rule_id,monitor_id)
+            VALUES($id,${scope.source},${scope.rule_id},${scope.monitor_id})
+            """)?
+    }
+    let label = if firing { "opened" } else { "resolved" }
+    if active_silence(tx,project,scope,t)? is .Some(muted) {
+        let _ = tx.exec(sql"""
+            INSERT OR IGNORE INTO muted_transitions(incident_id,silence_id,transition,at_ms) VALUES($id,${muted.id},$label,$t)
+            """)?
+        if !firing {
+            let _ = tx.exec(sql"UPDATE notices SET state='cancelled' WHERE incident_id=$id AND state='pending'")?
+            let _ = tx.exec(sql"UPDATE routed_notices SET state='cancelled' WHERE incident_id=$id AND state='pending'")?
+        }
+        return
+    }
+    queue_change(tx,project,id,label,t,notify)?
+}
