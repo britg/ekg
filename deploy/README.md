@@ -42,6 +42,14 @@ unset ACCOUNT_TOKEN
 
 The project argument selects data. Authorization keys are instance-wide. Give unrelated owners separate deployments. The public marketing site does not proxy personal telemetry. `/healthz` reports process readiness. `/status` and `/status.json` are off by default. Enabling them publishes monitor names and results for the default project.
 
+## Public website capture
+
+Register each exact website origin with `ekg browser add` on the collector host. Do this only for sites you control and after choosing a consent flow. Permit the collector in that site's `script-src` and `connect-src` directives.
+
+- Public script and browser writes use `GET /b/CODE/v1.js` and `POST /b/CODE/events`. Pass through `Origin`, `Sec-GPC` and `DNT`. Never attach a collector key. Preserve the response's exact origin and avoid shared caching.
+- Rate-limit incoming requests separately. The app's site budget limits accepted events. The public adapter uses JSON in `text/plain` with at most 16 events and 16 KiB per batch. Site codes and incoming data are untrusted. Use a private network or a separate restricted route for the dashboard, MCP, media management and OTLP where possible.
+- Review reverse-proxy logging for IP addresses, paths and query strings. Verify with a fresh `ekg browser snippet --code CODE` check URL and compare the ID with `ekg browser list`.
+
 ## Local HTTPS rehearsal
 
 Use an isolated Compose project on loopback. These settings keep the listener local and ask Caddy to use its local certificate authority.

@@ -95,6 +95,29 @@ ekg integrations --json
 
 Agents can preview a post, save drafts and inspect the schedule. Scheduling a post through MCP requires explicit confirmation and an idempotency key. Check each destination before retrying a delivery with an uncertain outcome.
 
+## Connect a website
+
+In **Web analytics**, register an exact origin you control, or use the setup MCP profile. For a deployed site, point `EKG_ORIGIN` at the collector’s public HTTPS origin. Use a distinct public code for each site. Choose storage after reviewing the site’s privacy requirements.
+
+```sh
+ekg browser add --project shop --code store --origin https://shop.example
+ekg browser snippet --project shop --code store
+ekg browser list --project shop
+ekg browser report --project shop --code store --breakdown-by landing_page
+ekg browser change --project shop --code store --action pause
+```
+
+1. Install the returned script on that origin after permission. Allow the collector origin in `script-src` and `connect-src` if the app enforces a content security policy. The JavaScript adapter runs on the instrumented site. All ingestion, storage, analysis and serving run in the Blood binary.
+2. Open this run’s `check_url` within 30 minutes. Check for the matching `check_id` in `ekg browser list`. If needed, place the check query on another instrumented page. The test records no visit. Use `--action resume` to reactivate a paused site.
+3. Confirm a real page view. Call `window.ekg.track('signup')` on successful signup. Mark a specific click with `data-ekg-event="try_demo"`. Stable names are short slugs. An optional second argument allows `plan`, `variant` or a 32-character lowercase hexadecimal `trace_id`. Pass `window.ekg.session()` to your own server on relevant requests and attach it as `session.id` on spans or `session_id` on product events. Never use this value for authentication.
+4. Compare sessions and actions by landing page, referring host, campaign, link, UTM source or device. Check the number of observations beside each timing percentile. Some measurements arrive when the page is hidden. Use `window.ekg.vital('inp', milliseconds)` to send an INP value from your web performance library.
+
+**Privacy and trust**
+
+- Default memory mode keeps a random session per document, including single-page navigation. Opt into `--storage tab` at registration for [sessionStorage](https://developer.mozilla.org/en-US/docs/Web/API/Window/sessionStorage) across page loads. Sessions rotate after 30 minutes idle or 24 hours. Cookie and localStorage identifiers are never created. The adapter respects [Global Privacy Control](https://developer.mozilla.org/en-US/docs/Web/API/Navigator/globalPrivacyControl) and Do Not Track.
+- After login, `window.ekg.identify('opaque-user', {group:'opaque-team'})` applies to later events in the current document. Pass `visitor` only with permission. Call `window.ekg.reset()` on logout. No raw query strings, fragments, input text, exception messages, IP addresses or user agents are persisted by the browser collector. Selected UTM slugs, `ekg_link`, a referring hostname and sanitized route labels can be stored. **Keep personal data and credentials out of URLs, paths, slugs and IDs.** The route filter cannot recognize every sensitive segment. Review proxy logs separately.
+- A site code is public. [Origin checks](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS) restrict browser requests. Other clients can forge telemetry. Keep the ingest key server-side, limit requests at the edge and treat `browser.CODE` as untrusted. Each active site accepts 600 signals per minute by default, configured with `--per-minute`. A batch is limited to 16 signals and 16 KiB. Network failures, privacy controls and throttling may reduce counts.
+
 ## Measure activation and returns
 
 In **Campaigns**, follow **Funnel** to see who reached each step, how long it took and whether errors occurred along the way. Test with a separate project.
