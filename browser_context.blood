@@ -12,7 +12,7 @@ priv struct BrowserParent {
 @derive(sql.Row)
 priv struct BrowserChild {
     id:i64,at_ms:i64,trace_id:str,span_id:str,parent_id:str,session_id:str,campaign:str,user_id:str,
-    user_alias:str,session_attr:str,session_alias:str,
+    user_alias:str,session_attr:str,session_alias:str,utm:str,campaign_attr:str,campaign_alias:str,
 }
 
 priv struct BrowserEdges {
@@ -24,6 +24,7 @@ priv struct BrowserEdges {
 priv fn browser_origin() -> sql.Query {
     sql"""
         kind='request' AND session_id<>''
+        AND json_type(attrs,'$$."ekg.identity.masked"') IS NULL
         AND source='browser.'||json_extract(attrs,'$$."browser.site"')
         AND json_extract(attrs,'$$."browser.network.propagated"')=1
         """
@@ -44,7 +45,11 @@ priv fn correlated_parent(parent:BrowserParent,s:BrowserChild) -> bool {
     if !s.session_id.is_empty() && s.session_id!=parent.session_id {return false}
     if !s.session_attr.is_empty() && s.session_attr!=parent.session_id {return false}
     if !s.session_alias.is_empty() && s.session_alias!=parent.session_id {return false}
-    if !s.campaign.is_empty() && !parent.campaign.is_empty() && s.campaign!=parent.campaign {return false}
+    let campaign=first(parent.campaign,first(s.campaign,first(s.utm,s.campaign_attr)))
+    if campaign=="[redacted]" || s.campaign_alias=="[redacted]" {return false}
+    if !s.campaign.is_empty() && s.campaign!=campaign || !s.utm.is_empty() && s.utm!=campaign {return false}
+    if !s.campaign_attr.is_empty() && s.campaign_attr!=campaign {return false}
+    if !s.campaign_alias.is_empty() && !campaign.is_empty() && s.campaign_alias!=campaign {return false}
     if !s.user_id.is_empty() && !s.user_alias.is_empty() && s.user_id!=s.user_alias {return false}
     let user=first(s.user_id,s.user_alias)
     if !user.is_empty() && (!opaque_id(user) || !parent.user_id.is_empty() && user!=parent.user_id) {return false}
@@ -92,19 +97,24 @@ priv fn scoped_edges(tx:sql.Tx,project:str,w:Window,filter:sql.Query) -> Browser
     let rows=tx.query_as<BrowserChild>(sql"""
         $wanted
         SELECT id,at_ms,trace_id,span_id,
-            CASE WHEN kind='span' AND ((${is_server_span_sql()}) OR
-                coalesce(json_extract(attrs,'$$."otel.span.kind"'),'') IN ('',0,'0','SPAN_KIND_UNSPECIFIED','unspecified'))
+            CASE WHEN kind='span' AND json_type(attrs,'$$."ekg.identity.masked"') IS NULL
+                AND coalesce(json_type(attrs,'$$."otel.span.kind"'),'null') IN ('text','integer','null')
+                AND ((${is_server_span_sql()}) OR
+                coalesce(json_extract(attrs,'$$."otel.span.kind"'),'') IN ('',0,'0','SPAN_KIND_UNSPECIFIED','UNSPECIFIED','unspecified'))
                 THEN parent_id ELSE '' END AS parent_id,
             session_id,campaign,
             ${browser_identity("$.\"user.id\"")} AS user_id,${browser_identity("$.user_id")} AS user_alias,
-            ${browser_identity("$.\"session.id\"")} AS session_attr,${browser_identity("$.session_id")} AS session_alias
+            ${browser_identity("$.\"session.id\"")} AS session_attr,${browser_identity("$.session_id")} AS session_alias,
+            ${browser_identity("$.\"utm.campaign\"")} AS utm,${browser_identity("$.campaign")} AS campaign_attr,
+            ${browser_identity("$.utm_campaign")} AS campaign_alias
         FROM signals WHERE project=$project AND $match_trace AND span_id<>''
             AND ((kind='span' AND ((at_ms>=${w.start} AND at_ms<${w.end} AND parent_id IN $ids) OR span_id IN $ids))
-              OR ((at_ms<${w.start-5*MINUTE} OR at_ms>=${w.end+5*MINUTE}) AND (${browser_origin()}) AND span_id IN $ids))
+              OR (kind='request' AND span_id IN $ids))
         """)?
     for s in rows {
         let key="${s.trace_id}${s.span_id}"
-        if (try index.get(key)).is_ok() {ambiguous.insert(key)}
+        let i=index.get(key) ?? continue
+        if graph.parents[i].id!=s.id {ambiguous.insert(key)}
     }
     for s in rows {
         if s.at_ms<w.start || s.at_ms>=w.end || s.parent_id.is_empty() || s.parent_id==s.span_id {continue}
@@ -124,10 +134,6 @@ priv fn filtered_edges(tx:sql.Tx,project:str,w:Window,scope:sql.Query) -> Browse
         """)?
 }
 
-priv fn read_browser_edges(project:str,w:Window) -> BrowserEdges needs {sql.Db} fails {sql.Error} {
-    sql.tx_with(.ReadOnly,{mut tx => browser_edges(tx,project,w)?})?
-}
-
 priv fn parent_session(edges:BrowserEdges,id:i64,current:str) -> str {
     if !current.is_empty() {return current.clone()}
     let i=edges.by_span.get(id) ?? return ""
@@ -144,19 +150,19 @@ priv fn parent_user(edges:BrowserEdges,id:i64,current:str) -> str {
 @derive(sql.Row)
 priv struct OccurrenceIdentity {id:i64,at_ms:i64,session_id:str,user_id:str}
 
-priv fn link_issue_visits(mut win:IssueWindowStats,mut extra:Vec<str>,edges:BrowserEdges,scope:sql.Query)
+priv fn link_issue_visits(tx:sql.Tx,mut win:IssueWindowStats,mut extra:Vec<str>,edges:BrowserEdges,scope:sql.Query)
     needs {sql.Db} fails {sql.Error} {
     let visits=std.Set.new<str>()
     let users=std.Set.new<str>()
     let cursor=MAX_TIME
     let before:i64=0
     while true {
-        let rows=sql"""
+        let rows=tx.query_as<OccurrenceIdentity>(sql"""
             SELECT s.id,s.at_ms,s.session_id,coalesce(u.uid,'') AS user_id
             FROM signals s LEFT JOIN signal_users u ON u.signal_id=s.id AND u.project=s.project
             WHERE $scope AND (s.at_ms<$cursor OR (s.at_ms=$cursor AND s.id<$before))
             ORDER BY s.at_ms DESC,s.id DESC LIMIT 8192
-            """.query_as<OccurrenceIdentity>()?
+            """)?
         for r in rows {
             cursor=r.at_ms
             before=r.id
