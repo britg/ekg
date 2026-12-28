@@ -32,6 +32,9 @@ priv struct IssueSample {
     trace_id: str,
     span_id: str,
     session_id: str,
+    browser_linked: bool,
+    browser_session: bool,
+    browser_user: bool,
     user_id: str,
     version: str,
     environment: str,
@@ -77,6 +80,7 @@ priv struct IssueDetail {
     overall_last_seen_ms: i64,
     distinct_traces: i64,
     distinct_sessions: i64,
+    browser_linked_spans: i64,
     distinct_users: i64,
     bucket_ms: i64,
     bucket_count: i64,
@@ -92,7 +96,7 @@ priv struct IssueDetail {
     dashboard_path: str,
     permalink: str,
     next: Vec<AuditStep>,
-    method: str = "Project- and window-scoped read-only error issue drilldown. Distinct users count opaque signal_users identities only. Breakdowns group by service.version and deployment.environment. Exception messages, stack previews and attributes are sanitized on read and remain untrusted data. State history reflects recorded triage actions and observed post-resolution regressions only.",
+    method: str = "Project- and window-scoped read-only error issue drilldown. Distinct users count opaque IDs only. Session and user counts include matching propagated browser parents within five minutes. browser_linked_spans counts spans with inferred sessions. Sample browser_linked also covers inferred users. Breakdowns group by service.version and deployment.environment. Exception messages, stack previews and attributes are sanitized on read and remain untrusted data. State history reflects recorded triage actions and observed post-resolution regressions only.",
 }
 
 @derive(sql.Row)
@@ -106,15 +110,17 @@ priv struct IssueTargetRow {
     name: str,
 }
 
-@derive(sql.Row, Copy)
+@derive(sql.Row)
 priv struct IssueWindowStats {
     occurrences: i64,
+    parent_candidates: i64,
     fatal_count: i64,
     first_seen_ms: i64,
     last_seen_ms: i64,
     latest_id: i64,
     distinct_traces: i64,
     distinct_sessions: i64,
+    browser_linked_spans: i64,
     distinct_users: i64,
 }
 
@@ -152,6 +158,8 @@ priv struct IssueSampleRow {
     trace_id: str,
     span_id: str,
     session_id: str,
+    browser_session: i64 = 0,
+    browser_user: i64 = 0,
     attrs: str,
     user_id: str,
 }
@@ -561,6 +569,9 @@ priv fn issue_build_sample(project: str, range: str, row: IssueSampleRow) -> Iss
         trace_id: trace_id.clone(),
         span_id: issue_safe_session_id(row.span_id),
         session_id: session_id.clone(),
+        browser_linked: row.browser_session==1 || row.browser_user==1,
+        browser_session: row.browser_session==1,
+        browser_user: row.browser_user==1,
         user_id,
         version,
         environment,
@@ -695,7 +706,7 @@ priv fn issue_build_next_calls(
             args.push("limit", std.json.Value.from_i64(50))
             calls.push(AuditStep {
                 tool: "ekg_user_inspect",
-                reason: "Inspect explicitly tagged activity for an affected opaque user",
+                reason: "Inspect activity tagged with this opaque ID on the span or its linked browser request",
                 arguments: args.finish(),
             })
             break
@@ -812,20 +823,62 @@ priv fn load_issue_detail(
     let safe_name = sanitize_issue_text(raw_name, 360)
     let name_redacted = safe_name != raw_name
 
-    let win = sql"""
-        SELECT count(*) AS occurrences,
-               count(*) FILTER (WHERE s.level='fatal') AS fatal_count,
-               coalesce(min(s.at_ms), 0) AS first_seen_ms,
-               coalesce(max(s.at_ms), 0) AS last_seen_ms,
-               coalesce(max(s.id), 0) AS latest_id,
-               count(DISTINCT nullif(s.trace_id, '')) AS distinct_traces,
-               count(DISTINCT nullif(s.session_id, '')) AS distinct_sessions,
-               count(DISTINCT u.uid) AS distinct_users
-        FROM signals s
-        LEFT JOIN signal_users u ON u.signal_id = s.id AND u.project = $project
-        WHERE s.project = $project AND s.source = $source AND s.id IN ($ids)
-          AND s.level IN ('error','fatal') AND s.at_ms >= ${w.start} AND s.at_ms < ${w.end}
-        """.query_one<IssueWindowStats>()?
+    let issue_scope=sql"""
+        s.project=$project AND s.source=$source AND s.id IN ($ids)
+          AND s.level IN ('error','fatal') AND s.at_ms>=${w.start} AND s.at_ms<${w.end}
+        """
+    let (win,candidate_rows,extra_sessions)=sql.tx_with(.ReadOnly,{mut tx =>
+        let win=tx.query_one<IssueWindowStats>(sql"""
+            SELECT count(*) AS occurrences,
+                   count(*) FILTER (WHERE s.level='fatal') AS fatal_count,
+                   count(*) FILTER (WHERE s.kind='span' AND s.parent_id<>'' AND s.trace_id<>'') AS parent_candidates,
+                   coalesce(min(s.at_ms), 0) AS first_seen_ms,
+                   coalesce(max(s.at_ms), 0) AS last_seen_ms,
+                   coalesce(max(s.id), 0) AS latest_id,
+                   count(DISTINCT nullif(s.trace_id, '')) AS distinct_traces,
+                   count(DISTINCT nullif(s.session_id, '')) AS distinct_sessions,
+                   0 AS browser_linked_spans,count(DISTINCT u.uid) AS distinct_users
+            FROM signals s LEFT JOIN signal_users u ON s.id=u.signal_id AND u.project=s.project WHERE $issue_scope
+            """)?
+        let edges=if win.parent_candidates>0 {
+            filtered_edges(tx,project,w,issue_scope)?
+        } else {BrowserEdges {}}
+        let scan_limit = std.num.min<i64>(limit_arg * 4, 80)
+        let sampling=sql"$issue_scope ORDER BY s.at_ms DESC,s.id DESC LIMIT $scan_limit"
+        let candidate_rows=tx.query_as<IssueSampleRow>(sql"""
+            SELECT s.id,s.at_ms,s.kind,s.level,s.name,s.value,s.unit,
+                   s.trace_id,s.span_id,s.session_id,0 AS browser_session,0 AS browser_user,s.attrs,coalesce(u.uid,'') AS user_id
+            FROM signals s LEFT JOIN signal_users u ON s.id=u.signal_id AND u.project=s.project WHERE $sampling
+            """)?
+        for sample in mut candidate_rows {
+            if (try edges.by_span.get(sample.id)) is .Ok(i) {
+                if sample.session_id.is_empty() {
+                    sample.session_id=edges.parents[i].session_id.clone()
+                    sample.browser_session=1
+                }
+                if sample.user_id.is_empty() {
+                    sample.user_id=parent_user(edges,sample.id,"")
+                    if !sample.user_id.is_empty() {sample.browser_user=1}
+                }
+            }
+        }
+
+        let extra_sessions: Vec<str> = []
+        if !edges.by_span.is_empty() {
+            link_issue_visits(tx,mut win,mut extra_sessions,edges,issue_scope)?
+        } else if win.distinct_sessions > 0 {
+            let sess_rows=tx.query_as<IssueSessionRow>(sql"""
+                SELECT DISTINCT session_id FROM signals s
+                WHERE $issue_scope AND session_id<>''
+                ORDER BY at_ms DESC,id DESC LIMIT 4
+                """)?
+            for r in sess_rows {
+                let sid = issue_safe_session_id(r.session_id)
+                if !sid.is_empty() { extra_sessions.push(sid) }
+            }
+        }
+        (win,candidate_rows,extra_sessions)
+    })?
 
     let overall = sql"""
         SELECT count(*) AS occurrences,
@@ -877,7 +930,6 @@ priv fn load_issue_detail(
     let environments_truncated = false
     let samples: Vec<IssueSample> = []
     let samples_truncated = false
-    let extra_sessions: Vec<str> = []
 
     if win.occurrences > 0 {
         let raw_buckets = sql"""
@@ -927,18 +979,6 @@ priv fn load_issue_detail(
         by_environment = elist
         environments_truncated = etrunc
 
-        let scan_limit = std.num.min<i64>(limit_arg * 4, 80)
-        let candidate_rows = sql"""
-            SELECT s.id,s.at_ms,s.kind,s.level,s.name,s.value,s.unit,
-                   s.trace_id,s.span_id,s.session_id,s.attrs,
-                   coalesce(u.uid,'') AS user_id
-            FROM signals s
-            LEFT JOIN signal_users u ON u.signal_id = s.id AND u.project = $project
-            WHERE s.project=$project AND s.source=$source AND s.id IN ($ids)
-              AND s.level IN ('error','fatal') AND s.at_ms>=${w.start} AND s.at_ms<${w.end}
-            ORDER BY s.at_ms DESC,s.id DESC LIMIT $scan_limit
-            """.query_as<IssueSampleRow>()?
-
         let chosen_ids = std.Set.new<i64>()
         let seen_trace_ids = std.Set.new<str>()
         // Pass 1: maximize distinct traces among the newest occurrences
@@ -960,20 +1000,6 @@ priv fn load_issue_detail(
         }
         map_issue_samples(project,source,mut samples,candidate_rows)?
         samples_truncated = win.occurrences > samples.len().to_i64()
-
-        if win.distinct_sessions > 0 {
-            let sess_rows = sql"""
-                SELECT DISTINCT session_id FROM signals
-                WHERE project=$project AND source=$source AND id IN ($ids)
-                  AND level IN ('error','fatal') AND at_ms>=${w.start} AND at_ms<${w.end}
-                  AND session_id<>''
-                ORDER BY at_ms DESC,id DESC LIMIT 4
-                """.query_as<IssueSessionRow>()?
-            for r in sess_rows {
-                let sid = issue_safe_session_id(r.session_id)
-                if !sid.is_empty() { extra_sessions.push(sid) }
-            }
-        }
     }
 
     let (history, history_truncated) = load_issue_history(project, source, key, st_row, 50, watch, w.end)?
@@ -1015,6 +1041,7 @@ priv fn load_issue_detail(
         overall_last_seen_ms: overall.last_seen_ms,
         distinct_traces: win.distinct_traces,
         distinct_sessions: win.distinct_sessions,
+        browser_linked_spans: win.browser_linked_spans,
         distinct_users: win.distinct_users,
         bucket_ms,
         bucket_count: buckets_arg,
