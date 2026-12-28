@@ -1,0 +1,220 @@
+namespace ekg
+
+@derive(sql.Row,std.Json)
+priv struct InboxItem {
+    id:i64, project:str, account:str, network:str, platform:str, track_id:i64,
+    remote_id:str, root_id:str, parent_id:str, kind:str, author:str, body:str, url:str,
+    campaign:str, state:str, created_ms:i64, imported_ms:i64,
+}
+
+@derive(sql.Row,std.Json)
+priv struct InboxFeed {
+    id:i64, project:str, account:str, track_id:i64, minutes:i64,
+    checked_ms:i64, success_ms:i64, next_ms:i64, status:i64, error:str,
+    received:i64, added:i64, truncated:i64,
+}
+
+priv struct FeedSource {
+    profile:Account, track_id:i64=0, remote:str="", campaign:str="",
+}
+
+priv fn feed_source(cfg:Settings,project:str,profile:str,track_id:i64) -> FeedSource
+    needs { sql.Db,std.sys.Fs } fails { sql.Error,Invalid } {
+    if cfg.demo { fail Invalid { reason:"Network sync is disabled in the demo" } }
+    if track_id<0 || track_id==0 && profile.is_empty() { fail Invalid { reason:"Choose an account or a tracked post id" } }
+    let key=profile.clone()
+    let remote=""
+    let campaign=""
+    let network=""
+    let platform=""
+    if track_id>0 {
+        let row=sql"SELECT * FROM tracked_posts WHERE project=$project AND active=1 AND id=$track_id".query_opt<Tracked>()?
+        let p=row ?? fail Invalid { reason:"Choose an active tracked post" }
+        if !key.is_empty() && p.account!=key { fail Invalid { reason:"That post belongs to a different account" } }
+        key=p.account
+        remote=p.remote_id
+        campaign=p.campaign
+        network=p.network
+        platform=p.platform
+    }
+    let a=account(connected(cfg,project)?,project,key) ?? fail Invalid { reason:"Account disconnected" }
+    if track_id>0 && (network!=a.network || platform!=post_platform(a)) {
+        fail Invalid { reason:"The original account is no longer available" }
+    }
+    if !listens(a,track_id>0) {
+        fail Invalid { reason:if track_id>0 { "This profile has no post comments endpoint" }
+                            else { "No profile inbox. Try track_id from ekg_post_stats for individual posts." } }
+    }
+    if a.expired { fail Invalid { reason:reconnect_hint(a) } }
+    if a.secret.is_empty() && (needs_secret(a) || a.network=="bluesky" && track_id==0) {
+        fail Invalid { reason:"Store the account credential on the collector host to read this inbox" }
+    }
+    if track_id>0 { let _=post_identifier(a,remote)? }
+    FeedSource {profile:a,track_id,remote,campaign}
+}
+
+priv fn inbox_watch(cfg:Settings,project:str,v:std.json.Value,t:i64) -> InboxFeed
+    needs { sql.Db,std.sys.Fs } fails { sql.Error,Invalid } {
+    let minutes=integer(v,"minutes",-1)
+    let id=integer(v,"track_id",0)
+    let key=get(v,"account")
+    if minutes==0 {
+        let updated=sql"""
+            UPDATE inbox_feeds SET minutes=0,next_ms=0,status=CASE WHEN status=-1 THEN 0 ELSE status END
+            WHERE project=$project AND track_id=$id AND (account=$key OR ($key='' AND $id>0)) RETURNING *
+            """.returning_opt<InboxFeed>()?
+        return updated ?? fail Invalid { reason:"Unknown inbox feed" }
+    }
+    let source=feed_source(cfg,project,key,id)?
+    let minimum:i64=if source.profile.network=="bluesky" && id==0 { 30 } else { 5 }
+    if minutes<minimum || minutes>10080 { fail Invalid { reason:"Use $minimum to 10080 minutes, or 0 to pause" } }
+    sql.tx_write({mut tx =>
+        require_google_connection(tx,project,source.profile,t)?
+        tx.returning_one<InboxFeed>(sql"""
+            INSERT INTO inbox_feeds(project,account,track_id,minutes,next_ms) VALUES($project,${source.profile.id},$id,$minutes,$t)
+            ON CONFLICT(project,account,track_id) DO UPDATE SET minutes=$minutes,
+                next_ms=CASE WHEN status=-1 THEN next_ms ELSE $t END RETURNING *
+            """)?
+    })?
+}
+
+priv fn insert_comments(mut tx:sql.Tx,project:str,source:FeedSource,rows:Vec<Comment>,t:i64,cutoff:i64,backfill:bool=false) -> i64
+    needs { sql.Db } fails { sql.Error } {
+    let a=source.profile
+    let platform=post_platform(a)
+    let n:i64=0
+    let signals:Vec<Signal> = []
+    let fresh:i64=0
+    let latest:i64=0
+    let latest_time:i64=0
+    let keys=if rows.is_empty() { InboxAuthorSalt { salt:"", self_key:"", binding:"" } } else { ensure_inbox_salt(tx,project,a,t,source.track_id>0)? }
+    for row in rows {
+        let state=if backfill && row.created_ms>0 && row.created_ms<t-DAY { "read" } else { "unread" }
+        let id=tx.returning_opt<Id>(sql"""
+            INSERT INTO inbox_items(project,account,network,platform,track_id,remote_id,root_id,parent_id,kind,author,body,url,campaign,created_ms,imported_ms,state)
+            VALUES($project,${a.id},${a.network},$platform,${source.track_id},${row.remote_id},${row.root_id},${row.parent_id},
+                 ${row.kind},${row.author},${row.body},${row.url},${source.campaign},${row.created_ms},$t,$state)
+            ON CONFLICT(project,account,remote_id) DO NOTHING RETURNING id
+            """)?
+        if id is .Some(item) {
+            n+=1
+            save_inbox_author(tx,project,a,source.remote,item.id,row,keys)?
+            if state=="unread" && (row.created_ms>0 && row.created_ms>=t-DAY || !backfill && row.created_ms==0) {
+                fresh+=1
+                if row.created_ms>=latest_time {latest_time=row.created_ms;latest=item.id}
+            }
+            if row.created_ms>0 && row.created_ms>=cutoff && row.created_ms<=t {
+                let attrs="{\"inbox_id\":${item.id},\"track_id\":${source.track_id},\"platform\":${j(platform)}}"
+                signals.push(Signal {project:project.clone(),kind:"conversation",source:a.id.clone(),name:row.kind.clone(),
+                    campaign:source.campaign.clone(),at_ms:row.created_ms,value:1.0,attrs})
+            }
+        } else {
+            // An account notification and its tracked post can refer to the same reply.
+            let updated=tx.returning_opt<InboxItem>(sql"""
+                UPDATE inbox_items SET author=${row.author},body=${row.body},url=${row.url},
+                    root_id=CASE WHEN root_id='' OR (track_id=0 AND ${source.track_id}>0) THEN ${row.root_id} ELSE root_id END,
+                    parent_id=CASE WHEN parent_id='' THEN ${row.parent_id} ELSE parent_id END,
+                    track_id=CASE WHEN track_id=0 THEN ${source.track_id} ELSE track_id END,
+                    campaign=CASE WHEN ${source.track_id}>0 AND (track_id=0 OR track_id=${source.track_id}) THEN ${source.campaign} ELSE campaign END
+                WHERE project=$project AND account=${a.id} AND remote_id=${row.remote_id} AND state<>'expired'
+                RETURNING *
+                """)?
+            if updated is .Some(saved) {
+                let replay=row.clone()
+                replay.root_id=saved.root_id.clone()
+                replay.parent_id=saved.parent_id.clone()
+                save_inbox_author(tx,project,a,source.remote,saved.id,replay,keys)?
+            }
+        }
+    }
+    if fresh>0 {
+        queue_social(tx,SocialNotice {project:project.clone(),topic:"inbox",subject:a.id.clone(),key:"inbox-$latest",
+            transition:"inbox_received",inbox_id:latest,total:fresh},t)?
+    }
+    if !signals.is_empty() { insert_batch(mut tx,signals)? }
+    n
+}
+
+priv fn inbox_feeds(project:str,key:str,track:i64) -> Vec<InboxFeed> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT * FROM inbox_feeds WHERE project=$project AND ($key='' OR account=$key) AND ($track=0 OR track_id=$track)
+        ORDER BY minutes>0 DESC,id DESC LIMIT 200
+        """.query_as<InboxFeed>()?
+}
+
+priv fn inbox_filter_query(v:std.json.Value) -> sql.Query {
+    let campaign=get(v,"campaign")
+    let kind=get(v,"kind")
+    let q=get(v,"q").trim()
+    let track=integer(v,"track_id",0)
+    sql"""
+        ($track=0 OR track_id=$track) AND ($kind='' OR kind=$kind) AND ($campaign='' OR campaign=$campaign)
+        AND ($q='' OR instr(lower(body),lower($q))>0 OR (
+            NOT (lower(trim(author)) LIKE 'urn:li:%' OR lower(trim(author)) LIKE 'did:%'
+                OR (platform='x' AND trim(author) NOT GLOB '*[^0-9]*'))
+            AND instr(lower(author),lower($q))>0))
+        """
+}
+
+priv fn inbox_read_through(project:str,v:std.json.Value) -> str needs { sql.Db } fails { sql.Error,Invalid } {
+    let id=integer(v,"id",0)
+    let key=get(v,"account")
+    let where=inbox_filter_query(v)
+    let n=sql.tx_write({ mut tx =>
+        let row=tx.scalar_opt<i64>(sql"""
+            SELECT id FROM inbox_items WHERE project=$project AND account=$key AND id=$id AND state<>'expired' AND $where
+            """)?
+        if row.is_none() { fail Invalid { reason:"Choose an inbox item from this account matching all filters as the upper bound" } }
+        tx.exec(sql"""
+            UPDATE inbox_items SET state='read' WHERE project=$project AND account=$key AND id<=$id AND state='unread' AND $where
+            """)?
+    })?
+    "{\"account\":${j(key)},\"through_id\":$id,\"changed\":$n}"
+}
+
+priv fn inbox_rows(project:str,v:std.json.Value,limit:i64) -> Vec<InboxItem> needs { sql.Db } fails { sql.Error,Invalid } {
+    let state=first(get(v,"state"),"active")
+    if !names("active all unread read archived").contains(state) {
+        fail Invalid { reason:"Choose active, all, unread, read or archived" }
+    }
+    let key=get(v,"account")
+    let where=inbox_filter_query(v)
+    let before=integer(v,"before",0)
+    let id=integer(v,"id",0)
+    sql"""
+        SELECT * FROM inbox_items WHERE project=$project AND state<>'expired'
+        AND ($state='all' OR ($state='active' AND state IN ('unread','read')) OR state=$state)
+        AND ($id=0 OR id=$id) AND ($before=0 OR id<$before) AND ($key='' OR account=$key)
+        AND $where ORDER BY id DESC LIMIT $limit
+        """.query_as<InboxItem>()?
+}
+
+priv fn inbox_page(project:str,v:std.json.Value,limit:i64,accounts:Option<Vec<Account>> = .None) -> str needs { sql.Db } fails { sql.Error,Invalid } {
+    let rows=inbox_rows(project,v,limit+1)?
+    let page:Vec<InboxEntry> = []
+    let used:u64=0
+    let last:i64=0
+    for row in rows {
+        if page.len()>=limit.to_u64() || used>=200000 { break }
+        used+=row.body.len()+row.author.len()+row.url.len()+1024
+        last=row.id
+        page.push(inbox_entry(row,accounts)?)
+    }
+    let cursor=if rows.len()>page.len() { last } else { 0 }
+    let unread=sql"SELECT count(*) FROM inbox_items WHERE project=$project AND state='unread'".scalar<i64>()?
+    """
+    {"count":${page.len()},"next_before":$cursor,"project_unread":$unread,"untrusted_content":true,"items":${std.json.encode(page)}}
+    """
+}
+
+priv fn inbox_change(project:str,id:i64,action:str) -> InboxItem needs { sql.Db } fails { sql.Error,Invalid } {
+    let state=match action {
+        "read" | "unread" => action.clone()
+        "archive" => "archived"
+        _ => fail Invalid { reason:"Choose read, unread or archive" }
+    }
+    let row=sql"""
+        UPDATE inbox_items SET state=$state WHERE project=$project AND id=$id AND state<>'expired' RETURNING *
+        """.returning_opt<InboxItem>()?
+    inbox_public(row ?? fail Invalid { reason:"Unknown inbox id" })
+}

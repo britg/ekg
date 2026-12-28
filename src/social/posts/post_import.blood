@@ -1,0 +1,596 @@
+namespace ekg
+
+priv const IMPORT_MAX_PAGES:i64 = 10
+priv const IMPORT_RUN_CAP:i64 = 100
+priv const IMPORT_CURSOR_TTL:i64 = DAY
+priv const IMPORT_CLAIM_TTL:i64 = 2 * MINUTE
+priv const IMPORT_SEEN_CAP:u64 = 200
+
+@derive(sql.Row)
+priv struct CounterRow { name:str, total:i64 }
+
+@derive(sql.Row)
+priv struct ImportRunRow {
+    project:str, account:str, binding:str, cursor_hash:str, provider_cursor:str, seen_cursors:str,
+    pages_done:i64, scanned_total:i64, added_total:i64, refreshed_total:i64, skipped_total:i64,
+    awaiting_total:i64, oldest_published_ms:i64, stop_reason:str, stop_detail:str, retry_after_ms:i64,
+    claim_token:str, claim_until_ms:i64, started_ms:i64, updated_ms:i64, expires_ms:i64,
+}
+
+@derive(std.Json,Copy)
+priv struct ImportProgress {
+    pages:i64=0, scanned:i64=0, added:i64=0, refreshed:i64=0, skipped:i64=0,
+    awaiting_metrics:i64=0, oldest_published_ms:i64=0,
+}
+
+@derive(std.Json)
+priv struct ImportResult {
+    account:str, scanned:i64=0, added:i64=0, refreshed:i64=0, skipped:i64=0,
+    track_ids:Vec<i64> = [], cached:bool=false, awaiting_metrics:i64=0,
+    pages_fetched:i64=0, has_more:bool=false, next_cursor:str="",
+    stop_reason:str="", stop_detail:str="", retry_after_ms:i64=0,
+    resumed:bool=false, progress:ImportProgress=ImportProgress {},
+}
+
+priv struct ImportResumeSummary {
+    account:str, pages:i64, scanned:i64, added:i64, refreshed:i64, skipped:i64,
+    oldest_published_ms:i64, stop_reason:str, stop_detail:str, retry_after_ms:i64,
+    updated_ms:i64, running:bool,
+}
+
+priv struct ClaimedImport {
+    ok:bool=false, error:str="", lease:str="", started_ms:i64=0,
+    cursor:ProviderCursor=ProviderCursor {}, seen:Vec<str> = [],
+    progress:ImportProgress=ImportProgress {}, active_token:str="",
+}
+
+priv fn import_token() -> str needs { std.sys.Random } fails { Invalid } {
+    let raw=token() catch { _ => fail Invalid {reason:"Unable to create import cursor"} }
+    "imp_$raw"
+}
+
+priv fn import_binding(project:str,a:Account,origin:str) -> str {
+    let cred=if a.managed && a.renewable && !a.grant_identity.is_empty() {
+        "grant:${a.grant_identity}"
+    } else {
+        "secret:${content_digest(a.secret)}"
+    }
+    let mg=if a.managed { "1" } else { "0" }
+    let rn=if a.renewable { "1" } else { "0" }
+    let ro=if a.read_only { "1" } else { "0" }
+    let an=if a.analytics { "1" } else { "0" }
+    content_digest("$project\u{0}${a.id}\u{0}${a.network}\u{0}${a.actor}\u{0}${a.channel}\u{0}$origin\u{0}${a.version}\u{0}${a.subject_id}\u{0}$mg\u{0}$rn\u{0}$ro\u{0}$an\u{0}$cred")
+}
+
+priv fn active_import_account(cfg:Settings,project:str,a:Account,origin:str,binding:str) -> Option<Account>
+    needs { sql.Db,std.sys.Fs } fails { sql.Error } {
+    let fresh=account(connected(cfg,project)?,project,a.id) ?? return .None
+    if !can_import(fresh) || fresh.expired || (needs_secret(fresh) && fresh.secret.is_empty()) { return .None }
+    let resolved=import_origin(fresh) ?? return .None
+    if resolved!=origin || !std.crypto.ct_eq(import_binding(project,fresh,resolved),binding) { return .None }
+    .Some(fresh)
+}
+
+priv fn decode_seen_cursors(raw:str) -> Vec<str> {
+    let data=std.json.Value.parse(raw) ?? return []
+    let out:Vec<str> = []
+    for item in items(data) {
+        if item.as_str() is .Some(s) && !s.is_empty() && out.len()<IMPORT_SEEN_CAP { out.push(s) }
+    }
+    out
+}
+
+priv fn encode_seen_cursors(list:Vec<str>) -> str {
+    let start=if list.len()>IMPORT_SEEN_CAP { list.len()-IMPORT_SEEN_CAP } else { 0 }
+    let trimmed:Vec<str> = []
+    for i in start..list.len() { trimmed.push(list[i].clone()) }
+    std.json.encode(trimmed)
+}
+
+priv fn same_counters(tx:sql.Tx,track_id:i64,at_ms:i64,incoming:Vec<Counter>) -> bool
+    needs { sql.Db } fails { sql.Error } {
+    let saved=tx.query_as<CounterRow>(sql"""
+        SELECT name,total FROM post_metrics WHERE track_id=$track_id AND at_ms=$at_ms ORDER BY name
+        """)?
+    if saved.len()!=incoming.len() { return false }
+    for c in incoming {
+        let matched=for s in saved { if s.name==c.name && s.total==c.total { break true } } else { false }
+        if !matched { return false }
+    }
+    true
+}
+
+priv fn store_import(mut tx:sql.Tx,project:str,a:Account,post:ImportedPost,t:i64,run_started_ms:i64,mut result:ImportResult)
+    needs { sql.Db } fails { sql.Error } {
+    let existing=tx.query_opt<Tracked>(sql"""
+        SELECT * FROM tracked_posts WHERE project=$project AND account=${a.id}
+            AND remote_id IN (${post.remote_id},${post.alias}) ORDER BY active,id LIMIT 1
+        """)?
+    let first_ms=if post.published_ms>0 { post.published_ms } else { post.captured_ms }
+    let next=next_post_check(a,first_ms,t,0)
+    let measured=if post.counters.is_empty() { 0 } else { post.captured_ms }
+    let status:i64=if measured==0 { 0 } else { 200 }
+    let checked=if measured==0 { 0 } else { t }
+    if measured==0 && a.sync_minutes>0 { next=t }
+    let platform=post_platform(a)
+    let id=if existing is .Some(saved) {
+        if saved.active==0 || saved.status== -1 || saved.network!=a.network || saved.platform!=platform { return }
+        if post.published_ms>0 { save_publication(mut tx,saved.id,post.published_ms,"provider")? }
+        if saved.success_ms>=measured { return }
+        // Avoid duplicating readings for overlapping pages or retries within the same import run.
+        if (saved.success_ms>0 && saved.success_ms>=run_started_ms) || (saved.checked_ms>0 && saved.checked_ms>=run_started_ms) { return }
+        if saved.success_ms>0 {
+            let pub_ms=if post.published_ms>0 { post.published_ms } else {
+                tx.scalar_opt<i64>(sql"SELECT published_ms FROM post_publications WHERE track_id=${saved.id}")? ?? 0
+            }
+            let crosses_24h=pub_ms>0 && saved.success_ms<pub_ms+DAY && measured>=pub_ms+DAY
+            if !crosses_24h && same_counters(tx,saved.id,saved.success_ms,post.counters)? {
+                let _=tx.exec(sql"UPDATE tracked_posts SET checked_ms=$t WHERE id=${saved.id} AND status<>-1")?
+                return
+            }
+        }
+        let _=tx.exec(sql"""
+            UPDATE tracked_posts SET checked_ms=$t,success_ms=${post.captured_ms},status=200,error='',next_ms=$next,
+                title=CASE WHEN title='' THEN ${post.title} ELSE title END,
+                url=CASE WHEN url='' THEN ${post.url} ELSE url END
+            WHERE id=${saved.id}
+            """)?
+        result.refreshed+=1
+        saved.id
+    } else {
+        let row=tx.returning_one<Tracked>(sql"""
+            INSERT INTO tracked_posts(project,account,network,platform,remote_id,title,url,created_ms,checked_ms,success_ms,next_ms,status)
+            VALUES($project,${a.id},${a.network},$platform,${post.remote_id},${post.title},${post.url},$first_ms,$checked,$measured,$next,$status)
+            RETURNING *
+            """)?
+        if post.published_ms>0 { save_publication(mut tx,row.id,post.published_ms,"provider")? }
+        result.added+=1
+        if measured==0 { result.awaiting_metrics+=1 }
+        row.id
+    }
+    if a.network=="youtube" {
+        let initial=existing.is_none() || existing is .Some(prior) && prior.title.is_empty()
+        youtube_import_title(tx,id,post.title,t,initial)?
+    }
+    record_counters(mut tx,id,post.captured_ms,post.counters)?
+    if !result.track_ids.contains(id) { result.track_ids.push(id) }
+}
+
+priv fn claim_import_run(project:str,a:Account,binding:str,resuming:bool,cursor_token:str,lease:str,t:i64) -> ClaimedImport
+    needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx =>
+        let cooldown=tx.scalar_opt<i64>(sql"SELECT until_ms FROM post_sync_limits WHERE project=$project AND account=${a.id}")? ?? 0
+        if cooldown>t {
+            return ClaimedImport { error:"Rate limited until ${stamp(cooldown)}" }
+        }
+        let existing=tx.query_opt<ImportRunRow>(sql"""
+            SELECT * FROM post_import_runs WHERE project=$project AND account=${a.id}
+            """)?
+        if existing is .Some(row) && !row.claim_token.is_empty() && row.claim_until_ms>t {
+            return ClaimedImport { error:"A post import is already running for this account. Wait for it to finish before starting or resuming another." }
+        }
+        if resuming {
+            let .Some(saved)=existing else {
+                return ClaimedImport { error:"No saved import progress for this account. Start a fresh import without cursor or resume." }
+            }
+            if !std.crypto.ct_eq(saved.binding,binding) {
+                let _=tx.exec(sql"DELETE FROM post_import_runs WHERE project=$project AND account=${a.id}")?
+                return ClaimedImport { error:"Saved import cursor no longer matches this account's origin or credential. Start a fresh import." }
+            }
+            if saved.expires_ms<=t {
+                let _=tx.exec(sql"DELETE FROM post_import_runs WHERE project=$project AND account=${a.id}")?
+                return ClaimedImport { error:"Saved import cursor expired. Start a fresh import without a cursor." }
+            }
+            if saved.provider_cursor.is_empty() {
+                return ClaimedImport { error:"This import has no remaining pages to resume. Start a fresh import." }
+            }
+            if !cursor_token.is_empty() {
+                if saved.cursor_hash.is_empty() || !std.crypto.ct_eq(saved.cursor_hash,content_digest(cursor_token)) {
+                    return ClaimedImport { error:"Import cursor is invalid or superseded for this account. Use the latest next_cursor, pass resume=true, or start a fresh import." }
+                }
+            }
+            if saved.pages_done>=IMPORT_RUN_CAP {
+                let _=tx.exec(sql"""
+                    UPDATE post_import_runs SET cursor_hash='',provider_cursor='',stop_reason='run_limit',
+                        stop_detail='Reached the maximum of 100 pages in one import run. Start a fresh import if needed.'
+                    WHERE project=$project AND account=${a.id}
+                    """)?
+                return ClaimedImport { error:"This import run reached the 100-page limit. Start a fresh import." }
+            }
+            let parsed=std.json.decode<ProviderCursor>(saved.provider_cursor) ?? ProviderCursor {}
+            if parsed.kind!=a.network {
+                let _=tx.exec(sql"DELETE FROM post_import_runs WHERE project=$project AND account=${a.id}")?
+                return ClaimedImport { error:"Saved import cursor is no longer valid. Start a fresh import." }
+            }
+            let _=tx.exec(sql"""
+                UPDATE post_import_runs SET claim_token=$lease,claim_until_ms=${t+IMPORT_CLAIM_TTL}
+                WHERE project=$project AND account=${a.id}
+                """)?
+            let progress=ImportProgress {
+                pages:saved.pages_done,scanned:saved.scanned_total,added:saved.added_total,
+                refreshed:saved.refreshed_total,skipped:saved.skipped_total,
+                awaiting_metrics:saved.awaiting_total,oldest_published_ms:saved.oldest_published_ms,
+            }
+            return ClaimedImport {
+                ok:true,lease:lease.clone(),started_ms:saved.started_ms,cursor:parsed,
+                seen:decode_seen_cursors(saved.seen_cursors),progress,active_token:cursor_token.clone(),
+            }
+        }
+        let _=tx.exec(sql"""
+            INSERT INTO post_import_runs(
+                project,account,binding,cursor_hash,provider_cursor,seen_cursors,
+                pages_done,scanned_total,added_total,refreshed_total,skipped_total,awaiting_total,oldest_published_ms,
+                stop_reason,stop_detail,retry_after_ms,claim_token,claim_until_ms,started_ms,updated_ms,expires_ms
+            ) VALUES(
+                $project,${a.id},$binding,'','','[]',
+                0,0,0,0,0,0,0,
+                '','',0,$lease,${t+IMPORT_CLAIM_TTL},$t,$t,${t+IMPORT_CURSOR_TTL}
+            )
+            ON CONFLICT(project,account) DO UPDATE SET
+                binding=excluded.binding,cursor_hash='',provider_cursor='',seen_cursors='[]',
+                pages_done=0,scanned_total=0,added_total=0,refreshed_total=0,skipped_total=0,awaiting_total=0,oldest_published_ms=0,
+                stop_reason='',stop_detail='',retry_after_ms=0,
+                claim_token=excluded.claim_token,claim_until_ms=excluded.claim_until_ms,
+                started_ms=excluded.started_ms,updated_ms=excluded.updated_ms,expires_ms=excluded.expires_ms
+            """)?
+        ClaimedImport {
+            ok:true,lease:lease.clone(),started_ms:t,cursor:ProviderCursor {kind:a.network.clone()},
+            seen:[],progress:ImportProgress {},active_token:"",
+        }
+    })?
+}
+
+priv fn release_import_claim(project:str,account_id:str,lease:str) needs { sql.Db } fails { sql.Error } {
+    let _=sql"""
+        UPDATE post_import_runs SET claim_token='',claim_until_ms=0
+        WHERE project=$project AND account=$account_id AND claim_token=$lease
+        """.exec()?
+}
+
+priv struct ImportStop { reason:str, detail:str }
+
+priv fn clear_import_cursor(project:str,a:Account,lease:str,stop:ImportStop,t:i64)
+    needs { sql.Db } fails { sql.Error } {
+    let _=sql"""
+        UPDATE post_import_runs SET cursor_hash='',provider_cursor='',stop_reason=${stop.reason},stop_detail=${stop.detail},
+            retry_after_ms=0,updated_ms=$t
+        WHERE project=$project AND account=${a.id} AND claim_token=$lease
+        """.exec()?
+}
+
+priv fn record_import_limit(project:str,a:Account,lease:str,until_ms:i64,detail:str,drop_empty:bool,t:i64)
+    needs { sql.Db } fails { sql.Error,Invalid } {
+    sql.tx_write({ mut tx =>
+        require_google_connection(tx,project,a,t)?
+        let _=tx.exec(sql"""
+            INSERT INTO post_sync_limits(project,account,until_ms) VALUES($project,${a.id},$until_ms)
+            ON CONFLICT(project,account) DO UPDATE SET until_ms=max(until_ms,excluded.until_ms)
+            """)?
+        if drop_empty {
+            let _=tx.exec(sql"DELETE FROM post_import_runs WHERE project=$project AND account=${a.id} AND claim_token=$lease")?
+        } else {
+            let expires=std.num.max<i64>(until_ms+IMPORT_CURSOR_TTL,t+IMPORT_CURSOR_TTL)
+            let _=tx.exec(sql"""
+                UPDATE post_import_runs SET stop_reason='rate_limited',stop_detail=$detail,
+                    retry_after_ms=$until_ms,updated_ms=$t,expires_ms=max(expires_ms,$expires)
+                WHERE project=$project AND account=${a.id} AND claim_token=$lease
+                """)?
+        }
+    })?
+}
+
+priv fn handle_import_failure(project:str,a:Account,lease:str,res:Reply,resuming:bool,active_token:str,mut result:ImportResult,t:i64)
+    -> bool needs { sql.Db } fails { sql.Error,Invalid } {
+    if res.status==429 {
+        let wait=if res.retry_after>0 { res.retry_after*1000 } else { 5*MINUTE }
+        let until_ms=t+wait
+        let detail="Rate limited by provider until ${stamp(until_ms)}. Resume after cooldown."
+        record_import_limit(project,a,lease,until_ms,detail,!resuming && result.pages_fetched==0,t)?
+        if result.pages_fetched==0 { fail Invalid {reason:"Rate limited until ${stamp(until_ms)}"} }
+        result.has_more=true
+        result.next_cursor=active_token.clone()
+        result.stop_reason="rate_limited"
+        result.stop_detail=detail
+        result.retry_after_ms=until_ms
+        return true
+    }
+    if res.status==401 {
+        let hint=reconnect_hint(a)
+        let _=sql"DELETE FROM post_import_runs WHERE project=$project AND account=${a.id} AND claim_token=$lease".exec()?
+        if result.pages_fetched==0 { fail Invalid {reason:hint} }
+        result.has_more=false
+        result.next_cursor=""
+        result.stop_reason="unauthorized"
+        result.stop_detail=hint
+        return true
+    }
+    if (resuming || result.pages_fetched>0) && (res.status==400 || res.status==410) {
+        let detail="Provider rejected the pagination cursor (HTTP ${res.status}). Start a fresh import."
+        clear_import_cursor(project,a,lease,ImportStop {reason:"cursor_expired",detail:detail.clone()},t)?
+        if result.pages_fetched==0 { fail Invalid {reason:detail} }
+        result.has_more=false
+        result.next_cursor=""
+        result.stop_reason="cursor_expired"
+        result.stop_detail=detail
+        return true
+    }
+    let detail=sync_error(res,false)
+    if result.pages_fetched==0 {
+        if !resuming {
+            let _=sql"DELETE FROM post_import_runs WHERE project=$project AND account=${a.id} AND claim_token=$lease".exec()?
+        }
+        fail Invalid {reason:detail}
+    }
+    let _=sql"""
+        UPDATE post_import_runs SET stop_reason='provider_error',stop_detail=$detail,updated_ms=$t
+        WHERE project=$project AND account=${a.id} AND claim_token=$lease
+        """.exec()?
+    result.has_more=true
+    result.next_cursor=active_token.clone()
+    result.stop_reason="provider_error"
+    result.stop_detail=detail
+    true
+}
+
+priv fn run_import_pages(cfg:Settings,project:str,a:Account,origin:str,binding:str,limit:i64,max_pages:i64,resuming:bool,claim:ClaimedImport,t:i64)
+    -> ImportResult needs { sql.Db,std.sys.Fs,Transport,std.sys.Random,std.sys.Clock } fails { sql.Error,Invalid } {
+    let result=ImportResult {
+        account:a.id.clone(),cached:a.network=="upload-post",resumed:resuming,
+        progress:claim.progress,
+    }
+    let current=claim.cursor.clone()
+    let seen=claim.seen.clone()
+    let active_token=claim.active_token.clone()
+    let scope=current.scope.clone()
+    if a.network=="mastodon" || a.network=="youtube" {
+        let .Some(check_a)=active_import_account(cfg,project,a,origin,binding)? else {
+            let _=sql"DELETE FROM post_import_runs WHERE project=$project AND account=${a.id} AND claim_token=${claim.lease}".exec()?
+            fail Invalid {reason:"Account credential or configuration changed during import. Start a fresh import."}
+        }
+        let page_t=std.num.max<i64>(t,now())
+        if check_a.network=="mastodon" {
+            let me=read_authorized(cfg,project,check_a,page_t) { authorized => Transport.send(profile_request(authorized)?) }?
+            if !accepted(me) {
+                let _=handle_import_failure(project,check_a,claim.lease,me,resuming,active_token,mut result,page_t)?
+                return result
+            }
+            let id=get(response_data(me),"id")
+            if !digits(id) { fail Invalid {reason:"Could not verify the Mastodon profile"} }
+            if !scope.is_empty() && id!=scope {
+                let msg="Mastodon account identity changed since the import cursor was saved. Start a fresh import."
+                clear_import_cursor(project,check_a,claim.lease,ImportStop {reason:"identity_changed",detail:msg.clone()},page_t)?
+                fail Invalid {reason:msg}
+            }
+            scope=id
+        } else {
+            let channel=read_authorized(cfg,project,check_a,page_t) { authorized => youtube_channel_response(authorized)? }?
+            if !accepted(channel) {
+                let _=handle_import_failure(project,check_a,claim.lease,channel,resuming,active_token,mut result,page_t)?
+                return result
+            }
+            let playlist=youtube_uploads_playlist(response_data(channel))?
+            if !scope.is_empty() && playlist!=scope {
+                let msg="YouTube uploads playlist changed since the import cursor was saved. Start a fresh import."
+                clear_import_cursor(project,check_a,claim.lease,ImportStop {reason:"identity_changed",detail:msg.clone()},page_t)?
+                fail Invalid {reason:msg}
+            }
+            scope=playlist
+        }
+    }
+    for page_idx in 0..max_pages {
+        let .Some(page_a)=active_import_account(cfg,project,a,origin,binding)? else {
+            let detail="Account credential or configuration changed during import. Start a fresh import."
+            let _=sql"DELETE FROM post_import_runs WHERE project=$project AND account=${a.id} AND claim_token=${claim.lease}".exec()?
+            if result.pages_fetched==0 { fail Invalid {reason:detail} }
+            result.has_more=false
+            result.next_cursor=""
+            result.stop_reason="credential_changed"
+            result.stop_detail=detail
+            break
+        }
+        let page_t=std.num.max<i64>(t,now())
+        let res=Reply {status:0}
+        let next_info=NextCursor {}
+        let rows:Vec<std.json.Value> = []
+        if page_a.network=="youtube" {
+            let list=read_authorized(cfg,project,page_a,page_t) { authorized => youtube_playlist_response(authorized,limit,scope,current.token)? }?
+            if !accepted(list) {
+                let _=handle_import_failure(project,page_a,claim.lease,list,resuming,active_token,mut result,page_t)?
+                break
+            }
+            let list_data=response_data(list)
+            let raw_items=field(list_data,"items")
+            if !raw_items.is_array() { fail Invalid {reason:"No uploads list returned"} }
+            let ids:Vec<str> = []
+            for item in items(raw_items) {
+                let id=get(field(item,"contentDetails"),"videoId")
+                if slug(id) && ids.len().to_i64()<limit { ids.push(id) }
+            }
+            let next_tok=get(list_data,"nextPageToken").trim()
+            if !next_tok.is_empty() {
+                if !yt_remote_key(next_tok) { fail Invalid {reason:"YouTube returned an invalid pagination token."} }
+                next_info=NextCursor { cursor:.Some(ProviderCursor {kind:"youtube",token:next_tok,scope:scope.clone()}) }
+            }
+            res=read_authorized(cfg,project,page_a,page_t) { authorized => youtube_videos_response(authorized,ids)? }?
+            if !accepted(res) {
+                let _=handle_import_failure(project,page_a,claim.lease,res,resuming,active_token,mut result,page_t)?
+                break
+            }
+            rows=import_rows(page_a,response_data(res))?
+        } else {
+            res=read_authorized(cfg,project,page_a,page_t) { authorized => import_page_response(authorized,limit,current,scope)? }?
+            if !accepted(res) {
+                let _=handle_import_failure(project,page_a,claim.lease,res,resuming,active_token,mut result,page_t)?
+                break
+            }
+            let data=response_data(res)
+            rows=import_rows(page_a,data)?
+            next_info=next_import_cursor(page_a,origin,res,data,rows.len().to_i64(),limit,current,scope)?
+        }
+        let candidates:Vec<ImportedPost> = []
+        let page_scanned:i64=0
+        let page_oldest:i64=result.progress.oldest_published_ms
+        for item in rows {
+            if page_scanned>=limit { break }
+            page_scanned+=1
+            if read_import(page_a,item,page_t) is .Some(row) {
+                if row.published_ms>0 && (page_oldest==0 || row.published_ms<page_oldest) { page_oldest=row.published_ms }
+                if row.captured_ms>=page_t-DAY*cfg.retention { candidates.push(row) }
+            }
+        }
+        let next_pages_done=result.progress.pages+1
+        let has_more=false
+        let next_cursor_val=ProviderCursor {kind:page_a.network.clone()}
+        let next_cursor_json=""
+        let fresh_token=""
+        let fresh_hash=""
+        let stop_reason=""
+        let stop_detail=""
+        if next_info.cursor is .Some(nc) {
+            let encoded=std.json.encode(nc)
+            let digest=content_digest(encoded)
+            if rows.is_empty() {
+                stop_reason="exhausted"
+                stop_detail="Provider returned an empty page."
+            } else if seen.contains(digest) || encoded==std.json.encode(current) {
+                stop_reason="cursor_loop"
+                stop_detail="Provider repeated a pagination cursor; stopped to prevent an infinite loop."
+            } else if next_pages_done>=IMPORT_RUN_CAP {
+                stop_reason="run_limit"
+                stop_detail="Reached the maximum of $IMPORT_RUN_CAP pages in one import run. Start a fresh import if needed."
+            } else {
+                has_more=true
+                next_cursor_val=nc.clone()
+                next_cursor_json=encoded
+                fresh_token=import_token()?
+                fresh_hash=content_digest(fresh_token)
+                seen.push(digest)
+                if page_idx+1>=max_pages {
+                    stop_reason="page_limit"
+                    stop_detail="Fetched ${counted(result.pages_fetched+1,"page")}. Pass next_cursor or resume=true to continue."
+                }
+            }
+        } else {
+            stop_reason=first(next_info.stop_reason,"exhausted")
+            stop_detail=first(next_info.stop_detail,"Reached the end of available posts from the provider.")
+        }
+        let seen_json=encode_seen_cursors(seen)
+        let page_result=sql.tx_write({ mut tx =>
+            require_google_connection(tx,project,page_a,page_t)?
+            let owned=tx.scalar<i64>(sql"""
+                SELECT count(*) FROM post_import_runs WHERE project=$project AND account=${page_a.id} AND claim_token=${claim.lease}
+                """)?
+            if owned!=1 { fail Invalid {reason:"Import lease expired while saving progress. Check tracked posts before resuming."} }
+            let local=ImportResult {account:page_a.id.clone(),scanned:page_scanned,cached:page_a.network=="upload-post"}
+            for p in candidates { store_import(mut tx,project,page_a,p,page_t,claim.started_ms,mut local)? }
+            local.skipped=page_scanned-local.added-local.refreshed
+            let next_scanned=result.progress.scanned+page_scanned
+            let next_added=result.progress.added+local.added
+            let next_refreshed=result.progress.refreshed+local.refreshed
+            let next_skipped=result.progress.skipped+local.skipped
+            let next_awaiting=result.progress.awaiting_metrics+local.awaiting_metrics
+            let _=tx.exec(sql"""
+                UPDATE post_import_runs SET
+                    cursor_hash=$fresh_hash,provider_cursor=$next_cursor_json,seen_cursors=$seen_json,
+                    pages_done=$next_pages_done,scanned_total=$next_scanned,added_total=$next_added,
+                    refreshed_total=$next_refreshed,skipped_total=$next_skipped,awaiting_total=$next_awaiting,
+                    oldest_published_ms=$page_oldest,stop_reason=$stop_reason,stop_detail=$stop_detail,
+                    retry_after_ms=0,updated_ms=$page_t,expires_ms=${page_t+IMPORT_CURSOR_TTL},
+                    claim_until_ms=${page_t+IMPORT_CLAIM_TTL}
+                WHERE project=$project AND account=${page_a.id} AND claim_token=${claim.lease}
+                """)?
+            local
+        })?
+        result.pages_fetched+=1
+        result.scanned+=page_result.scanned
+        result.added+=page_result.added
+        result.refreshed+=page_result.refreshed
+        result.skipped+=page_result.skipped
+        result.awaiting_metrics+=page_result.awaiting_metrics
+        for tid in page_result.track_ids {
+            if !result.track_ids.contains(tid) { result.track_ids.push(tid) }
+        }
+        result.progress=ImportProgress {
+            pages:next_pages_done,
+            scanned:result.progress.scanned+page_result.scanned,
+            added:result.progress.added+page_result.added,
+            refreshed:result.progress.refreshed+page_result.refreshed,
+            skipped:result.progress.skipped+page_result.skipped,
+            awaiting_metrics:result.progress.awaiting_metrics+page_result.awaiting_metrics,
+            oldest_published_ms:page_oldest,
+        }
+        result.has_more=has_more
+        result.next_cursor=fresh_token.clone()
+        result.stop_reason=stop_reason
+        result.stop_detail=stop_detail
+        result.retry_after_ms=0
+        if !has_more { break }
+        current=next_cursor_val
+        active_token=fresh_token
+    }
+    result
+}
+
+priv fn import_posts(cfg:Settings,project:str,v:std.json.Value,size:i64,t:i64) -> ImportResult
+    needs { sql.Db,std.sys.Fs,Transport,std.sys.Random,std.sys.Clock } fails { sql.Error,Invalid } {
+    if cfg.demo { fail Invalid {reason:"Post import is disabled in the demo"} }
+    let account_id=get(v,"account")
+    let a=account(connected(cfg,project)?,project,account_id) ?? fail Invalid {reason:"Choose a connected profile"}
+    if !can_import(a) { fail Invalid {reason:"Check can_import in ekg_accounts_list or use ekg_post_track for an individual post"} }
+    if a.expired { fail Invalid {reason:reconnect_hint(a)} }
+    if needs_secret(a) && a.secret.is_empty() { fail Invalid {reason:"Store the credential on the collector host before importing"} }
+    let origin=import_origin(a)?
+    let binding=import_binding(project,a,origin)
+    let limit=std.num.clamp<i64>(size,1,50)
+    let max_pages=bounded_int_field(v,"pages",1,IMPORT_MAX_PAGES,1)?
+    let cursor_token=get(v,"cursor").trim()
+    let has_resume=v.get_view("resume").is_some()
+    let resume_flag=field(v,"resume").as_bool() ?? false
+    if !cursor_token.is_empty() && has_resume && !resume_flag {
+        fail Invalid {reason:"Omit cursor when resume is false."}
+    }
+    if !cursor_token.is_empty() && (cursor_token.len()>256 || !no_lines(cursor_token) || cursor_token.contains(" ")) {
+        fail Invalid {reason:"Invalid import cursor. Use the next_cursor returned by post_import or pass resume=true."}
+    }
+    let resuming=!cursor_token.is_empty() || resume_flag
+    if resuming && !supports_import_pagination(a) {
+        fail Invalid {reason:"${a.network} does not support historical pagination continuation."}
+    }
+    let lease=import_token()?
+    let claim=claim_import_run(project,a,binding,resuming,cursor_token,lease,t)?
+    if !claim.ok { fail Invalid {reason:claim.error} }
+    let outcome=run_import_pages(cfg,project,a,origin,binding,limit,max_pages,resuming,claim,t) catch {
+        err => {
+            release_import_claim(project,a.id,claim.lease)?
+            fail err
+        }
+    }
+    release_import_claim(project,a.id,claim.lease)?
+    outcome
+}
+
+priv fn resumable_imports(cfg:Settings,project:str,t:i64) -> Vec<ImportResumeSummary>
+    needs { sql.Db,std.sys.Fs } fails { sql.Error } {
+    if cfg.demo { return [] }
+    let ready=connected(cfg,project)?
+    let rows=sql"""
+        SELECT * FROM post_import_runs
+        WHERE project=$project AND provider_cursor<>'' AND expires_ms>$t
+        ORDER BY updated_ms DESC
+        """.query_as<ImportRunRow>()?
+    let out:Vec<ImportResumeSummary> = []
+    for row in rows {
+        let .Some(a)=account(ready,project,row.account) else { continue }
+        if !supports_import_pagination(a) || a.expired { continue }
+        let resolved=import_origin(a) ?? continue
+        if !std.crypto.ct_eq(row.binding,import_binding(project,a,resolved)) { continue }
+        out.push(ImportResumeSummary {
+            account:row.account.clone(),pages:row.pages_done,scanned:row.scanned_total,
+            added:row.added_total,refreshed:row.refreshed_total,skipped:row.skipped_total,
+            oldest_published_ms:row.oldest_published_ms,stop_reason:row.stop_reason.clone(),
+            stop_detail:row.stop_detail.clone(),retry_after_ms:row.retry_after_ms,
+            updated_ms:row.updated_ms,running:!row.claim_token.is_empty() && row.claim_until_ms>t,
+        })
+    }
+    out
+}

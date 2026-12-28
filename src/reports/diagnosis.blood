@@ -1,0 +1,342 @@
+namespace ekg
+
+@derive(sql.Row, std.Json)
+priv struct ProjectInfo { project: str, signals: i64, last_ms: i64 }
+
+priv fn projects() -> Vec<ProjectInfo> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT project,count(*) AS signals,max(at_ms) AS last_ms FROM signals GROUP BY project ORDER BY last_ms DESC LIMIT 100".query_as<ProjectInfo>()?
+}
+
+@derive(sql.Row, std.Json)
+priv struct Moment {
+    at_ms: i64, kind: str, name: str, source: str, campaign: str,
+}
+
+@derive(std.Json)
+priv struct Comparison {
+    marker: Moment, minutes: i64, requests_before: i64, requests_after: i64,
+    events_before: i64, events_after: i64, errors_before: i64, errors_after: i64,
+}
+
+priv fn comparisons(project: str, w: Window) -> Vec<Comparison> needs { sql.Db } fails { sql.Error } {
+    let marks = sql"""
+        SELECT at_ms,kind,name,source,campaign FROM signals WHERE project=$project AND at_ms>=${w.start} AND at_ms<${w.end}
+        AND (kind='deploy' OR (kind='post' AND name IN ('sent','simulated'))) ORDER BY at_ms DESC LIMIT 4
+        """.query_as<Moment>()?
+    let rows: Vec<Comparison> = []
+    for m in marks {
+        let minutes = std.num.min<i64>(30, (w.end - m.at_ms) / MINUTE)
+        if minutes < 1 { continue }
+        let a = totals(project, Window { start: m.at_ms - minutes * MINUTE, end: m.at_ms })?
+        let b = totals(project, Window { start: m.at_ms, end: m.at_ms + minutes * MINUTE })?
+        rows.push(Comparison { marker: m.clone(), minutes, requests_before: a.requests, requests_after: b.requests,
+                              events_before: a.events, events_after: b.events, errors_before: a.errors, errors_after: b.errors })
+    }
+    rows
+}
+
+@derive(std.Json)
+priv struct Trend {
+    account:str,metric:str,unit:str,latest:f64,delta:Option<f64>,last_ms:i64,
+    samples:i64,previous_samples:i64,baseline_window:str,baseline:Option<f64>,baseline_ms:Option<i64>,
+}
+
+@derive(std.Json)
+priv struct Diagnosis {
+    activity:str, social_trend:str, delivery_24h:DeliveryCoverage, clicks_without_views:i64, stalled_services:i64,
+    project: str, technical: str, audience: str, summary: str, telemetry_freshness:str,coverage:LifeCoverage,
+    last_signal_ms: i64, requests: i64, request_delta: i64, error_pct: f64, previous_error_pct: f64,
+    p95_ms: Option<f64>, previous_p95_ms: Option<f64>, uptime_pct: Option<f64>,
+    sessions: i64, session_delta: i64, events: i64, event_delta: i64, clicks: i64,
+    conversations:i64, conversation_delta:i64, inbox_unread:i64, inbox_unread_in_window:i64, posts: i64, recent_post_stats: Vec<PostReport>, social: Vec<Trend>, campaigns: Vec<Campaign>, comparisons: Vec<Comparison>,
+    attention: Vec<str>, attention_source:str="", attention_browser:str="", next_actions: Vec<str>, organic_search:Vec<SearchSummary>,next:Vec<AuditStep> = [],
+}
+
+priv fn diagnose(cfg: Settings, project: str, w: Window) -> Diagnosis needs { sql.Db } fails { sql.Error } {
+    summarize(cfg, project, pulse(project, w)?)?
+}
+
+priv fn summarize(cfg: Settings, project: str, p: Pulse) -> Diagnosis needs { sql.Db } fails { sql.Error } {
+    let w = p.window
+    let c = p.current.clone()
+    let prev = p.previous.clone()
+    let alerts: Vec<str> = []
+    let next: Vec<str> = []
+    let freshness=ingest_freshness(project,"",w.end-1,0,1)?
+    let delivery_24h=delivery_coverage(freshness.otlp_24h)
+    if delivery_24h.rejected_records+delivery_24h.rejected_fields>0 {
+        let parts:Vec<str> = []
+        if delivery_24h.rejected_records>0 {parts.push(counted(delivery_24h.rejected_records,"record"))}
+        if delivery_24h.rejected_fields>0 {parts.push(counted(delivery_24h.rejected_fields,"field"))}
+        alerts.push("OTLP rejected ${std.text.join(parts," and ")} in the past 24 hours. Some telemetry is missing.")
+        next.push("ekg_ingest_freshness")
+    }
+    if delivery_24h.filtered_records>0 {
+        alerts.push("Ingest rules filtered ${counted(delivery_24h.filtered_records,"record")} from OTLP in the past 24 hours.")
+        if !next.contains("ekg_ingest_freshness") {next.push("ekg_ingest_freshness")}
+    }
+    if p.coverage.mixed_environments && p.coverage.production_failed>0 {
+        alerts.push(production_summary(p.coverage))
+        next.push("ekg_releases")
+    }
+    let orphaned=if c.clicks>0 {clicks_without_views(project,w)?} else {0i64}
+    if orphaned>0 {
+        alerts.push("${counted(orphaned,"click")} with no matching page view. Check link tags, consent and browser capture.")
+        next.push("ekg_campaigns")
+    }
+    if cfg.restore_hold { alerts.push("Automatic delivery, sync, monitoring and cleanup are held in paused restore mode until ekg backup cutover --confirm"); next.push("ekg_posts_list") }
+    else if cfg.jobs_paused { alerts.push("Automatic delivery, sync, monitoring and cleanup paused by EKG_PAUSE_JOBS"); next.push("ekg_posts_list") }
+    let telemetry_freshness=freshness.telemetry.clone()
+    if freshness.stalled_services>0 || names("stalled delayed mixed backlog clock_skew").contains(telemetry_freshness) {
+        let hint=freshness.hint.clone()
+        if freshness.stalled_services>0 && telemetry_freshness!="mixed" {
+            hint.push(" ${counted(freshness.stalled_services,"service")} silent for over 15 minutes.")
+        }
+        alerts.push(hint)
+        if !next.contains("ekg_ingest_freshness") {next.push("ekg_ingest_freshness")}
+    }
+    if p.open_incidents > 0 {
+        alerts.push(counted(p.open_incidents,"open incident"))
+        next.push("ekg_incidents_list")
+    }
+    let trouble=sql"SELECT count(*) FROM heartbeats WHERE project=$project AND active=1 AND status IN ('failed','timed_out','missed')".scalar<i64>()?
+    if trouble>0 {
+        alerts.push("${counted(trouble,"scheduled job")} with a failure or missed deadline")
+        next.push("ekg_heartbeats_list")
+    }
+    let attention_source=health_source(p.coverage)
+    let attention_browser=""
+    if c.errors > 0 {
+        let problems = issues(project, w)?
+        let selected:u64=0
+        if !attention_source.is_empty() {
+            for i in 0..problems.len() {
+                if problems[i].source==attention_source {selected=i;break}
+            }
+        }
+        if problems.get_view(selected) is .Some(top) {
+            let label = match top.state {"regressed"=>"Regression","verifying"=>"Verifying fix",_=>"Open error"}
+            alerts.push("$label in ${top.source} · ${short(top.name, 120)} (${counted(top.count,"occurrence")})")
+            if attention_source.is_empty() {
+                attention_source=top.source.clone()
+                attention_browser=issue_browser(project,top)?
+            }
+            next.push("ekg_issues")
+        } else {
+            let context = if c.failed > 0 { "${c.failed} of ${c.requests} requests failed (${number(p.error_pct)}%)" }
+                          else { "${c.errors} errors recorded" }
+            if !issues(project,w,"snoozed")?.is_empty() {
+                alerts.push("$context in this window. Notifications are snoozed for at least one error group.")
+            } else {alerts.push("$context in this window. All matching error groups are resolved or ignored.")}
+        }
+    }
+    if !attention_source.is_empty() && !next.contains("ekg_issues") {next.push("ekg_issues")}
+    let checks=issue_checks(project,w.end-1,1,"","verifying")?
+    if !checks.is_empty() {
+        let r=checks[0]
+        if r.until_ms<w.end && r.observed<r.min_samples {
+            alerts.push("Fix verification for ${r.source} · ${r.version} still needs ${r.min_samples-r.observed} healthy requests.")
+        }
+        next.push("ekg_issue_checks")
+    }
+    if c.checks > 0 && c.down == c.checks { alerts.push("All ${c.checks} uptime checks failed in this window") }
+    let burning=sql"SELECT count(*) FROM objectives WHERE project=$project AND active=1 AND status IN ('critical','warning')".scalar<i64>()?
+    if burning>0 {
+        alerts.push("${counted(burning,"reliability objective")} at risk. Check error budgets and burn windows.")
+        next.push("ekg_slos_list")
+    }
+    let paused=queue_pauses(project)?
+    if !paused.is_empty() {
+        alerts.push("${counted(paused.len().to_i64(),"publishing queue")} paused. Review held deliveries before resuming.")
+        next.push("ekg_queue_pauses_list")
+    }
+    let failed = sql"SELECT count(*) FROM posts WHERE project=$project AND state='failed'".scalar<i64>()?
+    let pending = sql"SELECT count(*) FROM posts WHERE project=$project AND state='uncertain'".scalar<i64>()?
+    if failed>0 { alerts.push("$failed failed deliveries. Edit the rejected destinations or retry after fixing the cause.") }
+    let creator=sql"SELECT count(*) FROM posts WHERE project=$project AND state='awaiting_creator'".scalar<i64>()?
+    if creator>0 {
+        alerts.push("$creator TikTok uploads need a creator. Open the TikTok inbox to finish. Verify with ekg_post_check after publishing.")
+        if failed+pending==0 {next.push("ekg_posts_list")}
+    }
+    if pending>0 { alerts.push("$pending uncertain deliveries. Check each account before using ekg_post_reconcile.") }
+    if failed+pending>0 { next.push("ekg_posts_list"); next.push("ekg_post_receipts") }
+    if c.releases>0 { next.push("ekg_releases") }
+    if c.spans + c.metrics + c.logs == 0 {
+        alerts.push("No spans, logs or metrics in this window")
+        next.push("ekg_otel_snippet")
+    }
+    let waiting=sql"SELECT count(*) FROM browser_sites WHERE project=$project AND active=1 AND last_ms=0 AND check_ms=0".scalar<i64>()?
+    if waiting>0 {
+        alerts.push("${counted(waiting,"website")} awaiting browser verification")
+        next.push("ekg_browser_list")
+        next.push("ekg_browser_snippet")
+    }
+    if waiting>0 || c.spans==0 {next.push("ekg_audit_setup")}
+    for a in accounts_for(cfg, project) {
+        let end=if a.renewable {a.refresh_expires_ms} else {a.expires_ms}
+        let needs_login=a.renewal_status>0 || names("missing expired unauthorized").contains(a.token_state) || end>0 && end<w.end+7*DAY
+        if needs_login && a.can_login && !next.contains("ekg_oauth_setup") {next.push("ekg_oauth_setup")}
+        if needs_login && !next.contains("ekg_audit_setup") {next.push("ekg_audit_setup")}
+        if !a.sync_error.is_empty() { alerts.push("${a.id} · ${a.sync_error}") }
+        else if a.token_state == "missing" { alerts.push("${a.id} is missing a credential") }
+        else if a.token_state=="expired" || a.token_state=="unauthorized" { alerts.push("${a.id} needs renewed provider access") }
+        else if end>0 && end<w.end+7*DAY {
+            let when=if end<w.end {"expired"} else {"expires"}
+            let renewal=if a.can_login {"Reconnect in Accounts or run ekg oauth --account ${a.id}"} else {"Renew the credential on the collector host."}
+            alerts.push("${a.id} · OAuth grant $when ${stamp(end)}. $renewal")
+        }
+        else if a.renewal_status>0 { alerts.push("${a.id} · Unable to renew automatically. Next attempt after ${stamp(a.renewal_retry_ms)}") }
+        else if a.sync_minutes > 0 && a.last_sync_ms > 0 && a.last_sync_ms + 2 * a.sync_minutes * MINUTE < w.end {
+            alerts.push("${a.id} readings are stale")
+        } else { continue }
+        if !next.contains("ekg_accounts_list") { next.push("ekg_accounts_list") }
+    }
+    let trends: Vec<Trend> = []
+    let remainder:Vec<Trend> = []
+    let rising: i64 = 0
+    let falling: i64 = 0
+    let up=""
+    let down=""
+    let steady=""
+    let initial=""
+    for s in series(project, w, "social")? {
+        if !audience_counter(s.name,s.unit).is_empty() && s.delta is .Some(d) {
+            if d > 0.0 { rising += 1 }
+            if d < 0.0 { falling += 1 }
+        }
+        let row=Trend { account: s.source.clone(), metric: s.name.clone(), latest: s.latest,
+                                unit:s.unit.clone(),samples:s.samples,previous_samples:s.previous_samples,
+                                baseline_window:s.baseline_window.clone(),baseline:s.baseline,baseline_ms:s.baseline_ms,
+                                delta:s.delta,last_ms:s.at_ms }
+        if !audience_counter(s.name,s.unit).is_empty() {
+            if (row.delta ?? 0.0)>0.0 && up.is_empty() {up=counter_change(row);trends.push(row);continue}
+            else if (row.delta ?? 0.0)<0.0 && down.is_empty() {down=counter_change(row);trends.push(row);continue}
+            else if row.delta==.Some(0.0) && steady.is_empty() {steady=counter_change(row)}
+            else if row.delta.is_none() && initial.is_empty() {initial=counter_change(row)}
+        }
+        if remainder.len()<12 {remainder.push(row)}
+    }
+    for row in remainder {
+        if trends.len()>=12 {break}
+        trends.push(row.clone())
+    }
+    if trends.is_empty() && !cfg.accounts.any({a => a.network!="search-console" && (a.project.is_empty() || a.project==project)}) {
+        alerts.push("Social reach is unmeasured. No profiles are connected")
+        next.push("ekg_integration_guide")
+    }
+    let social_trend = if rising > 0 && falling == 0 { "growing" }
+                   else if rising > 0 && falling > 0 { "mixed" }
+                   else if falling > 0 { "declining" }
+                   else if !steady.is_empty() {"steady"}
+                   else if !initial.is_empty() {"baseline"}
+                   else {"unmeasured"}
+    let audience=if !p.coverage.local_activity_only && rising+falling>0 {social_trend.clone()} else {p.audience.clone()}
+    let recent_post_stats: Vec<PostReport> = []
+    let measurements = sql"""
+        SELECT * FROM tracked_posts WHERE project=$project AND success_ms>0 AND success_ms>=${w.start} AND success_ms<${w.end}
+        ORDER BY success_ms DESC LIMIT 3
+        """.query_as<Tracked>()?
+    for r in measurements { recent_post_stats.push(report_for(r,w)?) }
+    let problem_count = sql"SELECT count(*) FROM tracked_posts WHERE project=$project AND active=1 AND error<>''".scalar<i64>()?
+    if problem_count > 0 {
+        alerts.push("Unable to refresh $problem_count tracked post(s)")
+        next.push("ekg_post_stats")
+    }
+    let unread=sql"SELECT count(*) FROM inbox_items WHERE project=$project AND state='unread'".scalar<i64>()?
+    let recent_unread=sql"""
+        SELECT count(*) FROM inbox_items WHERE project=$project AND state='unread' AND created_ms>=${w.start} AND created_ms<${w.end}
+        """.scalar<i64>()?
+    let feeds=sql"SELECT count(*) FROM inbox_feeds WHERE project=$project AND minutes>0 AND error<>''".scalar<i64>()?
+    if unread>0 { next.push("ekg_inbox") }
+    if feeds>0 { alerts.push("Unable to refresh $feeds inbox feed(s)");next.push("ekg_inbox_feeds") }
+    let organic_search=organic_summary(cfg,project,w.end-1)?
+    let summary = if c.signals == 0 && recent_post_stats.is_empty() && organic_search.is_empty() {
+        "No recent evidence for $project. Check instrumentation before calling it inactive."
+    } else {
+        "$project · ${p.state} service status, $audience audience. ${counted(c.requests,"request")}, ${counted(c.visitors,"session")}, ${counted(c.events,"product event")}, ${counted(c.clicks,"tracked click")}."
+    }
+    if !up.is_empty() || !down.is_empty() {summary.push("$up$down")}
+    else {summary.push(first(steady,initial))}
+    if p.coverage.production_requests>0 && (p.coverage.mixed_environments || p.coverage.production_failed>0) {
+        summary.push(" ${production_summary(p.coverage)}")
+    }
+    if !organic_search.is_empty() {
+        let top=organic_search[0]
+        summary.push(" Google Search · ${top.account} recorded ${counted(top.current.clicks,"click")} over ${counted(top.current.covered_days,"day")} through ${top.data_through} Pacific.")
+        if organic_search.len()>1 {summary.push(" ${organic_search.len()} properties reported separately.")}
+        next.push("ekg_search_pages")
+    }
+    if c.conversations>0 { summary.push(" ${counted(c.conversations,"conversation item")} in this window.") }
+    if unread>0 { summary.push(" $recent_unread unread from this window, $unread total.") }
+    if !p.coverage.notes.is_empty() {summary.push(" ${std.text.join(p.coverage.notes," ")}")}
+    let prior = Window { start: w.start - (w.end - w.start), end: w.start }
+    let campaigns_here = campaigns(project, w)?
+    Diagnosis {
+        activity:p.audience.clone(),social_trend,delivery_24h,clicks_without_views:orphaned,stalled_services:freshness.stalled_services,
+        organic_search,project: project.clone(), technical: p.state.clone(), audience, summary,telemetry_freshness, coverage:p.coverage.clone(),last_signal_ms: c.last_ms,
+        requests: c.requests, request_delta: c.requests - prev.requests, error_pct: p.error_pct,
+        previous_error_pct: percentage(prev.failed, prev.requests),
+        p95_ms: if c.requests > 0 { .Some(p.p95_ms) } else { .None },
+        previous_p95_ms: if prev.requests > 0 { .Some(pulse_latency(project,prior)?.p95) } else { .None },
+        uptime_pct: p.uptime_pct, sessions: c.visitors, session_delta: c.visitors - prev.visitors,
+        events: c.events, event_delta: c.events - prev.events, clicks: c.clicks,
+        conversations:c.conversations,conversation_delta:c.conversations-prev.conversations,inbox_unread:unread,inbox_unread_in_window:recent_unread,
+        posts: c.published, recent_post_stats, social: trends, campaigns: campaigns_here.slice(0, std.num.min<u64>(5, campaigns_here.len())),
+        comparisons: comparisons(project, w)?, attention: alerts,attention_source,attention_browser, next_actions: next,
+    }
+}
+
+@derive(std.Json)
+priv struct Readiness {
+    project: str, version: str, database: str, collector: str, mcp_http: str, mcp_stdio: str,
+    http_running:bool=false,grpc_port:i64=0,grpc_endpoint:str="",listener_mode:str="",listener_note:str="",collector_version:str="",
+    jobs_paused:bool,telemetry_freshness:str,streams:Vec<StreamHealth>,telemetry_last_ms: Option<i64>, social_last_ms: Option<i64>, active_monitors: i64, active_heartbeats:i64, open_incidents: i64,
+    queued_posts: i64, browser_sites:Vec<BrowserSite>, accounts: Vec<AccountInfo>, next_steps: Vec<str>,next:Vec<AuditStep> = [],
+}
+
+priv fn readiness(cfg: Settings, project: str,t:i64) -> Readiness needs { sql.Db } fails { sql.Error } {
+    let streams=stream_summary(project,"",t,0)?
+    let (telemetry_freshness,why)=telemetry_state(streams)
+    let telemetry = sql"SELECT max(at_ms) FROM signals WHERE project=$project AND kind IN ('log','metric','span')".scalar_opt<i64>()?
+    let social = sql"""
+        SELECT max(t) FROM (SELECT max(at_ms) AS t FROM signals WHERE project=$project AND kind='social'
+            UNION ALL SELECT max(success_ms) AS t FROM tracked_posts WHERE project=$project AND success_ms>0)
+        """.scalar_opt<i64>()?
+    let jobs=sql"SELECT count(*) FROM heartbeats WHERE project=$project AND active=1".scalar<i64>()?
+    let count = sql"SELECT count(*) FROM monitors WHERE project=$project AND active=1".scalar<i64>()?
+    let open = sql"SELECT count(*) FROM incidents WHERE project=$project AND closed_ms=0".scalar<i64>()?
+    let queued = sql"SELECT count(*) FROM posts WHERE project=$project AND state IN ('queued','retry')".scalar<i64>()?
+    let accounts = accounts_for(cfg, project)
+    let steps: Vec<str> = []
+    if cfg.restore_hold {
+        steps.push("Restore pause hold is active. Review queued posts and receipts, confirm the original collector is stopped, then run ekg backup cutover --confirm before starting with EKG_PAUSE_JOBS=0.")
+    } else if cfg.jobs_paused {
+        steps.push("Background jobs paused. Review queued posts and delivery receipts before restarting with EKG_PAUSE_JOBS=0.")
+    }
+    if telemetry.is_some() && telemetry_freshness!="receiving" { steps.push("$why Run ekg ingest freshness --project $project") }
+    if telemetry.is_none() { steps.push("Use ekg_otel_snippet, make a request with its traceparent and call ekg_verify_trace with the returned verify_call arguments") }
+    if telemetry.is_some() && sql"SELECT count(*) FROM dashboards WHERE project=$project".scalar<i64>()? == 0 {
+        steps.push("Save a launch dashboard with ekg dashboards create --project $project --slug launch --title 'Launch day' --template launch")
+    }
+    if accounts.is_empty() { steps.push("Use ekg_integration_guide to choose a network") }
+    for a in accounts {
+        if a.token_state=="missing" && a.can_login { steps.push("Use ekg_oauth_setup for ${a.id}. The owner can sign in through the collector.") }
+        else if a.token_state == "missing" { steps.push("Store ${a.id} credentials using ekg secret set ${a.id} --stdin on the collector host") }
+        else if !a.sync_error.is_empty() { steps.push("${a.id} · ${a.sync_error}") }
+        else if a.can_sync && a.last_sync_ms == 0 { steps.push("Run ekg_account_sync for ${a.id} to confirm its first reading") }
+    }
+    let sites=browser_list(project)?
+    if !cfg.demo {
+        for site in sites {
+            if site.active==1 && site.last_ms==0 && site.check_ms==0 { steps.push("Verify ${site.code} with a fresh ekg_browser_snippet check URL and compare check_id via ekg_browser_list") }
+            else if site.active==1 && site.last_ms==0 { steps.push("Check ${site.code} for a real page view with ekg_browser_report") }
+        }
+    }
+    if count == 0 { steps.push("Use ekg_monitor_add for a public health endpoint") }
+    if open > 0 { steps.push("Review ekg_incidents_list") }
+    Readiness {
+        project: project.clone(), jobs_paused:cfg.jobs_paused,version: VERSION, database: "ready", collector: base_url(cfg),
+        mcp_http: "${base_url(cfg)}/mcp", mcp_stdio: "ekg mcp",telemetry_freshness,streams, telemetry_last_ms: telemetry,
+        social_last_ms: social, active_monitors: count, active_heartbeats:jobs, open_incidents: open, queued_posts: queued, browser_sites:sites,accounts, next_steps: steps,
+    }
+}
