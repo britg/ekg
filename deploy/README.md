@@ -40,7 +40,7 @@ printf '%s' "$ACCOUNT_TOKEN" | docker compose exec -T ekg ekg secret set communi
 unset ACCOUNT_TOKEN
 ```
 
-The project argument selects data. Authorization keys are instance-wide. Give unrelated owners separate deployments. The public marketing site does not proxy personal telemetry. `/healthz` reports process readiness. `/status` and `/status.json` are off by default. Enabling them publishes monitor names and results for the default project.
+The project argument selects data. Authorization keys are instance-wide. Give unrelated owners separate deployments. The public marketing site does not proxy personal telemetry. `/healthz` reports process readiness. The Compose example uses `EKG_PUBLIC_STATUS=0` to disable anonymous status reports. Use `pages` to let owners publish [selected components](../README.md#publish-a-status-page) at `/status/{slug}` and `/status/{slug}.json`. A draft stays private until approved. A bare ekg process defaults to `pages`. Mode `1` also exposes all active monitor names and results for the default project at `/status` and `/status.json`.
 
 ## Public website capture
 

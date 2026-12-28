@@ -1,0 +1,218 @@
+namespace ekg
+
+// Only public labels and computed health cross the anonymous route. These
+// mappings and the project key belong to the authenticated editor.
+@derive(std.Json)
+priv struct StatusMapping {
+    label:str,monitor_id:i64=0,slo_id:i64=0,
+}
+
+@derive(std.Json)
+priv struct StatusLayout {
+    title:str,components:Vec<StatusMapping>,show_maintenance:bool=false,
+}
+
+@derive(std.Json,sql.Row)
+priv struct PublicUpdate {
+    case_id:i64,title:str,text:str,phase:str,impact:str,component:str,at_ms:i64,
+}
+
+@derive(sql.Row)
+priv struct StatusRow {
+    project:str,slug:str="",revision:i64=0,visible:i64=0,live_json:str="",draft_kind:str="",draft_json:str="",
+    updated_ms:i64=0,published_ms:i64=0,
+}
+
+priv fn status_slug(value:str) -> bool {
+    slug(value) && lower(value)==value && !value.contains(".") && !value.contains("_") &&
+        !value.starts_with("-") && !value.ends_with("-")
+}
+
+priv fn public_label(value:str,max:u64) -> bool {
+    !value.is_empty() && value.len()<=max && no_lines(value) && !value.contains("://") &&
+        !value.contains("@") && !value.contains("\u{0}")
+}
+
+priv fn status_layout(v:std.json.Value) -> StatusLayout fails {Invalid} {
+    let title=get(v,"title").trim()
+    let components:Vec<StatusMapping> = []
+    let ids:Vec<str> = []
+    let labels:Vec<str> = []
+    if !public_label(title,96) {fail Invalid {reason:"Use a short public page title without addresses"}}
+    for item in items(field(v,"components")) {
+        let .Object {keys,..}=item else {fail Invalid {reason:"Each component requires a label and one monitor_id or slo_id"}}
+        let seen:Vec<str> = []
+        for i in 0..keys.len() {
+            let key=keys[i]
+            if !names("label monitor_id slo_id").contains(key) || seen.contains(key) ||
+                key!="label" && field(item,key).as_i64().is_none() {
+                fail Invalid {reason:"Use a label and a positive integer monitor_id or slo_id for each component"}
+            }
+            seen.push(key.clone())
+        }
+        let label=(field(item,"label").as_str() ?? "").trim()
+        let monitor_id=integer(item,"monitor_id",0)
+        let slo_id=integer(item,"slo_id",0)
+        if !public_label(label,60) || labels.contains(lower(label)) {
+            fail Invalid {reason:"Use distinct public labels up to 60 bytes without URLs or addresses"}
+        }
+        if (monitor_id>0)==(slo_id>0) || monitor_id<0 || slo_id<0 || ids.contains("$monitor_id/$slo_id") {
+            fail Invalid {reason:"Map each component to one distinct active monitor or objective"}
+        }
+        ids.push("$monitor_id/$slo_id")
+        labels.push(lower(label))
+        components.push(StatusMapping {label,monitor_id,slo_id})
+    }
+    if components.is_empty() || components.len()>12 {fail Invalid {reason:"Choose 1–12 public components"}}
+    StatusLayout {title,components,show_maintenance:field(v,"show_maintenance").as_bool() ?? false}
+}
+
+priv fn status_has(layout:StatusLayout,name:str) -> bool {
+    if name.is_empty() {return true}
+    for part in layout.components {if part.label==name {return true}}
+    false
+}
+
+priv fn status_open(tx:sql.Tx,project:str) -> Vec<PublicUpdate> needs {sql.Db} fails {sql.Error} {
+    tx.query_as<PublicUpdate>(sql"""
+        SELECT u.case_id,u.title,u.text,u.phase,u.impact,u.component,u.at_ms FROM status_updates u
+        JOIN (SELECT case_id,max(revision) AS latest FROM status_updates WHERE project=$project GROUP BY case_id) h
+          ON h.case_id=u.case_id AND h.latest=u.revision
+        WHERE u.project=$project AND u.phase<>'resolved' ORDER BY u.revision DESC
+        """)?
+}
+
+priv fn validate_layout(tx:sql.Tx,project:str,layout:StatusLayout) needs {sql.Db} fails {sql.Error,Invalid} {
+    for item in layout.components {
+        let active=if item.monitor_id>0 {
+            tx.scalar<i64>(sql"SELECT count(*) FROM monitors WHERE project=$project AND id=${item.monitor_id} AND active=1")?
+        } else {
+            tx.scalar<i64>(sql"SELECT count(*) FROM objectives WHERE project=$project AND id=${item.slo_id} AND active=1")?
+        }
+        if active!=1 {fail Invalid {reason:"Choose an active monitor or objective from this project for every component"}}
+    }
+    for item in status_open(tx,project)? {
+        if !status_has(layout,item.component) {fail Invalid {reason:"Resolve active public incidents before removing a component they reference"}}
+    }
+}
+
+priv fn public_note(tx:sql.Tx,row:StatusRow,v:std.json.Value,t:i64) -> PublicUpdate needs {sql.Db} fails {sql.Error,Invalid} {
+    let layout=std.json.decode<StatusLayout>(row.live_json) ?? fail Invalid {reason:"Publish a page layout before drafting an update"}
+    let phase=get(v,"phase")
+    let text=get(v,"text").trim()
+    let id=integer(v,"case_id",0)
+    if !names("investigating identified monitoring resolved").contains(phase) {
+        fail Invalid {reason:"Choose investigating, identified, monitoring or resolved"}
+    }
+    if text.is_empty() || text.len()>2000 || text.contains("\u{0}") {fail Invalid {reason:"Write a public update of 1–2000 bytes"}}
+    let title=get(v,"title").trim()
+    let component=get(v,"component").trim()
+    let impact=get(v,"impact")
+    let case_id=id
+    if id>0 {
+        let last=tx.query_opt<PublicUpdate>(sql"""
+            SELECT * FROM status_updates WHERE project=${row.project} AND case_id=$id ORDER BY revision DESC LIMIT 1
+            """)? ?? fail Invalid {reason:"Choose an existing public case_id on this page"}
+        if last.phase=="resolved" {fail Invalid {reason:"That public incident has already been resolved"}}
+        if !title.is_empty() && title!=last.title || !component.is_empty() && component!=last.component {
+            fail Invalid {reason:"Existing incidents keep their public title and component"}
+        }
+        title=last.title.clone()
+        component=last.component.clone()
+        if impact.is_empty() {impact=last.impact.clone()}
+    } else {
+        if id<0 || phase=="resolved" {fail Invalid {reason:"Use an open public case_id to post a resolution"}}
+        if !public_label(title,120) {fail Invalid {reason:"Use a short public title for the new incident"}}
+        if status_open(tx,row.project)?.len()>=50 {fail Invalid {reason:"Resolve an open incident before starting another"}}
+        case_id=tx.scalar<i64>(sql"SELECT coalesce(max(case_id),0)+1 FROM status_updates WHERE project=${row.project}")?
+    }
+    if !status_has(layout,component) {fail Invalid {reason:"Use a published component label or omit component for the whole page"}}
+    if phase=="resolved" {impact="none"}
+    else {
+        impact=first(impact,"degraded")
+        if !names("degraded outage maintenance").contains(impact) {fail Invalid {reason:"Choose impact degraded, outage or maintenance"}}
+    }
+    PublicUpdate {case_id,title,text,phase,impact,component,at_ms:t}
+}
+
+priv fn status_review(row:StatusRow) -> str {
+    if row.draft_json.is_empty() {return ""}
+    content_digest("status/${row.project}/${row.slug}/${row.revision}/${row.draft_kind}/${row.draft_json}")
+}
+
+priv fn stage_layout(tx:sql.Tx,mut row:StatusRow,v:std.json.Value) needs {sql.Db} fails {sql.Error,Invalid} {
+    let slug=get(v,"slug")
+    if !status_slug(slug) {fail Invalid {reason:"Choose lowercase letters, digits and interior hyphens for a public slug"}}
+    if !row.live_json.is_empty() && row.slug!=slug {fail Invalid {reason:"Keep the published page slug when editing its components"}}
+    if row.draft_kind=="update" {fail Invalid {reason:"Publish or discard the pending public update first"}}
+    if tx.scalar<i64>(sql"SELECT count(*) FROM status_pages WHERE slug=$slug AND project<>${row.project}")?>0 {
+        fail Invalid {reason:"That public path is unavailable"}
+    }
+    let layout=status_layout(v)?
+    validate_layout(tx,row.project,layout)?
+    row.slug=slug
+    row.draft_kind="layout"
+    row.draft_json=std.json.encode(layout)
+}
+
+priv fn publish_status_change(tx:sql.Tx,mut row:StatusRow,v:std.json.Value,t:i64) needs {sql.Db} fails {sql.Error,Invalid} {
+    if row.draft_json.is_empty() || status_review(row)!=get(v,"review_token") {
+        fail Invalid {reason:"Review the current status draft and use its exact review_token"}
+    }
+    if row.draft_kind=="layout" {
+        let layout=std.json.decode<StatusLayout>(row.draft_json) ?? fail Invalid {reason:"Invalid status layout"}
+        validate_layout(tx,row.project,layout)?
+        row.live_json=row.draft_json.clone()
+        row.visible=1
+    } else {
+        if row.visible!=1 {fail Invalid {reason:"Reopen the hidden page with a reviewed layout first"}}
+        let u=std.json.decode<PublicUpdate>(row.draft_json) ?? fail Invalid {reason:"Invalid status update"}
+        let _=tx.exec(sql"""
+            INSERT INTO status_updates(project,revision,case_id,title,text,phase,impact,component,at_ms)
+            VALUES(${row.project},${row.revision+1},${u.case_id},${u.title},${u.text},${u.phase},${u.impact},${u.component},$t)
+            """)?
+    }
+    row.draft_kind=""
+    row.draft_json=""
+    row.published_ms=t
+}
+
+priv fn change_status(cfg:Settings,project:str,action:str,v:std.json.Value,t:i64) -> StatusRow needs {sql.Db} fails {sql.Error,Invalid} {
+    let revision=integer(v,"revision",-1)
+    if action!="status_draft" && action!="status_update_draft" && !(field(v,"confirm").as_bool() is .Some(true)) {
+        fail Invalid {reason:"Review and explicitly approve this change first"}
+    }
+    sql.tx_write({mut tx =>
+        let _=tx.exec(sql"INSERT OR IGNORE INTO status_pages(project) VALUES($project)")?
+        let row=tx.query_one<StatusRow>(sql"SELECT * FROM status_pages WHERE project=$project")?
+        if row.revision!=revision {fail Invalid {reason:"The page changed. Read ekg_status_get and review this revision before continuing."}}
+        match action {
+            "status_draft" => stage_layout(tx,mut row,v)?
+            "status_update_draft" => {
+                if row.visible!=1 || row.draft_kind=="layout" {fail Invalid {reason:"Publish your page layout before drafting an incident update"}}
+                row.draft_kind="update"
+                row.draft_json=std.json.encode(public_note(tx,row,v,t)?)
+            }
+            "status_publish" => {
+                if !cfg.allow_pages {fail Invalid {reason:"This host disables public pages. The owner can enable curated pages with EKG_PUBLIC_STATUS=pages."}}
+                publish_status_change(tx,mut row,v,t)?
+            }
+            "status_discard" => {
+                if row.draft_kind.is_empty() {fail Invalid {reason:"There is no pending draft to discard"}}
+                row.draft_kind=""
+                row.draft_json=""
+                if row.live_json.is_empty() {row.slug=""}
+            }
+            "status_hide" => {
+                if row.visible!=1 {fail Invalid {reason:"This page is already private"}}
+                row.visible=0
+            }
+            _ => fail Invalid {reason:"Unknown status change"}
+        }
+        tx.returning_one<StatusRow>(sql"""
+            UPDATE status_pages SET revision=revision+1,slug=${row.slug},visible=${row.visible},live_json=${row.live_json},
+                draft_kind=${row.draft_kind},draft_json=${row.draft_json},updated_ms=$t,published_ms=${row.published_ms}
+            WHERE project=$project AND revision=$revision RETURNING *
+            """)?
+    })?
+}

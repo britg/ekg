@@ -1,0 +1,125 @@
+namespace ekg
+
+// No field in these response types contains a stored monitor, objective,
+// silence reason, raw telemetry, or an internal incident.
+@derive(std.Json,Copy)
+priv struct StatusDay { day_ms:i64,success_pct:Option<f64> = .None }
+
+@derive(std.Json)
+priv struct StatusComponent {
+    label:str,status:str="unknown",metric:str="uptime",success_24h_pct:Option<f64> = .None,
+    daily:Vec<StatusDay> = [],maintenance_until_ms:i64=0,
+}
+
+@derive(std.Json)
+priv struct StatusPublic {
+    title:str,as_of_ms:i64,status:str="operational",components:Vec<StatusComponent> = [],
+    active_incidents:Vec<PublicUpdate> = [],updates:Vec<PublicUpdate> = [],history_truncated:bool=false,
+}
+
+@derive(sql.Row,Copy)
+priv struct PublicSlice {
+    day:i64,total:i64,good:i64,recent:i64,recent_good:i64,
+}
+
+priv fn status_rank(s:str) -> i64 {
+    match s {"outage"=>5,"degraded"=>4,"maintenance"=>3,"unknown"=>2,_=>1}
+}
+
+priv fn stronger_status(mut state:str,next:str) {
+    if status_rank(next)>status_rank(state) {state=next.clone()}
+}
+
+priv fn status_slices(tx:sql.Tx,where:sql.Query,good:sql.Query,t:i64) -> Vec<PublicSlice> needs {sql.Db} fails {sql.Error} {
+    tx.query_as<PublicSlice>(sql"""
+        SELECT at_ms/$DAY AS day,count(*) AS total,count(*) FILTER (WHERE $good) AS good,
+            count(*) FILTER (WHERE at_ms>${t-DAY}) AS recent,
+            count(*) FILTER (WHERE at_ms>${t-DAY} AND ($good)) AS recent_good
+        FROM signals WHERE $where GROUP BY 1 ORDER BY 1
+        """)?
+}
+
+priv fn status_history(mut part:StatusComponent,slices:Vec<PublicSlice>,t:i64) {
+    let total:i64=0
+    let good:i64=0
+    let index:u64=0
+    for n in 0..30 {
+        let day=t/DAY-29+n.to_i64()
+        let point=StatusDay {day_ms:day*DAY}
+        if index<slices.len() && slices[index].day==day {
+            let sample=slices[index]
+            point.success_pct=.Some(slo_value(percentage(sample.good,sample.total)))
+            total+=sample.recent
+            good+=sample.recent_good
+            index+=1
+        }
+        part.daily.push(point)
+    }
+    if total>0 {part.success_24h_pct=.Some(slo_value(percentage(good,total)))}
+}
+
+priv fn mapped_component(tx:sql.Tx,project:str,m:StatusMapping,show:bool,t:i64) -> StatusComponent needs {sql.Db} fails {sql.Error} {
+    let part=StatusComponent {label:m.label.clone()}
+    let w=Window {start:(t/DAY-29)*DAY,end:t+1}
+    let scope=WatchScope {monitor_id:m.monitor_id}
+    let samples:Vec<PublicSlice> = []
+    if m.monitor_id>0 {
+        if tx.query_opt<Monitor>(sql"SELECT * FROM monitors WHERE id=${m.monitor_id} AND project=$project AND active=1")? is .Some(watch) {
+            scope.source=watch.name.clone()
+            if watch.checked_ms>0 && watch.checked_ms+30000+watch.every_s*2000>=t {
+                part.status=if watch.failures>=2 {"outage"} else if watch.failures>0 {"degraded"} else {"operational"}
+            }
+            let where=sql"project=$project AND kind IN ('check','span') AND kind='check' AND source=${watch.name} AND at_ms>=${w.start} AND at_ms<${w.end}"
+            samples=status_slices(tx,where,sql"level NOT IN ('error','fatal')",t)?
+        }
+    } else {
+        part.metric="objective"
+        if tx.query_opt<Objective>(sql"SELECT * FROM objectives WHERE id=${m.slo_id} AND project=$project AND active=1")? is .Some(s) {
+            scope.source=s.source.clone()
+            part.metric=s.metric.clone()
+            if s.checked_ms>0 && s.checked_ms+3*MINUTE>=t {
+                part.status=match s.status {"healthy"=>"operational","warning"|"critical"=>"degraded",_=>"unknown"}
+            }
+            samples=status_slices(tx,objective_condition(s,w),good_condition(s),t)?
+        }
+    }
+    if show && !scope.source.is_empty() {
+        if active_silence(tx,project,scope,t)? is .Some(silence) {
+            part.maintenance_until_ms=silence.until_ms
+            stronger_status(mut part.status,"maintenance")
+        }
+    }
+    status_history(mut part,samples,t)
+    part
+}
+
+priv fn status_view(tx:sql.Tx,project:str,layout:StatusLayout,proposal:Option<PublicUpdate>,t:i64)
+    -> StatusPublic needs {sql.Db} fails {sql.Error} {
+    let page=StatusPublic {title:layout.title.clone(),as_of_ms:t}
+    let pending:i64=0
+    if proposal is .Some(note) {
+        pending=note.case_id
+        page.updates.push(note.clone())
+        if note.phase!="resolved" {page.active_incidents.push(note.clone())}
+    }
+    for item in move status_open(tx,project)? {
+        if item.case_id!=pending {page.active_incidents.push(move item)}
+    }
+    let history=tx.query_as<PublicUpdate>(sql"""
+        SELECT case_id,title,text,phase,impact,component,at_ms FROM status_updates
+        WHERE project=$project AND at_ms>=${t-30*DAY} ORDER BY revision DESC LIMIT 101
+        """)?
+    for item in move history {
+        if page.updates.len()>=100 {page.history_truncated=true;break}
+        page.updates.push(move item)
+    }
+    for m in layout.components {
+        let part=mapped_component(tx,project,m,layout.show_maintenance,t)?
+        for incident in page.active_incidents {
+            if incident.component.is_empty() || incident.component==part.label {stronger_status(mut part.status,incident.impact)}
+        }
+        stronger_status(mut page.status,part.status)
+        page.components.push(part)
+    }
+    page
+}

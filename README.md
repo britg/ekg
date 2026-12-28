@@ -383,7 +383,7 @@ ekg incidents --project shop
 ekg health --project shop
 ```
 
-Slow requests are root spans. Add `--span-scope all` for downstream operations. The Errors view groups failures by source and message. Resolving a group hides it until a new failure occurs. Ignored groups stay quiet. Raw counts preserve every occurrence. Configure `EKG_ALERT_WEBHOOK` for incident notifications and opt into a public availability page with `EKG_PUBLIC_STATUS=1`. The public page shows monitor names from the default project.
+Slow requests are root spans. Add `--span-scope all` for downstream operations. The Errors view groups failures by source and message. Resolving a group hides it until a new failure occurs. Ignored groups stay quiet. Raw counts preserve every occurrence. Configure `EKG_ALERT_WEBHOOK` for incident notifications. For a customer-facing view, [publish a curated status page](#publish-a-status-page).
 
 Use `ekg trace-analysis --trace-id ID` to inspect exclusive time and repeated queries. The collector groups statement shapes and variable log text. Remove sensitive values at the source. SQL normalization is best effort.
 
@@ -428,6 +428,28 @@ A new route defaults to `incidents` only. Omitting `--topics` on an existing rou
 Social webhooks include `topic`, `event`, `project`, `subject` (the source account), `created_ms`, `tool` and `url`. Depending on the topic they include local post, thread or inbox IDs, a count or an expiry time. Configure `EKG_ORIGIN` to include links. Post copy, reply text, author names, provider responses and credentials stay out of these notifications. Incident webhooks keep their existing `event` and `incident` fields.
 
 Inspect `ekg alerts history` for failed or uncertain deliveries. Webhooks receive a stable `Idempotency-Key` on retry. Check the destination before retrying a post when the outcome is uncertain.
+
+## Publish a status page
+
+Open **Reliability → Status page** or give the `status` prompt to an agent. Each project can publish a single page at `/status/{slug}` and `/status/{slug}.json` on its collector. Start with private labels and a preview. The public route stays offline until an owner approves the layout.
+
+```sh
+ekg monitors --project shop
+ekg slos --project shop
+ekg status get --project shop
+ekg status draft --project shop --revision 0 --slug orbit --title 'Orbit status' \
+  --components '[{"label":"Website","monitor_id":1},{"label":"API","slo_id":2}]'
+ekg status get --project shop
+```
+
+Use active IDs returned for your project and the latest revision. Review `preview`, the permanent slug, and every label. Publishing makes both URLs readable without credentials to anyone who can reach this collector. Only after approval, use `ekg status publish --project shop --revision N --review-token TOKEN --confirm` with the exact returned values. A conflicting edit requires a fresh review. `ekg status` with no subcommand still checks setup.
+
+- Each component shows current health, the last 24 hours and 30 UTC calendar days of successful checks, availability or requests within a latency goal. Empty days have no percentage. The underlying retention limit still applies. Paused, stale or insufficient current data can show as unknown. One failed probe degrades a component and two mark an outage.
+- Add `--show-maintenance` to the layout to reveal the end time of matching active project, service or monitor silences. Private reasons and raw source names stay internal. Automated results change live. Only the owner’s public text is published.
+- Draft a message with `ekg status update-draft --project shop --revision N --phase investigating --title 'Delayed checkouts' --component API --text 'Some orders take longer to complete.'` Review it and use the same publish step. Choose `degraded`, `outage` or `maintenance` for `--impact`. Continue the public `--case-id` with `identified`, `monitoring` or `resolved`. The history shows the last 100 updates in 30 days plus all open incidents. Resolutions clear manual impact. A failing probe still shows its own outage.
+- Use `ekg status discard --revision N --project shop --confirm` for a pending draft or `ekg status hide --revision N --project shop --confirm` to take both URLs offline. A newly approved layout reopens the same slug and public history. Nothing is sent to social accounts.
+
+The default host mode `EKG_PUBLIC_STATUS=pages` allows explicitly published pages. Set `0` to disable all anonymous status routes, as in the Compose example. `1` also publishes **every active monitor name and result in the default project** on `/status` and `/status.json`. Keep it off for curated pages. Restart after changing host settings. Serve via HTTPS and set `EKG_ORIGIN` when sharing externally. A collector on loopback is reachable only from its host.
 
 ## Inspect infrastructure
 
