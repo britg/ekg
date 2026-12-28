@@ -58,12 +58,14 @@ priv fn record_issue_evidence(tx:sql.Tx,after:i64,batch:Vec<Signal>,received:i64
     if !errors && tx.scalar<i64>(sql"SELECT EXISTS(SELECT 1 FROM issue_watches WHERE action='verify' AND regressed_ms=0)")?==0 {return}
     if errors {
         let failures=tx.query_as<WatchError>(sql"""
-            SELECT e.project,e.source,i.issue_key,e.id,e.at_ms,
+            SELECT e.project,e.source,coalesce(m.primary_key,i.issue_key) AS issue_key,e.id,e.at_ms,
                    CASE WHEN w.version=e.release_tag AND (w.environment='' OR w.environment=e.env) THEN 1 ELSE 0 END AS matched
             FROM (SELECT id,project,source,at_ms,${release_version()} AS release_tag,${release_environment()} AS env
                   FROM signals WHERE id>$after AND level IN ('error','fatal')) e
             JOIN signal_issues i ON i.id=e.id
-            JOIN issue_watches w ON w.project=e.project AND w.source=e.source AND w.issue_key=i.issue_key
+            LEFT JOIN issue_combine_members m
+              ON m.project=i.project AND m.source=i.source AND m.member_key=i.issue_key AND m.undone_ms=0
+            JOIN issue_watches w ON w.project=e.project AND w.source=e.source AND w.issue_key=coalesce(m.primary_key,i.issue_key)
             WHERE w.action='verify' AND e.at_ms>w.started_ms AND e.at_ms<=$latest
               AND (w.regressed_ms=0 OR ($received>0 AND w.regressed_ms>$received AND e.at_ms<w.regressed_ms))
             ORDER BY e.at_ms,e.id
@@ -90,7 +92,10 @@ priv fn record_issue_evidence(tx:sql.Tx,after:i64,batch:Vec<Signal>,received:i64
               FROM signals WHERE id>$after AND level NOT IN ('error','fatal') AND ${release_inlet()}) r
         JOIN issue_watches w ON w.project=r.project AND w.source=r.source AND w.version=r.release_tag
             AND (w.environment='' OR w.environment=r.env)
+        LEFT JOIN issue_combine_members cm
+            ON cm.project=w.project AND cm.source=w.source AND cm.member_key=w.issue_key AND cm.undone_ms=0
         WHERE w.action='verify' AND w.regressed_ms=0 AND w.satisfied_ms=0 AND r.at_ms>w.started_ms AND r.at_ms<=$latest
+          AND cm.member_key IS NULL
         GROUP BY r.project,r.source,w.issue_key
         """)?
     for s in counts {
@@ -200,8 +205,9 @@ priv fn prepare_issue(tx:sql.Tx,project:str,id:i64,action:str,t:i64,v:std.json.V
         if decision is .Some(x) {
             plan.previous_state=x.state.clone()
             if x.state=="resolved" && tx.scalar<i64>(sql"""
-                SELECT EXISTS(SELECT 1 FROM signal_issues WHERE project=$project AND source=${row.source} AND issue_key=$key
-                AND id>${x.through_id} AND at_ms>${x.changed_ms} AND at_ms<=$t)
+                SELECT EXISTS(SELECT 1 FROM signal_issues WHERE project=$project AND source=${row.source}
+                  AND (issue_key=$key OR issue_key IN (${active_member_subquery(project, row.source, key)}))
+                  AND id>${x.through_id} AND at_ms>${x.changed_ms} AND at_ms<=$t)
                 """)?==1 {plan.previous_state="regressed"}
         }
     }
@@ -223,7 +229,8 @@ priv fn change_issue(project:str,id:i64,action:str,t:i64,v:std.json.Value=.Null)
             let key=plan.issue_key
             let through=tx.scalar<i64>(sql"""
                 SELECT coalesce(max(id),(SELECT through_id FROM issue_decisions WHERE project=$project AND source=${row.source} AND issue_key=$key),0)
-                FROM signal_issues WHERE project=$project AND source=${row.source} AND issue_key=$key
+                FROM signal_issues WHERE project=$project AND source=${row.source}
+                  AND (issue_key=$key OR issue_key IN (${active_member_subquery(project, row.source, key)}))
                 """)?
             record_issue_change_tx(mut tx,row,key,action,plan.state,t,through)?
             if plan.until_ms>0 {
@@ -248,12 +255,19 @@ priv fn issue_checks(project:str,t:i64,limit:i64,source:str="",state:str="all") 
     let list=sql"""
         SELECT w.issue_key,w.source,x.state,
                coalesce((SELECT s.summary FROM signal_issues s WHERE s.project=w.project AND s.issue_key=w.issue_key
+                         ORDER BY s.id DESC LIMIT 1),
+                        (SELECT s.summary FROM signal_issues s
+                         JOIN issue_combine_members m ON m.project=s.project AND m.source=s.source AND m.member_key=s.issue_key AND m.undone_ms=0
+                         WHERE s.project=w.project AND s.source=w.source AND m.primary_key=w.issue_key
                          ORDER BY s.id DESC LIMIT 1),'') AS summary,
                w.action,w.version,w.environment,w.started_ms,w.until_ms,w.min_samples,w.observed,w.satisfied_ms,
                w.regressed_id,w.regressed_ms,w.other_errors
         FROM issue_watches w JOIN (${issue_decisions_at(t)}) x
           ON w.project=x.project AND w.source=x.source AND w.issue_key=x.issue_key
+        LEFT JOIN issue_combine_members cm
+          ON cm.project=w.project AND cm.source=w.source AND cm.member_key=w.issue_key AND cm.undone_ms=0
         WHERE w.project=$project AND ($source='' OR w.source=$source)
+          AND cm.member_key IS NULL
           AND ($state='all' OR x.state=$state OR ($state='active' AND x.state IN ('open','regressed','verifying')))
         ORDER BY x.state IN ('verifying','snoozed') DESC,
           max(w.started_ms,w.satisfied_ms,w.regressed_ms,CASE WHEN w.until_ms<=$t THEN w.until_ms ELSE 0 END) DESC,
@@ -276,18 +290,25 @@ priv fn triage_target(tx:sql.Tx,project:str,id:i64,selected:str) -> (Signal,str)
     if id>0 {
         let sample=tx.query_opt<Signal>(sql"SELECT * FROM signals WHERE project=$project AND id=$id AND level IN ('error','fatal')")?
         let row=sample ?? fail Invalid {reason:"Refresh the error list and choose a current issue id"}
-        let key=tx.scalar<str>(sql"SELECT issue_key FROM signal_issues WHERE project=$project AND id=$id")?
+        let raw_key=tx.scalar<str>(sql"SELECT issue_key FROM signal_issues WHERE project=$project AND id=$id")?
+        let key=canonical_issue_key_tx(tx,project,row.source,raw_key)?
         return (row,key)
     }
     check_issue_key(selected)?
+    let canonical=canonical_issue_key_any_tx(tx,project,selected)?
     let recent=tx.query_opt<Signal>(sql"""
         SELECT * FROM signals WHERE project=$project AND id=(
-            SELECT id FROM signal_issues WHERE project=$project AND issue_key=$selected ORDER BY id DESC LIMIT 1)
+            SELECT id FROM signal_issues WHERE project=$project
+              AND (issue_key=$canonical OR issue_key IN (
+                  SELECT member_key FROM issue_combine_members
+                  WHERE project=$project AND primary_key=$canonical AND undone_ms=0
+              ))
+            ORDER BY id DESC LIMIT 1)
         """)?
-    if recent is .Some(row) {return (row,selected.clone())}
+    if recent is .Some(row) {return (row,canonical)}
     // A saved decision can outlive all retained occurrences. It must still be
     // possible to end a verification or mute without waiting for a new error.
-    let saved=tx.query_opt<IssueReference>(sql"SELECT source,through_id FROM issue_decisions WHERE project=$project AND issue_key=$selected")?
+    let saved=tx.query_opt<IssueReference>(sql"SELECT source,through_id FROM issue_decisions WHERE project=$project AND issue_key=$canonical")?
     let ref=saved ?? fail Invalid {reason:"No matching error in this project."}
-    (Signal {project:project.clone(),source:ref.source.clone(),kind:"",name:"",id:0},selected.clone())
+    (Signal {project:project.clone(),source:ref.source.clone(),kind:"",name:"",id:0},canonical)
 }

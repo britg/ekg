@@ -4,6 +4,7 @@ namespace ekg
 priv struct Issue {
     id: i64, source: str, name: str, count: i64, first_ms: i64, last_ms: i64,
     issue_key: str, fingerprint: str, reason: str, kind: str, exception_type: str, inherited: i64,
+    merged_members: i64 = 0,
     traces: i64, trace_id: str, state: str, changed_ms: i64,
 }
 
@@ -17,20 +18,38 @@ priv fn issue_filter(state: str) -> str fails { Invalid } {
 
 priv fn issues(project: str, w: Window, state: str = "active") -> Vec<Issue> needs { sql.Db } fails { sql.Error } {
     let groups=sql"""
-        WITH groups AS (
-            SELECT max(id) AS id,source,issue_key,count(*) AS n,min(at_ms) AS first_ms,max(at_ms) AS last_ms,
-                count(DISTINCT nullif(trace_id,'')) AS traces
-            FROM signal_issues WHERE project=$project AND at_ms>=${w.start} AND at_ms<${w.end}
+        WITH mapped AS (
+            SELECT i.id,i.source,coalesce(m.primary_key,i.issue_key) AS issue_key,
+                   i.at_ms,i.trace_id,
+                   CASE WHEN m.primary_key IS NULL THEN i.id ELSE 0 END AS primary_id
+            FROM signal_issues i
+            LEFT JOIN issue_combine_members m
+              ON m.project=i.project AND m.source=i.source AND m.member_key=i.issue_key AND m.undone_ms=0
+            WHERE i.project=$project AND i.at_ms>=${w.start} AND i.at_ms<${w.end}
+        ), groups AS (
+            SELECT max(id) AS id,
+                   CASE WHEN max(primary_id)>0 THEN max(primary_id) ELSE max(id) END AS label_id,
+                   source,issue_key,count(*) AS n,min(at_ms) AS first_ms,max(at_ms) AS last_ms,
+                   count(DISTINCT nullif(trace_id,'')) AS traces
+            FROM mapped
             GROUP BY source,issue_key
         ), classified AS (
-            SELECT g.id,g.source,s.summary AS name,g.issue_key,substr(g.issue_key,1,12) AS fingerprint,
-              s.reason,s.kind,s.exception_type,coalesce(x.inherited,0) AS inherited,g.n AS count,g.first_ms,g.last_ms,g.traces,s.trace_id,
+            SELECT g.id,g.source,lbl.summary AS name,g.issue_key,substr(g.issue_key,1,12) AS fingerprint,
+              lbl.reason,lbl.kind,lbl.exception_type,coalesce(x.inherited,0) AS inherited,
+              (SELECT count(*) FROM issue_combine_members cm
+               WHERE cm.project=$project AND cm.source=g.source AND cm.primary_key=g.issue_key AND cm.undone_ms=0) AS merged_members,
+              g.n AS count,g.first_ms,g.last_ms,g.traces,s.trace_id,
               CASE WHEN x.state='resolved' AND x.mode='' AND g.last_ms>x.changed_ms AND g.id>x.through_id AND EXISTS (
-                       SELECT 1 FROM signal_issues e WHERE e.project=$project AND e.source=g.source AND e.issue_key=g.issue_key
+                       SELECT 1 FROM signal_issues e
+                       LEFT JOIN issue_combine_members em
+                         ON em.project=e.project AND em.source=e.source AND em.member_key=e.issue_key AND em.undone_ms=0
+                       WHERE e.project=$project AND e.source=g.source AND coalesce(em.primary_key,e.issue_key)=g.issue_key
                        AND e.id>x.through_id AND e.at_ms>x.changed_ms AND e.at_ms<${w.end}
                    ) THEN 'regressed'
                    ELSE coalesce(x.state,'open') END AS state,coalesce(x.changed_ms,0) AS changed_ms
-            FROM groups g JOIN signal_issues s ON g.id=s.id
+            FROM groups g
+            JOIN signal_issues s ON g.id=s.id
+            JOIN signal_issues lbl ON g.label_id=lbl.id
             LEFT JOIN (${issue_decisions_at(w.end-1)}) x ON x.project=$project AND x.source=g.source AND x.issue_key=g.issue_key
         )
         SELECT * FROM classified WHERE $state='all' OR state=$state OR ($state='active' AND state IN ('open','regressed','verifying'))
@@ -57,8 +76,10 @@ priv fn issues_view(c: Panel) -> str needs { sql.Db } fails { sql.Error, Invalid
         let current = if state == filter { " aria-current=\"page\"" } else { "" }
         tabs.push("<a href=\"${attr(filtered(c,"issues","state",state))}\"$current>$state</a>")
     }
+    let list_items = issues(c.project, c.w, filter)?
     let rows = ""
-    for issue in issues(c.project, c.w,filter)? {
+    let combine_options = ""
+    for issue in list_items {
         let href = filtered(c, "issues", "id", "${issue.id}")
         let actions = ""
         for action in names("resolve ignore reopen") {
@@ -69,15 +90,31 @@ priv fn issues_view(c: Panel) -> str needs { sql.Db } fails { sql.Error, Invalid
         let trace = if issue.trace_id.is_empty() { "${issue.traces}" } else {
             anchor(filtered(c,"trace","trace_id",issue.trace_id),"${issue.traces} ↗")
         }
+        let combined_tag = if issue.merged_members > 0 { " · +${issue.merged_members} combined" } else { "" }
         rows.push("""
-            <tr><td>${badge(issue.state)}</td><td>${esc(issue.source)}</td><td class="event">${anchor(href,short(issue.name,180))}<br><small>${esc(issue.kind)} · ${esc(issue.fingerprint)}</small></td>
+            <tr><td>${badge(issue.state)}</td><td>${esc(issue.source)}</td><td class="event">${anchor(href,short(issue.name,180))}<br><small>${esc(issue.kind)} · ${esc(issue.fingerprint)}$combined_tag</small></td>
             <td>${issue.count}</td><td>$trace</td><td>${date_time(issue.first_ms)}</td><td>${ago(c.t,issue.last_ms)}</td>
             <td><div class="row">$actions</div></td></tr>
             """)
+        combine_options.push("""
+            <label class="row"><input type="checkbox" name="issue_keys" value="${attr(issue.issue_key)}">
+            <span><b>${esc(issue.source)}</b> · ${esc(issue.fingerprint)} · ${esc(short(issue.name, 96))} (${counted(issue.count, "occurrence")})</span></label>
+            """)
     }
     let list = table("Status|Service|Cause|Count|Traces|First seen|Latest|Triage",rows,"No matching errors in this window.")
+    let combine_panel = if list_items.len() >= 2 {
+        """
+        <details class="card pad"><summary>Combine related error groups</summary>
+        <div class="stack">
+        <p>Select two or more fingerprints from the same service to preview combined counts, sample traces, alerts and ownership before confirming. Original fingerprints and history stay intact and can be undone.</p>
+        ${form_open(c, "issue_combine_preview")}
+        <div class="stack">$combine_options
+        <label>Reason (optional)<input name="note" maxlength="240" placeholder="Same root defect across releases"></label>
+        <div class="row"><button class="primary">Preview combine</button></div></div></form></div></details>
+        """
+    } else { "" }
     """
-        ${issue_checks_panel(c)?}<div class="tabs">$tabs</div>${box("Error groups",list)}
-        <p>Open a cause to verify a fixed release or snooze notifications. Manual resolution watches all versions. Ignored groups stay quiet until reopened. Raw counts include every error.</p>
+        ${issue_checks_panel(c)?}<div class="tabs">$tabs</div>${box("Error groups",list)}$combine_panel
+        <p>Open a cause to verify a fixed release, undo combined fingerprints or snooze notifications. Manual resolution watches all versions. Ignored groups stay quiet until reopened. Raw counts include every error.</p>
         """
 }

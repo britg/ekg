@@ -188,7 +188,9 @@ priv fn has_baseline_error(
     if baseline_id <= 0 { return false }
     let found = tx.scalar_opt<i64>(sql"""
         SELECT 1 FROM signal_issues
-        WHERE project=$project AND id<=$baseline_id AND source=$source AND issue_key=$key AND env_key=${content_digest(env_key)}
+        WHERE project=$project AND id<=$baseline_id AND source=$source
+          AND (issue_key=$key OR issue_key IN (${active_member_subquery(project, source, key)}))
+          AND env_key=${content_digest(env_key)}
         LIMIT 1
         """)?
     found.is_some()
@@ -251,7 +253,8 @@ priv fn evaluate_project_error_notices(policy: ErrorPolicyRow, t: i64, batch_lim
             }
             if routes.is_empty() { continue }
 
-            let error_key=tx.scalar<str>(sql"SELECT issue_key FROM signal_issues WHERE project=${current.project} AND id=${s.id}")?
+            let raw_key=tx.scalar<str>(sql"SELECT issue_key FROM signal_issues WHERE project=${current.project} AND id=${s.id}")?
+            let error_key=canonical_issue_key_tx(tx, current.project, s.source, raw_key)?
             let issue_state = tx.query_opt<IssueStateRow>(sql"""
                 SELECT state,changed_ms,through_id FROM issue_decisions
                 WHERE project=${current.project} AND source=${s.source} AND issue_key=$error_key
@@ -294,14 +297,21 @@ priv fn evaluate_project_error_notices(policy: ErrorPolicyRow, t: i64, batch_lim
                 WHERE project=${current.project} AND source=$service_key AND name=$error_key AND env_key=$environment_key
                 """)?
             let g = existing ?? ErrorGroupRow {
-                project: current.project.clone(), source:service_key, name:error_key.clone(), env_key:environment_key,
+                project: current.project.clone(), source:service_key.clone(), name:error_key.clone(), env_key:environment_key.clone(),
                 seen_count: 0, first_seen_ms: 0, first_notified_ms: 0, first_capped: 0,
                 reg_epoch: 0, reg_through_id: 0, reg_count: 0,reg_first_ms:0, reg_notified_ms: 0, reg_capped: 0,
                 last_signal_id: 0, last_seen_ms: 0,
             }
 
-            if existing.is_none() && !is_regression && current.baseline_id > 0 {
-                if has_baseline_error(tx, current.project, current.baseline_id, s.source, error_key, env_key)? {
+            if existing.is_none() && !is_regression {
+                let member_notified = tx.scalar_opt<i64>(sql"""
+                    SELECT 1 FROM error_notice_groups
+                    WHERE project=${current.project} AND source=$service_key AND env_key=$environment_key
+                      AND first_notified_ms<>0
+                      AND (name=$error_key OR name IN (${active_member_subquery(current.project, s.source, error_key)}))
+                    LIMIT 1
+                    """)?
+                if member_notified.is_some() || (current.baseline_id > 0 && has_baseline_error(tx, current.project, current.baseline_id, s.source, error_key, env_key)?) {
                     g.first_notified_ms = -1
                 }
             }
@@ -413,6 +423,21 @@ priv fn evaluate_project_error_notices(policy: ErrorPolicyRow, t: i64, batch_lim
                     last_signal_id=excluded.last_signal_id,
                     last_seen_ms=excluded.last_seen_ms
                 """)?
+            // Suppress duplicate first-seen notifications on a merged member after undo
+            // once the combined primary has already accounted for this environment.
+            if raw_key != error_key && g.first_notified_ms != 0 {
+                let _ = tx.exec(sql"""
+                    INSERT INTO error_notice_groups(
+                        project,source,name,env_key,seen_count,first_seen_ms,first_notified_ms,first_capped,
+                        reg_epoch,reg_through_id,reg_count,reg_first_ms,reg_notified_ms,reg_capped,last_signal_id,last_seen_ms)
+                    VALUES(${current.project},$service_key,$raw_key,$environment_key,1,${s.at_ms},-1,0,
+                        0,0,0,0,0,0,${s.id},${s.at_ms})
+                    ON CONFLICT(project,source,name,env_key) DO UPDATE SET
+                        first_notified_ms=CASE WHEN first_notified_ms<>0 THEN first_notified_ms ELSE -1 END,
+                        last_signal_id=max(last_signal_id,excluded.last_signal_id),
+                        last_seen_ms=max(last_seen_ms,excluded.last_seen_ms)
+                    """)?
+            }
         }
 
         let more: i64 = if batch.len().to_i64() >= limit { 1 } else { 0 }
@@ -495,10 +520,12 @@ priv fn error_notice_route_still_valid(d: ErrorNoticeJob) -> bool needs { sql.Db
     let env_key=normalize_error_env_key(error_signal_env(s.attrs))
     if !matches_error_scope(parse_error_patterns_json(policy.services_json),parse_error_patterns_json(policy.exclude_services_json),
             parse_error_patterns_json(policy.environments_json),parse_error_patterns_json(policy.exclude_environments_json),s.source,env_key) {return false}
+    let raw_key=sql"SELECT issue_key FROM signal_issues WHERE project=${d.project} AND id=${s.id}".scalar_opt<str>()? ?? ""
+    let canonical_key=if raw_key.is_empty() {""} else {canonical_issue_key_any(d.project,raw_key)?}
     let state=sql"""
         SELECT state,changed_ms,through_id FROM issue_decisions
         WHERE project=${d.project} AND source=${s.source}
-          AND issue_key=(SELECT issue_key FROM signal_issues WHERE project=${d.project} AND id=${s.id})
+          AND issue_key=$canonical_key
         """.query_opt<IssueStateRow>()?
     if state is .Some(st) {
         if st.state=="ignored" || st.through_id>=s.id || st.state=="resolved" && st.changed_ms>=s.at_ms {return false}
