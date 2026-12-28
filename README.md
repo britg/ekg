@@ -8,7 +8,21 @@
 
 [Website](https://ekg-blood.vercel.app) · [MCP guide](https://ekg-blood.vercel.app/mcp) · [Read the skill](skills/ekg/SKILL.md) · [Source license](LICENSE) · [Builds](https://github.com/britg/ekg/actions/workflows/build.yml)
 
-## Start locally
+## Install
+
+The [installer](https://ekg-blood.vercel.app/install.sh) puts one binary in `~/.local/bin` and verifies its archive against the release checksums. It works on Apple silicon and 64-bit Linux (x86-64 and arm64, built on Ubuntu 24.04). Use the system libcurl, CA certificates and time zone data.
+
+```sh
+curl -fsSL https://ekg-blood.vercel.app/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+ekg version
+ekg init --json
+ekg start
+```
+
+For manual installation, choose the matching archive on [GitHub Releases](https://github.com/britg/ekg/releases), download `SHA256SUMS`, and verify the archive using `sha256sum` or `shasum -a 256`. Extract `ekg` into a directory on your PATH. To upgrade, back up the data directory and any separate database, stop ekg, install the new binary and restart.
+
+### Build from source
 
 Build with [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Git, Make and Clang 16 or newer. Outbound HTTPS uses the host libcurl. Ubuntu builds need `libcurl4-openssl-dev`.
 
@@ -16,33 +30,33 @@ Build with [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.2
 git clone https://github.com/britg/ekg
 cd ekg
 make check test build
-./ekg init --json
-./ekg start
+export PATH="$PWD:$PATH"
+ekg start
 ```
 
-Open [127.0.0.1:7331](http://127.0.0.1:7331/) and sign in with the owner key. The default data directory is `~/.ekg`. Use `./ekg key owner` in a private terminal. The separate `reader` key grants read-only tool access. The `ingest` key can submit events and telemetry. Keys cover the entire instance. Projects are filters within it.
+The remaining examples assume `ekg` is on your PATH. Open [127.0.0.1:7331](http://127.0.0.1:7331/) and sign in with the owner key. The default data directory is `~/.ekg`. Use `ekg key owner` in a private terminal. The separate `reader` key grants read-only tool access. The `ingest` key can submit events and telemetry. Keys cover the entire instance. Projects are filters within it.
 
 ## Try the demo
 
-Run `./ekg demo` in place of `./ekg start`, or use `EKG_PORT=7332 ./ekg demo` to run it alongside your collector. The demo binds to loopback and starts fresh in memory. Follow a launch from its release marker to an error group and trace, compare follower changes with signups, or preview a post and save a draft. All deliveries are simulated.
+Run `ekg demo` in place of `ekg start`, or use `EKG_PORT=7332 ekg demo` to run it alongside your collector. The demo binds to loopback and starts fresh in memory. Follow a launch from its release marker to an error group and trace, compare follower changes with signups, or preview a post and save a draft. All deliveries are simulated.
 
 ## Connect an agent
 
-Run `./ekg mcp` for local stdio or `./ekg mcp --read-only` for diagnosis. Point your agent host at the absolute path of the binary. Stdio shares the database with the running collector. Keep `ekg start` running for background jobs and ingestion.
+Run `ekg mcp` for local stdio or `ekg mcp --read-only` for diagnosis. Point your agent host at the absolute path of the binary. Stdio shares the database with the running collector. Keep `ekg start` running for background jobs and ingestion.
 
 ```sh
-codex mcp add ekg -- "$PWD/ekg" mcp
+codex mcp add ekg -- "$(command -v ekg)" mcp
 # Or, in Claude Code
-claude mcp add --transport stdio ekg -- "$PWD/ekg" mcp
+claude mcp add --transport stdio ekg -- "$(command -v ekg)" mcp
 ```
 
-For Streamable HTTP, connect to `/mcp` with a reader or owner Bearer token using your client's secret store. The collector serves [agent instructions](http://127.0.0.1:7331/llms.txt), a [skill](http://127.0.0.1:7331/SKILL.md) and an [OpenAPI document](http://127.0.0.1:7331/openapi.json). Try the MCP prompts `setup` and `life`.
+For Streamable HTTP, connect to `/mcp` with a reader or owner Bearer token using your client's secret store. The collector serves [agent instructions](http://127.0.0.1:7331/llms.txt), a [skill](http://127.0.0.1:7331/SKILL.md) and an [OpenAPI document](http://127.0.0.1:7331/openapi.json). Try the MCP prompts `setup`, `life`, `incident`, `launch` and `dashboard`. The bundled skill, provider guide and dashboard definitions are also served at `ekg://setup`, `ekg://integrations` and `ekg://dashboards`.
 
 ```sh
-./ekg doctor --json
-./ekg tools --json
-./ekg otel --stack node --project shop
-./ekg call ekg_diagnose '{"project":"shop","range":"24h"}'
+ekg doctor --json
+ekg tools --json
+ekg otel --stack node --project shop
+ekg call ekg_diagnose '{"project":"shop","range":"24h"}'
 ```
 
 ## Send the first signals
@@ -50,18 +64,18 @@ For Streamable HTTP, connect to `/mcp` with a reader or owner Bearer token using
 Start an instrumented server with these variables in the same private shell. The exporter supports OTLP/HTTP protobuf or JSON and gzip at `/v1/traces`, `/v1/logs` and `/v1/metrics`. Run one real request, allow time for the SDK to flush and look for the trace. Keep shell tracing disabled when handling keys.
 
 ```sh
-eval "$(./ekg env --otel --project shop --reveal)"
+eval "$(ekg env --otel --project shop --reveal)"
 export OTEL_SERVICE_NAME=storefront
 # Start the instrumented application here.
-./ekg search --project shop --kind span --limit 5
+ekg search --project shop --kind span --limit 5
 ```
 
 Send product events, such as signups, with a campaign shared by your posts and landing pages.
 
 ```sh
-./ekg record --project shop --name signup --source web --campaign launch
-./ekg diagnose --project shop --range 24h
-./ekg integrations --json
+ekg record --project shop --name signup --source web --campaign launch
+ekg diagnose --project shop --range 24h
+ekg integrations --json
 ```
 
 Agents can preview a post, save drafts and inspect the schedule. Scheduling a post through MCP requires explicit confirmation and an idempotency key. Check each destination before retrying a delivery with an uncertain outcome.
@@ -71,41 +85,73 @@ Agents can preview a post, save drafts and inspect the schedule. Scheduling a po
 No credentials are needed to read a public GitHub repository, Bluesky handle or Hacker News search. Measurements are snapshots. The first sample establishes a baseline.
 
 ```sh
-./ekg accounts add --project shop --account repo --network github --actor britg/ekg
-./ekg accounts sync --project shop --account repo
-./ekg social --project shop --range 24h
+ekg accounts add --project shop --account repo --network github --actor britg/ekg
+ekg accounts sync --project shop --account repo
+ekg social --project shop --range 24h
 ```
 
-Check `./ekg integrations` for private networks. Register the account first. Pipe credentials from a secret manager into `./ekg secret set ACCOUNT --stdin` on the collector host. They are stored in owner-only files and omitted from the database and tool responses. Use `./ekg accounts remove --account ACCOUNT` to disconnect and `./ekg secret remove ACCOUNT` to erase the local credential.
+Check `ekg integrations` for private networks. Register the account first. Pipe credentials from a secret manager into `ekg secret set ACCOUNT --stdin` on the collector host. They are stored in owner-only files and omitted from the database and tool responses. Use `ekg accounts remove --account ACCOUNT` to disconnect and `ekg secret remove ACCOUNT` to erase the local credential.
+
+For renewable grants from X, YouTube OAuth, TikTok and LinkedIn, pipe one JSON object to `ekg secret set ACCOUNT --kind oauth --stdin`. Include `client_id` (or TikTok's `client_key`), `access_token`, `refresh_token`, and `client_secret` if the client requires it. Provide `expires_in` in seconds at issue time or `expires_at_ms` for an existing token. Set `refresh_expires_at_ms` if known. The collector renews on demand near expiry or once after a 401. Store rotated credentials only on the host. Use the provider's authorization flow to get the first grant.
+
+If authorization fails, inspect `ekg accounts`. A rejected credential pauses automatic requests. Replace it with `ekg secret set`. For host-configured profiles, update the secret in your environment, restart and run `ekg secret resume ACCOUNT`. Check the next sync before retrying any posts.
 
 ## Schedule a launch
 
 Use the [provider guide](https://ekg-blood.vercel.app/integrations) to connect an account with publishing access. Preview the local time, destination and final copy before sending. The commands below do not publish.
 
 ```sh
-./ekg slots add --project shop --account studio --days mon,wed,fri --local-time 09:30 --timezone America/Chicago
-./ekg slots next --project shop --account studio
-./ekg post preview --project shop --to studio --text 'Now live' --campaign v2 --next-slot
-./ekg post draft --project shop --to studio --text 'Now live' --campaign v2
+ekg slots add --project shop --account studio --days mon,wed,fri --local-time 09:30 --timezone America/Chicago
+ekg slots next --project shop --account studio
+ekg post preview --project shop --to studio --text 'Now live' --campaign v2 --next-slot
+ekg post draft --project shop --to studio --text 'Now live' --campaign v2
 ```
 
 A queue slot is a time window for one post. The next available time is reserved separately for each destination when you enqueue. A weekly slot skips missing hours and selects the first occurrence of a repeated hour. To choose a specific repeated hour, use an RFC 3339 timestamp with its UTC offset. Editing an unsent post in Calendar returns it to drafts.
 
-For links, set `EKG_ORIGIN` to your public HTTPS origin. Run `./ekg links add --help` to create a campaign redirect. Preserve `utm_campaign` and `ekg_link` in your landing page integration. Redirects count clicks, while conversion events come from your application.
+Bring a file into the private media library with `ekg media add FILE --project shop`. Use the resulting `asset:…` reference in `--media`. Attachments support PNG, JPEG, WebP, GIF, MP4, WebM and QuickTime with network-specific limits. A local file can be up to 256 MiB. Remote clients send chunks up to 4 MiB using the [OpenAPI media endpoints](https://ekg-blood.vercel.app/openapi.json). Some destinations fetch files over HTTPS. Those need a public `EKG_ORIGIN`. The generated file URL expires after two hours.
+
+Inspect `ekg posts --project shop` and `ekg post receipts --project shop --id 1`. A confirmed failure can be edited independently and returned to drafts. If an outcome is uncertain, inspect the destination yourself. Use `ekg post reconcile --help` to record a verified result. Marking it sent never resends the post or its first comment. Confirmed absence permits a separate retry.
+
+For links, set `EKG_ORIGIN` to your public HTTPS origin. Run `ekg links add --help` to create a campaign redirect. Preserve `utm_campaign` and `ekg_link` in your landing page integration. Redirects count clicks, while conversion events come from your application.
+
+## Measure the launch
+
+ekg tracks successful sends on supported networks. You can also import an existing public post or release. Substitute a release tag from your connected repository.
+
+```sh
+ekg post track --project shop --account repo --remote-id v0.1.0 --campaign v2
+ekg post stats --project shop --campaign v2 --range 7d
+ekg campaigns --project shop --range 7d
+ekg dashboards create --project shop --slug launch --title 'Launch day' --template launch
+ekg dashboards get --project shop --slug launch
+```
+
+Post analytics show lifetime counts and movement between samples. Automatic tracking slows down as posts age and ends after 30 days. Manual refresh remains available. A project dashboard can combine up to twelve live widgets. Use `ekg dashboards templates` to choose a template or inspect all widget types. Save the current revision before changing the layout.
 
 ## Investigate an incident
 
 ```sh
-./ekg search --project shop --sort slowest --min-ms 500
-./ekg issues --project shop --range 24h
-./ekg incidents --project shop
-./ekg health --project shop
+ekg search --project shop --sort slowest --min-ms 500
+ekg operations --project shop --rank-by p95_ms
+ekg db queries --project shop --rank-by total_ms
+ekg db repeats --project shop --min-calls 5
+ekg patterns --project shop --range 1h
+ekg issues --project shop --range 24h
+ekg incidents --project shop
+ekg health --project shop
 ```
 
 Slow requests are root spans. Add `--span-scope all` for downstream operations. The Errors view groups failures by source and message. Resolving a group hides it until a new failure occurs. Ignored groups stay quiet. Raw counts preserve every occurrence. Configure `EKG_ALERT_WEBHOOK` for incident notifications and opt into a public availability page with `EKG_PUBLIC_STATUS=1`. The public page shows monitor names from the default project.
 
+Use `ekg trace-analysis --trace-id ID` to inspect exclusive time and repeated queries. The collector groups statement shapes and variable log text. Remove sensitive values at the source. SQL normalization is best effort.
+
+Preview a rule with `ekg rules preview --project shop --name latency --metric p95_ms --source api --threshold 500 --range 1h`. Change `preview` to `add` and remove `--range` to activate it. Route notifications to a connected webhook or chat account with `ekg alerts add --project shop --account ops --confirm`. Maintenance silences suppress delivery while continuing to record incidents.
+
 ## Operate privately
 
 Set `EKG_HOME` to choose a private directory, `EKG_PORT` for the listener, `EKG_PROJECT` for the default project and `EKG_RETENTION_DAYS` for signal retention (30 days by default). The default bind address is loopback. Use a TLS reverse proxy and set `EKG_ORIGIN` to the public HTTPS origin for remote access. Use `ekg serve` for environment-managed deployments with `EKG_TOKEN`, `EKG_READ_TOKEN` and `EKG_INGEST_TOKEN`. Use distinct keys generated by `ekg keygen`.
+
+For Docker, build the [image](Dockerfile) on a native amd64 or arm64 host. Run `docker run -d --name ekg --restart unless-stopped -p 127.0.0.1:7331:7331 -v ekg-data:/data ekg start`. Read the key in a private terminal with `docker exec ekg ekg key owner`. For a cold backup stop the container and copy the entire data volume.
 
 This project is early software on a pre-alpha toolchain. Keep backups, strip secrets before exporting telemetry and verify provider permissions before sending live content. See [MIT](LICENSE) and [third-party notices](licenses/).
