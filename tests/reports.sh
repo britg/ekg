@@ -44,4 +44,11 @@ grep -q '"goals":8' "$tmp/end"
 grep -q '"goal_sessions":8' "$tmp/end"
 "$bin" compare --minutes 1 > "$tmp/local"
 test "$(cat "$tmp/end")" = "$(cat "$tmp/local")"
-echo 'Concurrent report snapshots, ingest and CLI agreement verified'
+curl -fsS --max-time 20 -H "Authorization: Bearer $reader" -H 'Content-Type: application/json' \
+    --data '{"project":"demo-check","cadence":"daily"}' "$api/tools/ekg_digest_preview" > "$tmp/digest"
+grep -q '"review_token":""' "$tmp/digest"
+grep -q '"goals":8' "$tmp/digest"
+grep -q '"event":"project_life"' "$tmp/digest"
+if grep -q 'session1' "$tmp/digest"; then exit 1; fi
+"$bin" digest list | grep -q '"count":0'
+echo 'Concurrent report snapshots, ingest, CLI agreement and private digest verified'

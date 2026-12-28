@@ -1,0 +1,152 @@
+namespace ekg
+
+// The outbound schema contains no free-form labels or excerpts from ingested data.
+// Keep review metadata, schedule fields and the goal event name outside this type.
+@derive(std.Json)
+priv struct LifeDigest {
+    event:str="project_life",topic:str="digest",project:str,cadence:str,message:str="",url:str,
+    current:LifePeriod,previous:Option<LifePeriod> = .None,delta:Option<LifeDelta> = .None,
+    largest_tagged_session_gain:Option<i64> = .None,followers_delta:Option<f64> = .None,
+    subscribers_delta:Option<f64> = .None,stars_delta:Option<f64> = .None,
+    open_incidents:i64,delivery_problems:i64,audit_warnings:i64=0,audit_critical:i64=0,
+    period_shortened:bool,missing_baseline:bool,
+}
+
+@derive(std.Json)
+priv struct DigestPreview {
+    schedule:DigestSchedule,replaces:Option<DigestSchedule>,webhook:LifeDigest,review_token:str,
+    scheduled_at:str,workers_paused:bool,
+    guidance:str="This is a sample ending now. At each slot, send fresh counts through the reviewed account. Chat receives webhook.message. Webhooks receive the entire webhook object. Goal labels, campaign names, signal text, email addresses, identities and credentials are omitted. Use a new preview to replace or resume a schedule.",
+}
+
+priv fn digest_ct(n:i64,prior:Option<LifePeriod>,metric:str) -> str {
+    let p=prior ?? return "$n"
+    let before=match metric {
+        "sessions"=>p.counts.sessions
+        "views"=>p.counts.pageviews
+        "goals"=>p.counts.goals
+        "clicks"=>p.counts.clicks
+        "posts"=>p.counts.posts
+        "responses"=>p.counts.conversations
+        "requests"=>p.counts.requests
+        _=>p.ai.calls
+    }
+    "$n (${sign((n-before).to_f64())})"
+}
+
+priv fn digest_change_text(value:Option<f64>) -> str {
+    if value is .Some(x) {sign(x)} else {"unknown"}
+}
+
+priv fn digest_label(data:LifeDigest) -> str {
+    let r=data.current
+    let c=r.counts
+    let last=data.previous
+    let unit=if data.cadence=="daily" {"24 hours"} else {"7 days"}
+    let from=stamp(r.window.start).replace("T"," ")
+    let to=stamp(r.window.end).replace("T"," ")
+    let label=if data.period_shortened {"retained period"} else {"last $unit"}
+    let heading=if last.is_some() {"Change from the prior period in parentheses."} else {"Prior period unavailable."}
+    let text="ekg · ${data.project} · $label\n${short(from,16)} – ${short(to,16)} UTC\n$heading"
+    if c.signals==0 {text.push("\nNo recorded activity. Check telemetry coverage.")}
+    text.push("\nUsage · ${digest_ct(c.sessions,last,"sessions")} sessions · ${digest_ct(c.pageviews,last,"views")} views · ${digest_ct(c.goals,last,"goals")} goals")
+    let error=if r.request_error_pct is .Some(n) {"${fmt(n,2)}% failed"} else {"failure rate unknown"}
+    let p95=if r.p95_ms is .Some(n) {duration_label(n)} else {"unknown"}
+    text.push("\nService · ${digest_ct(c.requests,last,"requests")} requests · $error · p95 $p95")
+    if r.uptime_pct is .Some(p) {text.push("\nUptime · ${fmt(p,2)}% from ${c.checks} checks")}
+    else {text.push("\nUptime · no checks")}
+    text.push("\nSocial · ${digest_ct(c.posts,last,"posts")} posts · ${digest_ct(c.clicks,last,"clicks")} clicks · ${digest_ct(c.conversations,last,"responses")} conversations")
+    if data.followers_delta.is_some() || data.subscribers_delta.is_some() || data.stars_delta.is_some() {
+        text.push("\nPaired readings")
+        if data.followers_delta.is_some() {text.push(" · ${digest_change_text(data.followers_delta)} followers")}
+        if data.subscribers_delta.is_some() {text.push(" · ${digest_change_text(data.subscribers_delta)} subscribers")}
+        if data.stars_delta.is_some() {text.push(" · ${digest_change_text(data.stars_delta)} stars")}
+    } else {text.push("\nAudience change · no paired readings")}
+    if data.largest_tagged_session_gain is .Some(gain) {text.push("\nLargest campaign gain · +$gain tagged sessions")}
+    let a=r.ai
+    if a.calls>0 {
+        text.push("\nAI · ${digest_ct(a.calls,last,"ai")} calls · ${a.errors} errors")
+        if a.model_calls>0 {
+            text.push(" · ${a.priced_calls}/${a.model_calls} model calls priced")
+            if a.reported_usd.is_some() {text.push(" · ${ai_money(a.reported_usd)} reported")}
+            if a.estimated_usd.is_some() {text.push(" · ${ai_money(a.estimated_usd)} estimated")}
+        }
+    }
+    text.push("\nOpen now · ${data.open_incidents} incidents · ${data.delivery_problems} publishing problems")
+    text.push("\nSetup checks · ${data.audit_critical} critical · ${data.audit_warnings} warnings")
+    if !data.url.is_empty() {text.push("\n${data.url}")}
+    text
+}
+
+@derive(Copy,sql.Row)
+priv struct DigestAudience {followers:Option<f64>,subscribers:Option<f64>,stars:Option<f64>}
+
+priv fn digest_report(cfg:Settings,s:DigestSchedule,at:i64) -> LifeDigest needs {sql.Db} fails {sql.Error} {
+    let width=digest_width(s.cadence)
+    let retention=cfg.retention*DAY
+    let available=std.num.min<i64>(retention,width)
+    let w=Window {start:at-available,end:at}
+    let project=s.project
+    let link=if cfg.origin.starts_with("https://") && site_origin(cfg.origin) {
+        let range=if s.cadence=="daily" {"24h"} else {"7d"}
+        "${cfg.origin}/?project=${url(project)}&range=$range"
+    } else {""}
+    let report=sql.tx_with(.ReadOnly,{mut tx =>
+        let current=life_period(tx,project,w,s.goal)?
+        let incidents=tx.scalar<i64>(sql"SELECT count(*) FROM incidents WHERE project=$project AND closed_ms=0")?
+        let problems=tx.scalar<i64>(sql"""
+            SELECT count(*)+(SELECT count(*) FROM live_changes WHERE project=$project AND state='uncertain')
+            FROM posts WHERE project=$project AND state IN ('failed','uncertain')
+            """)?
+        let d=LifeDigest {project:project.clone(),cadence:s.cadence.clone(),url:link.clone(),current:current.clone(),
+            open_incidents:incidents,delivery_problems:problems,period_shortened:available<width,missing_baseline:true}
+        if retention>=2*width {
+            let previous=life_period(tx,project,Window {start:w.start-width,end:w.start},s.goal)?
+            if previous.counts.signals>0 && current.counts.signals>0 {
+                d.previous=.Some(previous.clone())
+                d.delta=.Some(life_delta(previous,current))
+                d.missing_baseline=false
+                d.largest_tagged_session_gain=tx.scalar_opt<i64>(sql"""
+                    SELECT gain FROM (
+                        SELECT count(DISTINCT session_id) FILTER (WHERE at_ms>=${w.start})-
+                            count(DISTINCT session_id) FILTER (WHERE at_ms<${w.start}) AS gain
+                        FROM signals WHERE project=$project AND at_ms>=${w.start-width} AND at_ms<${w.end}
+                          AND campaign<>'' AND session_id<>'' AND kind IN ('pageview','event','click')
+                        GROUP BY campaign
+                    ) WHERE gain>0 ORDER BY gain DESC LIMIT 1
+                    """)?
+                let counts=tx.query_one<DigestAudience>(sql"""
+                    WITH samples AS (
+                        SELECT name,source,unit,value,at_ms>=${w.start} AS recent,
+                            row_number() OVER (PARTITION BY source,name,unit,(at_ms>=${w.start}) ORDER BY at_ms DESC,id DESC) AS r
+                        FROM signals WHERE project=$project AND kind='social' AND at_ms>=${w.start-width} AND at_ms<${w.end}
+                          AND name IN ('followers','stars','subscribers') AND unit IN ('count','1','')
+                    ), paired AS (
+                        SELECT name,max(value) FILTER (WHERE recent=1)-max(value) FILTER (WHERE recent=0) AS change
+                        FROM samples WHERE r=1 GROUP BY name,source,unit
+                    ) SELECT sum(change) FILTER (WHERE name='followers') AS followers,
+                         sum(change) FILTER (WHERE name='subscribers') AS subscribers,
+                         sum(change) FILTER (WHERE name='stars') AS stars FROM paired
+                    """)?
+                d.followers_delta=counts.followers
+                d.subscribers_delta=counts.subscribers
+                d.stars_delta=counts.stars
+            }
+        }
+        d
+    })?
+    let audit=audit_setup(cfg,project,w,at)?
+    report.audit_warnings=audit.warnings
+    report.audit_critical=audit.critical
+    report.message=digest_label(report)
+    report
+}
+
+priv fn preview_digest(cfg:Settings,project:str,v:std.json.Value,t:i64) -> DigestPreview
+    needs {sql.Db,std.sys.Fs} fails {sql.Error,Invalid} {
+    let plan=sql.tx({mut tx => digest_plan(tx,cfg,project,v,t)?})?
+    let data=digest_report(cfg,plan.schedule,t)?
+    let scheduled=stamp(plan.schedule.next_ms)
+    DigestPreview {schedule:plan.schedule,replaces:plan.prior,webhook:data,review_token:plan.token,
+        scheduled_at:scheduled,workers_paused:cfg.jobs_paused}
+}

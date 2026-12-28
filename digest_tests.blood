@@ -1,0 +1,147 @@
+namespace ekg
+
+priv fn digest_sample(route:i64=0) -> std.json.Value {
+    let target=if route>0 {"\"route_id\":$route"} else {"\"account\":\"ops\""}
+    std.json.Value.parse("""
+        {"project":"shop",$target,"cadence":"weekly","day":"mon","local_time":"09:00","timezone":"America/Chicago","goal":"private-goal"}
+        """) ?? .Null
+}
+
+priv fn approve_digest(v:std.json.Value,preview:DigestPreview) -> std.json.Value {
+    let out=std.json.object()
+    if v is .Object {keys,values} {for i in 0..keys.len() {out.push(keys[i].clone(),values[i].clone())}}
+    out.push("review_token",quoted(preview.review_token))
+    out.push("confirm",.Bool(true))
+    out.finish()
+}
+
+priv layer DigestFixture(status:i64,expected:str):Transport {
+    fn send(req:Outgoing) -> Reply {
+        assert req.address=="https://ops.example/alerts" && req.headers.contains("Authorization: Bearer key-only")
+        let raw=std.text.from_utf8_slice(req.payload.view_of()) ?? ""
+        if !expected.is_empty() {assert raw==expected}
+        assert !raw.contains("private-") && !raw.contains("key-only") && !raw.contains("secret") && !raw.contains("@everyone")
+        let data=std.json.Value.parse(raw) ?? .Null
+        assert get(data,"project")=="shop" && get(data,"topic")=="digest" && get(data,"event")=="project_life"
+        assert get(data,"message").contains("ekg · shop") && get(data,"url").starts_with("https://collector.example/?project=shop")
+        let key=false
+        for s in req.headers {if s.starts_with("Idempotency-Key: ekg-digest-") {key=true}}
+        assert key
+        Reply {status,retry_after:90,body:"private-provider-message"}
+    }
+}
+
+test "project digest withholds raw content, checks sample coverage and binds opt-in to one local schedule" {
+    provide {std.sys.Host,sql.sqlite.Memory,DigestFixture(200,"")} {
+        migrate()?
+        let t=scheduled_at("2026-07-06T13:59:00Z")?
+        let cfg=alert_fixture(t)
+        let goal=Signal {project:"shop",kind:"event",at_ms:t-1,source:"private-bot",name:"private-goal",
+            campaign:"private-release",session_id:"private-person",attrs:r#"{"secret":"private-attr"}"#}
+        let social=Signal {project:"shop",kind:"social",source:"private-source",name:"followers",at_ms:t-1,value:24.0}
+        record([goal,Signal {name:"@everyone private-data",kind:"log",..goal.clone()},
+            Signal {name:"private-slug",kind:"pageview",..goal.clone()},
+            Signal {name:"private-trace",kind:"span",value:100.0,level:"error",..goal.clone()},
+            social,Signal {at_ms:t-8*DAY,value:18.0,..social.clone()},
+            Signal {source:"unmatched",value:999.0,..social.clone()},Signal {project:"other",..goal.clone()}])?
+        let v=digest_sample()
+        let view=preview_digest(cfg,"shop",v,t)?
+        assert view.schedule.next_ms==t+MINUTE && view.schedule.revision==0 && view.schedule.route_id==0
+        assert !view.review_token.is_empty() && view.replaces.is_none() && digest_schedules("shop")?.is_empty()
+        let body=view.webhook
+        assert body.largest_tagged_session_gain==.Some(1) && body.followers_delta==.Some(6.0)
+        assert body.current.counts.goals==1 && body.current.counts.sessions==1 && body.current.request_error_pct==.Some(100.0)
+        assert body.current.uptime_pct.is_none() && body.stars_delta.is_none() && body.message.contains("+6 followers")
+        assert !std.json.encode(body).contains("private-") && !std.json.encode(body).contains("key-only")
+        let local=preview_digest(cfg,"shop",.Null,t)?
+        assert local.review_token.is_empty() && local.schedule.account.is_empty()
+        let limited=preview_digest(Settings {retention:2,..cfg.clone()},"shop",.Null,t)?
+        assert limited.webhook.period_shortened && limited.webhook.delta.is_none() && limited.webhook.previous.is_none()
+        let args=approve_digest(v,view)
+        assert !run_command(cfg,"digest_schedule",args,true).ok
+        let changed=std.json.Value.parse(args.encode().replace("09:00","12:00"))?
+        let invalid:Option<DigestSchedule> = try schedule_digest(cfg,"shop",changed,t)
+        assert invalid.is_none() && !digest_work(cfg,t)?
+        let rule=schedule_digest(cfg,"shop",args,t)?
+        let again=schedule_digest(cfg,"shop",args,t+1)?
+        assert rule.id==again.id && again.revision==1 && again.state=="active" && digest_schedules("shop")?.len()==1
+        let paused=Settings {jobs_paused:true,..cfg.clone()}
+        assert !digest_work(paused,t+MINUTE)? && alert_history("shop",10)?.is_empty()
+        assert digest_work(cfg,t+MINUTE)? && !digest_work(cfg,t+MINUTE+10)?
+        migrate()?
+        assert !digest_work(cfg,t+2*MINUTE)?
+        let history=alert_history("shop",10,"digest","ops")?
+        assert history.len()==1 && history[0].state=="sent" && history[0].attempts==1 && history[0].deadline_ms==t+MINUTE
+        assert digest_schedules("shop")?[0].next_ms==t+7*DAY+MINUTE
+        assert alert_history("other",10)?.is_empty()
+        let late=schedule_digest(cfg,"shop",args,t+2*MINUTE)?
+        assert late.next_ms>t+DAY && late.revision==1
+        assert digest_work(cfg,t+31*DAY)?
+        assert alert_history("shop",1)?[0].state=="skipped" && !digest_work(cfg,t+31*DAY)?
+    }
+}
+
+test "digest retries keep exact bytes, uncertain replies stay terminal and stopping a route cancels pending occurrences" {
+    provide {std.sys.Host,sql.sqlite.Memory,DigestFixture(429,"")} {
+        migrate()?
+        let t=scheduled_at("2026-07-06T13:59:00Z")?
+        let cfg=alert_fixture(t)
+        let route=add_alert_route(cfg,"shop","ops",t)?
+        let v=digest_sample(route.id)
+        let args=approve_digest(v,preview_digest(cfg,"shop",v,t)?)
+        let s=schedule_digest(cfg,"shop",args,t)?
+        assert digest_work(cfg,s.next_ms)?
+        let row=sql"SELECT * FROM digest_notices".query_one<DigestJob>()?
+        assert row.state=="pending" && row.next_ms==s.next_ms+90000 && !row.payload.is_empty()
+        assert !digest_work(cfg,row.next_ms-1)?
+        record([Signal {kind:"event",name:"private-goal",source:"app",project:"shop",at_ms:t}])?
+        provide {DigestFixture(503,row.payload)} {
+            assert digest_work(cfg,row.next_ms)?
+        }
+        let result=alert_history("shop",1,"digest")?[0]
+        assert result.attempts==2 && result.state=="uncertain" && !result.note.contains("private-provider")
+        assert !digest_work(cfg,row.next_ms+2*HOUR)?
+        let next=digest_schedules("shop")?[0].next_ms
+        assert digest_work(cfg,next)?
+        assert alert_history("shop",1,"digest")?[0].state=="pending"
+        stop_alerts("shop",route.id)?
+        let stopped=digest_schedules("shop")?[0]
+        assert stopped.state=="paused" && stopped.next_ms==0 && alert_history("shop",1)?[0].state=="cancelled"
+        assert !digest_work(cfg,next+DAY)?
+        let stale:Option<DigestSchedule> = try schedule_digest(cfg,"shop",args,next)
+        assert stale.is_none()
+    }
+}
+
+test "digest consent changes invalidate approvals, destination drift pauses and repeated hours occur once" {
+    provide {std.sys.Host,sql.sqlite.Memory,FakePublisher} {
+        migrate()?
+        let cfg=alert_fixture(0)
+        let v=std.json.Value.parse(r#"{"project":"shop","account":"ops","cadence":"daily","timezone":"America/Chicago","local_time":"01:30"}"#)?
+        let t=scheduled_at("2026-11-01T05:00:00Z")?
+        let approve=approve_digest(v,preview_digest(cfg,"shop",v,t)?)
+        let rule=schedule_digest(cfg,"shop",approve,t)?
+        assert rule.next_ms==scheduled_at("2026-11-01T06:30:00Z")?
+        assert digest_next(rule,rule.next_ms)?==scheduled_at("2026-11-02T07:30:00Z")?
+        let spring=DigestSchedule {local_time:"02:30",..rule.clone()}
+        assert digest_next(spring,scheduled_at("2026-03-08T06:00:00Z")?)?==scheduled_at("2026-03-09T07:30:00Z")?
+        let stale=approve_digest(v,preview_digest(cfg,"shop",v,t)?)
+        let op=std.json.Value.parse(r#"{"id":1,"revision":1,"action":"pause","confirm":true}"#)?
+        let paused=change_digest("shop",op,t+1)?
+        assert paused.revision==2 && paused.state=="paused" && !digest_work(cfg,rule.next_ms)?
+        let lost:Option<DigestSchedule> = try schedule_digest(cfg,"shop",stale,t)
+        assert lost.is_none()
+        let fresh=approve_digest(v,preview_digest(cfg,"shop",v,t)?)
+        let active=schedule_digest(cfg,"shop",fresh,t+2)?
+        assert active.revision==3
+        let changed=Settings {origin:"https://another.example",..cfg.clone()}
+        assert digest_work(changed,rule.next_ms)?
+        let stopped=digest_schedules("shop")?[0]
+        assert stopped.state=="paused" && stopped.revision==4
+        let remove=std.json.Value.parse(r#"{"id":1,"revision":4,"action":"remove","confirm":true}"#)?
+        let _=change_digest("shop",remove,t)?
+        assert digest_schedules("shop")?.is_empty()
+        let replay:Option<DigestSchedule> = try schedule_digest(cfg,"shop",approve,t)
+        assert replay.is_none()
+    }
+}

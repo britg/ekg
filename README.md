@@ -58,7 +58,7 @@ codex mcp add ekg -- "$(command -v ekg)" mcp
 claude mcp add --transport stdio ekg -- "$(command -v ekg)" mcp
 ```
 
-For Streamable HTTP, connect to `/mcp` with a reader or owner Bearer token using your client's secret store. The collector serves [agent instructions](http://127.0.0.1:7331/llms.txt), a [skill](http://127.0.0.1:7331/SKILL.md) and an [OpenAPI document](http://127.0.0.1:7331/openapi.json). Try the MCP prompts `setup`, `life`, `incident`, `ai`, `release`, `launch`, `announce`, `thread`, `inbox` and `dashboard`. Read `ekg://setup`, `ekg://profiles`, `ekg://integrations` and `ekg://dashboards` for the bundled guides.
+For Streamable HTTP, connect to `/mcp` with a reader or owner Bearer token using your client's secret store. The collector serves [agent instructions](http://127.0.0.1:7331/llms.txt), a [skill](http://127.0.0.1:7331/SKILL.md) and an [OpenAPI document](http://127.0.0.1:7331/openapi.json). Try the MCP prompts `setup`, `life`, `digest`, `compare`, `incident`, `status`, `ai`, `release`, `launch`, `announce`, `thread`, `correct`, `inbox` and `dashboard`. Read `ekg://setup`, `ekg://profiles`, `ekg://integrations` and `ekg://dashboards` for the bundled guides.
 
 Use `ekg tools --profiles` to see the available sets. Choose `ekg mcp --profile setup` or connect to `/mcp/setup` for a first install. Each profile filters both discovery and execution on that connection.
 
@@ -472,6 +472,34 @@ A new route defaults to `incidents` only. Omitting `--topics` on an existing rou
 Social webhooks include `topic`, `event`, `project`, `subject` (the source account), `created_ms`, `tool` and `url`. Depending on the topic they include local post, thread or inbox IDs, a count or an expiry time. Configure `EKG_ORIGIN` to include links. Post copy, reply text, author names, provider responses and credentials stay out of these notifications. Incident webhooks keep their existing `event` and `incident` fields.
 
 Inspect `ekg alerts history` for failed or uncertain deliveries. Webhooks receive a stable `Idempotency-Key` on retry. Check the destination before retrying a post when the outcome is uncertain.
+
+## Read or schedule a project digest
+
+Open **Project digests**, ask your agent to “summarize this week in ekg”, or run `ekg digest --project orbit`. This local preview works without a destination. Read the change in sessions, page views, goal completions, service errors, p95, uptime, AI costs, posts, tagged visits, conversations and audience counts. The last lines flag today's open incidents, delivery problems and setup warnings.
+
+A daily report covers the preceding 24 hours and a weekly report covers seven days. ekg compares the preceding equal period only when retention covers both and each has signals. Audience deltas require paired accounts and units. A campaign gain counts distinct tagged sessions. Treat missing data as unknown. The default goal is the exact event `signup`.
+
+For recurring delivery, preview a writable Slack, Telegram, Discord or webhook account. Use `--route-id` in place of `--account` to tie the schedule to an existing alert route. Deleting that route will pause the schedule. Alert topics and silences are independent of scheduled reports.
+
+```sh
+ekg digest preview --project orbit --account ops --cadence weekly --day mon \
+  --local-time 09:00 --timezone America/Chicago --goal signup
+```
+
+Review the destination, `scheduled_at`, any replaced schedule and the sample. Chat receives `webhook.message`. Webhooks receive the whole `webhook` object, including the project slug, times, aggregate counts, current issues and an authenticated dashboard link if a public HTTPS origin is configured. No raw telemetry, user IDs, post text, campaign names or goal labels are included. Counts refresh at delivery.
+
+Only after approval, repeat the preview settings with `schedule`, the returned `review_token` and `--confirm`. An account has at most one schedule of each frequency per project. Preview again to change or resume one.
+
+```sh
+ekg digest schedule --project orbit --account ops --cadence weekly --day mon \
+  --local-time 09:00 --timezone America/Chicago --goal signup \
+  --review-token "$REVIEW_TOKEN" --confirm
+ekg digest list --project orbit
+ekg alerts history --project orbit --topic digest
+ekg digest change --project orbit --id 1 --revision 1 --action pause --confirm
+```
+
+Use the ID and current revision from `list`. Pausing and removing cancel pending deliveries. Messages already in flight may complete. Keep the collector running with job workers enabled. A skipped spring clock time is omitted, a repeated time fires once, and an occurrence at least an hour late is skipped. History distinguishes a known rejection from an uncertain response. ekg never automatically resends an uncertain digest.
 
 ## Publish a status page
 

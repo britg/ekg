@@ -1,0 +1,140 @@
+namespace ekg
+
+@derive(sql.Row,std.Json)
+priv struct DigestSchedule {
+    id:i64=0,project:str,account:str="",network:str="",route_id:i64=0,cadence:str,day:str,
+    local_time:str,timezone:str,goal:str,state:str="preview",revision:i64=0,next_ms:i64=0,
+    created_ms:i64=0,updated_ms:i64=0,note:str="",
+}
+
+priv struct DigestPlan {
+    schedule:DigestSchedule,binding:str="",token:str="",prior:Option<DigestSchedule> = .None,
+}
+
+priv fn digest_width(cadence:str) -> i64 {if cadence=="weekly" {7*DAY} else {DAY}}
+
+priv fn digest_next(s:DigestSchedule,t:i64) -> i64 needs {std.sys.Fs} fails {Invalid} {
+    let days=standard_days(if s.cadence=="weekly" {s.day.clone()} else {"daily"})?
+    let slot=Slot {id:s.id,project:s.project.clone(),account:s.account.clone(),days,local_time:s.local_time.clone(),timezone:s.timezone.clone()}
+    let at=slot_candidate(slot,std.Set.new<i64>(),t)?
+    if at<=t {fail Invalid {reason:"No future occurrence in this time zone"}}
+    at
+}
+
+priv fn digest_binding(cfg:Settings,a:Account) -> str {
+    content_digest(launch_tuple(["project-life-v1",live_binding(a),cfg.origin.clone()]))
+}
+
+priv fn digest_plan(tx:sql.Tx,cfg:Settings,project:str,v:std.json.Value,t:i64) -> DigestPlan
+    needs {sql.Db,std.sys.Fs} fails {sql.Error,Invalid} {
+    let cadence=first(get(v,"cadence"),"weekly")
+    let day=lower(get(v,"day"))
+    if !names("daily weekly").contains(cadence) {fail Invalid {reason:"Choose a daily or weekly digest"}}
+    if cadence=="weekly" {
+        day=first(day,"mon")
+        if !day_names().contains(day) {fail Invalid {reason:"Choose a weekday from mon through sun"}}
+    } else if !day.is_empty() {fail Invalid {reason:"Omit day for daily delivery"}}
+    let goal=first(get(v,"goal"),"signup")
+    if !no_lines(goal) || goal.trim().is_empty() || goal.len()>128 {fail Invalid {reason:"Use a single-line goal event of 1–128 bytes"}}
+    let s=DigestSchedule {project:project.clone(),cadence,day,goal,local_time:first(get(v,"local_time"),"09:00"),
+        timezone:first(get(v,"timezone"),"UTC"),route_id:integer(v,"route_id",0),account:get(v,"account")}
+    s.next_ms=digest_next(s,t)?
+    if s.route_id<0 || s.route_id!=0 && !s.account.is_empty() {fail Invalid {reason:"Select a channel by account or by alert route ID"}}
+    if s.route_id>0 {
+        s.account=tx.scalar_opt<str>(sql"SELECT account FROM alert_routes WHERE project=$project AND id=${s.route_id}")? ??
+            fail Invalid {reason:"Choose an alert route in this project"}
+    }
+    if s.account.is_empty() {return DigestPlan {schedule:s}}
+    let a=account(cfg,project,s.account) ?? fail Invalid {reason:"No such account in this project"}
+    if cfg.demo || !alert_network(a.network) || !publish_capable(a) {
+        fail Invalid {reason:"Choose a writable Slack, Telegram, Discord or webhook profile. Live schedules are disabled in the demo."}
+    }
+    if s.route_id!=0 && tx.scalar<i64>(sql"""
+        SELECT count(*) FROM alert_routes WHERE id=${s.route_id} AND network=${a.network} AND project=$project
+        """)?==0 {fail Invalid {reason:"The channel behind this route changed. Reconnect the destination first."}}
+    s.network=a.network.clone()
+    let prior=tx.query_opt<DigestSchedule>(sql"""
+        SELECT * FROM digest_schedules WHERE project=$project AND account=${s.account} AND cadence=${s.cadence}
+        """)?
+    if prior is .Some(p) {s.revision=p.revision;s.id=p.id}
+    let binding=digest_binding(cfg,a)
+    // Count values change from period to period. Approval covers the report
+    // format, destination, next occurrence, timing and replaced revision.
+    let token=content_digest(launch_tuple([binding.clone(),std.json.encode(s)]))
+    DigestPlan {schedule:s,binding,token,prior}
+}
+
+priv fn digest_schedules(project:str) -> Vec<DigestSchedule> needs {sql.Db} fails {sql.Error} {
+    sql"""
+        SELECT * FROM digest_schedules WHERE project=$project AND state!='removed' ORDER BY account,cadence
+        """.query_as<DigestSchedule>()?
+}
+
+priv fn cancel_digest_jobs(tx:sql.Tx,id:i64) needs {sql.Db} fails {sql.Error} {
+    let _=tx.exec(sql"""
+        UPDATE digest_notices SET state='cancelled',note='Schedule changed',payload=''
+        WHERE schedule_id=$id AND state='pending'
+        """)?
+}
+
+priv fn stop_route_digests(tx:sql.Tx,project:str,route:i64,destination:str) needs {sql.Db} fails {sql.Error} {
+    let rows=tx.query_as<Id>(sql"""
+        SELECT id FROM digest_schedules WHERE project=$project AND state='active'
+          AND (($route>0 AND route_id=$route) OR ($destination<>'' AND account=$destination))
+        """)?
+    for row in rows {
+        let _=tx.exec(sql"""
+            UPDATE digest_schedules SET state='paused',revision=revision+1,next_ms=0,note='Destination removed',approval=''
+            WHERE id=${row.id}
+            """)?
+        cancel_digest_jobs(tx,row.id)?
+    }
+}
+
+priv fn schedule_digest(cfg:Settings,project:str,v:std.json.Value,t:i64) -> DigestSchedule
+    needs {sql.Db,std.sys.Fs} fails {sql.Error,Invalid} {
+    let supplied=get(v,"review_token")
+    if !(field(v,"confirm").as_bool() is .Some(true)) || supplied.is_empty() {
+        fail Invalid {reason:"Preview the digest and obtain approval for this destination and schedule"}
+    }
+    sql.tx_write({mut tx =>
+        let plan=digest_plan(tx,cfg,project,v,t)?
+        let s=plan.schedule
+        if s.account.is_empty() {fail Invalid {reason:"Preview an account or route before scheduling"}}
+        if plan.prior is .Some(p) && p.state=="active" && p.local_time==s.local_time && p.day==s.day &&
+            p.timezone==s.timezone && p.goal==s.goal && p.route_id==s.route_id &&
+            tx.scalar<i64>(sql"SELECT count(*) FROM digest_schedules WHERE id=${p.id} AND approval=$supplied AND binding=${plan.binding}")?==1 {
+            return p.clone()
+        }
+        if supplied!=plan.token {fail Invalid {reason:"The digest, revision, next time or destination changed. Preview again."}}
+        if s.id!=0 {cancel_digest_jobs(tx,s.id)?}
+        tx.returning_one<DigestSchedule>(sql"""
+            INSERT INTO digest_schedules(project,account,route_id,network,binding,approval,cadence,day,local_time,timezone,
+                goal,state,revision,next_ms,created_ms,updated_ms)
+            VALUES($project,${s.account},${s.route_id},${s.network},${plan.binding},$supplied,${s.cadence},${s.day},${s.local_time},
+                ${s.timezone},${s.goal},'active',1,${s.next_ms},$t,$t)
+            ON CONFLICT(project,account,cadence) DO UPDATE SET route_id=excluded.route_id,network=excluded.network,
+                binding=excluded.binding,approval=excluded.approval,day=excluded.day,local_time=excluded.local_time,
+                timezone=excluded.timezone,goal=excluded.goal,state='active',revision=digest_schedules.revision+1,
+                next_ms=excluded.next_ms,updated_ms=$t,note='' RETURNING *
+            """)?
+    })?
+}
+
+priv fn change_digest(project:str,v:std.json.Value,t:i64) -> DigestSchedule needs {sql.Db} fails {sql.Error,Invalid} {
+    let id=integer(v,"id",0)
+    let revision=integer(v,"revision",0)
+    let action=get(v,"action")
+    if !names("remove pause").contains(action) || !(field(v,"confirm").as_bool() is .Some(true)) {
+        fail Invalid {reason:"Confirm pause or remove for this digest. Preview the channel again to resume."}
+    }
+    let state=if action=="pause" {"paused"} else {"removed"}
+    sql.tx_write({mut tx =>
+        let result=tx.returning_opt<DigestSchedule>(sql"""
+            UPDATE digest_schedules SET state=$state,next_ms=0,approval='',note='',updated_ms=$t,revision=revision+1
+            WHERE project=$project AND id=$id AND revision=$revision AND state!='removed' AND state<>$state RETURNING *
+            """)? ?? fail Invalid {reason:"Select a current digest ID and revision from ekg_digests_list"}
+        cancel_digest_jobs(tx,id)?
+        result
+    })?
+}

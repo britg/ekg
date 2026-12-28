@@ -1,0 +1,125 @@
+namespace ekg
+
+@derive(sql.Row)
+priv struct DigestJob {
+    id:i64,project:str,schedule_id:i64,revision:i64,account:str,network:str,cadence:str,
+    slot_ms:i64,created_ms:i64,next_ms:i64,attempts:i64,state:str,note:str,payload:str,
+}
+
+// Persist both the occurrence and the next wake time in one commit. On long
+// downtime record one omission and advance directly to the next local slot.
+priv fn queue_digest(cfg:Settings,t:i64) -> bool needs {sql.Db,std.sys.Fs} fails {sql.Error} {
+    if cfg.demo || cfg.jobs_paused {return false}
+    let s=sql"""
+        SELECT * FROM digest_schedules WHERE state='active' AND next_ms<=$t ORDER BY next_ms,id LIMIT 1
+        """.query_opt<DigestSchedule>()? ?? return false
+    let next=digest_next(s,t) ?? 0
+    let reason=if next==0 {"Time zone unavailable. Review this schedule."} else {""}
+    let state=if next==0 {"paused"} else {"active"}
+    let stale=t-s.next_ms>=HOUR
+    let result=if stale {"skipped"} else if next==0 {"failed"} else {"pending"}
+    let note=if stale {"More than one hour late. Skipped catch-up delivery."} else {reason.clone()}
+    sql.tx_write({mut tx =>
+        let updated=tx.exec(sql"""
+            UPDATE digest_schedules SET next_ms=$next,state=$state,note=$reason,
+                revision=revision+CASE WHEN $next=0 THEN 1 ELSE 0 END
+            WHERE id=${s.id} AND state='active' AND revision=${s.revision} AND next_ms=${s.next_ms}
+            """)?
+        if updated!=1 {return false}
+        let _=tx.exec(sql"""
+            INSERT OR IGNORE INTO digest_notices(project,schedule_id,revision,account,network,cadence,slot_ms,created_ms,next_ms,state,note)
+            VALUES(${s.project},${s.id},${s.revision},${s.account},${s.network},${s.cadence},${s.next_ms},$t,$t,$result,$note)
+            """)?
+        true
+    })?
+}
+
+priv fn claim_digest(t:i64) -> Option<DigestJob> needs {sql.Db} fails {sql.Error} {
+    let due=sql"""
+        SELECT id FROM digest_notices WHERE state='pending' AND next_ms<=$t ORDER BY next_ms,id LIMIT 1
+        """.scalar_opt<i64>()? ?? return .None
+    sql"""
+        UPDATE digest_notices SET state='sending',attempts=attempts+1,next_ms=$t
+        WHERE id=$due AND state='pending' AND next_ms<=$t RETURNING *
+        """.returning_opt<DigestJob>()?
+}
+
+priv fn digest_task(d:DigestJob) -> AlertDelivery {
+    AlertDelivery {id:d.id,project:d.project.clone(),account:d.account.clone(),network:d.network.clone(),incident_id:0,
+        transition:d.cadence.clone(),created_ms:d.created_ms,next_ms:d.next_ms,attempts:d.attempts,state:d.state.clone(),note:d.note.clone(),
+        topic:"digest",subject:"${d.schedule_id}",post_id:0,thread_id:0,inbox_id:0,total:1,deadline_ms:d.slot_ms}
+}
+
+priv fn finish_digest(job:DigestJob,result:Delivery,payload:str,t:i64,pause:bool=false)
+    needs {sql.Db} fails {sql.Error} {
+    let delay=std.num.max<i64>(job.attempts*60,std.num.min<i64>(result.backoff_s,3600))*1000
+    let retry=result.state=="retry" && !result.ambiguous && job.attempts<4 && t+delay<job.slot_ms+HOUR
+    let state=if retry {"pending"} else if result.state=="retry" {if result.ambiguous {"uncertain"} else {"failed"}} else {result.state.clone()}
+    let next=if retry {t+delay} else {0}
+    sql.tx_write({mut tx =>
+        let saved=if retry && tx.scalar<i64>(sql"""
+            SELECT count(*) FROM digest_schedules WHERE id=${job.schedule_id} AND state='active' AND revision=${job.revision}
+            """)?==0 {"cancelled"} else {state.clone()}
+        let body=if saved=="pending" {payload.clone()} else {""}
+        let _=tx.exec(sql"""
+            UPDATE digest_notices SET state=$saved,note=${result.note},next_ms=$next,payload=$body
+            WHERE id=${job.id} AND attempts=${job.attempts} AND state='sending'
+            """)?
+        if pause {
+            let _=tx.exec(sql"""
+                UPDATE digest_schedules SET state='paused',next_ms=0,revision=revision+1,approval='',updated_ms=$t,note=${result.note}
+                WHERE id=${job.schedule_id} AND state='active' AND revision=${job.revision}
+                """)?
+        }
+    })?
+}
+
+priv fn send_digest(cfg:Settings,d:DigestJob,t:i64) needs {sql.Db,std.sys.Fs,Transport} fails {sql.Error} {
+    if t-d.slot_ms>=HOUR {
+        return finish_digest(d,Delivery {state:"skipped",note:"This occurrence expired before delivery."},"",t)?
+    }
+    let ready=connected(cfg,d.project)?
+    let current=sql"""
+        SELECT * FROM digest_schedules WHERE id=${d.schedule_id} AND state='active' AND revision=${d.revision}
+            AND project=${d.project} AND account=${d.account}
+        """.query_opt<DigestSchedule>()?
+    let cancelled=Delivery {state:"cancelled",note:"Schedule changed before dispatch."}
+    let .Some(s)=current else {return finish_digest(d,cancelled,"",t)?}
+    let profile=account(ready,s.project,s.account)
+    let .Some(a)=profile else {return finish_digest(d,failed("Reconnect the account and review this schedule."),"",t,true)?}
+    if !alert_network(a.network) || !publish_capable(a) || s.network!=a.network {
+        return finish_digest(d,failed("This channel is unavailable. Reconnect and preview again."),"",t,true)?
+    }
+    let binding=digest_binding(ready,a)
+    let payload=if d.payload.is_empty() {std.json.encode(digest_report(ready,s,d.slot_ms)?)} else {d.payload.clone()}
+    let message=get(std.json.Value.parse(payload) ?? .Null,"message")
+    if message.is_empty() || message.len()>1950 {return finish_digest(d,failed("Digest size or encoding invalid."),"",t)?}
+    let expected=sql"""
+        SELECT binding FROM digest_schedules WHERE id=${s.id} AND state='active' AND revision=${s.revision}
+        """.scalar_opt<str>()?
+    if expected.is_none() {return finish_digest(d,cancelled,"",t)?}
+    if expected!=.Some(binding) {
+        return finish_digest(d,failed("The destination or dashboard URL changed. Review this schedule."),"",t,true)?
+    }
+    let result=send_alert(ready,digest_task(d),message,"",payload)
+    finish_digest(d,result,payload,t,result.unauthorized)?
+    if result.unauthorized {deactivate_key(ready,s.project,a,t)?}
+}
+
+priv fn digest_work(cfg:Settings,t:i64) -> bool needs {sql.Db,Transport,std.sys.Fs} fails {sql.Error} {
+    if cfg.jobs_paused || cfg.demo {return false}
+    let queued=queue_digest(cfg,t)?
+    let job=claim_digest(t)? ?? return queued
+    send_digest(cfg,job,t)?
+    true
+}
+
+priv fn digest_loop(cfg:Settings) needs {sql.Db,Transport,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks} {
+    if cfg.jobs_paused || cfg.demo {return}
+    while true {
+        let worked=digest_work(cfg,now()) catch {
+            e => {std.sys.Stdio.eprintln("ekg · digest worker unavailable ($e)");false}
+        }
+        std.tasks.sleep(std.time.millis(if worked {50} else {5000})) ?? return
+    }
+}
