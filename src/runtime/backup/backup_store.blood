@@ -1,0 +1,122 @@
+namespace ekg
+
+priv fn db_restore_hold_active() -> bool needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='restore_holds'".scalar<i64>()? == 0 {
+        return false
+    }
+    sql"SELECT count(*) FROM restore_holds WHERE slot=1".scalar<i64>()? > 0
+}
+
+priv fn apply_db_restore_hold(mut cfg: Settings, enforce_start: bool) needs { sql.Db } fails { sql.Error, Invalid } {
+    if !db_restore_hold_active()? { return }
+    if enforce_start && cfg.pause_explicit_zero { fail Invalid { reason: HOLD_ERROR } }
+    cfg.restore_hold = true
+    cfg.jobs_paused = true
+}
+
+priv fn verify_sqlite_header(path: str) needs { std.sys.Fs } fails { Invalid } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail Invalid { reason: "Cannot open database file without following symbolic links." }
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let stat = std.sys.Fs.stat_fd(fd) ?? fail Invalid { reason: "Cannot inspect database file." }
+    if stat.kind != .File || stat.len < 100 { fail Invalid { reason: "Database file is not a valid SQLite database." } }
+    let head = std.sys.Fs.read_exact_at(fd, 0, 16) ?? fail Invalid { reason: "Cannot read SQLite header." }
+    if !std.bytes.starts_with(head.view_of(), b"SQLite format 3\0") {
+        fail Invalid { reason: "Database file does not have a valid SQLite 3 header." }
+    }
+}
+
+priv fn check_no_uncheckpointed_sidecars(db_path: str, allow_empty: bool) -> bool needs { std.sys.Fs } fails { Invalid } {
+    let saw_any = false
+    for suffix in ["-wal", "-journal", "-shm"] {
+        if (try std.sys.Fs.lstat("${db_path}$suffix")) is .Ok(st) {
+            saw_any = true
+            if st.kind != .File { fail Invalid { reason: "SQLite sidecar ekg.sqlite$suffix must be a regular file." } }
+            if !allow_empty { fail Invalid { reason: "Unexpected SQLite sidecar ekg.sqlite$suffix in cold backup." } }
+            if suffix != "-shm" && st.len > 0 {
+                fail Invalid { reason: "Uncheckpointed SQLite data in ekg.sqlite$suffix (${st.len} bytes). Stop the collector and checkpoint the database, or capture with 'ekg backup create'." }
+            }
+        }
+    }
+    saw_any
+}
+
+priv fn remove_empty_sidecars(db_path: str) needs { std.sys.Fs } fails { Invalid } {
+    let _ = check_no_uncheckpointed_sidecars(db_path, true)?
+    for suffix in ["-wal", "-journal", "-shm"] {
+        let p = "${db_path}$suffix"
+        if (try std.sys.Fs.lstat(p)).is_ok() {
+            std.sys.Fs.remove(p) ?? fail Invalid { reason: "Cannot remove empty SQLite sidecar ekg.sqlite$suffix." }
+        }
+    }
+}
+
+priv fn check_sqlite_integrity() needs { sql.sqlite.Sqlite } fails { sql.Error, Invalid } {
+    let res = sql.sqlite.Sqlite.pragma_str("integrity_check")?
+    if res.trim() != "ok" { fail Invalid { reason: "SQLite integrity_check failed: ${short(res.trim(), 200)}" } }
+}
+
+priv fn check_wal_checkpoint() needs { sql.sqlite.Sqlite } fails { sql.Error, Invalid } {
+    let ck = sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?
+    if ck.busy != 0 || (ck.log > 0 && ck.checkpointed != ck.log) {
+        fail Invalid { reason: "Database has active readers or writers; WAL checkpoint could not complete." }
+    }
+}
+
+priv fn verify_core_ekg_schema() needs { sql.Db } fails { sql.Error, Invalid } {
+    let core = sql"SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('signals','posts','monitors','incidents','sessions')".scalar<i64>()?
+    if core < 5 { fail Invalid { reason: "Database does not contain the expected ekg schema tables." } }
+}
+
+priv fn read_db_inventory(t: i64) -> DbInventory needs { sql.Db } fails { sql.Error } {
+    let projects_rows = sql"""
+        SELECT DISTINCT project AS value FROM (
+            SELECT project FROM signals UNION SELECT project FROM posts
+            UNION SELECT project FROM assets WHERE retired=0 UNION SELECT project FROM connections WHERE enabled=1
+            UNION SELECT project FROM monitors WHERE active=1 UNION SELECT project FROM heartbeats
+            UNION SELECT project FROM alert_routes UNION SELECT project FROM digest_schedules WHERE state='active'
+        ) WHERE project<>'' ORDER BY value
+        """.query_as<BackupStringRow>()?
+    let projects: Vec<str> = []
+    for row in projects_rows { projects.push(row.value.clone()) }
+    let signals = sql"SELECT count(*) FROM signals".scalar<i64>()?
+    let pending_posts = sql"SELECT count(*) FROM posts WHERE state IN ('queued','retry','sending','processing','waiting_parent','awaiting_creator','uncertain')".scalar<i64>()?
+    let overdue_posts = sql"SELECT count(*) FROM posts WHERE state IN ('queued','retry') AND due_ms<=$t".scalar<i64>()?
+    let draft_posts = sql"SELECT count(*) FROM posts WHERE state='draft'".scalar<i64>()?
+    let assets = sql"SELECT id,reference,total_bytes,stored_bytes FROM assets WHERE retired=0 ORDER BY id".query_as<BackupAssetRow>()?
+    let media_bytes: i64 = 0
+    for a in assets { media_bytes += a.stored_bytes }
+    let connections = sql"SELECT * FROM connections WHERE enabled=1 ORDER BY id".query_as<Connection>()?
+    let heartbeats = sql"SELECT id,name,token_digest,token_version,active FROM heartbeats ORDER BY id".query_as<BackupHeartbeatRow>()?
+    let active_monitors = sql"SELECT count(*) FROM monitors WHERE active=1".scalar<i64>()?
+    let active_digests = sql"SELECT count(*) FROM digest_schedules WHERE state='active'".scalar<i64>()?
+    let alert_routes = sql"SELECT count(*) FROM alert_routes".scalar<i64>()?
+    let stale_runs = sql"SELECT count(*) FROM collector_runs".scalar<i64>()?
+    let target_rows = sql"""
+        SELECT DISTINCT target AS value FROM posts
+        WHERE state IN ('queued','retry','sending','processing','waiting_parent','awaiting_creator','uncertain') ORDER BY value
+        """.query_as<BackupStringRow>()?
+    let pending_targets: Vec<str> = []
+    for row in target_rows { pending_targets.push(row.value.clone()) }
+    DbInventory {
+        summary: BackupSummary {
+            projects, signals, pending_posts, overdue_posts, draft_posts,
+            media_files: assets.len().to_i64(), media_bytes, managed_accounts: connections.len().to_i64(),
+            heartbeats: heartbeats.len().to_i64(), active_monitors, active_digests, alert_routes,
+            stale_collector_run: stale_runs > 0,
+        },
+        assets, connections, heartbeats, pending_targets,
+    }
+}
+
+priv fn inspect_disposable_db(scratch_db: str, scratch_dir: str, t: i64) -> DbInventory
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Invalid } {
+    verify_sqlite_header(scratch_db)?
+    provide { sql.sqlite.Open(scratch_db, busy_ms: 0, scratch: .Some(scratch_dir.clone())) } {
+        check_sqlite_integrity()?
+        verify_core_ekg_schema()?
+        migrate()?
+        check_sqlite_integrity()?
+        check_wal_checkpoint()?
+        read_db_inventory(t)?
+    }
+}
