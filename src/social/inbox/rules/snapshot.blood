@@ -69,6 +69,227 @@ priv fn inbox_rule_json_str_array(values: Set<str>) -> str {
     std.json.Value.List(list.items).encode()
 }
 
+priv fn inbox_rule_snapshot_in_tx(
+    tx: sql.Tx,
+    cfg: Settings,
+    project: str,
+    account_arg: str,
+    track_id: i64,
+    state: str,
+) -> InboxRuleSnapshot needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    let tracked: Option<Tracked> = .None
+    let account_id = account_arg.clone()
+    let network = ""
+    let platform = ""
+    if track_id > 0 {
+        let row = tx.query_opt<Tracked>(sql"""
+            SELECT * FROM tracked_posts WHERE project=$project AND id=$track_id
+            """)?
+        let tp = row ?? fail Invalid { reason: "Unknown tracked post in this project" }
+        if !account_id.is_empty() && tp.account != account_id {
+            fail Invalid { reason: "That post belongs to a different account" }
+        }
+        account_id = tp.account.clone()
+        network = tp.network.clone()
+        platform = tp.platform.clone()
+        tracked = .Some(tp)
+    }
+    let (connected_acct, meta_acct, disabled) = inbox_rule_load_account(tx, cfg, project, account_id)?
+    if tracked is .Some(tp) && connected_acct is .Some(a) {
+        if a.network != tp.network || post_platform(a) != tp.platform {
+            connected_acct = .None
+            meta_acct = .None
+        }
+    }
+    if tracked is .Some(tp) && meta_acct is .Some(a) {
+        if a.network != tp.network || post_platform(a) != tp.platform {
+            meta_acct = .None
+        }
+    }
+    if connected_acct.is_none() && meta_acct.is_none() && tracked.is_none() {
+        let known = tx.scalar<i64>(sql"""
+            SELECT (
+                EXISTS(SELECT 1 FROM inbox_items WHERE project=$project AND account=$account_id AND state<>'expired')
+                OR EXISTS(SELECT 1 FROM tracked_posts WHERE project=$project AND account=$account_id)
+            )
+            """)?
+        if known == 0 {
+            fail Invalid { reason: "Unknown account in this project" }
+        }
+    }
+    if meta_acct is .Some(a) {
+        if network.is_empty() { network = a.network.clone() }
+        if platform.is_empty() { platform = post_platform(a) }
+    }
+    let salt = tx.query_opt<InboxAuthorSalt>(sql"""
+        SELECT salt, self_key, binding FROM inbox_author_salts WHERE project=$project AND account=$account_id
+        """)?
+    let salt_value = if salt is .Some(s) { s.salt.clone() } else { "" }
+    let owner = inbox_rule_owner_evidence(project, connected_acct, salt)
+    let max_inbox_id = tx.scalar<i64>(sql"""
+        SELECT coalesce(max(id), 0) FROM inbox_items WHERE project=$project AND account=$account_id
+        """)?
+    let post_stats = tx.query_one<InboxRulePostStatsRow>(sql"""
+        SELECT count(*) AS total, coalesce(max(id), 0) AS max_id FROM posts
+        WHERE project=$project AND target=$account_id
+          AND state NOT IN ('cancelled','failed')
+          AND CASE WHEN json_valid(media) THEN
+            json_extract(media,'$$.inbox_id')>0 OR json_extract(media,'$$.parent_required')=1
+          END
+        """)?
+    let rule_states = tx.query_as<InboxRuleStateRow>(sql"""
+        SELECT id, track_id, precedence, state, revision FROM inbox_reply_rules
+        WHERE project=$project AND account=$account_id AND state<>'removed'
+        ORDER BY id ASC
+        """)?
+    let rule_parts: Vec<str> = []
+    let active_account_rules: i64 = 0
+    let active_post_rules: i64 = 0
+    for rs in rule_states {
+        rule_parts.push("${rs.id}:${rs.track_id}:${rs.precedence}:${rs.state}:${rs.revision}")
+        if rs.state == "active" {
+            if rs.track_id == 0 {
+                active_account_rules += 1
+            } else if track_id == 0 || rs.track_id == track_id {
+                active_post_rules += 1
+            }
+        }
+    }
+    let rules_fingerprint = content_digest(launch_tuple(rule_parts))
+    let total_in_scope = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_items
+        WHERE project=$project AND account=$account_id AND state<>'expired'
+          AND ($track_id=0 OR track_id=$track_id)
+          AND ($state='all' OR ($state='active' AND state IN ('unread','read')) OR state=$state)
+        """)?
+    let rows = tx.query_as<InboxRuleScanRow>(sql"""
+        SELECT
+            i.id, i.project, i.account, i.network, i.platform, i.track_id,
+            i.remote_id, i.root_id, i.parent_id, i.kind, i.author, i.body, i.url,
+            i.campaign, i.state, i.created_ms, i.imported_ms,
+            coalesce(a.author_key, '') AS author_key,
+            coalesce(a.identity_kind, '') AS identity_kind,
+            coalesce(a.is_nested, -1) AS author_is_nested,
+            coalesce(tp.active, 1) AS track_active,
+            coalesce(tp.remote_id, '') AS track_remote_id
+        FROM inbox_items i
+        LEFT JOIN inbox_item_authors a
+          ON a.inbox_id=i.id AND a.project=i.project AND a.account=i.account
+        LEFT JOIN tracked_posts tp
+          ON tp.id=i.track_id AND tp.project=i.project AND tp.account=i.account
+        WHERE i.project=$project AND i.account=$account_id AND i.state<>'expired'
+          AND ($track_id=0 OR i.track_id=$track_id)
+          AND ($state='all' OR ($state='active' AND i.state IN ('unread','read')) OR i.state=$state)
+        ORDER BY CASE WHEN i.created_ms>0 THEN i.created_ms ELSE i.imported_ms END DESC, i.id DESC
+        LIMIT $INBOX_RULE_PREVIEW_SCAN_LIMIT
+        """)?
+    if network.is_empty() || platform.is_empty() {
+        if !rows.is_empty() {
+            if network.is_empty() { network = rows[0].network.clone() }
+            if platform.is_empty() { platform = rows[0].platform.clone() }
+        } else {
+            let fallback = tx.query_opt<NetworkPlatformRow>(sql"""
+                SELECT network, platform FROM inbox_items
+                WHERE project=$project AND account=$account_id AND state<>'expired'
+                ORDER BY id DESC LIMIT 1
+                """)?
+            if fallback.is_none() {
+                fallback = tx.query_opt<NetworkPlatformRow>(sql"""
+                    SELECT network, platform FROM tracked_posts
+                    WHERE project=$project AND account=$account_id
+                    ORDER BY id DESC LIMIT 1
+                    """)?
+            }
+            if fallback is .Some(np) {
+                if network.is_empty() { network = np.network.clone() }
+                if platform.is_empty() { platform = np.platform.clone() }
+            }
+        }
+    }
+    let history_probe = INBOX_RULE_HISTORY_LIMIT + 1
+    let history_truncated = false
+    let answered_ids = Set.new<i64>()
+    let answered_remotes = Set.new<str>()
+    let posts = tx.query_as<PostMediaRow>(sql"""
+        SELECT media FROM posts
+        WHERE project=$project AND target=$account_id
+          AND state NOT IN ('cancelled','failed')
+          AND CASE WHEN json_valid(media) THEN
+            json_extract(media,'$$.inbox_id')>0 OR json_extract(media,'$$.parent_required')=1
+          END
+        ORDER BY id DESC
+        LIMIT $history_probe
+        """)?
+    let posts_limit = if posts.len().to_i64() > INBOX_RULE_HISTORY_LIMIT {
+        history_truncated = true
+        INBOX_RULE_HISTORY_LIMIT.to_u64()
+    } else { posts.len() }
+    for i in 0..posts_limit {
+        if (try std.json.decode<Attachments>(posts[i].media)) is .Ok(m) {
+            if m.inbox_id > 0 { let _ = answered_ids.insert(m.inbox_id) }
+            if m.parent_required && !m.reply_to.is_empty() { let _ = answered_remotes.insert(m.reply_to) }
+        }
+    }
+    let usable_self_key = if owner.salt_usable && !owner.self_key.is_empty() && (connected_acct.is_none() || owner.verified) {
+        owner.self_key.clone()
+    } else { "" }
+    if !usable_self_key.is_empty() {
+        let self_replies = tx.query_as<ParentIdRow>(sql"""
+            SELECT i.parent_id AS parent_id
+            FROM inbox_items i
+            JOIN inbox_item_authors a
+              ON a.inbox_id=i.id AND a.project=i.project AND a.account=i.account
+            WHERE i.project=$project AND i.account=$account_id AND i.state<>'expired'
+              AND i.parent_id<>'' AND a.identity_kind='provider_id'
+              AND a.author_key=$usable_self_key
+            GROUP BY i.parent_id
+            ORDER BY max(i.id) DESC
+            LIMIT $history_probe
+            """)?
+        let self_limit = if self_replies.len().to_i64() > INBOX_RULE_HISTORY_LIMIT {
+            history_truncated = true
+            INBOX_RULE_HISTORY_LIMIT.to_u64()
+        } else { self_replies.len() }
+        for i in 0..self_limit {
+            let _ = answered_remotes.insert(self_replies[i].parent_id.clone())
+        }
+    }
+    let answered_history: Vec<InboxRuleAnsweredRow> = []
+    if !usable_self_key.is_empty() && (!answered_ids.is_empty() || !answered_remotes.is_empty()) {
+        let ids_json = inbox_rule_json_i64_array(answered_ids)
+        let remotes_json = inbox_rule_json_str_array(answered_remotes)
+        let fetched = tx.query_as<InboxRuleAnsweredRow>(sql"""
+            SELECT i.id, i.body, a.author_key
+            FROM inbox_items i
+            JOIN inbox_item_authors a
+              ON a.inbox_id=i.id AND a.project=i.project AND a.account=i.account
+            WHERE i.project=$project AND i.account=$account_id AND i.state<>'expired'
+              AND ($track_id=0 OR i.track_id=$track_id)
+              AND a.identity_kind='provider_id' AND a.author_key<>'' AND a.author_key<>$usable_self_key
+              AND (
+                i.id IN (SELECT value FROM json_each($ids_json))
+                OR (i.remote_id<>'' AND i.remote_id IN (SELECT value FROM json_each($remotes_json)))
+              )
+            ORDER BY CASE WHEN i.created_ms>0 THEN i.created_ms ELSE i.imported_ms END DESC, i.id DESC
+            LIMIT $history_probe
+            """)?
+        let hist_limit = if fetched.len().to_i64() > INBOX_RULE_HISTORY_LIMIT {
+            history_truncated = true
+            INBOX_RULE_HISTORY_LIMIT.to_u64()
+        } else { fetched.len() }
+        for i in 0..hist_limit {
+            answered_history.push(fetched[hist_limit-i-1].clone())
+        }
+    }
+    InboxRuleSnapshot {
+        account_id, network, platform, tracked, connected_acct, meta_acct, disabled,
+        owner, salt_value, max_inbox_id,
+        answered_posts_count: post_stats.total, answered_posts_max_id: post_stats.max_id,
+        rules_fingerprint, active_account_rules, active_post_rules,
+        total_in_scope, rows, answered_ids, answered_remotes, answered_history, history_truncated,
+    }
+}
+
 priv fn inbox_rule_read_snapshot(
     cfg: Settings,
     project: str,
@@ -77,182 +298,6 @@ priv fn inbox_rule_read_snapshot(
     state: str,
 ) -> InboxRuleSnapshot needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
     sql.tx_with(.ReadOnly, { mut tx =>
-        let tracked: Option<Tracked> = .None
-        let account_id = account_arg.clone()
-        let network = ""
-        let platform = ""
-        if track_id > 0 {
-            let row = tx.query_opt<Tracked>(sql"""
-                SELECT * FROM tracked_posts WHERE project=$project AND id=$track_id
-                """)?
-            let tp = row ?? fail Invalid { reason: "Unknown tracked post in this project" }
-            if !account_id.is_empty() && tp.account != account_id {
-                fail Invalid { reason: "That post belongs to a different account" }
-            }
-            account_id = tp.account.clone()
-            network = tp.network.clone()
-            platform = tp.platform.clone()
-            tracked = .Some(tp)
-        }
-        let (connected_acct, meta_acct, disabled) = inbox_rule_load_account(tx, cfg, project, account_id)?
-        if tracked is .Some(tp) && connected_acct is .Some(a) {
-            if a.network != tp.network || post_platform(a) != tp.platform {
-                connected_acct = .None
-                meta_acct = .None
-            }
-        }
-        if tracked is .Some(tp) && meta_acct is .Some(a) {
-            if a.network != tp.network || post_platform(a) != tp.platform {
-                meta_acct = .None
-            }
-        }
-        if connected_acct.is_none() && meta_acct.is_none() && tracked.is_none() {
-            let known = tx.scalar<i64>(sql"""
-                SELECT (
-                    EXISTS(SELECT 1 FROM inbox_items WHERE project=$project AND account=$account_id AND state<>'expired')
-                    OR EXISTS(SELECT 1 FROM tracked_posts WHERE project=$project AND account=$account_id)
-                )
-                """)?
-            if known == 0 {
-                fail Invalid { reason: "Unknown account in this project" }
-            }
-        }
-        if meta_acct is .Some(a) {
-            if network.is_empty() { network = a.network.clone() }
-            if platform.is_empty() { platform = post_platform(a) }
-        }
-        let salt = tx.query_opt<InboxAuthorSalt>(sql"""
-            SELECT salt, self_key, binding FROM inbox_author_salts WHERE project=$project AND account=$account_id
-            """)?
-        let owner = inbox_rule_owner_evidence(project, connected_acct, salt)
-        let total_in_scope = tx.scalar<i64>(sql"""
-            SELECT count(*) FROM inbox_items
-            WHERE project=$project AND account=$account_id AND state<>'expired'
-              AND ($track_id=0 OR track_id=$track_id)
-              AND ($state='all' OR ($state='active' AND state IN ('unread','read')) OR state=$state)
-            """)?
-        let rows = tx.query_as<InboxRuleScanRow>(sql"""
-            SELECT
-                i.id, i.project, i.account, i.network, i.platform, i.track_id,
-                i.remote_id, i.root_id, i.parent_id, i.kind, i.author, i.body, i.url,
-                i.campaign, i.state, i.created_ms, i.imported_ms,
-                coalesce(a.author_key, '') AS author_key,
-                coalesce(a.identity_kind, '') AS identity_kind,
-                coalesce(a.is_nested, -1) AS author_is_nested,
-                coalesce(tp.active, 1) AS track_active,
-                coalesce(tp.remote_id, '') AS track_remote_id
-            FROM inbox_items i
-            LEFT JOIN inbox_item_authors a
-              ON a.inbox_id=i.id AND a.project=i.project AND a.account=i.account
-            LEFT JOIN tracked_posts tp
-              ON tp.id=i.track_id AND tp.project=i.project AND tp.account=i.account
-            WHERE i.project=$project AND i.account=$account_id AND i.state<>'expired'
-              AND ($track_id=0 OR i.track_id=$track_id)
-              AND ($state='all' OR ($state='active' AND i.state IN ('unread','read')) OR i.state=$state)
-            ORDER BY CASE WHEN i.created_ms>0 THEN i.created_ms ELSE i.imported_ms END DESC, i.id DESC
-            LIMIT $INBOX_RULE_PREVIEW_SCAN_LIMIT
-            """)?
-        if network.is_empty() || platform.is_empty() {
-            if !rows.is_empty() {
-                if network.is_empty() { network = rows[0].network.clone() }
-                if platform.is_empty() { platform = rows[0].platform.clone() }
-            } else {
-                let fallback = tx.query_opt<NetworkPlatformRow>(sql"""
-                    SELECT network, platform FROM inbox_items
-                    WHERE project=$project AND account=$account_id AND state<>'expired'
-                    ORDER BY id DESC LIMIT 1
-                    """)?
-                if fallback.is_none() {
-                    fallback = tx.query_opt<NetworkPlatformRow>(sql"""
-                        SELECT network, platform FROM tracked_posts
-                        WHERE project=$project AND account=$account_id
-                        ORDER BY id DESC LIMIT 1
-                        """)?
-                }
-                if fallback is .Some(np) {
-                    if network.is_empty() { network = np.network.clone() }
-                    if platform.is_empty() { platform = np.platform.clone() }
-                }
-            }
-        }
-        let history_probe = INBOX_RULE_HISTORY_LIMIT + 1
-        let history_truncated = false
-        let answered_ids = Set.new<i64>()
-        let answered_remotes = Set.new<str>()
-        let posts = tx.query_as<PostMediaRow>(sql"""
-            SELECT media FROM posts
-            WHERE project=$project AND target=$account_id
-              AND state NOT IN ('cancelled','failed')
-              AND CASE WHEN json_valid(media) THEN
-                json_extract(media,'$$.inbox_id')>0 OR json_extract(media,'$$.parent_required')=1
-              END
-            ORDER BY id DESC
-            LIMIT $history_probe
-            """)?
-        let posts_limit = if posts.len().to_i64() > INBOX_RULE_HISTORY_LIMIT {
-            history_truncated = true
-            INBOX_RULE_HISTORY_LIMIT.to_u64()
-        } else { posts.len() }
-        for i in 0..posts_limit {
-            if (try std.json.decode<Attachments>(posts[i].media)) is .Ok(m) {
-                if m.inbox_id > 0 { let _ = answered_ids.insert(m.inbox_id) }
-                if m.parent_required && !m.reply_to.is_empty() { let _ = answered_remotes.insert(m.reply_to) }
-            }
-        }
-        let usable_self_key = if owner.salt_usable && !owner.self_key.is_empty() && (connected_acct.is_none() || owner.verified) {
-            owner.self_key.clone()
-        } else { "" }
-        if !usable_self_key.is_empty() {
-            let self_replies = tx.query_as<ParentIdRow>(sql"""
-                SELECT i.parent_id AS parent_id
-                FROM inbox_items i
-                JOIN inbox_item_authors a
-                  ON a.inbox_id=i.id AND a.project=i.project AND a.account=i.account
-                WHERE i.project=$project AND i.account=$account_id AND i.state<>'expired'
-                  AND i.parent_id<>'' AND a.identity_kind='provider_id'
-                  AND a.author_key=$usable_self_key
-                GROUP BY i.parent_id
-                ORDER BY max(i.id) DESC
-                LIMIT $history_probe
-                """)?
-            let self_limit = if self_replies.len().to_i64() > INBOX_RULE_HISTORY_LIMIT {
-                history_truncated = true
-                INBOX_RULE_HISTORY_LIMIT.to_u64()
-            } else { self_replies.len() }
-            for i in 0..self_limit {
-                let _ = answered_remotes.insert(self_replies[i].parent_id.clone())
-            }
-        }
-        let answered_history: Vec<InboxRuleAnsweredRow> = []
-        if !usable_self_key.is_empty() && (!answered_ids.is_empty() || !answered_remotes.is_empty()) {
-            let ids_json = inbox_rule_json_i64_array(answered_ids)
-            let remotes_json = inbox_rule_json_str_array(answered_remotes)
-            let fetched = tx.query_as<InboxRuleAnsweredRow>(sql"""
-                SELECT i.id, i.body, a.author_key
-                FROM inbox_items i
-                JOIN inbox_item_authors a
-                  ON a.inbox_id=i.id AND a.project=i.project AND a.account=i.account
-                WHERE i.project=$project AND i.account=$account_id AND i.state<>'expired'
-                  AND ($track_id=0 OR i.track_id=$track_id)
-                  AND a.identity_kind='provider_id' AND a.author_key<>'' AND a.author_key<>$usable_self_key
-                  AND (
-                    i.id IN (SELECT value FROM json_each($ids_json))
-                    OR (i.remote_id<>'' AND i.remote_id IN (SELECT value FROM json_each($remotes_json)))
-                  )
-                ORDER BY CASE WHEN i.created_ms>0 THEN i.created_ms ELSE i.imported_ms END DESC, i.id DESC
-                LIMIT $history_probe
-                """)?
-            let hist_limit = if fetched.len().to_i64() > INBOX_RULE_HISTORY_LIMIT {
-                history_truncated = true
-                INBOX_RULE_HISTORY_LIMIT.to_u64()
-            } else { fetched.len() }
-            for i in 0..hist_limit {
-                answered_history.push(fetched[hist_limit-i-1].clone())
-            }
-        }
-        InboxRuleSnapshot {
-            account_id, network, platform, tracked, connected_acct, meta_acct, disabled,
-            owner, total_in_scope, rows, answered_ids, answered_remotes, answered_history, history_truncated,
-        }
+        inbox_rule_snapshot_in_tx(tx, cfg, project, account_arg, track_id, state)?
     })?
 }
