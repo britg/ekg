@@ -1,0 +1,218 @@
+namespace ekg
+
+priv fn backup_create_inner(args: Vec<str>, binary: str) -> Answer
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Invalid } {
+    let opts = parse_backup_args(args, "to config accounts-file project", "json")?
+    let to_raw = opts.lookup("to") ?? ""
+    if to_raw.is_empty() { fail Invalid { reason: "Specify a fresh private destination directory with --to DIR." } }
+    let config_raw = opts.lookup("config") ?? ""
+    let accounts_raw = opts.lookup("accounts-file") ?? env("EKG_ACCOUNTS_FILE")
+
+    let source_home = normalize_abs(home_dir()?)?
+    let db_raw = first(env("EKG_DB"), std.path.join(source_home, "ekg.sqlite"))
+    if db_raw == ":memory:" { fail Invalid { reason: "Cannot take a cold backup of an in-memory database." } }
+    let source_db = normalize_abs(db_raw)?
+    let home_stat = std.sys.Fs.lstat(source_home) ?? fail Invalid { reason: "EKG_HOME does not exist. Refusing to initialize a new home during backup." }
+    if home_stat.kind != .Dir || home_stat.mode & 18 != 0 { fail Invalid { reason: "EKG_HOME must be a real directory writable only by its owner." } }
+    let db_stat = std.sys.Fs.lstat(source_db) ?? fail Invalid { reason: "Database file not found at EKG_DB." }
+    if db_stat.kind != .File { fail Invalid { reason: "Database path must be a regular file, not a symbolic link." } }
+
+    let config_file = if config_raw.is_empty() { "" } else { normalize_abs(config_raw)? }
+    let accounts_file = if accounts_raw.is_empty() { "" } else { normalize_abs(accounts_raw)? }
+    for (p, label) in [(config_file.clone(), "Config file"), (accounts_file.clone(), "Accounts file")] {
+        if p.is_empty() { continue }
+        let st = std.sys.Fs.lstat(p) ?? fail Invalid { reason: "$label does not exist." }
+        if st.kind != .File || st.len > BACKUP_CONFIG_MAX { fail Invalid { reason: "$label must be a regular file up to 1 MiB." } }
+    }
+
+    let target_canon = canonical_target_path(to_raw)?
+    let home_canon = trim_trailing_slash(std.sys.Fs.resolve(source_home) ?? fail Invalid { reason: "Cannot resolve EKG_HOME." })
+    let db_canon = trim_trailing_slash(std.sys.Fs.resolve(source_db) ?? fail Invalid { reason: "Cannot resolve EKG_DB." })
+    guard_target_location(target_canon, [home_canon, db_canon], "Backup destination")?
+    let target_parent = check_target_dir_new_or_empty(target_canon, "Backup destination")?
+
+    let ctrl_lock = std.sys.Fs.try_lock_path("${source_db}.control") ?? fail Invalid { reason: "Cannot inspect collector control lock." }
+    let .Some(ctrl_lease) = move ctrl_lock else {
+        return command_error("collector_running", "A collector start or stop is in progress for this database.", "Wait for it to finish stopping and retry.")
+    }
+    defer ctrl_lease.release()
+    let srv_lock = std.sys.Fs.try_lock_path("${source_db}.server") ?? fail Invalid { reason: "Cannot inspect collector lock for this database." }
+    let .Some(srv_lease) = move srv_lock else {
+        return command_error("collector_running", "A collector is currently serving this database. Stop it before taking a cold backup.", "Stop the collector (ekg down --json or docker compose stop ekg) and retry.")
+    }
+    defer srv_lease.release()
+
+    let stage_dir = make_private_temp_dir(target_parent, "ekg-backup-stage")?
+    let committed = false
+    defer { if !committed { std.sys.Fs.remove_tree(stage_dir) ?? () } }
+
+    // 1. Pre-copy integrity + WAL checkpoint on source DB (without migrating source schema)
+    let stat_before = try {
+        verify_sqlite_header(source_db)?
+        provide { sql.sqlite.Open(source_db, busy_ms: 0) } {
+            check_sqlite_integrity()?
+            verify_core_ekg_schema()?
+            check_wal_checkpoint()?
+        }
+        let _ = check_no_uncheckpointed_sidecars(source_db, true)?
+        std.sys.Fs.lstat(source_db) ?? fail Invalid { reason: "Cannot stat source database." }
+    } catch {
+        Invalid { reason } => fail Invalid { reason }
+        err => fail Invalid { reason: "Pre-copy database verification failed ($err)." }
+    }
+
+    let files: Vec<BackupFileEntry> = []
+    let total_bytes: u64 = 0
+    let warnings: Vec<str> = []
+    let comps = BackupComponents {
+        database: ComponentCheck { status: "ok" }, media: ComponentCheck { status: "ok" },
+        configuration: ComponentCheck { status: "ok" }, credentials: ComponentCheck { status: "ok" },
+    }
+    if home_stat.mode & 63 != 0 {
+        warnings.push("Source EKG_HOME has group or world permission bits; backup directory was written 0700.")
+    }
+
+    // 2. Copy DB into private stage, guard against concurrent writes, re-verify integrity & checkpoint, inspect on disposable copy
+    let staged_db = std.path.join(stage_dir, "ekg.sqlite")
+    let (db_bytes, db_sha) = stage_entry(source_db, staged_db, mut files, mut total_bytes, mut comps.database, "ekg.sqlite", "database")?
+    let t = now()
+    let inv = try {
+        verify_source_unchanged(source_db, stat_before, db_bytes, db_sha, true)?
+        provide { sql.sqlite.Open(source_db, busy_ms: 0) } {
+            check_wal_checkpoint()?
+            check_sqlite_integrity()?
+        }
+        verify_source_unchanged(source_db, stat_before, db_bytes, db_sha, false)?
+        let (sc_dir, sc_db, _) = open_scratch_copy(staged_db, stage_dir)?
+        defer { std.sys.Fs.remove_tree(sc_dir) ?? () }
+        inspect_disposable_db(sc_db, sc_dir, t)?
+    } catch {
+        Invalid { reason } => fail Invalid { reason }
+        err => fail Invalid { reason: "Post-copy database verification failed ($err)." }
+    }
+
+    // 3. Copy managed instance keys
+    let keys_found: i64 = 0
+    for kname in ["owner.key", "ingest.key", "reader.key"] {
+        let kpath = std.path.join(source_home, kname)
+        if (try std.sys.Fs.lstat(kpath)) is .Ok(st) {
+            if st.kind != .File || st.mode & 63 != 0 { fail Invalid { reason: "Instance key $kname must be an owner-only 0600 regular file." } }
+            let _ = verify_key_file(kpath)?
+            let _ = stage_entry(kpath, std.path.join(stage_dir, kname), mut files, mut total_bytes, mut comps.credentials, kname, "credentials")?
+            keys_found += 1
+        }
+    }
+    if keys_found > 0 && keys_found < 3 {
+        fail Invalid { reason: "Incomplete managed key set in EKG_HOME (expected owner.key, ingest.key and reader.key)." }
+    }
+    let managed_keys = keys_found == 3
+    if !managed_keys {
+        warnings.push("No managed key files found in EKG_HOME; supply EKG_TOKEN, EKG_READ_TOKEN and EKG_INGEST_TOKEN via environment on restore.")
+    }
+
+    // 4. Copy secrets/ and require stored credentials for enabled managed accounts (consistent with preflight)
+    let src_secrets = std.path.join(source_home, "secrets")
+    if (try std.sys.Fs.lstat(src_secrets)) is .Ok(st) {
+        if st.kind != .Dir || st.mode & 63 != 0 { fail Invalid { reason: "EKG_HOME/secrets must be a private 0700 directory." } }
+        let sec_entries = std.sys.Fs.list(src_secrets) ?? fail Invalid { reason: "Cannot list EKG_HOME/secrets." }
+        sec_entries.sort_by { a, b => a.name.cmp(b.name) }
+        for entry in sec_entries {
+            if entry.name.starts_with("pending-") || entry.name.ends_with(".lock") { continue }
+            let spath = std.path.join(src_secrets, entry.name)
+            let estat = std.sys.Fs.lstat(spath) ?? fail Invalid { reason: "Cannot inspect credential entry in secrets/." }
+            if estat.kind != .File || estat.mode & 63 != 0 { fail Invalid { reason: "Refusing non-regular or non-0600 file in secrets/: ${entry.name}" } }
+            if entry.name.starts_with("client-") { verify_client_file(spath)? } else { let _ = read_secret(spath)? }
+            let dst_secrets = ensure_private_subdir(stage_dir, "secrets")?
+            let _ = stage_entry(spath, std.path.join(dst_secrets, entry.name), mut files, mut total_bytes, mut comps.credentials, "secrets/${entry.name}", "credentials")?
+        }
+    }
+    for conn in inv.connections {
+        let probe_acc = Account { id: conn.id.clone(), network: conn.network.clone(), base: conn.base.clone() }
+        if needs_secret(probe_acc) && (try std.sys.Fs.lstat(secret_path(source_home, conn.id))).is_err() {
+            fail Invalid { reason: "Missing stored credential for managed account '${conn.id}' (${conn.network}). Store it with 'ekg secret set ${conn.id} --stdin' or disable the unused account before taking a cold backup." }
+        }
+    }
+
+    // 5. Copy active heartbeat headers
+    if !inv.heartbeats.is_empty() {
+        let src_prefix = hb_prefix_for_db(source_db)
+        let dst_hb = ensure_private_subdir(stage_dir, "heartbeats")?
+        for hb in inv.heartbeats {
+            let src_hb = std.path.join(source_home, hb_file(src_prefix, hb.id, hb.token_version))
+            if !verify_heartbeat_header(src_hb, hb.token_digest) {
+                fail Invalid { reason: "Missing or invalid heartbeat header file for heartbeat #${hb.id} (${hb.name})." }
+            }
+            let leaf = "heartbeat-${hb.id}-v${hb.token_version}.header"
+            let _ = stage_entry(src_hb, std.path.join(dst_hb, leaf), mut files, mut total_bytes, mut comps.credentials, "heartbeats/$leaf", "credentials")?
+        }
+    }
+
+    // 6. Copy active media files
+    if !inv.assets.is_empty() {
+        let src_media = std.path.join(source_home, "media")
+        let mstat = std.sys.Fs.lstat(src_media) ?? fail Invalid { reason: "EKG_HOME/media is missing while active media assets exist in the database." }
+        if mstat.kind != .Dir { fail Invalid { reason: "EKG_HOME/media must be a real directory, not a symbolic link." } }
+        let dst_media = ensure_private_subdir(stage_dir, "media")?
+        for asset in inv.assets {
+            if !slug(asset.id) || asset.id.len() != 64 { fail Invalid { reason: "Database references an invalid media asset id." } }
+            let src_asset = std.path.join(src_media, asset.id)
+            let astat = std.sys.Fs.lstat(src_asset) ?? fail Invalid { reason: "Missing media file for ${asset.reference}." }
+            if astat.kind != .File || astat.len.to_i64() != asset.stored_bytes {
+                fail Invalid { reason: "Media file missing, non-regular or size mismatch for ${asset.reference}." }
+            }
+            if asset.stored_bytes < asset.total_bytes {
+                warnings.push("Media asset ${asset.reference} is an incomplete upload (${asset.stored_bytes}/${asset.total_bytes} bytes).")
+            }
+            let _ = stage_entry(src_asset, std.path.join(dst_media, asset.id), mut files, mut total_bytes, mut comps.media, "media/${asset.id}", "media")?
+        }
+    }
+
+    // 7. Copy optional configuration files
+    if !config_file.is_empty() {
+        let dst_env = std.path.join(ensure_private_subdir(stage_dir, "config")?, "service.env")
+        let _ = stage_entry(config_file, dst_env, mut files, mut total_bytes, mut comps.configuration, "config/service.env", "configuration")?
+        let _ = read_private_config_text(dst_env, "Configuration file")?
+    }
+    if !accounts_file.is_empty() {
+        let dst_acc = std.path.join(ensure_private_subdir(stage_dir, "config")?, "accounts.json")
+        let _ = stage_entry(accounts_file, dst_acc, mut files, mut total_bytes, mut comps.configuration, "config/accounts.json", "configuration")?
+        let (_, missing_envs) = verify_accounts_json_file(dst_acc)?
+        for env_name in missing_envs {
+            warnings.push("accounts.json references environment variable '$env_name'; provide it from your host secret store on cutover.")
+        }
+    }
+
+    let bcfg = backup_runtime_config(source_home, source_db, !config_file.is_empty(), !accounts_file.is_empty(), managed_keys)?
+    if bcfg.host_accounts_env_configured { warnings.push("Host accounts are configured via EKG_ACCOUNTS env var; supply the same EKG_ACCOUNTS or save them to EKG_ACCOUNTS_FILE for restore cutover.") }
+    if bcfg.alert_webhook_configured { warnings.push("EKG_ALERT_WEBHOOK is set in the environment and was intentionally omitted from backup.json; supply it via your secret store on cutover.") }
+    if inv.summary.pending_posts > 0 { warnings.push("Backup includes ${inv.summary.pending_posts} pending post(s) (${inv.summary.overdue_posts} overdue). Rehearse restore with jobs paused before cutover.") }
+
+    // 8. Final concurrent-write check, write manifest, atomically publish
+    verify_source_unchanged(source_db, stat_before, db_bytes, db_sha, false)?
+    let manifest = BackupManifest { format: BACKUP_FORMAT, version: VERSION, created_ms: t, config: bcfg.clone(), summary: inv.summary.clone(), files: files.clone() }
+    let manifest_json = "${std.json.encode(manifest)}\n"
+    write_new_private(std.path.join(stage_dir, "backup.json"), manifest_json)?
+    comps.configuration.files += 1
+    comps.configuration.bytes += manifest_json.len().to_i64()
+    total_bytes += manifest_json.len()
+
+    publish_staged_dir(stage_dir, target_canon, "Backup destination")?
+    committed = true
+
+    let report = BackupCreateReport {
+        backup_dir: target_canon.clone(), created_ms: t, files_backed_up: files.len().to_i64() + 1, total_bytes,
+        components: comps, config: bcfg, summary: inv.summary, warnings,
+        next_steps: [
+            "${shell_quote(binary)} backup preflight --from ${shell_quote(target_canon)} --json",
+            "${shell_quote(binary)} backup restore --from ${shell_quote(target_canon)} --to /path/to/fresh-rehearsal-home --json",
+        ],
+    }
+    Answer { ok: true, json: std.json.encode(report) }
+}
+
+priv fn backup_create(args: Vec<str>, binary: str) -> Answer
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    backup_create_inner(args, binary) catch {
+        Invalid { reason } => command_error("backup_create", reason, "Stop the collector, ensure paths and credentials are valid, and retry with a fresh private --to directory.")
+    }
+}
