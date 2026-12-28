@@ -1,0 +1,185 @@
+namespace ekg
+
+@derive(std.Json)
+priv struct SpanChild {
+    span_id:str,source:str,name:str,level:str,offset_ms:f64,duration_ms:f64,
+}
+
+@derive(sql.Row,std.Json)
+priv struct SpanLog {
+    id:i64,at_ms:i64,source:str,name:str,level:str,
+}
+
+@derive(std.Json)
+priv struct SpanInspection {
+    project:str,trace_id:str,span_id:str,parent_id:str,source:str,name:str,level:str,at_ms:i64,start_ns:i64,
+    span_kind:str,otel_status:str,status_message:str,scope:str,scope_version:str,
+    duration_ms:f64,self_ms:f64,child_ms:f64=0.0,duplicate_id:bool=false,timing_complete:bool=true,
+    attributes:std.json.Value,attributes_truncated:bool=false,frames:Vec<MappedFrame>=[],
+    timeline:SpanTimeline,children:Vec<SpanChild>=[],logs:Vec<SpanLog>=[],links:Vec<SpanLink>=[],
+    children_truncated:bool=false,logs_truncated:bool=false,links_truncated:bool=false,
+    truncated:bool=false,next:Vec<AuditStep>=[],
+}
+
+priv fn inspector_start(at:i64,ns:i64) -> i64 {
+    if ns>0 && ns/1_000_000==at {return ns}
+    if at>0 && at<=MAX_TIME {at*1_000_000} else {0}
+}
+
+priv fn inspect_kind(raw:str) -> str {
+    match lower(raw) {
+        "1" | "span_kind_internal" | "internal" => "internal"
+        "2" | "span_kind_server" | "server" => "server"
+        "3" | "span_kind_client" | "client" => "client"
+        "4" | "span_kind_producer" | "producer" => "producer"
+        "5" | "span_kind_consumer" | "consumer" => "consumer"
+        _ => "unspecified"
+    }
+}
+
+priv fn inspect_status(raw:str) -> str {
+    match lower(raw) {
+        "1" | "status_code_ok" | "ok" => "ok"
+        "2" | "status_code_error" | "error" => "error"
+        _ => "unset"
+    }
+}
+
+// Span and event attributes go through the same bounded redaction path.
+priv fn inspect_attributes(data:std.json.Value,ai:bool,mut cut:bool) -> std.json.Value {
+    let out=std.json.object()
+    let seen=std.Set.new<str>()
+    let count:u64=0
+    let bytes:u64=0
+    if data is .Object {keys,values} {
+        let agent=ai || private_agent_context(keys)
+        for i in 0..keys.len() {
+            let k=keys[i]
+            if k.starts_with("otel.") || k=="session.id" || k=="enduser.id" || k=="user.id" {continue}
+            span_event_push(mut out,mut seen,mut count,mut bytes,mut cut,k,values[i],agent,0)
+        }
+    }
+    out.finish()
+}
+
+priv fn inspect_label(text:str,limit:u64) -> str {
+    let cut=false
+    short(span_event_redact_str(text,mut cut) ?? "(redacted)",limit)
+}
+
+priv fn inspect_frames(s:Signal) -> Vec<MappedFrame> needs {sql.Db} fails {sql.Error} {
+    if !s.attrs.contains("stack") && !s.name.contains("\n") {return []}
+    let row=IssueSampleRow {id:s.id,at_ms:s.at_ms,kind:s.kind.clone(),level:s.level.clone(),
+        name:s.name.clone(),value:s.value,unit:s.unit.clone(),trace_id:s.trace_id.clone(),
+        span_id:s.span_id.clone(),session_id:"",attrs:s.attrs.clone(),user_id:""}
+    let samples:Vec<IssueSample>=[issue_build_sample(s.project,"",row)]
+    map_issue_samples(s.project,s.source,mut samples,[row])?
+    samples[0].frames.clone()
+}
+
+priv fn inspect_children(mut out:SpanInspection) needs {sql.Db} fails {sql.Error} {
+    let direct=sql"""
+        SELECT id,span_id,parent_id,source,substr(name,1,256) AS name,at_ms,value,level,
+            coalesce(cast(json_extract(attrs,'$$."otel.start_ns"') AS INTEGER),0) AS start_ns
+        FROM signals WHERE project=${out.project} AND trace_id=${out.trace_id} AND kind='span'
+          AND parent_id=${out.span_id} AND span_id<>${out.span_id}
+        ORDER BY at_ms,id LIMIT 10001
+        """.query_as<InspectTiming>()?
+    if direct.len()>10000 {direct=direct.slice(0,10000);out.timing_complete=false}
+    for item in mut direct {item.start_ns=inspector_start(item.at_ms,item.start_ns)}
+    direct.sort_by {a,b=>a.start_ns.cmp(b.start_ns)}
+    let covered=0.0
+    let used:u64=0
+    for s in direct {
+        let start=(s.start_ns-out.start_ns).to_f64()/1_000_000.0
+        out.child_ms+=child_interval(mut covered,out.duration_ms,start,s.value)
+        if out.children.len()>=64 || out.children_truncated {out.children_truncated=true;continue}
+        let item=SpanChild {span_id:span_link_safe_source_span_id(s.span_id),source:span_link_safe_service(s.source),
+            name:inspect_label(s.name,160),level:span_link_safe_level(s.level),offset_ms:start,duration_ms:s.value}
+        used+=std.json.encode(item).len()
+        if used>32768 {out.children_truncated=true;continue}
+        out.children.push(item)
+    }
+    out.child_ms=std.num.clamp<f64>(out.child_ms,0.0,out.duration_ms)
+    out.self_ms=out.duration_ms-out.child_ms
+}
+
+@derive(sql.Row)
+priv struct InspectTiming {
+    id:i64,span_id:str,parent_id:str,source:str,name:str,at_ms:i64,start_ns:i64,value:f64,level:str,
+}
+
+priv fn inspect_logs(mut out:SpanInspection) needs {sql.Db} fails {sql.Error} {
+    let found=sql"""
+        SELECT id,at_ms,source,substr(name,1,1024) AS name,level
+        FROM signals WHERE project=${out.project} AND trace_id=${out.trace_id}
+          AND span_id=${out.span_id} AND kind='log'
+        ORDER BY at_ms,id LIMIT 51
+        """.query_as<SpanLog>()?
+    let used:u64=0
+    for row in found {
+        let item=SpanLog {name:inspect_label(row.name,256),source:span_link_safe_service(row.source),
+            level:span_link_safe_level(row.level),..row.clone()}
+        used+=std.json.encode(item).len()
+        if used>32768 || out.logs.len()>=50 {out.logs_truncated=true;break}
+        out.logs.push(item)
+    }
+}
+
+priv fn span_followups(out:SpanInspection,scope:ToolScope) -> Vec<AuditStep> {
+    let plan=NextCalls {scope:scope.clone(),project:out.project.clone(),range:"",ops:operations()}
+    if !out.parent_id.is_empty() {
+        let parent=std.json.object()
+        parent.push("trace_id",quoted(out.trace_id))
+        parent.push("span_id",quoted(out.parent_id))
+        offer(mut plan,"inspect_span","Check the caller if the parent span was sampled.",parent.finish())
+    }
+    offer(mut plan,"trace_analysis","Rank spans in this trace by time outside their direct children.",audit_arg("trace_id",out.trace_id))
+    for key in ["container.id","k8s.pod.name","container.name","host.name"] {
+        let id=get(out.attributes,key)
+        if id.is_empty() || id.len()>128 || !no_lines(id) || id.contains("[redacted") {continue}
+        let host=std.json.object()
+        host.push("attr_key",quoted(key))
+        host.push("attr_val",quoted(id))
+        host.push("range",quoted("24h"))
+        offer(mut plan,"infra","Check recent utilization for this resource. Compare timestamps with the span before attributing a slowdown.",host.finish())
+        break
+    }
+    plan.calls
+}
+
+priv fn inspect_span(project:str,trace_id:str,span_id:str,scope:ToolScope=ToolScope {}) -> SpanInspection
+    needs {sql.Db} fails {sql.Error,Invalid} {
+    let trace=lower(trace_id)
+    let span=lower(span_id)
+    if !valid_id(trace,32) || !valid_id(span,16) {
+        fail Invalid {reason:"Use a nonzero 32-digit trace ID and a nonzero 16-digit span ID in hexadecimal."}
+    }
+    let found=sql"""
+        SELECT * FROM signals WHERE project=$project AND trace_id=$trace AND span_id=$span
+          AND trace_id<>'' AND span_id<>'' AND kind='span' ORDER BY id LIMIT 2
+        """.query_as<Signal>()?
+    if found.is_empty() {fail Invalid {reason:"No retained span matches these IDs in this project."}}
+    let s=found[0]
+    let attrs=std.json.Value.parse(s.attrs) ?? .Null
+    let status=field(attrs,"otel.status")
+    let cut=false
+    let safe=inspect_attributes(attrs,s.name.starts_with("ai."),mut cut)
+    let links=resolve_span_links(project,trace,[s.clone()],24)?
+    let duration=std.num.max<f64>(0.0,s.value)
+    let out=SpanInspection {project:project.clone(),trace_id:trace,span_id:span,
+        parent_id:if valid_id(s.parent_id,16) && s.parent_id!=s.span_id {s.parent_id.clone()} else {""},
+        source:span_link_safe_service(s.source),name:inspect_label(s.name,160),level:span_link_safe_level(s.level),
+        at_ms:s.at_ms,start_ns:inspector_start(s.at_ms,integer(attrs,"otel.start_ns",0)),
+        span_kind:inspect_kind(get(attrs,"otel.span.kind")),otel_status:inspect_status(get(status,"code")),
+        status_message:inspect_label(get(status,"message"),256),
+        scope:inspect_label(get(attrs,"otel.scope.name"),128),scope_version:inspect_label(get(attrs,"otel.scope.version"),64),
+        duration_ms:duration,self_ms:duration,duplicate_id:found.len()>1,timing_complete:found.len()==1,
+        timeline:span_timeline(s),attributes:safe,attributes_truncated:cut,frames:inspect_frames(s)?,
+        links:links.links,links_truncated:links.truncated}
+    inspect_children(mut out)?
+    inspect_logs(mut out)?
+    out.truncated=out.timeline.truncated || out.attributes_truncated || out.children_truncated || out.logs_truncated || out.links_truncated
+    out.next=span_followups(out,scope)
+    out
+}

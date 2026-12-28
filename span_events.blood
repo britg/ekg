@@ -1,0 +1,222 @@
+namespace ekg
+
+priv const SPAN_EVENTS_MAX_COUNT: u64 = 64
+priv const SPAN_EVENTS_MAX_JSON_BYTES: u64 = 40_960
+priv const SPAN_EVENT_MAX_NAME_BYTES: u64 = 160
+priv const SPAN_EVENT_MAX_ATTRS: u64 = 32
+priv const SPAN_EVENT_MAX_KEY_BYTES: u64 = 128
+priv const SPAN_EVENT_MAX_STR_BYTES: u64 = 256
+priv const SPAN_EVENT_MAX_ARRAY_ITEMS: u64 = 16
+priv const SPAN_EVENT_MAX_DEPTH: u64 = 4
+priv const SPAN_EVENT_MAX_ATTR_BYTES: u64 = 8_192
+
+@derive(std.Json)
+priv struct SpanEventView {
+    name: str, at_ns: Option<i64>, offset_ms: Option<f64>,
+    attributes: std.json.Value, dropped_attributes: i64, truncated: bool,
+}
+
+@derive(std.Json)
+priv struct SpanTimeline {
+    events: Vec<SpanEventView>, total: i64, truncated: bool,
+    dropped_events: i64, dropped_attributes: i64, dropped_links: i64,
+}
+
+priv fn span_event_i64(v: std.json.Value) -> Option<i64> {
+    if v.as_i64() is .Some(n) { return .Some(n) }
+    if v.as_str_view() is .Some(s) { return try std.num.parse_i64(s) }
+    .None
+}
+
+priv fn span_event_pos_i64(v: std.json.Value) -> Option<i64> {
+    let n = span_event_i64(v) ?? return .None
+    if n > 0 { .Some(n) } else { .None }
+}
+
+priv fn span_event_count(obj: std.json.Value, primary: str, fallback: str = "") -> i64 {
+    let raw = if obj.get_view(primary) is .Some(v) { v.to_owned() }
+        else if !fallback.is_empty() && obj.get_view(fallback) is .Some(v) { v.to_owned() } else { return 0 }
+    let n=span_event_i64(raw) ?? 0
+    if n<0 || n>4_294_967_295 {0} else {n}
+}
+
+priv fn span_event_looks_like_stack(raw: str) -> bool {
+    let low = lower(if raw.contains("\r") { raw.replace("\r\n", "\n") } else { raw.clone() })
+    low.contains("traceback (most recent call last)") || low.contains("\n  file \"") ||
+        low.contains("\n\tat ") || low.contains("\n    at ") || low.contains("\n  at ") ||
+        low.contains("\ngoroutine ") || low.contains("\nstack backtrace:") || low.contains("\ncaused by:") ||
+        (low.contains("\n\t") && low.contains(".go:")) ||
+        (low.contains("\nat ") && (low.contains(".js:") || low.contains(".ts:") || low.contains(".java:") || low.contains(".py:") || low.contains(".go:")))
+}
+
+priv fn span_event_looks_like_sql(raw: str) -> bool {
+    let head = short(raw.trim(), 512)
+    if head.starts_with("--") { let nl = head.find("\n") ?? return false; head = head[nl + 1..head.len()].trim() }
+    let norm = lower(span_link_clean_single_line(head))
+    if norm.starts_with("/*") { let end = norm.find("*/") ?? return false; norm = norm[end + 2..norm.len()].trim() }
+    let sp = norm.find(" ") ?? return false
+    let kw = norm[0..sp].clone()
+    if !statement_keyword(kw) { return false }
+    match kw {
+        "select" => norm.contains(" from ") || norm.contains(" where ")
+        "insert" | "replace" | "merge" => norm.starts_with("$kw into ")
+        "update" => norm.contains(" set ")
+        "delete" => norm.starts_with("delete from ")
+        "with" => norm.contains(" as (") || norm.contains(" select ")
+        "create" | "alter" | "drop" | "truncate" => norm.contains(" table ") || norm.contains(" index ") || norm.contains(" view ") || norm.contains(" schema ") || norm.contains(" database ")
+        _ => false
+    }
+}
+
+priv fn span_event_blocked_key(key: str, agent_ctx: bool, val: std.json.Value) -> bool {
+    let k = lower(key.trim())
+    if k.is_empty() { return true }
+    if usage_counter(k) && token_count(val) >= 0 { return false }
+    if sensitive(k) || exk_is_secret_key(k) || query_attribute(k) || (agent_ctx && agent_payload(k)) { return true }
+    let leaf = if exk_rfind_byte(k, '.') is .Some(d) && d + 1 < k.len() { k[d + 1..k.len()].clone() } else { k.clone() }
+    if names("stacktrace stack_trace stack backtrace traceback callstack call_stack sql raw_sql sql_statement statement content completion messages system_instructions tool_calls auth").contains(leaf) { return true }
+    if agent_ctx && names("input output body text arguments result").contains(leaf) { return true }
+    leaf.starts_with("auth_") || leaf.starts_with("auth-") || k.contains("stacktrace") || k.contains("stack_trace") ||
+        k.contains("prompt") || k.contains("cookie") || k.contains("authorization") || k.contains("authenticate") ||
+        k.contains("bearer") || k.contains("credential") || k.starts_with("auth.") || k.contains(".auth.") ||
+        k == "sql.statement" || k == "sql.text" || k == "db.query.raw" || k == "db.command" ||
+        k.ends_with(".db.statement") || k.ends_with(".db.query.text") || k.ends_with(".db.query")
+}
+
+priv fn span_event_scrub(raw: str, max_len: u64, mut truncated: bool) -> str {
+    if raw.len() > 4096 { truncated = true }
+    let base = sanitize_issue_text(span_link_clean_single_line(issue_strip_pem_blocks(short(raw, 4096))), max_len + 8)
+    if base.starts_with("/") { base = route_label(base) }
+    let out = ""; let words = base.split(" ")
+    for i in 0..words.len() {
+        if i > 0 { out.push(" ") }
+        let w = words[i]
+        out.push(if exk_is_secret_token(w) { "[redacted-secret]" } else { exk_redact_embedded_secret(w) })
+    }
+    if out.len() > max_len { truncated = true; return short(out, max_len) }
+    out
+}
+
+priv fn span_event_redact_str(raw: str, mut truncated: bool) -> Option<str> {
+    let t = raw.trim(); let low = lower(t)
+    let markers = names("[redacted] [redacted-secret] [redacted-key] [redacted-jwt] [redacted-email] <redacted>")
+    if markers.contains(t) || span_event_looks_like_stack(raw) || span_event_looks_like_sql(raw) ||
+       exk_is_secret_token(t) || low.starts_with("bearer ") || low.starts_with("basic ") ||
+       low.starts_with("digest ") || low.starts_with("authorization:") || low.starts_with("cookie:") ||
+       low.starts_with("set-cookie:") { return .None }
+    let out = span_event_scrub(raw, SPAN_EVENT_MAX_STR_BYTES, mut truncated)
+    if markers.contains(out) { .None } else { .Some(out) }
+}
+
+priv fn span_event_decode_any(v: std.json.Value, depth: u64, mut truncated: bool) -> Option<std.json.Value> {
+    if depth >= SPAN_EVENT_MAX_DEPTH { truncated = true; return .None }
+    if !v.is_object() { return if v.is_null() { .None } else { .Some(v.clone()) } }
+    if v.get_view("bytesValue").is_some() { return .None }
+    if v.get_view("intValue") is .Some(x) { return .Some(std.json.Value.from_i64(span_event_i64(x.to_owned()) ?? return .None)) }
+    if v.get_view("doubleValue") is .Some(x) {
+        let o = x.to_owned()
+        let d = if o.as_f64() is .Some(n) { n } else if o.as_str_view() is .Some(s) { std.num.parse_f64(s) ?? return .None } else { return .None }
+        return if std.f64.is_finite(d) { .Some(std.json.Value.from_f64(d)) } else { .None }
+    }
+    if v.get_view("arrayValue") is .Some(list) {
+        let raw = items(field(list.to_owned(), "values")); if raw.len() > SPAN_EVENT_MAX_ARRAY_ITEMS { truncated = true }
+        let vs: Vec<std.json.Value> = []
+        for i in 0..std.num.min<u64>(raw.len(), SPAN_EVENT_MAX_ARRAY_ITEMS) { if span_event_decode_any(raw[i], depth + 1, mut truncated) is .Some(it) { vs.push(it) } }
+        return .Some(.List(vs.items))
+    }
+    if v.get_view("kvlistValue") is .Some(list) {
+        let obj = std.json.object()
+        for pair in items(field(list.to_owned(), "values")) {
+            let k = get(pair, "key")
+            if !k.is_empty() && span_event_decode_any(field(pair, "value"), depth + 1, mut truncated) is .Some(val) { obj.push(k, val) }
+        }
+        return .Some(obj.finish())
+    }
+    let d = attr_value(v, depth); if d.is_null() { .None } else { .Some(d) }
+}
+
+priv fn span_event_scalar(v: std.json.Value, mut truncated: bool) -> Option<std.json.Value> {
+    if v.as_bool() is .Some(b) { return .Some(.Bool(b)) }
+    if v.as_i64() is .Some(n) { return .Some(std.json.Value.from_i64(n)) }
+    if v.as_f64() is .Some(d) { return if std.f64.is_finite(d) { .Some(std.json.Value.from_f64(d)) } else { .None } }
+    if v.as_str() is .Some(s) { return .Some(quoted(span_event_redact_str(s, mut truncated) ?? return .None)) }
+    .None
+}
+
+priv fn span_event_push(
+    mut out: std.json.ObjectBuilder, mut seen: Set<str>, mut count: u64, mut bytes: u64,
+    mut truncated: bool, key: str, val: std.json.Value, agent_ctx: bool, depth: u64,
+) {
+    if key.is_empty() || key.len() > SPAN_EVENT_MAX_KEY_BYTES || key.contains("://") || exk_is_secret_token(key) {
+        if key.len() > SPAN_EVENT_MAX_KEY_BYTES { truncated = true }; return
+    }
+    for i in 0..key.len() { if key.byte(i) < 0x20 || key.byte(i) == 0x7f { return } }
+    if span_event_blocked_key(key, agent_ctx, val) { return }
+    if val is .Object { keys, values } {
+        if depth >= SPAN_EVENT_MAX_DEPTH { truncated = true; return }
+        for i in 0..keys.len() { if !keys[i].is_empty() { span_event_push(mut out, mut seen, mut count, mut bytes, mut truncated, "$key.${keys[i]}", values[i], agent_ctx, depth + 1) } }
+        return
+    }
+    if seen.contains(key) { return }
+    let clean: std.json.Value = if val is .List(xs) {
+        if xs.len() > SPAN_EVENT_MAX_ARRAY_ITEMS { truncated = true }
+        let kept: Vec<std.json.Value> = []
+        for i in 0..std.num.min<u64>(xs.len(), SPAN_EVENT_MAX_ARRAY_ITEMS) {
+            if xs[i].is_object() || xs[i].is_array() { truncated = true; continue }
+            if span_event_scalar(xs[i], mut truncated) is .Some(it) { kept.push(it) }
+        }
+        if kept.is_empty() && xs.len() > 0 { return }; .List(kept.items)
+    } else { span_event_scalar(val, mut truncated) ?? return }
+    let size = key.len() + clean.encode().len() + 6
+    if count >= SPAN_EVENT_MAX_ATTRS || bytes + size > SPAN_EVENT_MAX_ATTR_BYTES { truncated = true; return }
+    seen.insert(key.clone()); out.push(key, clean); count += 1; bytes += size
+}
+
+priv fn span_timeline(s: Signal) -> SpanTimeline {
+    let empty = SpanTimeline { events: [], total: 0, truncated: false, dropped_events: 0, dropped_attributes: 0, dropped_links: 0 }
+    let root = std.json.Value.parse(s.attrs) ?? return empty
+    if !root.is_object() { return empty }
+    let dropped_events = span_event_count(root, "otel.dropped_events_count")
+    let dropped_attributes = span_event_count(root, "otel.dropped_attributes_count")
+    let dropped_links = span_event_count(root, "otel.dropped_links_count")
+    let start_ns: Option<i64> = if root.get_view("otel.start_ns") is .Some(v) && span_event_pos_i64(v.to_owned()) is .Some(ns) { .Some(ns) }
+        else if s.at_ms > 0 && s.at_ms <= MAX_TIME { .Some(s.at_ms * 1_000_000) } else { .None }
+    let span_agent = s.name.starts_with("ai.")
+    if root is .Object { keys, .. } { if private_agent_context(keys) { span_agent = true } }
+    let raw_events = items(field(root, "otel.events"))
+    let total: i64 = 0; for ev in raw_events { if ev.is_object() { total += 1 } }
+    let used = std.json.encode(SpanTimeline { events: [], total, truncated: false, dropped_events, dropped_attributes, dropped_links }).len()
+    let events: Vec<SpanEventView> = []; let truncated = false
+    for ev in raw_events {
+        if !ev.is_object() { continue }
+        if events.len() >= SPAN_EVENTS_MAX_COUNT { truncated = true; break }
+        let raw_name = if ev.get_view("name") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let low = lower(raw_name)
+        let ev_agent = span_agent || low.starts_with("gen_ai.") || low.starts_with("llm.") || low.starts_with("ai.") || low.starts_with("mcp.") || low.starts_with("openinference.")
+        let ev_trunc = false
+        let name = if raw_name.trim().is_empty() { "(unnamed)" }
+            else if span_event_looks_like_stack(raw_name) || span_event_looks_like_sql(raw_name) { "(redacted)" }
+            else { let n = span_event_scrub(raw_name, SPAN_EVENT_MAX_NAME_BYTES, mut ev_trunc); if n.is_empty() { "(unnamed)" } else { n } }
+        let at_ns: Option<i64> = if ev.get_view("timeUnixNano") is .Some(v) { span_event_pos_i64(v.to_owned()) }
+            else if ev.get_view("time_unix_nano") is .Some(v) { span_event_pos_i64(v.to_owned()) } else { .None }
+        let offset_ms: Option<f64> = if at_ns is .Some(t) && start_ns is .Some(b) {
+            let ms = (t - b).to_f64() / 1_000_000.0; if std.f64.is_finite(ms) { .Some(ms) } else { .None }
+        } else { .None }
+        let out = std.json.object(); let seen = std.Set.new<str>(); let count: u64 = 0; let bytes: u64 = 0
+        let raw_attrs = field(ev, "attributes")
+        if raw_attrs is .List(xs) {
+            for i in 0..xs.len() {
+                let k = get(xs[i], "key")
+                if !k.is_empty() && span_event_decode_any(field(xs[i], "value"), 0, mut ev_trunc) is .Some(val) { span_event_push(mut out, mut seen, mut count, mut bytes, mut ev_trunc, k, val, ev_agent, 0) }
+            }
+        } else if raw_attrs is .Object { keys, values } {
+            for i in 0..keys.len() { span_event_push(mut out, mut seen, mut count, mut bytes, mut ev_trunc, keys[i], values[i], ev_agent, 0) }
+        }
+        let view = SpanEventView { name, at_ns, offset_ms, attributes: out.finish(), dropped_attributes: span_event_count(ev, "droppedAttributesCount", "dropped_attributes_count"), truncated: ev_trunc }
+        let step = (if events.is_empty() { 0u64 } else { 1u64 }) + std.json.encode(view).len()
+        if used + step > SPAN_EVENTS_MAX_JSON_BYTES { truncated = true; break }
+        if ev_trunc { truncated = true }
+        used += step; events.push(view)
+    }
+    SpanTimeline { events, total, truncated, dropped_events, dropped_attributes, dropped_links }
+}

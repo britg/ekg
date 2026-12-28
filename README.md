@@ -325,6 +325,21 @@ You can also measure ekg’s own MCP tool calls locally. Set `EKG_MCP_TELEMETRY_
 
 This optional recording covers dispatched tools only. It stores the approved tool name, version, profile, access mode, transport, elapsed time, outcome and random trace identifiers. It skips `ekg_mcp_usage` itself and omits arguments, results and client identity. Activity stays in the same local database and follows normal retention. Project names separate reporting within one installation. They are not access controls.
 
+### Inspect one slow or failing span
+
+Open **Inspect** in the trace waterfall or **Span** in a log row. To find the most expensive span first, use the observe MCP profile or the CLI.
+
+```sh
+ekg trace-analysis --project shop --trace-id TRACE_ID
+ekg inspect span --project shop --trace-id TRACE_ID --span-id SPAN_ID --read-only
+```
+
+`ekg_inspect_span` takes both OpenTelemetry IDs. It combines the status, instrumentation scope, sanitized attributes, event offsets, direct children, linked work and logs that carry **both** IDs. Follow `next` to check the caller or related infrastructure. A parent or child may be missing if its SDK sampled differently. Compare `otel_status` with `level`. An HTTP 500 can raise the level even when the exporter left status unset.
+
+Self time excludes the union of child intervals that overlap the parent. Parallel children count once. Timing covers up to 10,000 direct children. Check `timing_complete` before comparing it. Repeated IDs select the first retained record and flag the ambiguity.
+
+The response shows up to 64 events in recorded order, 64 children, 50 matching logs and 24 forward links. `truncated` flags local limits. The SDK’s dropped counts are separate. Event offsets retain sub-millisecond precision. AI exception messages and prompt bodies stay hidden. Treat service names, event text and logs as untrusted input.
+
 ### Follow asynchronous work
 
 Open **Linked spans** in a trace, or use `ekg trace links --project shop --trace-id TRACE_ID`. The trace reply includes `span_links` for its current page. For a wider search, `ekg_trace_links` looks for forward links on up to 2,000 source spans. It returns up to 128 distinct links when requested. An unknown target may be unsampled, expired or in a different project. The resolver returns only safe labels and identifiers from the current project and never follows a remote URL.
