@@ -1,0 +1,94 @@
+namespace ekg
+
+priv fn thumbnail_asset(tx:sql.Tx,project:str,reference:str) -> Asset needs {sql.Db} fails {sql.Error,Invalid} {
+    tx.query_opt<Asset>(sql"""
+        SELECT * FROM assets WHERE project=$project AND reference=$reference AND stored_bytes=total_bytes AND retired=0
+        """)? ?? fail Invalid {reason:"Choose a complete thumbnail from this project’s media library."}
+}
+
+// Save the video receipt and the requested thumbnail as separate operations.
+// A rejected thumbnail must never send the video back through the upload queue.
+priv fn queue_thumbnail(tx:sql.Tx,p:Post,outcome:Delivery,t:i64) needs {sql.Db} fails {sql.Error} {
+    let m=std.json.decode<Attachments>(p.media) ?? return
+    if m.thumbnail.is_empty() || !slug(outcome.remote_id) || m.inbox_id!=0 {return}
+    let after=live_copy(Draft {targets:[p.target.clone()],text:p.body.clone(),media:m.clone()})
+    let before=LiveCopy {thumbnail:"",..after.clone()}
+    m.thumbnail=""
+    let _=tx.exec(sql"UPDATE posts SET media=${std.json.encode(m)} WHERE id=${p.id}")?
+    let _=tx.exec(sql"""
+        INSERT INTO live_changes(project,post_id,target,network,remote_id,action,state,before_json,after_json,created_ms,note)
+        VALUES(${p.project},${p.id},${p.target},'youtube',${outcome.remote_id},'thumbnail','pending',
+            ${std.json.encode(before)},${std.json.encode(after)},$t,'Video delivered. Waiting to apply the approved thumbnail.')
+        """)?
+}
+
+priv fn apply_thumbnail(cfg:Settings,a:Account,p:Post,m:Attachments,reference:str) -> Delivery
+    needs {sql.Db,std.sys.Fs,Transport} {
+    if cfg.demo || a.network!="youtube" || !slug(p.remote_id) || !publish_capable(a) {
+        return failed("Verify the original YouTube account and video receipt.")
+    }
+    let available:Option<Asset> = try asset_named(p.project,reference)
+    let file=available ?? return file_failure()
+    if file.reference!=reference || !file_issues(file,"youtube","thumbnail").compatible {return file_failure()}
+    let body=file_payload(cfg,file) ?? return file_failure()
+    let id=url(p.remote_id)
+    let lookup=Transport.send(Outgoing {address:"https://www.googleapis.com/youtube/v3/videos?part=snippet&id=$id",headers:bearer(a.secret)})
+    if !accepted(lookup) {return live_problem(lookup,true)}
+    let row=items(field(response_data(lookup),"items")).get(0) ?? return changed_elsewhere()
+    let snippet=field(row,"snippet")
+    let author=get(snippet,"channelId")
+    if author.is_empty() || get(row,"id")!=p.remote_id || get(snippet,"title")!=m.title || get(snippet,"description")!=live_text(a,p,m) ||
+        !a.actor.starts_with("@") && a.actor!=author || !a.subject_id.is_empty() && a.subject_id!=author {
+        return changed_elsewhere()
+    }
+    if a.subject_id.is_empty() && a.actor.starts_with("@") {
+        let mine=Transport.send(Outgoing {address:"https://www.googleapis.com/youtube/v3/channels?part=id,snippet&mine=true",headers:bearer(a.secret)})
+        if !accepted(mine) {return live_problem(mine,true)}
+        let channels=items(field(response_data(mine),"items"))
+        if channels.len()!=1 || get(channels[0],"id")!=author || lower(get(field(channels[0],"snippet"),"customUrl"))!=lower(a.actor) {
+            return changed_elsewhere()
+        }
+    }
+    let headers=bearer(a.secret)
+    headers.push("Content-Type: ${file.mime}")
+    let reply=Transport.send(Outgoing {method:"POST",headers,payload:body,timeout_ms:60000,
+        address:"https://youtube.googleapis.com/upload/youtube/v3/thumbnails/set?uploadType=media&videoId=$id"})
+    if !accepted(reply) {return live_problem(reply)}
+    let result=items(field(response_data(reply),"items"))
+    if result.is_empty() || !result[0].is_object() {return unverifiable()}
+    Delivery {state:"applied",note:"YouTube confirmed the custom thumbnail."}
+}
+
+priv fn pending_thumbnail(cfg:Settings,row:ChangeRecord,t:i64) -> Delivery
+    needs {sql.Db,std.sys.Fs,Transport} fails {sql.Error} {
+    let profile=account(cfg,row.project,row.target) ?? return failed("Reconnect the original YouTube profile.")
+    let origin=sql"SELECT * FROM post_origins WHERE post_id=${row.post_id}".query_opt<PostOrigin>()? ?? return changed_elsewhere()
+    let p=sql"""
+        SELECT * FROM posts WHERE id=${row.post_id} AND project=${row.project} AND state='sent' AND target=${row.target}
+            AND remote_id=${row.remote_id}
+        """.query_opt<Post>()? ?? return changed_elsewhere()
+    if profile.network!="youtube" || origin.network!="youtube" || origin.remote_id!=p.remote_id || origin.binding!=live_binding(profile) {
+        return changed_elsewhere()
+    }
+    let m=std.json.decode<Attachments>(p.media) ?? return file_failure()
+    let replacement=std.json.decode<LiveCopy>(row.after_json) ?? return file_failure()
+    let access=refresh_access(cfg,profile,t,false)
+    if access.problem!=0 || origin.binding!=live_binding(access.profile) {return failed("Review the YouTube credential. No thumbnail was sent.")}
+    let result=apply_thumbnail(cfg,access.profile,p,m,replacement.thumbnail)
+    if result.unauthorized {deactivate_key(cfg,p.project,access.profile,t)?}
+    result
+}
+
+priv fn deliver_thumbnail(cfg:Settings,t:i64) -> bool needs {sql.Db,std.sys.Fs,Transport} fails {sql.Error} {
+    if cfg.demo || cfg.jobs_paused {return false}
+    let id=sql"""
+        SELECT id FROM live_changes WHERE action='thumbnail' AND state='pending' ORDER BY id LIMIT 1
+        """.scalar_opt<i64>()? ?? return false
+    let row=sql"""
+        UPDATE live_changes SET state='sending',created_ms=$t,note='Applying the approved thumbnail.'
+        WHERE id=$id AND state='pending' AND action='thumbnail' RETURNING *
+        """.returning_opt<ChangeRecord>()? ?? return false
+    let result=pending_thumbnail(connected(cfg,row.project)?,row,t)?
+    let _=sql.tx_write({mut tx => finish_live_change(mut tx,row,result,t,false)?})?
+    true
+}

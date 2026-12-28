@@ -270,11 +270,26 @@ ekg post draft --project shop --to studio --text 'Now live' --campaign v2
 
 A queue slot is a time window for one post. The next available time is reserved separately for each destination when you enqueue. A weekly slot skips missing hours and selects the first occurrence of a repeated hour. To choose a specific repeated hour, use an RFC 3339 timestamp with its UTC offset. Editing an unsent post in Calendar returns it to drafts.
 
-Bring a file into the private media library with `ekg media add FILE --project shop`. Use the resulting `asset:…` reference in `--media`. Attachments support PNG, JPEG, WebP, GIF, MP4, WebM and QuickTime with network-specific limits. A local file can be up to 256 MiB. Remote clients send chunks up to 4 MiB using the [OpenAPI media endpoints](https://ekg-blood.vercel.app/openapi.json). Some destinations fetch files over HTTPS. Those need a public `EKG_ORIGIN`. The generated file URL expires after two hours.
+Bring a file into the private media library with `ekg media add FILE --project shop`. Use the resulting `asset:…` reference in `--media`. Attachments support PNG, JPEG, WebP, GIF, MP4, WebM, QuickTime and PDF with network-specific limits. A local file can be up to 256 MiB. Remote clients send chunks up to 4 MiB using the [OpenAPI media endpoints](https://ekg-blood.vercel.app/openapi.json). Some destinations fetch files over HTTPS. Those need a public `EKG_ORIGIN`. The generated file URL expires after two hours.
 
 Inspect `ekg posts --project shop` and `ekg post receipts --project shop --id 1`. A confirmed failure can be edited independently and returned to drafts. If an outcome is uncertain, inspect the destination yourself. Use `ekg post reconcile --help` to record a verified result. Marking it sent never resends the post or its first comment. Confirmed absence permits a separate retry.
 
 For links, set `EKG_ORIGIN` to your public HTTPS origin. Run `ekg links add --help` to create a campaign redirect. Preserve `utm_campaign` and `ekg_link` in your landing page integration. Redirects count clicks, while conversion events come from your application.
+
+### Check an attachment before launch
+
+```sh
+ekg media info --project shop --asset "$PHOTO" --network instagram
+ekg post preview --project shop --to news --media "$DECK" --title 'Release slides' --text 'What changed'
+ekg post preview --project shop --to video --media "$CLIP" --thumbnail "$COVER" --title 'Release tour'
+```
+
+Use the returned `asset:` references for these variables. Each destination preview includes `media_checks` and `media_ready`. Incompatible files block scheduling. A multi-account launch can keep its drafts while you change one account’s media. Remote URLs are never downloaded for inspection.
+
+- **Image size** comes from the first 512 KiB of a local file. ekg reads PNG, GIF, JPEG and WebP headers and accounts for recognized EXIF orientation. It preserves the original bytes. Treat missing dimensions as unknown. Check for personal metadata before sharing, even when no EXIF was detected. Header checks cannot prove a file is decodable or guarantee delivery.
+- **Instagram** native feed photos require JPEG, up to 8 MB with an aspect ratio from 4:5 to 1.91:1. See [Instagram media publishing](https://developers.facebook.com/docs/instagram-platform/instagram-graph-api/reference/ig-user/media/). For [Bluesky image posts](https://github.com/bluesky-social/bsky-docs/blob/main/docs/advanced-guides/posts.md), ekg sends known aspect ratios with uploaded images.
+- **PDFs** can go to native LinkedIn, Telegram, Slack and Discord accounts, one local document at a time. Set a title for LinkedIn. Check the [document page and size limits](https://learn.microsoft.com/en-us/linkedin/marketing/community-management/shares/documents-api) before publishing. ekg checks file size and waits for LinkedIn to confirm processing. It does not parse or count PDF pages. Telegram also supports a public HTTPS PDF URL with `--media-type document`.
+- **YouTube thumbnails** use a separate local JPEG or PNG up to 2 MiB in ekg. For a launch, set `thumbnail` in the YouTube account override. After the upload is confirmed, ekg requests [a thumbnail change](https://developers.google.com/youtube/v3/docs/thumbnails/set) and records its result separately under `ekg post live-history --id ID`. A rejected thumbnail leaves the published video intact. For an existing video delivered by ekg, use `ekg post live-edit-preview --id ID --thumbnail "$COVER"`. Approve this separately from title or description edits. Check channel eligibility first.
 
 ### Review several accounts together
 
@@ -327,7 +342,7 @@ Choose one action. After approval, repeat the exact inputs with `post live-edit`
 | [Mastodon](https://docs.joinmastodon.org/methods/statuses/), LinkedIn, Facebook Page feed posts without media | Text | Delete |
 | [WordPress](https://developer.wordpress.org/rest-api/reference/posts/) | Title, body, link, public or private visibility | Move to Trash |
 | [DEV](https://developers.forem.com/api/v1) | Title, Markdown, canonical URL | Return to draft |
-| [YouTube](https://developers.google.com/youtube/v3/docs/videos/update) | Video title or description | Delete video |
+| [YouTube](https://developers.google.com/youtube/v3/docs/videos/update) | Video title or description, or a separate thumbnail replacement | Delete video |
 | Slack bot, Discord bot or webhook, Telegram single message | Message text or caption | Delete message. Telegram limits bot deletion to 48 hours |
 | X, Threads, Bluesky | Use the network | Delete. Bluesky requires the original record version |
 | Optional [Upload-Post bridge](https://docs.upload-post.com/api/edit-post) | Facebook, LinkedIn and YouTube | [Unpublish](https://docs.upload-post.com/api/unpublish-post) those three plus X, Threads, Pinterest, Mastodon, WordPress and DEV with a platform receipt |

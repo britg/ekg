@@ -6,12 +6,17 @@ priv const MEDIA_MAX: i64 = 268435456
 priv struct Asset {
     id: str, reference: str, project: str, name: str, mime: str,
     total_bytes: i64, stored_bytes: i64, created_ms: i64,
+    width:Option<i64> = .None,height:Option<i64> = .None,aspect_ratio:Option<f64> = .None,
+    exif_orientation:Option<i64> = .None,exif_detected:bool=false,animated:Option<bool> = .None,
 }
 
 priv fn media_format(data: [u8]) -> str fails { Invalid } {
     if std.bytes.starts_with(data,[0x89,80,78,71,13,10,26,10]) { return "image/png" }
     if std.bytes.starts_with(data,[0xff,0xd8,0xff]) { return "image/jpeg" }
     if std.bytes.starts_with(data,b"GIF87a") || std.bytes.starts_with(data,b"GIF89a") { return "image/gif" }
+    if data.len()>=8 && (std.bytes.starts_with(data,b"%PDF-1.") && data[7]>='0' && data[7]<='7' || std.bytes.starts_with(data,b"%PDF-2.0")) {
+        return "application/pdf"
+    }
     if std.bytes.starts_with(data,[0x1a,0x45,0xdf,0xa3]) { return "video/webm" }
     if data.len() >= 12 {
         if std.bytes.starts_with(data,b"RIFF") && std.bytes.starts_with(data[8..12],b"WEBP") { return "image/webp" }
@@ -23,7 +28,7 @@ priv fn media_format(data: [u8]) -> str fails { Invalid } {
             }
         }
     }
-    fail Invalid { reason: "Upload a PNG, JPEG, GIF, WebP, MP4, MOV or WebM file with a valid header" }
+    fail Invalid { reason: "Upload a PNG, JPEG, GIF, WebP, MP4, MOV, WebM or PDF file with a valid header" }
 }
 
 priv fn media_suffix(mime: str) -> str {
@@ -32,6 +37,7 @@ priv fn media_suffix(mime: str) -> str {
         "image/jpeg" => "jpg"
         "image/gif" => "gif"
         "image/webp" => "webp"
+        "application/pdf" => "pdf"
         "video/mp4" => "mp4"
         "video/quicktime" => "mov"
         "video/webm" => "webm"
@@ -83,9 +89,13 @@ priv fn create_asset(cfg: Settings, project: str, name: str, data: [u8], total: 
     std.sys.Fs.write_all(fd,data) ?? fail Invalid { reason: "Cannot write media. Check free space." }
     std.sys.Fs.sync(fd,.Ordered) ?? fail Invalid { reason: "Unable to sync media" }
     let reference = "asset:$id"
+    let full=data.len().to_i64()==total
+    let h=if full {image_header(mime,data)} else {ImageHeader {}}
     let a = sql"""
-        INSERT INTO assets(id,reference,project,name,mime,total_bytes,stored_bytes,created_ms)
-        VALUES($id,$reference,$project,$base,$mime,$total,${data.len().to_i64()},$t) RETURNING *
+        INSERT INTO assets(id,reference,project,name,mime,total_bytes,stored_bytes,created_ms,
+            width,height,aspect_ratio,exif_orientation,exif_detected,animated,header_version)
+        VALUES($id,$reference,$project,$base,$mime,$total,${data.len().to_i64()},$t,
+            ${h.width},${h.height},${h.aspect_ratio},${h.exif_orientation},${h.exif_detected},${h.animated},1) RETURNING *
         """.returning_one<Asset>()?
     saved = true
     a
@@ -108,7 +118,22 @@ priv fn extend_asset(cfg: Settings, project: str, id: str, part: [u8], offset: i
         let n = std.sys.Fs.write_at(fd,offset.to_u64(),part) ?? fail Invalid { reason: "Cannot write the next chunk" }
         std.sys.Fs.truncate(fd,offset.to_u64()+n) ?? fail Invalid { reason: "Cannot finish the next chunk" }
         std.sys.Fs.sync(fd,.Ordered) ?? fail Invalid { reason: "Cannot sync media" }
-        tx.returning_one<Asset>(sql"UPDATE assets SET stored_bytes=${offset+n.to_i64()} WHERE id=$id RETURNING *")?
+        let done=offset+n.to_i64()
+        if done==a.total_bytes {
+            let h=ImageHeader {}
+            if a.mime.starts_with("image/") {
+                let head=std.sys.Fs.read_exact_at(fd,0,std.num.min<u64>(MEDIA_HEADER_MAX,done.to_u64())) ??
+                    fail Invalid {reason:"Cannot verify the completed upload"}
+                h=image_header(a.mime,head.view_of())
+            }
+            tx.returning_one<Asset>(sql"""
+                UPDATE assets SET stored_bytes=$done,width=${h.width},height=${h.height},aspect_ratio=${h.aspect_ratio},
+                    exif_orientation=${h.exif_orientation},exif_detected=${h.exif_detected},animated=${h.animated},header_version=1
+                    WHERE id=$id RETURNING *
+                """)?
+        } else {
+            tx.returning_one<Asset>(sql"UPDATE assets SET stored_bytes=$done WHERE id=$id RETURNING *")?
+        }
     })?
 }
 
@@ -141,6 +166,24 @@ priv fn read_asset(cfg: Settings, a: Asset, start: u64, count: u64) -> Vec<u8>
     std.sys.Fs.read_exact_at(fd,start,count) ?? fail Invalid { reason: "Cannot read media" }
 }
 
+// Index old libraries in small batches. Header reads happen outside the write lock.
+priv fn index_legacy_media(cfg:Settings) needs {sql.Db,std.sys.Fs} fails {sql.Error} {
+    if cfg.demo || cfg.home.is_empty() {return}
+    let old=sql"""
+        SELECT * FROM assets WHERE retired=0 AND stored_bytes=total_bytes AND header_version=0
+            AND mime LIKE 'image/%' ORDER BY created_ms DESC,id LIMIT 24
+        """.query_as<Asset>()?
+    for f in old {
+        let data=read_asset(cfg,f,0,std.num.min<u64>(MEDIA_HEADER_MAX,f.total_bytes.to_u64())) ?? []
+        let h=image_header(f.mime,data.view_of())
+        let _=sql"""
+            UPDATE assets SET width=${h.width},height=${h.height},aspect_ratio=${h.aspect_ratio},
+                exif_orientation=${h.exif_orientation},exif_detected=${h.exif_detected},animated=${h.animated},header_version=1
+                WHERE id=${f.id} AND retired=0 AND header_version=0
+            """.exec()?
+    }
+}
+
 priv fn purge_assets(cfg: Settings, t: i64) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     if cfg.demo { return }
     let _ = sql"DELETE FROM media_grants WHERE expires_ms<=$t".exec()?
@@ -161,7 +204,11 @@ priv fn remove_asset(cfg: Settings, project: str, reference: str, t: i64)
             SELECT count(*) FROM posts WHERE project=$project AND state IN ('draft','waiting_parent','queued','retry','sending','processing','uncertain','failed')
             AND instr(media,${asset.reference})>0
             """)?
-        if uses != 0 { fail Invalid { reason: "This media is still in a draft, queue or unconfirmed delivery" } }
+        let pending=tx.scalar<i64>(sql"""
+            SELECT count(*) FROM live_changes WHERE project=$project AND action='thumbnail' AND state IN ('pending','sending','uncertain')
+                AND instr(after_json,${asset.reference})>0
+            """)?
+        if uses!=0 || pending!=0 { fail Invalid { reason: "This media is still in a draft, queue or unconfirmed delivery" } }
         let _ = tx.exec(sql"DELETE FROM media_grants WHERE asset_id=${asset.id}")?
         let _ = tx.exec(sql"UPDATE assets SET retired=1 WHERE id=${asset.id}")?
     })?
