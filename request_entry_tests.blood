@@ -1,0 +1,393 @@
+namespace ekg
+
+test "real traceparent OTLP server probe counts once across pulse, diagnose, compare, operations, rules and clears audit" {
+    let cfg = Settings { project: "demo-app" }
+    provide { std.sys.Host, sql.sqlite.Memory, FakePublisher } {
+        migrate()?
+        let t = 2 * DAY
+        let fields = std.json.Value.parse(r#"{"stack":"node","source":"demo-cjs","version":"0.1.0","environment":"development"}"#)?
+        let guide = instrumentation(cfg, "demo-app", fields)?
+        let parts = guide.traceparent.split("-")
+        assert parts.len() == 4
+        let trace_id = parts[1].clone()
+        let remote_parent = parts[2].clone()
+        let start_ns = (t - 500) * 1_000_000
+        let end_ns = start_ns + 42_500_000
+        let otlp = std.json.Value.parse("""
+            {"resourceSpans":[{"resource":{"attributes":[
+                {"key":"service.name","value":{"stringValue":"demo-cjs"}},
+                {"key":"service.version","value":{"stringValue":"0.1.0"}},
+                {"key":"deployment.environment.name","value":{"stringValue":"development"}}
+            ]},"scopeSpans":[{"scope":{"name":"@opentelemetry/instrumentation-http"},"spans":[{
+                "traceId":"$trace_id","spanId":"f1af8a38021a68ce","parentSpanId":"$remote_parent",
+                "name":"GET /checkout","kind":2,
+                "startTimeUnixNano":"$start_ns","endTimeUnixNano":"$end_ns",
+                "attributes":[{"key":"http.request.method","value":{"stringValue":"GET"}},
+                              {"key":"http.response.status_code","value":{"intValue":200}}],
+                "status":{"code":1}
+            }]}]}]}
+            """)?
+        let batch = otel_batch("traces", otlp, "demo-app", t)?
+        assert batch.len() == 1
+        record(batch, t)?
+
+        let call = guide.verify_call ?? fail Invalid { reason: "missing verify_call" }
+        let proof = verify_trace("demo-app", call.arguments)?
+        assert proof.verified && proof.span_count == 1
+
+        let w = window("1h", t + 1)
+        let rel = releases("demo-app", w, "demo-cjs", "development", "0.1.0", 5)?
+        assert rel.len() == 1 && rel[0].requests == 1 && (rel[0].p95_ms ?? 0.0) == 42.5
+
+        // Pulse and diagnose see 1 request and real p95 without reporting the setup probe as a human session.
+        let p = pulse("demo-app", w)?
+        assert p.current.requests == 1 && p.current.failed == 0 && p.current.spans == 1
+        assert p.p50_ms == 42.5 && p.p95_ms == 42.5 && p.p99_ms == 42.5
+        assert p.current.visitors == 0 && p.audience == "quiet" && p.state == "healthy"
+        let bucket_reqs: i64 = 0
+        let bucket_latency = 0.0
+        for b in p.buckets {
+            bucket_reqs += b.requests
+            if b.requests > 0 { bucket_latency = b.latency }
+        }
+        assert bucket_reqs == 1 && bucket_latency == 42.5
+
+        let d = diagnose(cfg, "demo-app", w)?
+        assert d.requests == 1 && d.p95_ms == .Some(42.5) && d.sessions == 0 && d.audience == "quiet" && d.technical == "healthy"
+
+        // Compare / life metrics / timeline stay consistent.
+        let cmp = compare(cfg, "demo-app", std.json.Value.parse("{\"at_ms\":${t - 1000},\"minutes\":10}")?, t + 1000)?
+        assert cmp.before.counts.requests == 0 && cmp.after.counts.requests == 1
+        assert cmp.after.p95_ms == .Some(42.5) && cmp.after.counts.sessions == 0
+        let slice_reqs: i64 = 0
+        for s in cmp.timeline { slice_reqs += s.requests }
+        assert slice_reqs == 1
+
+        // Default operations and alert rules count project-entry requests, while explicit span_scope="root" stays strict.
+        let ops_default = operation_stats("demo-app", w, Breakdown {}, false)?
+        assert ops_default.len() == 1 && ops_default[0].calls == 1 && ops_default[0].p95_ms == 42.5
+        assert operation_stats("demo-app", w, Breakdown { scope: "root" }, false)?.is_empty()
+
+        let project_scope=Filter {project:"demo-app",scope:"project",sort:"slowest",min_ms:42.5,start:w.start,end:w.end-1}
+        assert search(project_scope)?.len()==1
+        assert facets(project_scope,10,10)?.sampled==1
+        let req_rule = Rule { id: 0, project: "demo-app", name: "req", metric: "requests", direction: "above", threshold: 0.0, minutes: 60, next_ms: 0, active: 1 }
+        let p95_rule = Rule { metric: "p95_ms", ..req_rule.clone() }
+        let err_rule = Rule { metric: "error_pct", ..req_rule.clone() }
+        assert evaluate_window(req_rule, w)? == .Some(1.0)
+        assert evaluate_window(p95_rule, w)? == .Some(42.5)
+        assert evaluate_window(err_rule, w)? == .Some(0.0)
+        assert evaluate_window(Rule { span_scope: "root", ..req_rule.clone() }, w)? == .Some(0.0)
+        assert evaluate_window(Rule { span_scope: "root", ..p95_rule.clone() }, w)?.is_none()
+
+        // audit_setup must not flag parent_outside_sample on ekg's own probe.
+        let audit = audit_setup(cfg, "demo-app", w, t)?
+        assert !audit.findings.any({ f => f.code == "parent_outside_sample" })
+
+        // A failing remote-parent server entry updates failed count, error_pct and service state.
+        let fail_otlp = std.json.Value.parse("""
+            {"resourceSpans":[{"resource":{"attributes":[
+                {"key":"service.name","value":{"stringValue":"demo-cjs"}},
+                {"key":"service.version","value":{"stringValue":"0.1.0"}},
+                {"key":"deployment.environment.name","value":{"stringValue":"development"}}
+            ]},"scopeSpans":[{"spans":[{
+                "traceId":"55556666777788889999aaaabbbbcccc","spanId":"1111222233334444","parentSpanId":"9999888877776666",
+                "name":"POST /checkout","kind":"SPAN_KIND_SERVER",
+                "startTimeUnixNano":"${(t - 200) * 1_000_000}","endTimeUnixNano":"${(t - 200) * 1_000_000 + 180_000_000}",
+                "status":{"code":2}
+            }]}]}]}
+            """)?
+        record(otel_batch("traces", fail_otlp, "demo-app", t)?, t)?
+        let p2 = pulse("demo-app", w)?
+        assert p2.current.requests == 2 && p2.current.failed == 1 && p2.error_pct == 50.0
+        assert p2.state == "degraded" && p2.p95_ms == 180.0
+        assert evaluate_window(err_rule, w)? == .Some(50.0)
+    }
+}
+
+test "existing client parent, child services, database queries and out-of-order ingestion never double-count" {
+    let cfg = Settings { project: "shop" }
+    provide { std.sys.Host, sql.sqlite.Memory, FakePublisher } {
+        migrate()?
+        let t = 3 * DAY
+        let w = window("1h", t + 1)
+
+        // Trace 1: root gateway -> HTTP client -> downstream server -> Postgres DB query.
+        // Insert child spans BEFORE parent spans and skew child timestamps earlier than parent.
+        let t1 = "11111111111111111111111111111111"
+        record([
+            Signal { project: "shop", at_ms: t - 520, kind: "span", source: "orders", name: "SELECT orders",
+                value: 35.0, trace_id: t1.clone(), span_id: "0000000000000004", parent_id: "0000000000000003",
+                attrs: r#"{"otel.span.kind":3,"db.system.name":"postgresql","db.query.text":"SELECT * FROM orders WHERE id = 7"}"# },
+            Signal { project: "shop", at_ms: t - 515, kind: "span", source: "orders", name: "GET /orders",
+                value: 60.0, trace_id: t1.clone(), span_id: "0000000000000003", parent_id: "0000000000000002",
+                attrs: r#"{"otel.span.kind":2}"# },
+            Signal { project: "shop", at_ms: t - 505, kind: "span", source: "web", name: "HTTP GET orders",
+                value: 75.0, trace_id: t1.clone(), span_id: "0000000000000002", parent_id: "0000000000000001",
+                attrs: r#"{"otel.span.kind":3}"# },
+            Signal { project: "shop", at_ms: t - 500, kind: "span", source: "web", name: "GET /home",
+                value: 110.0, trace_id: t1.clone(), span_id: "0000000000000001", parent_id: "",
+                attrs: r#"{"otel.span.kind":2}"# },
+        ], t)?
+
+        // Trace 2: remote-parent server entry -> client -> downstream server + duplicate client parent export.
+        let t2 = "22222222222222222222222222222222"
+        record([
+            Signal { project: "shop", at_ms: t - 400, kind: "span", source: "web", name: "GET /cart",
+                value: 220.0, trace_id: t2.clone(), span_id: "0000000000000011", parent_id: "externalcaller01",
+                attrs: r#"{"otel.span.kind":"server"}"# },
+            Signal { project: "shop", at_ms: t - 395, kind: "span", source: "web", name: "HTTP GET billing",
+                value: 90.0, trace_id: t2.clone(), span_id: "0000000000000012", parent_id: "0000000000000011",
+                attrs: r#"{"otel.span.kind":3}"# },
+            Signal { project: "shop", at_ms: t - 395, kind: "span", source: "web", name: "HTTP GET billing",
+                value: 90.0, trace_id: t2.clone(), span_id: "0000000000000012", parent_id: "0000000000000011",
+                attrs: r#"{"otel.span.kind":3}"# },
+            Signal { project: "shop", at_ms: t - 390, kind: "span", source: "billing", name: "POST /charge",
+                value: 80.0, trace_id: t2.clone(), span_id: "0000000000000013", parent_id: "0000000000000012",
+                attrs: r#"{"otel.span.kind":2}"# },
+        ], t)?
+
+        // Trace 3: zero-parent client span calling a local server span (counted once, never twice).
+        let t3 = "33333333333333333333333333333333"
+        record([
+            Signal { project: "shop", at_ms: t - 300, kind: "span", source: "cron", name: "sync-job",
+                value: 50.0, trace_id: t3.clone(), span_id: "0000000000000021", parent_id: "",
+                attrs: r#"{"otel.span.kind":3}"# },
+            Signal { project: "shop", at_ms: t - 295, kind: "span", source: "api", name: "POST /sync",
+                value: 40.0, trace_id: t3.clone(), span_id: "0000000000000022", parent_id: "0000000000000021",
+                attrs: r#"{"otel.span.kind":"2"}"# },
+        ], t)?
+
+        // Trace 4: direct server -> downstream server without client span.
+        let t4 = "44444444444444444444444444444444"
+        record([
+            Signal { project: "shop", at_ms: t - 200, kind: "span", source: "edge", name: "GET /feed",
+                value: 300.0, trace_id: t4.clone(), span_id: "0000000000000031", parent_id: "externalcaller02",
+                attrs: r#"{"otel.span.kind":"SERVER"}"# },
+            Signal { project: "shop", at_ms: t - 195, kind: "span", source: "feed", name: "GET /items",
+                value: 250.0, trace_id: t4.clone(), span_id: "0000000000000032", parent_id: "0000000000000031",
+                attrs: r#"{"otel.span.kind":2}"# },
+        ], t)?
+
+        let p = pulse("shop", w)?
+        assert p.current.requests == 4 && p.current.spans == 12
+        assert p.p50_ms == 110.0 && p.p95_ms == 300.0
+
+        let d = diagnose(cfg, "shop", w)?
+        assert d.requests == 4 && d.p95_ms == .Some(300.0)
+
+        let ops = operation_stats("shop", w, Breakdown {}, false)?
+        assert ops.len() == 4
+        let total_calls: i64 = 0
+        for op in ops { total_calls += op.calls }
+        assert total_calls == 4
+
+        let audit = audit_setup(cfg, "shop", w, t)?
+        assert !audit.findings.any({ f => f.code == "parent_outside_sample" })
+    }
+}
+
+test "local nested, non-server orphan and self-parenting spans are excluded from requests and flagged by audit" {
+    let cfg = Settings { project: "shop" }
+    provide { std.sys.Host, sql.sqlite.Memory, FakePublisher } {
+        migrate()?
+        let t = 4 * DAY
+        let w = window("1h", t + 1)
+        let tid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        record([
+            // Valid remote-parent server entry (should be the ONLY counted request).
+            Signal { project: "shop", at_ms: t - 400, kind: "span", source: "api", name: "GET /item",
+                value: 45.0, trace_id: tid.clone(), span_id: "1000000000000001", parent_id: "remotecaller0001",
+                attrs: r#"{"otel.span.kind":2}"# },
+            // Local nested internal + DB + producer/consumer spans.
+            Signal { project: "shop", at_ms: t - 395, kind: "span", source: "api", name: "render",
+                value: 15.0, trace_id: tid.clone(), span_id: "1000000000000002", parent_id: "1000000000000001",
+                attrs: r#"{"otel.span.kind":1}"# },
+            Signal { project: "shop", at_ms: t - 390, kind: "span", source: "api", name: "SELECT item",
+                value: 10.0, trace_id: tid.clone(), span_id: "1000000000000003", parent_id: "1000000000000002",
+                attrs: r#"{"otel.span.kind":3,"db.system":"postgresql","db.statement":"SELECT * FROM items WHERE id = 1"}"# },
+            Signal { project: "shop", at_ms: t - 385, kind: "span", source: "api", name: "publish",
+                value: 5.0, trace_id: tid.clone(), span_id: "1000000000000004", parent_id: "1000000000000001",
+                attrs: r#"{"otel.span.kind":4}"# },
+            // Orphan non-server spans (missing parent): not requests, MUST trigger parent_outside_sample.
+            Signal { project: "shop", at_ms: t - 350, kind: "span", source: "worker", name: "internal-step",
+                value: 999.0, trace_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", span_id: "2000000000000001", parent_id: "missingparent001",
+                attrs: r#"{"otel.span.kind":1}"# },
+            Signal { project: "shop", at_ms: t - 340, kind: "span", source: "worker", name: "SELECT orphan",
+                value: 888.0, trace_id: "cccccccccccccccccccccccccccccccc", span_id: "2000000000000002", parent_id: "missingparent002",
+                attrs: r#"{"otel.span.kind":3,"db.system":"postgresql"}"# },
+            // Self-parenting server span: malformed, must not count as entry and must flag parent_outside_sample.
+            Signal { project: "shop", at_ms: t - 330, kind: "span", source: "broken", name: "GET /loop",
+                value: 777.0, trace_id: "dddddddddddddddddddddddddddddddd", span_id: "3000000000000001", parent_id: "3000000000000001",
+                attrs: r#"{"otel.span.kind":2}"# },
+        ], t)?
+
+        let p = pulse("shop", w)?
+        assert p.current.requests == 1 && p.p95_ms == 45.0
+
+        let audit = audit_setup(cfg, "shop", w, t)?
+        let worker_missing = false
+        let broken_missing = false
+        let api_missing = false
+        for f in audit.findings {
+            if f.code == "parent_outside_sample" {
+                if f.subject == "worker" { worker_missing = true; assert f.affected == 2 }
+                if f.subject == "broken" { broken_missing = true; assert f.affected == 1 }
+                if f.subject == "api" { api_missing = true }
+            }
+        }
+        assert worker_missing && broken_missing && !api_missing
+    }
+}
+
+test "sampling and window boundaries prevent cross-window double counting and preserve exact bounds" {
+    let cfg = Settings { project: "shop" }
+    provide { std.sys.Host, sql.sqlite.Memory, FakePublisher } {
+        migrate()?
+        let start = 5 * DAY
+        let end = start + HOUR
+        let w = Window { start, end }
+        let cross_trace = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+
+        record([
+            // Parent started just before w.start; child server started just after w.start.
+            Signal { project: "shop", at_ms: start - 10, kind: "span", source: "web", name: "GET /cross",
+                value: 100.0, trace_id: cross_trace.clone(), span_id: "4000000000000001", parent_id: "",
+                attrs: r#"{"otel.span.kind":2}"# },
+            Signal { project: "shop", at_ms: start + 10, kind: "span", source: "api", name: "GET /downstream",
+                value: 60.0, trace_id: cross_trace, span_id: "4000000000000002", parent_id: "4000000000000001",
+                attrs: r#"{"otel.span.kind":2}"# },
+            // Remote-parent server spans at exact half-open boundaries [start, end).
+            Signal { project: "shop", at_ms: start - 1, kind: "span", source: "edge", name: "GET /before",
+                value: 20.0, trace_id: "f1111111111111111111111111111111", span_id: "5000000000000001", parent_id: "ext0000000000001",
+                attrs: r#"{"otel.span.kind":2}"# },
+            Signal { project: "shop", at_ms: start, kind: "span", source: "edge", name: "GET /at-start",
+                value: 30.0, trace_id: "f2222222222222222222222222222222", span_id: "5000000000000002", parent_id: "ext0000000000002",
+                attrs: r#"{"otel.span.kind":2}"# },
+            Signal { project: "shop", at_ms: end - 1, kind: "span", source: "edge", name: "GET /before-end",
+                value: 90.0, trace_id: "f3333333333333333333333333333333", span_id: "5000000000000003", parent_id: "ext0000000000003",
+                attrs: r#"{"otel.span.kind":2}"# },
+            Signal { project: "shop", at_ms: end, kind: "span", source: "edge", name: "GET /at-end",
+                value: 500.0, trace_id: "f4444444444444444444444444444444", span_id: "5000000000000004", parent_id: "ext0000000000004",
+                attrs: r#"{"otel.span.kind":2}"# },
+        ], end)?
+
+        let p = pulse("shop", w)?
+        // Current window counts only /at-start and /before-end (NOT /downstream whose local parent was in prior window, NOT /at-end).
+        assert p.current.requests == 2 && p.p50_ms == 30.0 && p.p95_ms == 90.0
+        // Previous window counts /cross and /before.
+        assert p.previous.requests == 2
+
+        // Audit on [start, end) flags api's /downstream because its local parent IS in the project but outside the sample window,
+        // while NOT flagging edge's remote-parent server entry spans.
+        let audit = audit_setup(cfg, "shop", w, end - 1)?
+        let api_flagged = false
+        let edge_flagged = false
+        for f in audit.findings {
+            if f.code == "parent_outside_sample" {
+                if f.subject == "api" { api_flagged = true; assert f.affected == 1 }
+                if f.subject == "edge" { edge_flagged = true }
+            }
+        }
+        assert api_flagged && !edge_flagged
+    }
+}
+
+test "same trace identifiers across projects remain strictly isolated" {
+    provide { std.sys.Host, sql.sqlite.Memory, FakePublisher } {
+        migrate()?
+        let t = 6 * DAY
+        let w = window("1h", t + 1)
+        let shared_trace = "99999999999999999999999999999999"
+
+        record([
+            // Project A sends an outbound call whose span_id becomes Project B's parent_id.
+            Signal { project: "proj-a", at_ms: t - 500, kind: "span", source: "frontend", name: "GET /page",
+                value: 120.0, trace_id: shared_trace.clone(), span_id: "aaaa1111bbbb2222", parent_id: "",
+                attrs: r#"{"otel.span.kind":2}"# },
+            Signal { project: "proj-a", at_ms: t - 490, kind: "span", source: "frontend", name: "HTTP GET api",
+                value: 80.0, trace_id: shared_trace.clone(), span_id: "cccc3333dddd4444", parent_id: "aaaa1111bbbb2222",
+                attrs: r#"{"otel.span.kind":3}"# },
+            // Project B receives the call with the SAME trace_id and parent_id = Project A's client span_id.
+            Signal { project: "proj-b", at_ms: t - 485, kind: "span", source: "backend", name: "GET /data",
+                value: 55.0, trace_id: shared_trace.clone(), span_id: "eeee5555ffff6666", parent_id: "cccc3333dddd4444",
+                attrs: r#"{"otel.span.kind":2}"# },
+            // Project B's internal child span should NOT be double-counted.
+            Signal { project: "proj-b", at_ms: t - 480, kind: "span", source: "backend", name: "decode",
+                value: 5.0, trace_id: shared_trace, span_id: "7777888899990000", parent_id: "eeee5555ffff6666",
+                attrs: r#"{"otel.span.kind":1}"# },
+        ], t)?
+
+        let pa = pulse("proj-a", w)?
+        let pb = pulse("proj-b", w)?
+        assert pa.current.requests == 1 && pa.p95_ms == 120.0
+        assert pb.current.requests == 1 && pb.p95_ms == 55.0
+
+        let audit_b = audit_setup(Settings { project: "proj-b" }, "proj-b", w, t)?
+        assert !audit_b.findings.any({ f => f.code == "parent_outside_sample" })
+    }
+}
+
+test "project-entry queries scale cleanly with hundreds of local child server spans and preserve results with signals_span_lookup" {
+    let cfg = Settings { project: "idx" }
+    provide { std.sys.Host, sql.sqlite.Memory, FakePublisher } {
+        migrate()?
+        let t = 7 * DAY
+        let w = window("1h", t + 1)
+        let batch: Vec<Signal> = []
+        for i in 0..200 {
+            let n = 100000 + i.to_i64()
+            let tid = "77777777777777777777777777$n"
+            let entry_id = "1111000011$n"
+            let client_id = "2222000022$n"
+            let child_id = "3333000033$n"
+            let remote_id = "9999000099$n"
+            batch.push(Signal { project: "idx", at_ms: t - 5000 + i.to_i64() * 10, kind: "span", source: "edge", name: "GET /x",
+                value: 33.0, trace_id: tid.clone(), span_id: entry_id.clone(), parent_id: remote_id,
+                attrs: r#"{"otel.span.kind":2}"# })
+            batch.push(Signal { project: "idx", at_ms: t - 4998 + i.to_i64() * 10, kind: "span", source: "edge", name: "HTTP api",
+                value: 20.0, trace_id: tid.clone(), span_id: client_id.clone(), parent_id: entry_id,
+                attrs: r#"{"otel.span.kind":3}"# })
+            batch.push(Signal { project: "idx", at_ms: t - 4996 + i.to_i64() * 10, kind: "span", source: "api", name: "GET /y",
+                value: 15.0, trace_id: tid, span_id: child_id, parent_id: client_id,
+                attrs: r#"{"otel.span.kind":2}"# })
+        }
+        record(batch, t)?
+        let before = pulse("idx", w)?
+        assert before.current.requests == 200 && before.current.spans == 600 && before.p95_ms == 33.0
+        assert !audit_setup(cfg, "idx", w, t)?.findings.any({ f => f.code == "parent_outside_sample" })
+        let _ = sql"""
+            CREATE INDEX IF NOT EXISTS signals_span_lookup
+            ON signals(project,trace_id,span_id,kind)
+            WHERE kind='span' AND trace_id<>'' AND span_id<>''
+            """.exec()?
+        let after = pulse("idx", w)?
+        assert after.current.requests == 200 && after.current.spans == 600 && after.p95_ms == 33.0
+        assert !audit_setup(cfg, "idx", w, t)?.findings.any({ f => f.code == "parent_outside_sample" })
+        let ops = operation_stats("idx", w, Breakdown {}, false)?
+        assert ops.len() == 1 && ops[0].calls == 200
+    }
+}
+
+test "internal framework startup is traceable but never a project request or release request" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        let t=DAY
+        let w=window("1h",t+1)
+        record([
+            Signal {project:"site",at_ms:t-50,kind:"span",source:"node",name:"start",value:9500.0,
+                attrs:r#"{"otel.span.kind":1,"service.version":"v1"}"#},
+            Signal {project:"site",at_ms:t-45,kind:"span",source:"node",name:"register",value:4000.0,
+                attrs:r#"{"otel.span.kind":"SPAN_KIND_INTERNAL","service.version":"v1"}"#},
+            Signal {project:"site",at_ms:t-40,kind:"span",source:"node",name:"GET /",value:21.0,
+                span_id:"d",parent_id:"a",trace_id:"external",attrs:r#"{"otel.span.kind":2,"service.version":"v1"}"#},
+        ],t)?
+        let p=pulse("site",w)?
+        assert p.current.spans==3 && p.current.requests==1 && p.p95_ms==21.0
+        let versions=releases("site",w,"node","","v1",5)?
+        assert versions.len()==1 && versions[0].requests==1 && versions[0].p95_ms==.Some(21.0)
+        let base=Filter {project:"site",start:w.start,end:w.end}
+        assert search(Filter {scope:"root",..base.clone()})?.len()==2
+        assert search(Filter {scope:"project",..base})?.len()==1
+    }
+}

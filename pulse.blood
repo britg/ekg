@@ -43,45 +43,49 @@ priv fn percentage(a: i64, b: i64) -> f64 {
     100.0 * a.to_f64() / b.to_f64()
 }
 
-// Count root spans as requests. Counting every nested DB or RPC span would
-// inflate request volume when instrumentation gets more detailed.
+// Include remote-parent server spans in the same request population as
+// non-internal roots. All other spans remain visible in trace and service views.
 priv fn totals(project: str, w: Window) -> Totals needs { sql.Db } fails { sql.Error } {
     sql"""
-        SELECT count(*) AS signals,coalesce(max(at_ms),0) AS last_ms,
-        count(*) FILTER (WHERE kind='span' AND parent_id='') AS requests,
-        count(*) FILTER (WHERE kind='span' AND parent_id='' AND level='error') AS failed,
-        count(*) FILTER (WHERE kind='span') AS spans,
-        count(*) FILTER (WHERE kind='log') AS logs,
-        count(*) FILTER (WHERE kind='metric') AS metrics,
-        count(*) FILTER (WHERE level IN ('error','fatal')) AS errors,
-        count(*) FILTER (WHERE kind='conversation') AS conversations,
-        count(*) FILTER (WHERE kind='event') AS events,
-        count(DISTINCT nullif(session_id,'')) AS visitors,
-        count(*) FILTER (WHERE kind='pageview') AS views,
-        count(*) FILTER (WHERE kind='click') AS clicks,
-        count(*) FILTER (WHERE kind='social') AS social,
-        count(*) FILTER (WHERE kind='check') AS checks,
-        count(*) FILTER (WHERE kind='check' AND level='error') AS down,
-        count(*) FILTER (WHERE kind='deploy') AS releases,
-        count(*) FILTER (WHERE kind='post' AND name IN ('sent','simulated')) AS published
-        FROM signals WHERE project=$project AND at_ms>=${w.start} AND at_ms<${w.end}
+        WITH ${local_server_children_cte_sql(project, w.start, w.end)}
+        SELECT count(*) AS signals,coalesce(max(s.at_ms),0) AS last_ms,
+        count(*) FILTER (WHERE ${project_entry_request_sql("s")}) AS requests,
+        count(*) FILTER (WHERE s.level IN ('error','fatal') AND ${project_entry_request_sql("s")}) AS failed,
+        count(*) FILTER (WHERE s.kind='span') AS spans,
+        count(*) FILTER (WHERE s.kind='log') AS logs,
+        count(*) FILTER (WHERE s.kind='metric') AS metrics,
+        count(*) FILTER (WHERE s.level IN ('error','fatal')) AS errors,
+        count(*) FILTER (WHERE s.kind='conversation') AS conversations,
+        count(*) FILTER (WHERE s.kind='event') AS events,
+        count(DISTINCT nullif(s.session_id,'')) AS visitors,
+        count(*) FILTER (WHERE s.kind='pageview') AS views,
+        count(*) FILTER (WHERE s.kind='click') AS clicks,
+        count(*) FILTER (WHERE s.kind='social') AS social,
+        count(*) FILTER (WHERE s.kind='check') AS checks,
+        count(*) FILTER (WHERE s.kind='check' AND s.level='error') AS down,
+        count(*) FILTER (WHERE s.kind='deploy') AS releases,
+        count(*) FILTER (WHERE s.kind='post' AND s.name IN ('sent','simulated')) AS published
+        FROM signals s LEFT JOIN local_children lc ON lc.child_id=s.id
+        WHERE s.project=$project AND s.at_ms>=${w.start} AND s.at_ms<${w.end}
         """.query_one<Totals>()?
 }
 
 priv fn chart(project: str, w: Window, slots: i64) -> Vec<Bucket> needs { sql.Db } fails { sql.Error } {
     let width = std.num.max<i64>(1, (w.end - w.start + slots - 1) / slots)
     let values = sql"""
-        SELECT CAST((at_ms-${w.start})/$width AS INTEGER) AS slot,
-        count(*) FILTER (WHERE kind='span' AND parent_id='') AS requests,
-        count(*) FILTER (WHERE level IN ('error','fatal')) AS errors,
-        count(*) FILTER (WHERE kind IN ('event','click','pageview','conversation')) AS events,
-        count(*) FILTER (WHERE kind='social') AS social,
-        count(*) FILTER (WHERE kind='post' AND name IN ('sent','simulated')) AS posts,
-        count(*) FILTER (WHERE kind='deploy') AS releases,
-        count(*) FILTER (WHERE kind='check') AS checks,
-        count(*) FILTER (WHERE kind='check' AND level='error') AS down,
-        coalesce(avg(value) FILTER (WHERE kind='span' AND parent_id=''),0.0) AS latency
-        FROM signals WHERE project=$project AND at_ms>=${w.start} AND at_ms<${w.end}
+        WITH ${local_server_children_cte_sql(project, w.start, w.end)}
+        SELECT CAST((s.at_ms-${w.start})/$width AS INTEGER) AS slot,
+        count(*) FILTER (WHERE ${project_entry_request_sql("s")}) AS requests,
+        count(*) FILTER (WHERE s.level IN ('error','fatal')) AS errors,
+        count(*) FILTER (WHERE s.kind IN ('event','click','pageview','conversation')) AS events,
+        count(*) FILTER (WHERE s.kind='social') AS social,
+        count(*) FILTER (WHERE s.kind='post' AND s.name IN ('sent','simulated')) AS posts,
+        count(*) FILTER (WHERE s.kind='deploy') AS releases,
+        count(*) FILTER (WHERE s.kind='check') AS checks,
+        count(*) FILTER (WHERE s.kind='check' AND s.level='error') AS down,
+        coalesce(avg(s.value) FILTER (WHERE ${project_entry_request_sql("s")}),0.0) AS latency
+        FROM signals s LEFT JOIN local_children lc ON lc.child_id=s.id
+        WHERE s.project=$project AND s.at_ms>=${w.start} AND s.at_ms<${w.end}
         GROUP BY 1 ORDER BY 1
         """.query_as<Bucket>()?
     let result: Vec<Bucket> = []
@@ -95,13 +99,24 @@ priv fn chart(project: str, w: Window, slots: i64) -> Vec<Bucket> needs { sql.Db
     result
 }
 
-priv fn quantile(project: str, w: Window, n: i64, pct: i64) -> f64 needs { sql.Db } fails { sql.Error } {
-    if n <= 0 { return 0.0 }
-    let rank = (n * pct + 99) / 100 - 1
+@derive(sql.Row,Copy)
+priv struct PulseLatency { p50:f64, p95:f64, p99:f64 }
+
+// Rank the entire sample once. Computing the population inside the same
+// query also keeps ranks valid during concurrent exports and retention.
+priv fn pulse_latency(project:str,w:Window) -> PulseLatency needs {sql.Db} fails {sql.Error} {
     sql"""
-        SELECT value FROM signals WHERE project=$project AND kind='span' AND parent_id=''
-        AND at_ms>=${w.start} AND at_ms<${w.end} ORDER BY value LIMIT 1 OFFSET $rank
-        """.scalar_opt<f64>()? ?? 0.0
+        WITH ${local_server_children_cte_sql(project,w.start,w.end)}, ranked AS (
+            SELECT s.value,row_number() OVER (ORDER BY s.value) AS r,count(*) OVER () AS n
+            FROM signals s LEFT JOIN local_children lc ON lc.child_id=s.id
+            WHERE s.project=$project AND s.kind='span' AND ${project_entry_span_sql("s")}
+              AND s.at_ms>=${w.start} AND s.at_ms<${w.end}
+        )
+        SELECT coalesce(max(value) FILTER (WHERE r=(n*50+99)/100),0.0) AS p50,
+               coalesce(max(value) FILTER (WHERE r=(n*95+99)/100),0.0) AS p95,
+               coalesce(max(value) FILTER (WHERE r=(n*99+99)/100),0.0) AS p99
+        FROM ranked
+        """.query_one<PulseLatency>()?
 }
 
 priv fn pulse(project: str, w: Window) -> Pulse needs { sql.Db } fails { sql.Error } {
@@ -122,10 +137,10 @@ priv fn pulse(project: str, w: Window) -> Pulse needs { sql.Db } fails { sql.Err
                    else if c.social > 0 || post_reads > 0 { "observed" }
                    else { "quiet" }
     let uptime: Option<f64> = if c.checks > 0 { .Some(percentage(c.checks - c.down, c.checks)) } else { .None }
+    let latency = pulse_latency(project,w)?
     Pulse {
         project: project.clone(), window: w, state, audience, current: c.clone(), previous, error_pct,
-        p50_ms: quantile(project, w, c.requests, 50)?, p95_ms: quantile(project, w, c.requests, 95)?,
-        p99_ms: quantile(project, w, c.requests, 99)?, uptime_pct: uptime, open_incidents: incidents,
+        p50_ms: latency.p50, p95_ms: latency.p95, p99_ms: latency.p99, uptime_pct: uptime, open_incidents: incidents,
         buckets: chart(project, w, 48)?,
     }
 }
