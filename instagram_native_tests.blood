@@ -1,0 +1,100 @@
+namespace ekg
+
+priv layer IgQuotaFixture:Transport {
+    fn send(req:Outgoing) -> Reply {
+        assert req.method=="GET" && req.payload.is_empty()
+        assert req.headers.contains("Authorization: Bearer private-fixture")
+        assert req.address=="https://graph.instagram.com/v27.0/123/content_publishing_limit?fields=config,quota_usage"
+        Reply {status:200,body:r#"{"data":[{"config":{"quota_total":51,"quota_duration":86400},"quota_usage":9}]}"#}
+    }
+}
+
+test "Instagram quota uses the provider limit and distinguishes missing capacity from zero" {
+    provide {std.sys.Host,sql.sqlite.Memory,IgQuotaFixture} {
+        migrate()?
+        let a=Account {id:"press",actor:"123",secret:"private-fixture",network:"instagram"}
+        let result=read_ig_limit(Settings {},"shop",a,1000)?
+        assert result.remaining==.Some(42) && result.quota_duration==.Some(86400)
+        assert !std.json.encode(result).contains("private-fixture")
+        let minimal=ig_limit_info("press",2,std.json.Value.parse(r#"{"data":[{"quota_usage":0}]}"#)?)?
+        assert minimal.quota_usage==0 && minimal.remaining.is_none() && minimal.quota_duration.is_none()
+        let full=ig_limit_info("press",3,std.json.Value.parse(r#"{"data":[{"config":{"quota_total":50},"quota_usage":51}]}"#)?)?
+        assert full.remaining==.Some(0)
+        let blank:Option<InstagramQuota>=try ig_limit_info("press",4,std.json.Value.parse(r#"{"data":[]}"#)?)
+        assert blank.is_none()
+    }
+}
+
+test "Story aspect and duration checks reflect the destination, including final file review" {
+    let photo=Asset {id:"test",reference:"asset:test",project:"p",name:"story.jpg",mime:"image/jpeg",
+        stored_bytes:1024,total_bytes:1024,created_ms:1,width:.Some(1080),height:.Some(1920)}
+    let story=Attachments {instagram:.Some(InstagramOptions {story:true}),urls:[photo.reference.clone()]}
+    assert attachment_review(photo,"instagram",story)?.compatible
+    assert !attachment_review(photo,"instagram",Attachments {instagram:.None,..story.clone()})?.compatible
+    let clip=Asset {mime:"video/mp4",duration_ms:.Some(60_000),..photo.clone()}
+    assert attachment_review(clip,"instagram",story)?.compatible
+    assert !attachment_review(Asset {duration_ms:.Some(60_001),..clip.clone()},"instagram",story)?.compatible
+    let m=Attachments {instagram:.Some(InstagramOptions {thumb_offset:.Some(123)}),..story.clone()}
+    let wrong:Option<MediaReview>=try attachment_review(photo,"instagram",m)
+    assert wrong.is_none()
+    assert attachment_review(clip,"instagram",m)?.compatible
+}
+
+test "Instagram preview, draft edit and launch review bind exact destination options" {
+    let ig=Account {id:"press",actor:"123",secret:"private-fixture",network:"instagram"}
+    let cfg=Settings {accounts:[ig]}
+    provide {std.sys.Host,sql.sqlite.Memory} {
+        provide {std.sys.MemFs()} {
+            migrate()?
+            let req=std.json.Value.parse(r#"{"targets":["press"],"media":["https://cdn.example.net/post.mp4"],"text":"Launch","instagram":{"share_to_feed":false,"audio_name":"Studio","collaborators":["artist"]}}"#)?
+            let d=read_draft(req,"")?
+            let preview=previews(cfg,"p",d,DAY)?[0]
+            let new_media=Attachments {instagram:.Some(InstagramOptions {trial:"manual"}),..d.media.clone()}
+            assert launch_media_key(d.media)!=launch_media_key(new_media)
+            assert !launch_media_key(Attachments {}).contains("instagram")
+            let changed=Draft {media:new_media,review_token:preview.review_token.clone(),..d.clone()}
+            let refused:Option<Vec<Post>>=try enqueue(cfg,"p",changed,DAY)
+            assert refused.is_none() && list_posts("p","",10)?.is_empty()
+            let saved=enqueue(cfg,"p",Draft {draft:true,..d.clone()},DAY)?[0]
+            let next=edit_post(cfg,"p",saved.id,std.json.Value.parse(r#"{"text":"New caption"}"#)?,DAY+1)?
+            assert post_copy(next)?.media.instagram==d.media.instagram
+            let cleared=edit_post(cfg,"p",saved.id,std.json.Value.parse(r#"{"instagram":{}}"#)?,DAY+2)?
+            assert post_copy(cleared)?.media.instagram.is_none()
+        }
+    }
+}
+
+test "Instagram captions stay off Stories and carousel settings stay off children" {
+    let a=Account {id:"press",actor:"123",network:"instagram"}
+    let p=Post {id:1,project:"test",target:"press",body:"Caption",media:"{}",campaign:"",state:"sending",
+        created_ms:1,due_ms:0,sent_ms:0,attempts:1,next_ms:0,remote_id:"",url:"",note:""}
+    let url="https://cdn.example.org/photo.jpg"
+    let m=Attachments {urls:[url.clone()],instagram:.Some(InstagramOptions {story:true})}
+    let invalid=try validate_instagram_copy("instagram",m,"Caption")
+    assert invalid is .Err(_)
+    let fields=container_fields(a,p,m,url,false)
+    assert fields.len()==2 && instagram_find_field(fields,"media_type")==.Some("STORIES")
+    assert instagram_find_field(fields,"image_url")==.Some(url.clone())
+    assert instagram_find_field(fields,"caption").is_none()
+    let variant=Attachments {urls:[url.clone()],instagram:.Some(InstagramOptions {location_id:"234",collaborators:["artist"]})}
+    let child=container_fields(a,p,variant,url,true)
+    assert instagram_find_field(child,"location_id").is_none() && instagram_find_field(child,"collaborators").is_none()
+    let single=container_fields(a,p,variant,url,false)
+    assert instagram_find_field(single,"location_id")==.Some("234") && instagram_find_field(single,"collaborators").is_some()
+}
+
+test "Instagram forms omit empty variants, preserve explicit No, and clear only submitted edits" {
+    provide {std.sys.Host} {
+        let pairs:Vec<(str,str)>=[("targets","press"),("press-instagram_share_to_feed","false"),
+            ("press-instagram_thumb_offset","0"),("press-instagram_collaborators","artist, studio ")]
+        let v=launch_overrides(pairs.view_of())
+        let o=instagram_options_parse(field(field(v,"press"),"instagram"))? ?? fail Invalid {reason:"Expected Instagram settings"}
+        assert o.share_to_feed==.Some(false) && o.thumb_offset==.Some(0) && o.collaborators==["artist","studio"]
+        let empty:Vec<(str,str)>=[("instagram_collaborators","")]
+        assert provider_form_values(empty.view_of(),"","instagram").is_none()
+        let reset=provider_form_values(empty.view_of(),"","instagram",true) ?? .Null
+        assert reset.encode()=="{}"
+        let untouched:Vec<(str,str)>=[("text","A")]
+        assert provider_form_values(untouched.view_of(),"","instagram",true).is_none()
+    }
+}

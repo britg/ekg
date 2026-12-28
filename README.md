@@ -433,7 +433,28 @@ ekg post preview --project shop --to video --media "$MOVIE" \
 
 - **Bluesky** accepts a native [website card](https://docs.bsky.app/docs/advanced-guides/posts#website-card-embeds) via `--bluesky-card` or `bluesky_card` in an account override. Supply your own HTTPS `uri` and `title` plus an optional `description` and `thumb`. The thumbnail must be a completed still JPEG, PNG or WebP `asset:…` in this project, at most [1,000,000 bytes](https://github.com/bluesky-social/atproto/blob/main/packages/api/lexicons/app/bsky/embed/external.json). Include essential visual context in the description. ekg never fetches the destination. Use a card in place of photo or video attachments. Standard links and hashtags in the message still work.
 - **YouTube** accepts [upload metadata](https://developers.google.com/youtube/v3/docs/videos) via `--youtube` or `youtube` in an account override. Use a numeric string for a valid category in your region, a BCP 47 language tag, and up to 500 characters of tags including separators and quotes. Set `self_declared_made_for_kids` and `contains_synthetic_media` only from the creator’s choices. Omitting a disclosure leaves it unset. Explicit `false` is sent as false. The upload defaults to private and [subscriber notifications](https://developers.google.com/youtube/v3/docs/videos/insert) default to off. YouTube determines whether any notification is delivered. Omit first comments for private videos and videos made for kids.
-- In a launch or post targeting multiple networks, place provider settings on the matching account. A YouTube override merges fields with shared options. A card override replaces the card. A `null` override clears the corresponding object. On `post edit`, omit the object to keep the saved value, pass a replacement or pass `{}` to clear it. Editing scheduled copy in place keeps both objects unchanged.
+- In a launch or post targeting multiple networks, place provider settings on the matching account. A YouTube override merges fields with shared options. An Instagram or Bluesky card override replaces its entire object. A `null` override clears the corresponding object. On `post edit`, omit the object to keep the saved value, pass a replacement or pass `{}` to clear it. Editing scheduled copy in place keeps provider settings unchanged.
+
+### Publish an Instagram Story or Reel
+
+In **Accounts**, check **Publishing quota**. In **Compose → Customize by account**, open **Instagram settings**. An agent can read the same [publishing limit](https://developers.facebook.com/docs/instagram-platform/instagram-graph-api/reference/ig-user/content_publishing_limit/) with `ekg_creator_options`. Missing limits stay unknown. A check does not reserve a slot on Instagram.
+
+```sh
+ekg creator-options --project shop --account studio
+
+ekg post preview --project shop --targets studio \
+  --media https://cdn.example.org/story.jpg --instagram '{"story":true}'
+
+ekg post preview --project shop --targets studio --text "See the new workspace" \
+  --media https://cdn.example.org/tour.mp4 \
+  --instagram '{"share_to_feed":false,"thumb_offset":1250}'
+```
+
+- A Story needs an eligible Business account and one image or video. Use a JPEG up to 8 MB or a 3–60 second video up to 100 MB. Leave out the caption, title, link, alt text and first comment. To pair a Story with a separate announcement, use `"overrides":{"studio":{"text":"","instagram":{"story":true}}}` with shared media. Use Compose for Stories since campaign launches include a tracked link.
+- For a Reel, pick a thumbnail position in milliseconds or a public HTTPS `cover_url`. Meta downloads the cover. An `audio_name` can be set only once. Eligible accounts can select `"trial":"manual"` or `"trial":"performance"`. The latter lets Instagram automatically share the Reel with followers based on performance. Leave out `share_to_feed` and `collaborators` for a trial.
+- Photos, Reels and carousels support a `location_id` string and up to three public usernames in `collaborators`. Confirm the location and who will receive invitations before delivery. Review [Meta’s container requirements](https://developers.facebook.com/docs/instagram-platform/instagram-graph-api/reference/ig-user/media) for the selected account.
+
+Preview is local. Use `ekg post draft` to save a private copy. After approval, use `ekg post enqueue` with the same fields, the preview’s `--review-token`, a stable `--idempotency-key` and `--confirm`. Set `--scheduled-at` in both calls for a future delivery.
 
 ### Publish a first comment or reply
 
@@ -470,7 +491,7 @@ Use the returned `asset:` references for these variables. Each destination previ
 
 - **Galleries** support up to 20 [LinkedIn images](https://learn.microsoft.com/en-us/linkedin/marketing/community-management/shares/multiimage-post-api) or four images on X. Use `--alt-texts '["An orange marker on a map","A bridge at sunrise"]'` in the same order as `--media`. An empty string reuses `--alt`. Include a placeholder for every URL, even when the provider appends it as a link. Account overrides can set `alt_texts`. A rejected [X image description](https://docs.x.com/x-api/media/create-media-metadata) stops the post.
 - **Video** checks include readable duration, dimensions, rotation and codec when available for MP4 and QuickTime files. LinkedIn accepts one local MP4 (3 seconds to 30 minutes). Bluesky video uses the account’s PDS, checks upload quota and waits for processing. Hashtags are native facets and valid Bluesky mentions are resolved at publication.
-- **Meta** can upload one local Facebook Page photo or a vertical Page Reel directly. For a Page Reel use `--media-type reel` with MP4 or MOV, 3–90 seconds and at least 540×960. Instagram professional accounts connected through Facebook Login can upload a single local Reel directly. For other Instagram media use HTTPS or a public `EKG_ORIGIN`.
+- **Meta** can upload one local Facebook Page photo or a vertical Page Reel directly. For a Page Reel use `--media-type reel` with MP4 or MOV, 3–90 seconds and at least 540×960. Instagram professional accounts connected through Facebook Login can upload one local Reel or Story video directly. For other Instagram media use HTTPS or a public `EKG_ORIGIN`.
 - **Pinterest** accepts a single image or video Pin. Use `--thumbnail` to select a local video cover. Verify the board before publishing. Imported Pin metrics are lifetime snapshots.
 
 ### Review TikTok publication
