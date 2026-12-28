@@ -1,0 +1,113 @@
+namespace ekg
+
+priv fn checked_release(t:i64,version:str="v2",env:str="prod",failed:bool=false) -> Signal {
+    let attrs=std.json.object()
+    attrs.push("service.version",quoted(version))
+    attrs.push("deployment.environment.name",quoted(env))
+    attrs.push("otel.span.kind",std.json.Value.from_i64(2))
+    if failed {attrs.push("exception.type",quoted("PaymentTimeout"))}
+    Signal {project:"shop",source:"api",kind:"span",name:"POST /checkout",at_ms:t,trace_id:"sample-$t",
+        level:if failed {"error"} else {"info"},attrs:attrs.finish().encode()}
+}
+
+test "Verification needs fresh healthy request entries and time on the exact target release and environment" {
+    provide {std.sys.Host,sql.sqlite.Memory} {
+        migrate()?
+        let t=now()
+        let w=window("1h",t+2*MINUTE)
+        let old=checked_release(t-1000,"v1","prod",true)
+        record([old.clone(),checked_release(t-500)])?
+        let group=issues("shop",w)?[0]
+        let args=std.json.Value.parse(r#"{"version":"v2","environment":"prod","minutes":1,"min_samples":2}"#)?
+        let trial=preview_issue("shop",group.id,"verify",t,args)?
+        assert trial.preview && trial.state=="verifying" && trial.previous_state=="open"
+        assert issue_checks("shop",t,10)?.is_empty()
+        let _=change_issue("shop",group.id,"verify",t,args)?
+        let child=Signal {parent_id:"p",attrs:r#"{"service.version":"v2","deployment.environment.name":"prod","otel.span.kind":3}"#,..checked_release(t+200)}
+        record([checked_release(t+1,"v2","staging"),child,checked_release(t-1),checked_release(t+3,"v1"),
+            Signal {kind:"deploy",..checked_release(t+10)},checked_release(t+20),checked_release(t+30,"v1","prod",true),
+            checked_release(t+40,"v2","staging",true),Signal {source:"elsewhere",..checked_release(t+45)}],t+300)?
+        let waiting=issue_checks("shop",w.end,10)?[0]
+        assert waiting.state=="verifying" && waiting.observed==1 && waiting.other_errors==2
+        let again=std.json.Value.parse(change_issue("shop",group.id,"verify",t+600,args)?)?
+        assert integer(again,"changed_ms",0)==t && integer(again,"observed",0)==1
+        assert sql"SELECT count(*) FROM issue_actions".scalar<i64>()?==1
+        record([checked_release(t+950)])?
+        assert issues("shop",window("1h",t+MINUTE),"verifying")?.len()==1
+        assert issues("shop",w)?.is_empty() && issues("shop",w,"resolved")?.len()==1
+        assert diagnose_service("shop",w,"api")?.recent_errors[0].state=="resolved"
+        let done=issue_checks("shop",w.end,10)?[0]
+        assert done.observed==2 && done.state=="resolved"
+        let match_at=t+MINUTE+1000
+        record([checked_release(match_at,"v2","prod",true)])?
+        assert issues("shop",w,"regressed")?.len()==1
+        let info=load_issue_detail("shop",w,0,"","",6,5,"1h",group.issue_key)?
+        assert info.state=="regressed" && info.history.len()==3
+        assert info.history[1].kind=="verification" && info.history[2].trace_id=="sample-$match_at"
+        assert diagnose_service("shop",w,"api")?.recent_errors[0].state=="regressed"
+        let selected=release_report("shop",w,std.json.Value.parse(r#"{"source":"api","version":"v2","environment":"prod"}"#)?)?
+        assert selected.health.regressed_issues==1 && selected.issues[0].state=="regressed"
+        let older=release_report("shop",w,std.json.Value.parse(r#"{"source":"api","version":"v1","environment":"prod"}"#)?)?
+        assert older.health.regressed_issues==0 && older.issues[0].state=="outside verification"
+        let _=change_issue("shop",group.id,"reopen",t+MINUTE+1500)?
+        assert issue_checks("shop",w.end,10)?.is_empty()
+        let after=load_issue_detail("shop",w,0,"","",6,5,"1h",group.issue_key)?
+        assert after.state=="open" && after.history.len()==4 && after.history[2].kind=="regression"
+    }
+}
+
+test "Snooze wakes without a worker, persists across late spans and can be cancelled by key after retention" {
+    provide {std.sys.Host,sql.sqlite.Memory} {
+        migrate()?
+        let t=now()
+        let old=checked_release(t-100,"v1","prod",true)
+        record([old])?
+        let group=issues("shop",window("1h",t))?[0]
+        let key=group.issue_key
+        let args=std.json.Value.parse("{\"issue_key\":${j(key)},\"hours\":2}")?
+        let _=change_issue("shop",0,"snooze",t,args)?
+        let before=window("6h",t+2*HOUR)
+        assert issues("shop",before)?.is_empty() && issues("shop",before,"snoozed")?.len()==1
+        let after=window("6h",t+2*HOUR+1)
+        assert issues("shop",after)?[0].state=="open"
+        assert issue_checks("shop",t+2*HOUR,5)?[0].state=="open"
+        let _=sql"DELETE FROM signals".exec()?
+        let chosen=audit_arg("issue_key",key)
+        let other:Option<str>=try change_issue("elsewhere",0,"reopen",t+3*HOUR,chosen)
+        assert other.is_none()
+        let _=change_issue("shop",0,"ignore",t+3*HOUR,chosen)?
+        let detail=load_issue_detail("shop",window("6h",t+4*HOUR),0,"","",6,5,"6h",key)?
+        assert detail.id==0 && detail.state=="ignored" && detail.history[1].action=="wake"
+        assert issue_checks("shop",t+4*HOUR,5)?.is_empty()
+    }
+}
+
+test "Triage gates error notices by event time and version without changing error counts" {
+    provide {std.sys.Host,sql.sqlite.Memory,ErrorNoticeTransport} {
+        migrate()?
+        let t=now()
+        let cfg=error_test_settings()
+        let route=subscribe_errors_route(cfg,"shop","ops-hook",t)?
+        let setup=std.json.Value.parse("""
+            {"project":"shop","route_ids":[${route.id}],"min_occurrences":1,"enabled":true,"confirm":true}
+            """)?
+        assert run_command(cfg,"ekg_error_policy_set",setup,false,"observe",true).ok
+        record([checked_release(t+1000,"v1","prod",true)])?
+        let group=issues("shop",window("6h",t+2000))?[0]
+        let _=change_issue("shop",group.id,"snooze",t+2000,std.json.Value.parse(r#"{"hours":1}"#)?)?
+        record([checked_release(t+3000,"v1","prod",true)])?
+        assert evaluate_error_notices(t+HOUR+3000)?==0
+        let args=std.json.Value.parse(r#"{"version":"v2","environment":"prod"}"#)?
+        let _=change_issue("shop",group.id,"verify",t+HOUR+5000,args)?
+        record([checked_release(t+HOUR+5100,"v1","prod",true),checked_release(t+HOUR+5300,"v2","ci",true)])?
+        assert evaluate_error_notices(t+HOUR+6000)?==0
+        record([checked_release(t+HOUR+6100,"v2","prod",true)])?
+        assert evaluate_error_notices(t+HOUR+6600)?==1
+        assert error_notice_history("shop")?[0].transition=="error_regression"
+        let list=issues("shop",window("6h",t+HOUR+7000))?
+        assert list.len()==1 && list[0].count==5 && list[0].state=="regressed"
+        let _=change_issue("shop",group.id,"snooze",t+HOUR+8000)?
+        assert error_notice_delivery(cfg,t+HOUR+9000)?
+        assert alert_history("shop",10,"errors")?[0].state=="cancelled"
+    }
+}

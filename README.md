@@ -921,6 +921,25 @@ Use `ekg issue detail --project shop --id ID` to inspect recent occurrences, exc
 
 Error notifications are opt-in. Create an alert route with `--topics incidents,errors` and inspect `ekg error-policy get --project shop`. Once the destination is approved, set the policy with `ekg error-policy set --project shop --enabled --environments production --services 'api*' --route-ids ID --daily-cap 20 --confirm`. Choose the actual route ID, service pattern and environment. The policy can filter first occurrences and regressions separately. Raw stacks stay out of notification payloads.
 
+### Verify a fix on real traffic
+
+Open an error under **Errors → Verify a fix or snooze this error**. An agent can use `ekg_issue_preview`, apply the approved change with `ekg_issue_change` and read `ekg_issue_checks`. Checks stay visible across time windows, including after the last example leaves retention.
+
+```sh
+ekg issue preview --project shop --issue-key KEY --action verify \
+  --version build-42 --environment production --minutes 60 --min-samples 20
+ekg issue change --project shop --issue-key KEY --action verify \
+  --version build-42 --environment production --minutes 60 --min-samples 20
+ekg issue checks --project shop
+ekg issue detail --project shop --issue-key KEY
+```
+
+**Verification** watches this cause on the selected service and exact `service.version`. Leave `--environment` out to watch that version in all environments. The default check needs both 60 elapsed minutes and 20 new healthy request entries. Choose 1–10,080 minutes and 1–100,000 entries. Eligible entries are server spans and request roots received after the decision with a later event time. The count stops at the target. Quiet services wait for evidence.
+
+- A matching error marks the issue `regressed` during the check or after verification. Other releases, missing versions and excluded environments stay in the raw counts. `other_errors` counts those occurrences until the first matching failure. This check makes no claim about future versions. Start another check for a later release, or use ordinary `resolve` to watch every version again.
+- To pause notifications temporarily, preview and apply `--action snooze --hours 6`. Choose 1–720 hours. The default is 24. At expiry the issue returns to `open`. Repeating an identical active check or snooze preserves its start time. `--action reopen` cancels it.
+- The detail view shows the target, progress and transition history. A numeric `--id` can replace `--issue-key` while that occurrence is retained. Reading a result after a deadline requires no background job.
+
 ## Read or schedule a project digest
 
 Open **Project digests**, ask your agent to “summarize this week in ekg”, or run `ekg digest --project orbit`. This local preview works without a destination. Read the change in sessions, page views, goal completions, service errors, p95, uptime, AI costs, posts, tagged visits, conversations and audience counts. The last lines flag today's open incidents, delivery problems and setup warnings.
