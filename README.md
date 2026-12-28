@@ -58,7 +58,7 @@ codex mcp add ekg -- "$(command -v ekg)" mcp
 claude mcp add --transport stdio ekg -- "$(command -v ekg)" mcp
 ```
 
-For Streamable HTTP, connect to `/mcp` with a reader or owner Bearer token using your client's secret store. The collector serves [agent instructions](http://127.0.0.1:7331/llms.txt), a [skill](http://127.0.0.1:7331/SKILL.md) and an [OpenAPI document](http://127.0.0.1:7331/openapi.json). Try the MCP prompts `setup`, `life`, `incident`, `release`, `launch`, `announce`, `thread`, `inbox` and `dashboard`. Read `ekg://setup`, `ekg://profiles`, `ekg://integrations` and `ekg://dashboards` for the bundled guides.
+For Streamable HTTP, connect to `/mcp` with a reader or owner Bearer token using your client's secret store. The collector serves [agent instructions](http://127.0.0.1:7331/llms.txt), a [skill](http://127.0.0.1:7331/SKILL.md) and an [OpenAPI document](http://127.0.0.1:7331/openapi.json). Try the MCP prompts `setup`, `life`, `incident`, `ai`, `release`, `launch`, `announce`, `thread`, `inbox` and `dashboard`. Read `ekg://setup`, `ekg://profiles`, `ekg://integrations` and `ekg://dashboards` for the bundled guides.
 
 Use `ekg tools --profiles` to see the available sets. Choose `ekg mcp --profile setup` or connect to `/mcp/setup` for a first install. Each profile filters both discovery and execution on that connection.
 
@@ -66,7 +66,7 @@ Use `ekg tools --profiles` to see the available sets. Choose `ekg mcp --profile 
 | --- | --- |
 | `setup` | Instrument a project, connect selected accounts and verify the first observations |
 | `pulse` | Read the current evidence of life and investigate a trace |
-| `observe` | Inspect and manage telemetry, product journeys, releases, dashboards, SLOs, uptime and incidents |
+| `observe` | Inspect and manage telemetry, AI usage, product journeys, releases, dashboards, SLOs, uptime and incidents |
 | `social` | Manage accounts, publishing, analytics, campaigns and the inbox |
 | `drafts` | Inspect and preview. The only writes are creating private drafts |
 | `all` | The full catalog, the default on `/mcp` and stdio |
@@ -176,6 +176,24 @@ ekg retention --project sandbox --anchor '{"name":"signup"}' --key-by user --int
 - `--key-by session` uses `session_id`. For repeat visits, send an opaque `user.id`, `group.id` or consented `visitor.id` in `attrs` on every relevant event and choose the corresponding key. IDs never fall back to campaign, IP or short link. Anonymous redirect clicks count separately. Page views and click names drop query strings and fragments. Use route templates and keep personal details out of paths and names.
 - Retention groups first matches **within the selected range**, by UTC day or Monday week. Period zero counts entries. Later periods count each returning ID once. Unfinished periods have a null rate and stay out of combined percentages. The dashboard starts with user IDs for retention. CLI and MCP default to sessions.
 - Reports reject ranges with over 100,000 relevant signals to avoid partial journeys. Narrow the range if needed.
+
+## Inspect AI calls and costs
+
+Open **Performance → AI usage**, or use the `ai` MCP prompt. Send [OpenTelemetry GenAI spans](https://github.com/open-telemetry/semantic-conventions-genai/tree/main/docs/gen-ai) to the regular OTLP traces endpoint. No provider key is needed to inspect spans.
+
+```sh
+ekg ai --project shop --group-by model --range 24h
+ekg ai --project shop --group-by tool --rank-by errors
+ekg ai --project shop --group-by conversation --rank-by cost
+ekg ai calls --project shop --only-errors
+ekg ai rates --project shop
+```
+
+- Supply `gen_ai.operation.name`, `gen_ai.provider.name` and `gen_ai.request.model`. The response model wins when present. The legacy `gen_ai.system` provider key also works. Tool spans use `execute_tool` or `gen_ai.tool.name`. Use `gen_ai.agent.name` to identify an agent. The summary includes all matching roles. Each model or tool group counts its own role.
+- `ekg_ai_usage` compares with the preceding window of equal length and includes a time series. For an example failure, filter `ekg_ai_calls` by the exact tool or service, then follow `trace_id` with `ekg_trace`. Keep `gen_ai.conversation.id`, `session.id` and `user.id` opaque. You can filter each independently. Repeated exports with the same service, trace ID and span ID count once. Missing IDs stay separate.
+- Supply `gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens` as nonnegative integers. Only model spans count toward token and cost totals. Cache reads and writes are subsets of input. Reasoning is a subset of output. Missing values remain unknown. Inspect `complete_usage_calls` and `unpriced_calls` alongside totals.
+- To report actual USD on a model span, add `ekg.cost_usd` or `gen_ai.usage.cost_usd`. These are ekg conventions. For estimates, an owner can enter exact provider and model rates under **Model rates** or use `ekg ai rate-set`. Enter USD per million input, output and optionally cached input tokens. Estimates require both counts. Cached reads default to the input rate. Cache writes use the input rate. The current rates apply to all time windows. Explicitly recorded costs take precedence. Unpriced calls contribute no dollar amount.
+- Keep prompt and response capture disabled at the exporter. ekg masks recognized GenAI message, instruction, prompt, completion and tool payload fields before storage. Avoid including sensitive content in names, status descriptions, log text, labels or custom fields. The setup audit flags common historical payload attributes in its sample. New filters leave old data unchanged. Earlier ekg releases masked numeric token counts, so those values cannot be reconstructed from storage.
 
 ## Follow a visit to the failing trace
 

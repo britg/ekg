@@ -1,0 +1,116 @@
+namespace ekg
+
+priv fn ai_model_span(t:i64,index:i64) -> Signal {
+    Signal {project:"app",at_ms:t,kind:"span",source:"api",level:if index==19 {"error"} else {"info"},
+        name:"chat",trace_id:"trace-$index",span_id:"id-$index",session_id:"session-1",value:index.to_f64(),unit:"ms",
+        attrs:r#"{"gen_ai.request.model":"requested","gen_ai.response.model":"first","gen_ai.system":"legacy","gen_ai.provider.name":"pilot","gen_ai.operation.name":"chat","gen_ai.conversation.id":"thread-1","user.id":"u1","gen_ai.usage.input_tokens":"100","gen_ai.usage.output_tokens":20,"gen_ai.usage.cache_read.input_tokens":10,"gen_ai.usage.reasoning.output_tokens":4}"#}
+}
+
+test "GenAI ingestion retains only valid numeric token counters and excludes content in OTLP and generic spans" {
+    let row=std.json.Value.parse("""
+        {"traceId":"11111111111111111111111111111111","spanId":"1111111111111111","name":"chat",
+        "startTimeUnixNano":"100000000","endTimeUnixNano":"120000000","attributes":[
+        {"key":"gen_ai.operation.name","value":{"stringValue":"chat"}},
+        {"key":"gen_ai.usage.input_tokens","value":{"intValue":"7"}},
+        {"key":"gen_ai.usage.output_tokens","value":{"intValue":5}},
+        {"key":"gen_ai.usage.cache_read.input_tokens","value":{"stringValue":"hidden"}},
+        {"key":"gen_ai.usage.input_tokens.token","value":{"intValue":1234567}},
+        {"key":"gen_ai.input.messages","value":{"stringValue":"hidden"}},
+        {"key":"gen_ai.output.messages","value":{"stringValue":"hidden"}},
+        {"key":"gen_ai.tool.call.arguments","value":{"stringValue":"hidden"}},
+        {"key":"access_token","value":{"stringValue":"hidden"}}],
+        "events":[{"name":"tool","attributes":[{"key":"gen_ai.tool.call.result","value":{"stringValue":"hidden"}}]}]}
+        """)?
+    let span=decode_span("app",.Null,.Null,row)?
+    assert !span.attrs.contains("hidden") && !span.attrs.contains("1234567")
+    let data=std.json.Value.parse(span.attrs)?
+    assert integer(data,"gen_ai.usage.input_tokens",-1)==7 && integer(data,"gen_ai.usage.output_tokens",-1)==5
+    let event=std.json.Value.parse(r#"{"kind":"span","name":"chat","attrs":{"gen_ai.usage.input_tokens":-5,"gen_ai.usage.output_tokens":"secret","gen_ai.prompt.0.content":"secret","gen_ai.completion":"secret","gen_ai.system_instructions":[{"text":"secret"}]}}"#)?
+    let other=generic_signal(event,"app",125)?
+    assert !other.attrs.contains("secret") && !other.attrs.contains("-5")
+    provide {std.sys.Host,sql.sqlite.Memory} {
+        migrate()?
+        record([span,other])?
+        let report=ai_usage("app",Window {start:50,end:200},AiQuery {})?
+        assert report.summary.total_tokens is .Some(12) && report.summary.complete_usage_calls==1
+        assert report.summary.unpriced_calls==2 && report.summary.cost_usd.is_none()
+    }
+}
+
+test "model and tool reports separate wrappers and duplicate exports, rank failures and preserve previous-window coverage" {
+    provide {std.sys.Host,sql.sqlite.Memory} {
+        migrate()?
+        let w=Window {start:1000,end:2000}
+        let batch:Vec<Signal> = []
+        for n in 1..21 {batch.push(ai_model_span(1590,n.to_i64()))}
+        batch.push(ai_model_span(1590,19))
+        batch.push(ai_model_span(999,51))
+        batch.push(ai_model_span(2000,52))
+        batch.push(Signal {project:"other",..ai_model_span(1200,70)})
+        batch.push(Signal {project:"app",kind:"span",name:"ordinary",source:"api",at_ms:1550})
+        batch.push(Signal {project:"app",kind:"span",name:"invoke",source:"api",at_ms:1600,
+            attrs:r#"{"gen_ai.operation.name":"invoke_agent","gen_ai.agent.name":"writer","gen_ai.usage.input_tokens":999,"ekg.cost_usd":200}"#})
+        for n in 0..3 {
+            batch.push(Signal {project:"app",kind:"span",name:"search",source:"api",at_ms:1601,level:"error",trace_id:"bad$n",value:100.0,
+                session_id:"session-2",attrs:r#"{"gen_ai.operation.name":"execute_tool","gen_ai.tool.name":"search","gen_ai.conversation.id":"thread-1"}"#})
+        }
+        record(batch)?
+        let r=ai_usage("app",w,AiQuery {})?
+        assert r.summary.calls==24 && r.summary.agent_calls==1 && r.summary.tool_calls==3 && r.summary.errors==4
+        assert r.summary.model_calls==20 && r.summary.total_tokens is .Some(2400)
+        assert r.summary.cache_read_tokens is .Some(200) && r.summary.reasoning_tokens is .Some(80)
+        assert r.count==1 && r.items[0].name=="first" && (r.items[0].p95_ms ?? 0.0)==19.0
+        assert r.items[0].errors==1 && r.items[0].example_trace_id=="trace-19" && r.items[0].previous_tokens is .Some(120)
+        let by_tool=ai_usage("app",w,AiQuery {group_by:"tool",rank_by:"errors"})?
+        assert by_tool.count==1 && by_tool.items[0].name=="search" && by_tool.items[0].errors==3
+        let page=ai_calls("app",w,AiQuery {only_errors:true,limit:2})?
+        assert page.count==2 && page.next_before>0
+        let older=ai_calls("app",w,AiQuery {only_errors:true,limit:2,before:page.next_before})?
+        assert older.count==2 && older.next_before==0 && older.items[1].trace_id=="trace-19"
+        assert ai_calls("app",w,AiQuery {user_id:"u1"})?.count==20
+        assert ai_calls("app",w,AiQuery {conversation_id:"thread-1"})?.count==23
+        assert ai_calls("app",w,AiQuery {session_id:"session-2"})?.count==3
+        assert ai_usage("another",w,AiQuery {})?.summary.calls==0
+        let prev=ai_usage("app",Window {start:2010,end:3010},AiQuery {})?
+        assert prev.summary.calls==0 && prev.summary.previous_calls==25 && prev.count==0
+        let _=sql"DELETE FROM genai_spans".exec()?
+        let _=sql"DELETE FROM data_migrations WHERE name='genai-v1'".exec()?
+        migrate()?
+        assert ai_usage("app",w,AiQuery {})?.summary.calls==24
+        let _=sql"DELETE FROM signals WHERE project='app'".exec()?
+        assert sql"SELECT count(*) FROM genai_spans WHERE project='app'".scalar<i64>()? == 0
+    }
+}
+
+test "reported USD wins over owner rates and estimates need complete usage without counting cached input twice" {
+    provide {std.sys.Host,sql.sqlite.Memory,FakePublisher} {
+        migrate()?
+        let w=Window {start:100,end:200}
+        let v=std.json.Value.parse(r#"{"project":"app","provider":"pilot","model":"first","input_usd":2,"output_usd":6,"cached_usd":1,"confirm":true}"#)?
+        assert !run_command(Settings {},"ai_rate_set",v,true).ok
+        let rate=change_ai_rate("app",v,110,false)?
+        assert rate.cached_usd==1.0 && ai_rates("app")?.len()==1 && ai_rates("other")?.is_empty()
+        record([ai_model_span(120,1),Signal {attrs:r#"{"gen_ai.provider.name":"pilot","gen_ai.request.model":"first","ekg.cost_usd":0.5,"gen_ai.usage.input_tokens":100,"gen_ai.usage.output_tokens":20}"#,..ai_model_span(121,2)},
+            Signal {attrs:r#"{"gen_ai.provider.name":"pilot","gen_ai.request.model":"first","gen_ai.usage.input_tokens":400}"#,..ai_model_span(122,3)}])?
+        let r=ai_usage("app",w,AiQuery {group_by:"provider",rank_by:"cost"})?
+        assert r.summary.unpriced_calls==1 && r.summary.reported_calls==1 && r.summary.estimated_calls==1
+        assert (r.summary.reported_usd ?? 0.0)==0.5 && r.items[0].name=="pilot"
+        assert fmt(r.summary.estimated_usd ?? 0.0,6)=="0.000310"
+        assert fmt(r.summary.cost_usd ?? 0.0,6)=="0.500310"
+        let _=change_ai_rate("app",v,130,true)?
+        let next=ai_usage("app",w,AiQuery {})?
+        assert next.summary.estimated_usd.is_none() && next.summary.unpriced_calls==2 && (next.summary.cost_usd ?? 0.0)==0.5
+    }
+}
+
+test "audit warns about historical AI content without echoing values" {
+    provide {std.sys.Host,sql.sqlite.Memory} {
+        migrate()?
+        record([Signal {attrs:r#"{"gen_ai.prompt":"legacy-private","gen_ai.completion":"[redacted]"}"#,..ai_model_span(120,1)}])?
+        let audit=SetupAudit {project:"app",window:Window {start:100,end:200},as_of_ms:200,background_paused:false}
+        audit_privacy(mut audit)?
+        assert audit.findings.len()==1 && audit.findings[0].code=="ai_payload"
+        assert !std.json.encode(audit).contains("legacy-private")
+        assert define_ingest_rule("app",audit.findings[0].next.arguments)?.attr_key=="gen_ai.prompt"
+    }
+}

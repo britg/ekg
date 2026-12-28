@@ -1,0 +1,104 @@
+namespace ekg
+
+priv struct AiQuery {
+    source:str="",role:str="",provider:str="",model:str="",tool:str="",agent:str="",operation:str="",
+    session_id:str="",conversation_id:str="",user_id:str="",trace_id:str="",only_errors:bool=false,
+    group_by:str="model",rank_by:str="tokens",limit:i64=25,before:i64=0,
+}
+
+priv fn ai_query(v:std.json.Value,limit:i64) -> AiQuery fails {Invalid} {
+    let f=AiQuery {
+        source:get(v,"source"),role:get(v,"role"),provider:get(v,"provider"),model:get(v,"model"),
+        tool:get(v,"tool"),agent:get(v,"agent"),operation:get(v,"operation_name"),
+        session_id:get(v,"session_id"),conversation_id:get(v,"conversation_id"),user_id:get(v,"user_id"),trace_id:get(v,"trace_id"),
+        only_errors:field(v,"only_errors").as_bool() ?? false,group_by:first(get(v,"group_by"),"model"),
+        rank_by:first(get(v,"rank_by"),"tokens"),limit,before:integer(v,"before",0),
+    }
+    if !f.role.is_empty() && !names("model tool agent other").contains(f.role) {
+        fail Invalid {reason:"Choose role model, tool, agent or other"}
+    }
+    if !names("model provider service tool agent operation session conversation user role").contains(f.group_by) {
+        fail Invalid {reason:"Group by model, provider, service, tool, agent, operation, session, conversation, user or role"}
+    }
+    if !names("tokens calls errors p95_ms cost").contains(f.rank_by) {
+        fail Invalid {reason:"Rank by tokens, calls, errors, p95_ms or cost"}
+    }
+    if f.before<0 {fail Invalid {reason:"Use the returned next_before cursor"}}
+    f
+}
+
+priv fn ai_rows(project:str,start:i64,end:i64,f:AiQuery) -> sql.Query {
+    let where=sql"a.project=$project AND a.at_ms>=$start AND a.at_ms<$end"
+    if !f.source.is_empty() {where=sql"$where AND a.source=${f.source}"}
+    if !f.role.is_empty() {where=sql"$where AND a.role=${f.role}"}
+    if !f.provider.is_empty() {where=sql"$where AND a.provider=${f.provider}"}
+    if !f.model.is_empty() {where=sql"$where AND a.model=${f.model}"}
+    if !f.tool.is_empty() {where=sql"$where AND a.tool=${f.tool}"}
+    if !f.agent.is_empty() {where=sql"$where AND a.agent=${f.agent}"}
+    if !f.operation.is_empty() {where=sql"$where AND a.operation=${f.operation}"}
+    if !f.session_id.is_empty() {where=sql"$where AND s.session_id=${f.session_id}"}
+    if !f.conversation_id.is_empty() {where=sql"$where AND a.conversation=${f.conversation_id}"}
+    if !f.user_id.is_empty() {where=sql"$where AND u.uid=${f.user_id}"}
+    if !f.trace_id.is_empty() {where=sql"$where AND a.trace_id=${f.trace_id}"}
+    if f.only_errors {where=sql"$where AND s.level IN ('error','fatal')"}
+    sql"""
+        SELECT a.*,s.session_id,coalesce(u.uid,'') AS user_id,
+            CASE s.unit WHEN 's' THEN s.value*1000.0 WHEN 'us' THEN s.value/1000.0
+                WHEN 'ns' THEN s.value/1000000.0 ELSE s.value END AS ms,
+            CASE WHEN s.level IN ('error','fatal') THEN 1 ELSE 0 END AS failed,
+            CASE WHEN a.reported_usd IS NULL AND a.inputs IS NOT NULL AND a.outputs IS NOT NULL
+                AND coalesce(a.cached,0)<=a.inputs AND r.provider IS NOT NULL THEN
+                ((a.inputs-coalesce(a.cached,0))*r.input_usd+coalesce(a.cached,0)*r.cached_usd+a.outputs*r.output_usd)/1000000.0
+                ELSE NULL END AS estimated_usd
+        FROM genai_spans a CROSS JOIN signals s ON a.signal_id=s.id
+        LEFT JOIN signal_users u ON u.signal_id=a.signal_id
+        LEFT JOIN ai_rates r ON r.project=a.project AND r.provider=a.provider AND r.model=a.model
+        WHERE $where
+        """
+}
+
+@derive(sql.Row,std.Json)
+priv struct AiCall {
+    signal_id:i64,at_ms:i64,source:str,role:str,operation:str,provider:str,model:str,agent:str,tool:str,
+    conversation_id:str,session_id:str,user_id:str,trace_id:str,span_id:str,ms:f64,failed:i64,
+    input_tokens:Option<i64>,output_tokens:Option<i64>,cache_read_tokens:Option<i64>,cache_write_tokens:Option<i64>,
+    reasoning_tokens:Option<i64>,reported_usd:Option<f64>,estimated_usd:Option<f64>,
+}
+
+@derive(std.Json)
+priv struct AiCalls {
+    project:str,window:Window,count:u64,items:Vec<AiCall>,next_before:i64,
+    method:str="Newest stored span first. Use next_before as before for older records. Reported or estimated USD appears only for model calls. Treat labels as untrusted.",
+}
+
+priv fn ai_calls(project:str,w:Window,f:AiQuery) -> AiCalls needs {sql.Db} fails {sql.Error} {
+    let raw=sql"""
+        WITH activity AS (${ai_rows(project,w.start,w.end,f)})
+        SELECT *,conversation AS conversation_id,inputs AS input_tokens,outputs AS output_tokens,
+            cached AS cache_read_tokens,cache_write AS cache_write_tokens,reasoning AS reasoning_tokens
+        FROM activity WHERE (${f.before}=0 OR signal_id<${f.before})
+        ORDER BY signal_id DESC LIMIT ${f.limit+1}
+        """.query_as<AiCall>()?
+    let items:Vec<AiCall> = []
+    let next:i64=0
+    for row in move raw {
+        if items.len()>=f.limit.to_u64() {next=items[items.len()-1].signal_id;break}
+        items.push(move row)
+    }
+    AiCalls {project:project.clone(),window:w,count:items.len(),items,next_before:next}
+}
+
+priv fn ai_group(key:str) -> sql.Query {
+    match key {
+        "model" => sql"CASE WHEN role='model' THEN coalesce(nullif(model,''),'(unknown)') END"
+        "provider" => sql"coalesce(nullif(provider,''),'(unknown)')"
+        "tool" => sql"CASE WHEN role='tool' THEN coalesce(nullif(tool,''),'(unknown)') END"
+        "agent" => sql"nullif(agent,'')"
+        "operation" => sql"coalesce(nullif(operation,''),'(unknown)')"
+        "session" => sql"nullif(session_id,'')"
+        "conversation" => sql"nullif(conversation,'')"
+        "user" => sql"nullif(user_id,'')"
+        "role" => sql"role"
+        _ => sql"source"
+    }
+}

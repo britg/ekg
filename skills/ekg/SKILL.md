@@ -64,6 +64,8 @@ Check `ekg_releases` and `ekg_release_report` for version comparisons within one
 
 Use `ekg_slos_list` and `ekg_slo_get` to inspect rolling budgets, sample coverage, paired burn rates and missed requests. Check `ekg_slo_preview` against observed traffic before saving a goal. A hold or missing sample does not show recovery.
 
+For GenAI apps, use `ekg_ai_usage` by model and tool, compare `complete_usage_calls`, `unpriced_calls`, reported and estimated USD. Inspect `ekg_ai_calls` for failed tools and follow the trace, conversation and session IDs. Keep prompt capture off. Only change rates after confirmation. Current rates also recalculate historical estimates.
+
 Preview threshold rules with `ekg_rule_preview` using the intended source, signal_name, campaign and attributes. If authorized, create a rule and choose an existing alert destination. Use a scoped, time-limited silence for planned maintenance. Review recorded incidents even when notifications were muted.
 
 For social notifications, read `ekg_alert_routes_list`. The `topics` array on `ekg_alert_route_add` replaces existing choices. Confirm the complete list and channel with the owner, including any retained `incidents`. Add `publishing` for failed or uncertain deliveries, `auth` for credential warnings on a different channel, and `inbox` for new message counts. Review `ekg_alert_history` by topic and account. Verify an uncertain post on the remote account before reconciling it.
