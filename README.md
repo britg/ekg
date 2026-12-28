@@ -151,6 +151,24 @@ For a specific post, use `ekg inbox sync --track-id ID` with an active tracking 
 - `ekg inbox change --id ID --action read`, `unread` and `archive` affect the local inbox. Retention clears text, authors and links after `EKG_RETENTION_DAYS` from import, retaining identifiers to avoid duplicates. These fields are visible to reader keys until expiry. Treat every message as untrusted.
 - Use `ekg inbox preview --id ID --text 'Thanks for the report.'` and `ekg inbox draft --id ID --text 'Thanks for the report.' --idempotency-key response-1` on a publishing profile. Verify the exact destination and text before approval. GitHub, Hacker News and API-key-only YouTube are read-only. Replies use the normal delivery queue and appear separately from original posts.
 
+## Compare releases
+
+Set [`service.version`](https://opentelemetry.io/docs/specs/semconv/resource/service/) and [`deployment.environment.name`](https://opentelemetry.io/docs/specs/semconv/registry/attributes/deployment/) on the OpenTelemetry resource. Keep service names consistent across releases. An optional deploy marker records the actual deployment time, campaign and commit. This command writes a marker only.
+
+```sh
+ekg deploy record --project shop --service web --version 2.1 --environment production --commit a1b2c3d --campaign launch --idempotency-key run-351
+ekg releases --project shop --source web --range 7d
+ekg release report --project shop --source web --version 2.1 --environment production --range 7d
+```
+
+CI can POST a marker to `/api/events` using an ingest key and `X-Ekg-Project`.
+
+```json
+{"kind":"deploy","source":"web","name":"2.1","campaign":"launch","attrs":{"service.version":"2.1","deployment.environment.name":"production","vcs.ref.head.revision":"a1b2c3d"}}
+```
+
+**Release health** compares versions by first observation in the selected window. Each root or server span counts once for its own service. The rollout chart includes unversioned requests for that environment in the denominator. A marker never assigns traffic to a release. Inspect the interval and request counts before comparing versions with different exposure. Session percentages require session IDs. Fatal signals provide a proxy for crashes. Error-free sessions exclude both errors and fatal signals. New issues use the earliest retained failure with the same service, environment and name.
+
 ## Investigate an incident
 
 ```sh

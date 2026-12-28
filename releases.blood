@@ -1,0 +1,95 @@
+namespace ekg
+
+@derive(sql.Row,std.Json)
+priv struct ReleaseHealth {
+    source:str, environment:str, version:str, first_seen_ms:i64, last_seen_ms:i64,
+    deployments:i64, deployed_ms:i64, commit:str, campaign:str,
+    requests:i64, failed:i64, p95_ms:Option<f64>, error_pct:Option<f64>, slow_trace_id:str,
+    sessions:i64, error_free_sessions_pct:Option<f64>, crash_free_sessions_pct:Option<f64>,
+    errors:i64, issues:i64, new_issues:i64, regressed_issues:i64, error_trace_id:str,
+    events:i64, pageviews:i64,
+    previous_version:str, previous_requests:Option<i64>, previous_error_pct:Option<f64>, previous_p95_ms:Option<f64>,
+    delta_error_points:Option<f64>, delta_p95_pct:Option<f64>,
+}
+
+priv fn release_inlet() -> sql.Query {
+    sql"""
+        kind='span' AND (parent_id='' OR json_extract(attrs,'$$."otel.span.kind"') IN (2,'2','SPAN_KIND_SERVER','server'))
+        """
+}
+
+priv fn releases(project:str,w:Window,source:str,environment:str,version:str,limit:i64)
+    -> Vec<ReleaseHealth> needs { sql.Db } fails { sql.Error } {
+    let scope=sql"project=$project AND at_ms>=${w.start} AND at_ms<${w.end}"
+    if !source.is_empty() { scope=sql"$scope AND source=$source" }
+    if !environment.is_empty() { scope=sql"$scope AND ${release_environment()}=$environment" }
+    // Keep errors at their native service and group. A child database span
+    // belongs to its service, but is never another incoming request.
+    sql"""
+      WITH tagged AS (
+        SELECT id,source,${release_version()} AS version,${release_environment()} AS environment,at_ms,kind,level,
+               CASE WHEN ${release_inlet()} THEN 1 ELSE 0 END AS request,
+               CASE WHEN level IN ('error','fatal') THEN 1 ELSE 0 END AS failed,
+               CASE WHEN level IN ('error','fatal') THEN name ELSE '' END AS issue,
+               CASE WHEN kind='deploy' THEN CAST(json_extract(attrs,'$$."vcs.ref.head.revision"') AS TEXT) END AS revision,
+               session_id,trace_id,value,campaign
+        FROM signals WHERE $scope AND (kind='deploy' OR instr(attrs,'"service.version"')>0)
+      ), samples AS (
+        SELECT * FROM tagged WHERE length(version) BETWEEN 1 AND 256 AND length(environment)<=128
+      ), requests AS (
+        SELECT *,row_number() OVER (PARTITION BY source,environment,version ORDER BY value,id) AS r,
+                 count(*) OVER (PARTITION BY source,environment,version) AS n
+        FROM samples WHERE request=1
+      ), durations AS (
+        SELECT source,environment,version,max(value) FILTER (WHERE r=(95*n+99)/100) AS p95_ms,
+               max(trace_id) FILTER (WHERE r=n) AS slow_trace_id
+        FROM requests GROUP BY source,environment,version
+      ), marks AS (
+        SELECT source,environment,version,revision,campaign,at_ms,
+               row_number() OVER (PARTITION BY source,environment,version ORDER BY at_ms DESC,id DESC) AS recent
+        FROM samples WHERE kind='deploy'
+      ), earliest AS (
+        SELECT source,${release_environment()} AS environment,name,min(at_ms) AS first_ms
+        FROM signals WHERE project=$project AND at_ms<${w.end} AND level IN ('error','fatal')
+          AND ($source='' OR source=$source) GROUP BY 1,2,3
+      ), failures AS (
+        SELECT source,environment,version,issue,min(at_ms) AS first_ms,max(at_ms) AS last_ms,max(id) AS last_id
+        FROM samples WHERE failed=1 GROUP BY source,environment,version,issue
+      ), triage AS (
+        SELECT f.source,f.environment,f.version,count(*) AS issues,
+          count(*) FILTER (WHERE f.first_ms=b.first_ms) AS new_issues,
+          count(*) FILTER (WHERE x.state='resolved' AND f.last_ms>x.changed_ms AND f.last_id>x.through_id) AS regressed_issues
+        FROM failures f JOIN earliest b ON b.source=f.source AND b.environment=f.environment AND b.name=f.issue
+        LEFT JOIN issue_states x ON x.project=$project AND x.source=f.source AND x.name=f.issue
+        GROUP BY f.source,f.environment,f.version
+      ), stats AS (
+        SELECT source,environment,version,min(at_ms) AS first_seen_ms,max(at_ms) AS last_seen_ms,
+            count(*) FILTER (WHERE kind='deploy') AS deployments,sum(request) AS requests,
+            sum(failed*request) AS failed,100.0*sum(failed*request)/nullif(sum(request),0) AS error_pct,
+            count(DISTINCT nullif(session_id,'')) AS sessions,
+            count(DISTINCT nullif(session_id,'')) FILTER (WHERE failed=1) AS affected,
+            count(DISTINCT nullif(session_id,'')) FILTER (WHERE level='fatal') AS crashed,
+            sum(failed) AS errors,coalesce(max(trace_id) FILTER (WHERE failed=1),'') AS error_trace_id,
+            count(*) FILTER (WHERE kind='pageview') AS pageviews,count(*) FILTER (WHERE kind='event') AS events
+        FROM samples GROUP BY source,environment,version
+      ), summary AS (
+        SELECT s.*,d.p95_ms,coalesce(d.slow_trace_id,'') AS slow_trace_id,
+          coalesce(m.revision,'') AS "commit",coalesce(m.campaign,'') AS campaign,coalesce(m.at_ms,0) AS deployed_ms,
+          100.0*(s.sessions-s.affected)/nullif(s.sessions,0) AS error_free_sessions_pct,
+          100.0*(s.sessions-s.crashed)/nullif(s.sessions,0) AS crash_free_sessions_pct,
+          coalesce(t.issues,0) AS issues,coalesce(t.new_issues,0) AS new_issues,coalesce(t.regressed_issues,0) AS regressed_issues
+        FROM stats s LEFT JOIN durations d USING (source,environment,version)
+        LEFT JOIN triage t USING (source,environment,version)
+        LEFT JOIN marks m ON s.source=m.source AND s.environment=m.environment AND s.version=m.version AND m.recent=1
+      ), baseline AS (
+        SELECT *,coalesce(lag(version) OVER earlier,'') AS previous_version,
+            lag(requests) OVER earlier AS previous_requests,lag(error_pct) OVER earlier AS previous_error_pct,
+            lag(p95_ms) OVER earlier AS previous_p95_ms
+        FROM summary WINDOW earlier AS (PARTITION BY source,environment ORDER BY first_seen_ms,version)
+      )
+      SELECT *,error_pct-previous_error_pct AS delta_error_points,
+        100.0*(p95_ms-previous_p95_ms)/nullif(previous_p95_ms,0) AS delta_p95_pct
+      FROM baseline WHERE $version='' OR version=$version
+      ORDER BY first_seen_ms DESC,last_seen_ms DESC,source,environment,version DESC LIMIT $limit
+      """.query_as<ReleaseHealth>()?
+}
