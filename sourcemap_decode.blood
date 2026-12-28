@@ -1,0 +1,761 @@
+namespace ekg
+
+// Native ECMA-426 (Source Map v3) decoder, validator, and bounded single-pass
+// batch position resolver. Pure Blood: zero filesystem, OS path, or network calls.
+//
+// Primary format references:
+// - ECMA-426 published standard: https://426.ecma-international.org/
+// - TC39 live specification:     https://tc39.es/ecma426/
+// - Specification repository:    https://github.com/tc39/ecma426
+
+priv const SOURCEMAP_MAX_RAW_BYTES: u64 = 16_777_216
+priv const SOURCEMAP_MAX_MAPPINGS_BYTES: u64 = 4_194_304
+priv const SOURCEMAP_MAX_SOURCES: u64 = 16_384
+priv const SOURCEMAP_MAX_NAMES: u64 = 131_072
+priv const SOURCEMAP_MAX_RAW_SOURCE_BYTES: u64 = 2048
+priv const SOURCEMAP_MAX_SOURCE_BYTES: u64 = 512
+priv const SOURCEMAP_MAX_NAME_BYTES: u64 = 512
+priv const SOURCEMAP_MAX_TOTAL_STRINGS_BYTES: u64 = 4_194_304
+priv const SOURCEMAP_MAX_LINES: u64 = 1_000_000
+priv const SOURCEMAP_MAX_SEGMENTS: u64 = 2_000_000
+priv const SOURCEMAP_MAX_BATCH: u64 = 20
+
+// ECMA-426 Base64-VLQ values are restricted to 32-bit signed integers.
+priv const SOURCEMAP_I32_MIN: i64 = -2_147_483_648
+priv const SOURCEMAP_I32_MAX: i64 = 2_147_483_647
+priv const SOURCEMAP_MAX_ONE_BASED: u64 = 2_147_483_648
+
+@derive(Copy, Eq, Show)
+priv enum SourceMapError {
+    TooLarge,
+    InvalidJson,
+    UnsupportedVersion,
+    UnsupportedIndexMap,
+    MissingField,
+    DuplicateField,
+    InvalidField,
+    InvalidMappings,
+    SegmentBounds,
+    BatchTooLarge,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct SlimSourceMap {
+    version: u64,
+    file: str = "",
+    sources: Vec<str> = [],
+    names: Vec<str> = [],
+    mappings: str = "",
+    line_count: u64 = 0,
+    segment_count: u64 = 0,
+}
+
+// 1-based generated position from a JS stack frame (UTF-16 column).
+// A missing column (.None) or 0 line/column safely resolves to unmapped (.None).
+@derive(Copy, Eq, Show, std.Json)
+priv struct SourceMapQuery {
+    line: u64,
+    column: Option<u64> = .None,
+}
+
+// 1-based original source position (UTF-16 column).
+@derive(Eq, Show, std.Json)
+priv struct SourceMapLocation {
+    source: str,
+    line: u64,
+    column: u64,
+    name: Option<str> = .None,
+}
+
+@derive(Copy)
+priv struct SourceMapStats {
+    line_count: u64,
+    segment_count: u64,
+}
+
+priv fn sourcemap_error_message(err: SourceMapError) -> str {
+    match err {
+        .TooLarge => "source map exceeds size or entry limits"
+        .InvalidJson => "source map is not valid RFC 8259 JSON"
+        .UnsupportedVersion => "source map version must be 3"
+        .UnsupportedIndexMap => "indexed source maps (sections) are not supported"
+        .MissingField => "source map is missing a required field (version, sources, or mappings)"
+        .DuplicateField => "source map contains a duplicate standard field"
+        .InvalidField => "source map field has an invalid type or value"
+        .InvalidMappings => "source map mappings contain invalid or truncated Base64-VLQ"
+        .SegmentBounds => "source map segment violates 32-bit integer, field-count, or index bounds"
+        .BatchTooLarge => "batch resolution exceeds maximum query limit"
+    }
+}
+
+priv fn sourcemap_has_control_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7F { return true }
+    }
+    false
+}
+
+priv fn sourcemap_sanitize_name(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(std.num.min(raw.len(), SOURCEMAP_MAX_NAME_BYTES))
+    let trimmed = raw.trim()
+    let capped = if trimmed.len() <= SOURCEMAP_MAX_NAME_BYTES {
+        trimmed
+    } else {
+        trimmed[0..trimmed.floor_char_boundary(SOURCEMAP_MAX_NAME_BYTES)].clone()
+    }
+    for i in 0..capped.len() {
+        let b = capped.byte(i)
+        if b < 0x20 || b == 0x7F { continue }
+        out.push_byte(b)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn sourcemap_is_scheme_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.'
+}
+
+// Finds index of "://" if s begins with a valid URI scheme.
+priv fn sourcemap_scheme_sep(s: str) -> Option<u64> {
+    if s.len() < 4 || !std.text.is_ascii_alpha(s.byte(0)) { return .None }
+    let i: u64 = 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == ':' {
+            if i + 2 < s.len() && s.byte(i + 1) == '/' && s.byte(i + 2) == '/' {
+                return .Some(i)
+            }
+            return .None
+        }
+        if !sourcemap_is_scheme_char(b) { return .None }
+        i += 1
+    }
+    .None
+}
+
+// Detects opaque non-hierarchical schemes like "data:", "javascript:", "blob:", "about:".
+priv fn sourcemap_is_opaque_scheme(s: str) -> bool {
+    if s.len() < 3 || !std.text.is_ascii_alpha(s.byte(0)) { return false }
+    let i: u64 = 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == ':' {
+            // Single letter followed by ':' is a Windows drive letter (e.g. C:/...), not an opaque scheme.
+            if i == 1 { return false }
+            if i + 2 < s.len() && s.byte(i + 1) == '/' && s.byte(i + 2) == '/' { return false }
+            let scheme = std.text.ascii_lower_str(s[0..i].clone())
+            return scheme == "data" || scheme == "javascript" || scheme == "blob" || scheme == "about"
+        }
+        if !sourcemap_is_scheme_char(b) { return false }
+        i += 1
+    }
+    false
+}
+
+priv fn sourcemap_strip_query_fragment(s: str) -> str {
+    let end = s.len()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    s[0..end].clone()
+}
+
+priv fn sourcemap_normalize_slashes(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b == 92 { 47 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn sourcemap_is_drive_segment(seg: str) -> bool {
+    seg.len() == 2 && std.text.is_ascii_alpha(seg.byte(0)) && seg.byte(1) == ':'
+}
+
+// Pure relative source path sanitizer: combines optional sourceRoot, strips URI
+// schemes/authorities/query/fragment/drive prefixes, normalizes backslashes,
+// collapses "." and ".." without escaping root, and rejects control bytes.
+priv fn sourcemap_sanitize_source(source_root: str, raw_source: str) -> str {
+    let raw = raw_source.trim()
+    if raw.is_empty() || sourcemap_has_control_byte(raw) { return "" }
+    let root = source_root.trim()
+    if sourcemap_has_control_byte(root) { return "" }
+
+    let combined = if root.is_empty() || sourcemap_scheme_sep(raw).is_some() || sourcemap_is_opaque_scheme(raw) {
+        raw
+    } else if root.ends_with("/") || root.ends_with("\\") || raw.starts_with("/") || raw.starts_with("\\") {
+        "$root$raw"
+    } else {
+        "$root/$raw"
+    }
+
+    let path = sourcemap_normalize_slashes(sourcemap_strip_query_fragment(combined))
+    if sourcemap_is_opaque_scheme(path) { return "" }
+
+    // Strip up to 3 leading "<scheme>://<authority>/" wrappers (handles nested
+    // bundler schemes such as rsc://.../webpack-internal:///./app/page.tsx).
+    let stripped = path
+    for _ in 0..3 {
+        let .Some(colon) = sourcemap_scheme_sep(stripped) else { break }
+        let after = colon + 3
+        if after >= stripped.len() { return "" }
+        let slash = stripped.find_from("/", after) ?? return ""
+        stripped = stripped[slash + 1..stripped.len()].clone()
+    }
+
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while i < stripped.len() {
+        while i < stripped.len() && stripped.byte(i) == '/' { i += 1 }
+        if i >= stripped.len() { break }
+        let start = i
+        while i < stripped.len() && stripped.byte(i) != '/' { i += 1 }
+        let seg = stripped[start..i]
+        if seg == "." { continue }
+        if seg == ".." {
+            if !parts.is_empty() {
+                let _ = parts.pop() ?? ""
+            }
+            continue
+        }
+        if parts.is_empty() && sourcemap_is_drive_segment(seg) { continue }
+        parts.push(seg.clone())
+    }
+
+    if parts.is_empty() { return "" }
+    let joined = std.text.join(parts, "/")
+    if joined.len() <= SOURCEMAP_MAX_SOURCE_BYTES { return joined }
+    joined[0..joined.floor_char_boundary(SOURCEMAP_MAX_SOURCE_BYTES)].clone()
+}
+
+// Strip optional XSSI protection prefix ")]}'\n" or ")]}'\r\n".
+priv fn sourcemap_strip_xssi(raw: [u8]) -> [u8] {
+    if raw.len >= 5 && raw[0] == ')' && raw[1] == ']' && raw[2] == '}' && raw[3] == 39 {
+        if raw[4] == 10 { return raw[5..raw.len] }
+        if raw.len >= 6 && raw[4] == 13 && raw[5] == 10 { return raw[6..raw.len] }
+    }
+    raw
+}
+
+priv fn vlq_b64_digit(b: u8) -> i64 {
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_i64() }
+    if b >= 'a' && b <= 'z' { return (b - 'a').to_i64() + 26 }
+    if b >= '0' && b <= '9' { return (b - '0').to_i64() + 52 }
+    if b == '+' { return 62 }
+    if b == '/' { return 63 }
+    -1
+}
+
+// Decode one ECMA-426 Base64-VLQ signed 32-bit integer starting at `pos`.
+// Per ECMA-426: sign bit is bit 0 of the first sextet, continuation bit is bit 5,
+// values are limited to 32-bit signed integers (sign=1 with magnitude=0 => -2147483648).
+priv fn vlq_decode_one(bytes: [u8], mut pos: u64, end: u64) -> i64 fails { SourceMapError } {
+    if pos >= end { fail .InvalidMappings }
+    let d0 = vlq_b64_digit(bytes[pos])
+    if d0 < 0 { fail .InvalidMappings }
+    pos += 1
+
+    let cont = (d0 & 32) != 0
+    let negative = (d0 & 1) != 0
+    let mag: u64 = ((d0 >> 1) & 15).to_u64()
+    let shift: u64 = 4
+
+    while cont {
+        if pos >= end { fail .InvalidMappings }
+        let d = vlq_b64_digit(bytes[pos])
+        if d < 0 { fail .InvalidMappings }
+        pos += 1
+
+        let chunk: u64 = (d & 31).to_u64()
+        cont = (d & 32) != 0
+        if shift > 29 { fail .SegmentBounds }
+        if shift == 29 && (cont || chunk > 3) { fail .SegmentBounds }
+        mag = mag | (chunk << shift)
+        shift += 5
+    }
+
+    if negative {
+        if mag == 0 { return SOURCEMAP_I32_MIN }
+        return -(mag.to_i64())
+    }
+    mag.to_i64()
+}
+
+priv fn sourcemap_add_nonneg_i32(base: i64, delta: i64, upper_inclusive: i64) -> i64 fails { SourceMapError } {
+    let next = base + delta
+    if next < 0 || next > upper_inclusive { fail .SegmentBounds }
+    next
+}
+
+// Full single-pass validation of a mappings string against sources/names bounds.
+priv fn sourcemap_validate_mappings(
+    mappings: str,
+    sources_len: u64,
+    names_len: u64,
+) -> SourceMapStats fails { SourceMapError } {
+    if mappings.len() > SOURCEMAP_MAX_MAPPINGS_BYTES { fail .TooLarge }
+    if mappings.is_empty() {
+        return SourceMapStats { line_count: 0, segment_count: 0 }
+    }
+
+    let bytes = std.bytes.of_str(mappings)
+    let view = bytes.view_of()
+    let n = view.len
+    let max_src: i64 = sources_len.to_i64() - 1
+    let max_name: i64 = names_len.to_i64() - 1
+
+    let line_count: u64 = 1
+    let segment_count: u64 = 0
+    let gen_col: i64 = 0
+    let src_idx: i64 = 0
+    let orig_line: i64 = 0
+    let orig_col: i64 = 0
+    let name_idx: i64 = 0
+
+    let pos: u64 = 0
+    while pos < n {
+        let b = view[pos]
+        if b == ';' {
+            line_count += 1
+            if line_count > SOURCEMAP_MAX_LINES { fail .TooLarge }
+            gen_col = 0
+            pos += 1
+            continue
+        }
+        if b == ',' {
+            segment_count += 1
+            if segment_count > SOURCEMAP_MAX_SEGMENTS { fail .TooLarge }
+            pos += 1
+            continue
+        }
+
+        // Find end of this segment (next ',' or ';' or EOF).
+        let seg_end = pos
+        while seg_end < n && view[seg_end] != ',' && view[seg_end] != ';' {
+            seg_end += 1
+        }
+
+        segment_count += 1
+        if segment_count > SOURCEMAP_MAX_SEGMENTS { fail .TooLarge }
+
+        let fields: u64 = 0
+        while pos < seg_end {
+            let delta = vlq_decode_one(view, mut pos, seg_end)?
+            fields += 1
+            if fields == 1 {
+                gen_col = sourcemap_add_nonneg_i32(gen_col, delta, SOURCEMAP_I32_MAX)?
+            } else if fields == 2 {
+                if max_src < 0 { fail .SegmentBounds }
+                src_idx = sourcemap_add_nonneg_i32(src_idx, delta, max_src)?
+            } else if fields == 3 {
+                orig_line = sourcemap_add_nonneg_i32(orig_line, delta, SOURCEMAP_I32_MAX)?
+            } else if fields == 4 {
+                orig_col = sourcemap_add_nonneg_i32(orig_col, delta, SOURCEMAP_I32_MAX)?
+            } else if fields == 5 {
+                if max_name < 0 { fail .SegmentBounds }
+                name_idx = sourcemap_add_nonneg_i32(name_idx, delta, max_name)?
+            } else {
+                fail .SegmentBounds
+            }
+        }
+
+        if fields != 1 && fields != 4 && fields != 5 {
+            fail .SegmentBounds
+        }
+
+        if pos < n && view[pos] == ',' {
+            pos += 1
+        }
+    }
+
+    SourceMapStats { line_count, segment_count }
+}
+
+priv fn sourcemap_decode_sources_array(
+    mut arr: std.json.Cursor,
+    mut total_str_bytes: u64,
+) -> Vec<Option<str>> fails { SourceMapError } {
+    let out: Vec<Option<str>> = []
+    while true {
+        let elem = try { arr.next_elem()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+        let .Some(item) = elem else { break }
+        if out.len() >= SOURCEMAP_MAX_SOURCES { fail .TooLarge }
+        let kind = try { item.kind()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+        match kind {
+            .Null => out.push(.None)
+            .Str => {
+                let raw_s = try { item.as_str_raw()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+                if raw_s.len > SOURCEMAP_MAX_RAW_SOURCE_BYTES * 6 { fail .TooLarge }
+                let s = try { item.as_str()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+                if s.len() > SOURCEMAP_MAX_RAW_SOURCE_BYTES { fail .TooLarge }
+                total_str_bytes += s.len()
+                if total_str_bytes > SOURCEMAP_MAX_TOTAL_STRINGS_BYTES { fail .TooLarge }
+                out.push(.Some(move s))
+            }
+            _ => fail .InvalidField
+        }
+    }
+    out
+}
+
+priv fn sourcemap_decode_names_array(
+    mut arr: std.json.Cursor,
+    mut total_str_bytes: u64,
+) -> Vec<str> fails { SourceMapError } {
+    let out: Vec<str> = []
+    while true {
+        let elem = try { arr.next_elem()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+        let .Some(item) = elem else { break }
+        if out.len() >= SOURCEMAP_MAX_NAMES { fail .TooLarge }
+        let kind = try { item.kind()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+        if !(kind is .Str) { fail .InvalidField }
+        let raw_s = try { item.as_str_raw()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+        if raw_s.len > SOURCEMAP_MAX_NAME_BYTES * 6 { fail .TooLarge }
+        let s = try { item.as_str()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+        if s.len() > SOURCEMAP_MAX_NAME_BYTES * 2 { fail .TooLarge }
+        let clean = sourcemap_sanitize_name(s)
+        total_str_bytes += clean.len()
+        if total_str_bytes > SOURCEMAP_MAX_TOTAL_STRINGS_BYTES { fail .TooLarge }
+        out.push(move clean)
+    }
+    out
+}
+
+// Decode and validate a raw Source Map v3 JSON byte slice into a SlimSourceMap.
+// Strips `sourcesContent` (and any unknown metadata) in-place without allocating it.
+priv fn sourcemap_decode_bytes(raw: [u8]) -> SlimSourceMap fails { SourceMapError } {
+    if raw.len == 0 { fail .InvalidJson }
+    if raw.len > SOURCEMAP_MAX_RAW_BYTES { fail .TooLarge }
+
+    let slice = sourcemap_strip_xssi(raw)
+    let cursor = std.json.Cursor.new(slice)
+    let root_kind = try { cursor.kind()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+    if !(root_kind is .Object) { fail .InvalidJson }
+
+    let has_version = false
+    let has_sources = false
+    let has_mappings = false
+    let has_names = false
+    let has_source_root = false
+    let has_file = false
+
+    let version: u64 = 0
+    let source_root = ""
+    let file_raw = ""
+    let raw_sources: Vec<Option<str>> = []
+    let names: Vec<str> = []
+    let mappings = ""
+    let total_str_bytes: u64 = 0
+
+    while true {
+        let member = try { cursor.next_field()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+        let .Some(f) = member else { break }
+
+        if f.key_eq("version") {
+            if has_version { fail .DuplicateField }
+            has_version = true
+            let k = try { f.value.kind()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+            if !(k is .Number) { fail .InvalidField }
+            version = try { f.value.as_u64()? } catch { std.json.Bad { .. } => fail .UnsupportedVersion }
+            if version != 3 { fail .UnsupportedVersion }
+        } else if f.key_eq("sections") {
+            fail .UnsupportedIndexMap
+        } else if f.key_eq("sources") {
+            if has_sources { fail .DuplicateField }
+            has_sources = true
+            let k = try { f.value.kind()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+            if !(k is .Array) { fail .InvalidField }
+            let arr = f.value
+            raw_sources = sourcemap_decode_sources_array(mut arr, mut total_str_bytes)?
+        } else if f.key_eq("sourceRoot") {
+            if has_source_root { fail .DuplicateField }
+            has_source_root = true
+            let k = try { f.value.kind()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+            match k {
+                .Null => {}
+                .Str => {
+                    let raw_s = try { f.value.as_str_raw()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+                    if raw_s.len > SOURCEMAP_MAX_RAW_SOURCE_BYTES * 6 { fail .TooLarge }
+                    let s = try { f.value.as_str()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+                    if s.len() > SOURCEMAP_MAX_RAW_SOURCE_BYTES { fail .TooLarge }
+                    source_root = move s
+                }
+                _ => fail .InvalidField
+            }
+        } else if f.key_eq("names") {
+            if has_names { fail .DuplicateField }
+            has_names = true
+            let k = try { f.value.kind()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+            if !(k is .Array) { fail .InvalidField }
+            let arr = f.value
+            names = sourcemap_decode_names_array(mut arr, mut total_str_bytes)?
+        } else if f.key_eq("mappings") {
+            if has_mappings { fail .DuplicateField }
+            has_mappings = true
+            let k = try { f.value.kind()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+            if !(k is .Str) { fail .InvalidField }
+            let raw_m = try { f.value.as_str_raw()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+            if raw_m.len > SOURCEMAP_MAX_MAPPINGS_BYTES * 2 { fail .TooLarge }
+            let m = try { f.value.as_str()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+            if m.len() > SOURCEMAP_MAX_MAPPINGS_BYTES { fail .TooLarge }
+            mappings = move m
+        } else if f.key_eq("file") {
+            if has_file { fail .DuplicateField }
+            has_file = true
+            let k = try { f.value.kind()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+            match k {
+                .Null => {}
+                .Str => {
+                    let raw_s = try { f.value.as_str_raw()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+                    if raw_s.len > SOURCEMAP_MAX_RAW_SOURCE_BYTES * 6 { fail .TooLarge }
+                    let s = try { f.value.as_str()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+                    if s.len() > SOURCEMAP_MAX_RAW_SOURCE_BYTES { fail .TooLarge }
+                    file_raw = move s
+                }
+                _ => fail .InvalidField
+            }
+        }
+        // `sourcesContent` and all other optional/extension fields are already
+        // RFC 8259 validated and skipped with zero heap allocation by Cursor.next_field.
+    }
+
+    if !cursor.at_end() { fail .InvalidJson }
+    if !has_version || !has_sources || !has_mappings { fail .MissingField }
+
+    let sources: Vec<str> = Vec.with_capacity(raw_sources.len())
+    for entry in raw_sources {
+        match entry {
+            .Some(s) => sources.push(sourcemap_sanitize_source(source_root, s))
+            .None => sources.push("")
+        }
+    }
+
+    let stats = sourcemap_validate_mappings(mappings, sources.len(), names.len())?
+    let file = if file_raw.is_empty() { "" } else { sourcemap_sanitize_source("", file_raw) }
+
+    SlimSourceMap {
+        version,
+        file,
+        sources,
+        names,
+        mappings,
+        line_count: stats.line_count,
+        segment_count: stats.segment_count,
+    }
+}
+
+priv fn sourcemap_decode(raw: str) -> SlimSourceMap fails { SourceMapError } {
+    let bytes = std.bytes.of_str(raw)
+    sourcemap_decode_bytes(bytes.view_of())?
+}
+
+// Re-validate a SlimSourceMap (e.g. after loading from persistent storage).
+priv fn sourcemap_validate_slim(map: SlimSourceMap) fails { SourceMapError } {
+    if map.version != 3 { fail .UnsupportedVersion }
+    if map.sources.len() > SOURCEMAP_MAX_SOURCES || map.names.len() > SOURCEMAP_MAX_NAMES {
+        fail .TooLarge
+    }
+    let _ = sourcemap_validate_mappings(map.mappings, map.sources.len(), map.names.len())?
+}
+
+priv fn sourcemap_line_has_query(valid: [bool], target_line: [i64], line: i64) -> bool {
+    for i in 0..valid.len {
+        if valid[i] && target_line[i] == line { return true }
+    }
+    false
+}
+
+// Bounded single-pass batch resolution of up to SOURCEMAP_MAX_BATCH (20) 1-based
+// (line, UTF-16 column) positions against the same SlimSourceMap.
+//
+// - Queries with line == 0, column == .None, column == .Some(0), or out-of-range
+//   coordinates safely resolve to .None without trapping.
+// - Unmapped gaps (1-field segments, empty lines, column before first segment,
+//   or null/empty source entries) resolve to .None.
+// - Stops scanning early once past the highest queried line.
+priv fn sourcemap_resolve_batch(
+    map: SlimSourceMap,
+    queries: [SourceMapQuery],
+) -> Vec<Option<SourceMapLocation>> fails { SourceMapError } {
+    let q_len = queries.len
+    if q_len > SOURCEMAP_MAX_BATCH { fail .BatchTooLarge }
+    if q_len == 0 { return [] }
+    if map.version != 3 { fail .UnsupportedVersion }
+    if map.mappings.len() > SOURCEMAP_MAX_MAPPINGS_BYTES { fail .TooLarge }
+
+    let valid: Vec<bool> = Vec.filled(q_len, false)
+    let target_line: Vec<i64> = Vec.filled(q_len, -1)
+    let target_col: Vec<i64> = Vec.filled(q_len, -1)
+    let best_gen_col: Vec<i64> = Vec.filled(q_len, -1)
+    let best_mapped: Vec<bool> = Vec.filled(q_len, false)
+    let best_src: Vec<i64> = Vec.filled(q_len, -1)
+    let best_orig_line: Vec<i64> = Vec.filled(q_len, 0)
+    let best_orig_col: Vec<i64> = Vec.filled(q_len, 0)
+    let best_name: Vec<i64> = Vec.filled(q_len, -1)
+
+    let any_valid = false
+    let max_target_line: i64 = -1
+    for i in 0..q_len {
+        let q = queries[i]
+        if q.line >= 1 && q.line <= SOURCEMAP_MAX_ONE_BASED {
+            if q.column is .Some(c) && c >= 1 && c <= SOURCEMAP_MAX_ONE_BASED {
+                let tl = (q.line - 1).to_i64()
+                let tc = (c - 1).to_i64()
+                valid[i] = true
+                target_line[i] = tl
+                target_col[i] = tc
+                any_valid = true
+                if tl > max_target_line { max_target_line = tl }
+            }
+        }
+    }
+
+    if !any_valid || map.mappings.is_empty() {
+        return Vec.filled(q_len, Option.None)
+    }
+
+    let bytes = std.bytes.of_str(map.mappings)
+    let view = bytes.view_of()
+    let n = view.len
+    let max_src: i64 = map.sources.len().to_i64() - 1
+    let max_name: i64 = map.names.len().to_i64() - 1
+
+    let gen_line: i64 = 0
+    let line_count: u64 = 1
+    let segment_count: u64 = 0
+    let gen_col: i64 = 0
+    let src_idx: i64 = 0
+    let orig_line: i64 = 0
+    let orig_col: i64 = 0
+    let name_idx: i64 = 0
+
+    let line_active = sourcemap_line_has_query(valid.view_of(), target_line.view_of(), 0)
+
+    let pos: u64 = 0
+    while pos < n {
+        let b = view[pos]
+        if b == ';' {
+            gen_line += 1
+            if gen_line > max_target_line { break }
+            line_count += 1
+            if line_count > SOURCEMAP_MAX_LINES { fail .TooLarge }
+            gen_col = 0
+            pos += 1
+            line_active = sourcemap_line_has_query(valid.view_of(), target_line.view_of(), gen_line)
+            continue
+        }
+        if b == ',' {
+            segment_count += 1
+            if segment_count > SOURCEMAP_MAX_SEGMENTS { fail .TooLarge }
+            pos += 1
+            continue
+        }
+
+        let seg_end = pos
+        while seg_end < n && view[seg_end] != ',' && view[seg_end] != ';' {
+            seg_end += 1
+        }
+
+        segment_count += 1
+        if segment_count > SOURCEMAP_MAX_SEGMENTS { fail .TooLarge }
+
+        let fields: u64 = 0
+        while pos < seg_end {
+            let delta = vlq_decode_one(view, mut pos, seg_end)?
+            fields += 1
+            if fields == 1 {
+                gen_col = sourcemap_add_nonneg_i32(gen_col, delta, SOURCEMAP_I32_MAX)?
+            } else if fields == 2 {
+                if max_src < 0 { fail .SegmentBounds }
+                src_idx = sourcemap_add_nonneg_i32(src_idx, delta, max_src)?
+            } else if fields == 3 {
+                orig_line = sourcemap_add_nonneg_i32(orig_line, delta, SOURCEMAP_I32_MAX)?
+            } else if fields == 4 {
+                orig_col = sourcemap_add_nonneg_i32(orig_col, delta, SOURCEMAP_I32_MAX)?
+            } else if fields == 5 {
+                if max_name < 0 { fail .SegmentBounds }
+                name_idx = sourcemap_add_nonneg_i32(name_idx, delta, max_name)?
+            } else {
+                fail .SegmentBounds
+            }
+        }
+
+        if fields != 1 && fields != 4 && fields != 5 {
+            fail .SegmentBounds
+        }
+
+        if line_active {
+            for i in 0..q_len {
+                if valid[i] && target_line[i] == gen_line && gen_col <= target_col[i] {
+                    if gen_col >= best_gen_col[i] {
+                        best_gen_col[i] = gen_col
+                        if fields == 1 {
+                            best_mapped[i] = false
+                            best_src[i] = -1
+                            best_name[i] = -1
+                        } else {
+                            best_mapped[i] = true
+                            best_src[i] = src_idx
+                            best_orig_line[i] = orig_line
+                            best_orig_col[i] = orig_col
+                            best_name[i] = if fields == 5 { name_idx } else { -1 }
+                        }
+                    }
+                }
+            }
+        }
+
+        if pos < n && view[pos] == ',' {
+            pos += 1
+        }
+    }
+
+    let results: Vec<Option<SourceMapLocation>> = Vec.with_capacity(q_len)
+    for i in 0..q_len {
+        if !best_mapped[i] || best_src[i] < 0 {
+            results.push(.None)
+            continue
+        }
+        let s_idx = best_src[i].to_u64()
+        let src_opt = map.sources.get_view(s_idx)
+        let .Some(src) = src_opt else {
+            results.push(.None)
+            continue
+        }
+        if src.is_empty() {
+            results.push(.None)
+            continue
+        }
+        let name: Option<str> = if best_name[i] >= 0 {
+            match map.names.get_view(best_name[i].to_u64()) {
+                .Some(nm) if !nm.is_empty() => .Some(nm.to_owned())
+                _ => .None
+            }
+        } else {
+            .None
+        }
+        results.push(.Some(SourceMapLocation {
+            source: src.to_owned(),
+            line: (best_orig_line[i] + 1).to_u64(),
+            column: (best_orig_col[i] + 1).to_u64(),
+            name,
+        }))
+    }
+    results
+}
+
+priv fn sourcemap_resolve_one(
+    map: SlimSourceMap,
+    line: u64,
+    column: Option<u64>,
+) -> Option<SourceMapLocation> fails { SourceMapError } {
+    let qs: Vec<SourceMapQuery> = [SourceMapQuery { line, column }]
+    let res = sourcemap_resolve_batch(map, qs.view_of())?
+    res.get_cloned(0) ?? .None
+}

@@ -1,0 +1,133 @@
+namespace ekg
+
+@derive(std.Json)
+priv struct MappedFrame {
+    bundle:str, line:u64, column:Option<u64>, function_name:str="",
+    mapped:bool=false, status:str="map_not_found", map_id:i64=0,
+    original:Option<SourceMapLocation> = .None,
+}
+
+@derive(sql.Row)
+priv struct StoredMap {
+    id:i64, slim:str,
+}
+
+priv fn find_map(target:MapTarget,bundle:str) -> Option<StoredMap>
+    needs {sql.Db} fails {sql.Error} {
+    let project=target.project
+    let service=target.service
+    let version=target.version
+    let exact=sql"""
+        SELECT id,slim FROM source_maps
+        WHERE project=$project AND service=$service AND version=$version AND bundle=$bundle
+        """.query_opt<StoredMap>()?
+    if exact.is_some() || sourcemap_scheme_sep(bundle).is_none() {return exact}
+    let path=sourcemap_sanitize_source("",bundle)
+    sql"""
+        SELECT id,slim FROM source_maps
+        WHERE project=$project AND service=$service AND version=$version AND bundle=$path
+        """.query_opt<StoredMap>()?
+}
+
+priv fn resolve_map(project:str,v:std.json.Value) -> MappedFrame needs {sql.Db} fails {sql.Error,Invalid} {
+    let service=get(v,"service")
+    let version=get(v,"version")
+    map_identity(service,version)?
+    let bundle=map_bundle(get(v,"bundle"))?
+    let line=integer(v,"line",0)
+    let column=integer(v,"column",0)
+    if line<=0 || column<=0 || line>SOURCEMAP_MAX_ONE_BASED.to_i64() || column>SOURCEMAP_MAX_ONE_BASED.to_i64() {
+        fail Invalid {reason:"Use one-based line and column numbers from the generated JavaScript stack"}
+    }
+    let result=MappedFrame {bundle:bundle.clone(),line:line.to_u64(),column:.Some(column.to_u64())}
+    let target=MapTarget {project:project.clone(),service,version}
+    let row=find_map(target,bundle)? ?? return result
+    let map=std.json.decode<SlimSourceMap>(row.slim) ?? fail Invalid {reason:"Invalid local map. Reimport it from a trusted build."}
+    result.map_id=row.id
+    result.original=sourcemap_resolve_one(map,result.line,result.column) catch {
+        err=>fail Invalid {reason:sourcemap_error_message(err)}
+    }
+    result.mapped=result.original.is_some()
+    result.status=if result.mapped {"mapped"} else {"unmapped"}
+    result
+}
+
+priv struct MapBatch {
+    version:str, bundle:str, samples:Vec<u64> = [], frames:Vec<u64> = [], queries:Vec<SourceMapQuery> = [],
+}
+
+priv fn add_map_frame(mut batches:Vec<MapBatch>,mut out:Vec<MappedFrame>,idx:u64,version:str,frame:StackFrame) {
+    let bundle=map_bundle(frame.bundle) ?? return
+    let item=MappedFrame {bundle:map_safe_source(frame.bundle_path),line:frame.line,column:frame.column,
+        function_name:map_safe_name(frame.function_name)}
+    if frame.column.is_none() {item.status="missing_column"}
+    else if version.is_empty() {item.status="missing_version"}
+    else {
+        let bi=for i in 0..batches.len() {
+            if batches[i].version==version && batches[i].bundle==bundle {break i}
+        } else {batches.len()}
+        if bi==batches.len() {batches.push(MapBatch {version:version.clone(),bundle:bundle.clone()})}
+        if batches[bi].queries.len()<SOURCEMAP_MAX_BATCH {
+            batches[bi].samples.push(idx)
+            batches[bi].frames.push(out.len())
+            batches[bi].queries.push(sourcemap_frame_query(frame))
+        } else {item.status="lookup_limit"}
+    }
+    out.push(item)
+}
+
+// Batch frames across the chosen samples. Resolution happens on read so a
+// local import also benefits older telemetry, without changing its identity.
+priv fn map_issue_samples(project:str,service:str,mut samples:Vec<IssueSample>,rows:Vec<IssueSampleRow>)
+    needs {sql.Db} fails {sql.Error} {
+    if samples.is_empty() {return}
+    let batches:Vec<MapBatch> = []
+    for i in 0..samples.len() {
+        for row in rows {
+            if row.id!=samples[i].id {continue}
+            let data=std.json.Value.parse(row.attrs) ?? .Null
+            let (_,_,stack)=issue_extract_exception_fields(data)
+            let raw=if stack.is_empty() && row.name.contains("\n") {row.name.clone()} else {stack}
+            if raw.is_empty() {break}
+            let version=get(data,"service.version")
+            for frame in sourcemap_parse_stack_limit(raw,6) {
+                add_map_frame(mut batches,mut samples[i].frames,i,version,frame)
+            }
+            break
+        }
+    }
+    let loads:u64=0
+    let bytes:u64=0
+    for batch in batches {
+        let status="map_not_found"
+        let map_id:i64=0
+        let found:Vec<Option<SourceMapLocation>> = []
+        if loads>=8 || bytes>=SOURCEMAP_MAX_RAW_BYTES {status="lookup_limit"}
+        else {
+            let target=MapTarget {project:project.clone(),service:service.clone(),version:batch.version.clone()}
+            let candidate=find_map(target,batch.bundle)?
+            if candidate is .Some(row) {
+                loads+=1
+                bytes+=row.slim.len()
+                map_id=row.id
+                status="invalid_map"
+                if (try std.json.decode<SlimSourceMap>(row.slim)) is .Ok(map) {
+                    if (try sourcemap_resolve_batch(map,batch.queries.view_of())) is .Ok(result) {
+                        found=result
+                        status="unmapped"
+                    }
+                }
+            }
+        }
+        for j in 0..batch.samples.len() {
+            let si=batch.samples[j]
+            let fi=batch.frames[j]
+            let original=found.get_cloned(j) ?? .None
+            let mapped=original.is_some()
+            samples[si].frames[fi].map_id=map_id
+            samples[si].frames[fi].mapped=mapped
+            samples[si].frames[fi].status=if mapped {"mapped"} else {status.clone()}
+            samples[si].frames[fi].original=original
+        }
+    }
+}

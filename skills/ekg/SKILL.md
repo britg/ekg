@@ -42,6 +42,8 @@ For a metric spike, discover instrument names with `ekg_metrics` in the observe 
 
 For a failure, start with `ekg_issues`. Use the full `issue_key` in `ekg_issue_detail` to follow one cause across releases. Inspect samples before grouping symptoms. Use `ekg_search_signals` with that key only when raw occurrences are needed. Triage with the current numeric ID after approval.
 
+For minified JavaScript, match service, version and the deployed bundle. Inspect `ekg_issue_detail` frames. In the observe profile use `ekg_sourcemaps_list` or `ekg_sourcemaps_resolve` for one-based positions. Add trusted local build maps only from the collector CLI. For owner-approved website mapping, use `browser.CODE` as the service and regenerate `ekg_browser_snippet` with the exact version.
+
 For agent activity use `ekg_ai_usage` grouped by conversation and `ekg_ai_session` with a selected `conversation_id`. Check known cost coverage, failed tools and gaps. Use `ekg_mcp_usage` to distinguish server tool errors from protocol failures. Follow `ekg_trace_links` to retained work in the same project. Omit prompts and tool payloads.
 
 For deeper work use `ekg://profiles`, `ekg://integrations`, `ekg://dashboards`, the [tool reference](https://ekg-blood.vercel.app/mcp) and [workflow examples](https://github.com/britg/ekg#readme).

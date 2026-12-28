@@ -183,6 +183,27 @@ ekg browser change --project shop --code store --action pause
 - After login, `window.ekg.identify('opaque-user', {group:'opaque-team'})` applies to later events in the current document. Pass `visitor` only with permission. Call `window.ekg.reset()` on logout. No raw query strings, fragments, input text, exception messages, IP addresses or user agents are persisted by the browser collector. Selected UTM slugs, `ekg_link`, a referring hostname and sanitized route labels can be stored. **Keep personal data and credentials out of URLs, paths, slugs and IDs.** The route filter cannot recognize every sensitive segment. Review proxy logs separately.
 - A site code is public. [Origin checks](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS) restrict browser requests. Other clients can forge telemetry. Keep the ingest key server-side, limit requests at the edge and treat `browser.CODE` as untrusted. Each active site accepts 600 signals per minute by default, configured with `--per-minute`. A batch is limited to 16 signals and 16 KiB. Network failures, privacy controls and throttling may reduce counts.
 
+### Trace a minified error to the source
+
+Build with an external [Source Map v3](https://tc39.es/ecma426/) file. Keep the file private. On the collector, register it under the exact service, release version and public bundle path.
+
+```sh
+ekg sourcemaps add --project shop --service browser.store --version v2 \
+  --bundle /assets/app.js --file dist/app.js.map
+ekg browser snippet --project shop --code store --version v2
+ekg sourcemaps list --project shop
+ekg sourcemaps resolve --project shop --service browser.store --version v2 \
+  --bundle /assets/app.js --line 1 --column 181
+```
+
+After consent, deploy the versioned snippet with that build. For uncaught errors in registered same-origin scripts it sends a map ID, line and column with the usual event. Messages, script URLs and stack text stay out of the request. Unhandled promise rejections, unmatched scripts and the default snippet keep class-only reporting. The collector checks the project and site before using the release label. Browser evidence is still untrusted. Regenerate the snippet when the maps change.
+
+Open **Errors → Sample occurrences** for the original file and position. On the observe MCP profile use `ekg_sourcemaps_list`, `ekg_sourcemaps_resolve` and `ekg_issue_detail`. Coordinates are one-based, counting UTF-16 code units for columns. For server or browser SDKs exporting `exception.stacktrace`, match the resource’s service name and `service.version`. An exact URL takes priority over a path registered across origins. Query strings and fragments are ignored. Labels are case-sensitive. Missing columns and unmapped segments stay unresolved.
+
+- Local imports read a regular file of at most 16 MiB. ekg stores sanitized relative source names, symbols and mappings. It discards embedded source text. Never include secrets in names or paths. Indexed section maps and remote map URLs are unsupported.
+- Reimporting identical content keeps its ID. If you correct a release, check the target and append `--confirm` to replace a different map. Use `ekg sourcemaps remove --project shop --id ID --confirm` to retire a map. These local commands never run over HTTP or MCP.
+- Importing a map also updates the display for previously collected matching stacks. Raw signals, fingerprints and triage stay intact. An issue detail request checks up to six frames per sample, twenty positions per bundle and eight loaded maps. If the budget is reached, inspect a specific position with `resolve`.
+
 ### Trace browser requests into a service
 
 Install the browser script and instrument your own backend first. In **Web analytics → Browser requests**, open **Request settings**, or ask an agent with the setup or observe profile to read `ekg_browser_requests`. Request capture starts off.

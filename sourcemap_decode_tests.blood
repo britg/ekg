@@ -1,0 +1,280 @@
+namespace ekg
+
+// Helper to build a Base64-VLQ string from signed 32-bit integers in tests.
+priv fn test_vlq_encode(value: i64) -> str {
+    let b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let u: u64 = if value < 0 {
+        if value == SOURCEMAP_I32_MIN {
+            1
+        } else {
+            (((-value).to_u64()) << 1) | 1
+        }
+    } else {
+        (value.to_u64()) << 1
+    }
+    let out = std.bytes.Bytes.new()
+    while true {
+        let digit = u & 31
+        u = u >> 5
+        if u > 0 { digit = digit | 32 }
+        out.push_byte(b64.byte(digit))
+        if u == 0 { break }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn test_seg4(gc: i64, si: i64, ol: i64, oc: i64) -> str {
+    "${test_vlq_encode(gc)}${test_vlq_encode(si)}${test_vlq_encode(ol)}${test_vlq_encode(oc)}"
+}
+
+priv fn test_seg5(gc: i64, si: i64, ol: i64, oc: i64, ni: i64) -> str {
+    "${test_seg4(gc, si, ol, oc)}${test_vlq_encode(ni)}"
+}
+
+test "SourceMap v3 decode validates, strips sourcesContent, sanitizes sources, and handles XSSI prefix" {
+    let raw = ")]}'\n"
+    raw.push(r#"{
+        "version": 3,
+        "file": "https://cdn.example.com/dist/app.min.js?v=99",
+        "sourceRoot": "https://cdn.example.com/pkg/",
+        "sources": [
+            "src/checkout.ts",
+            "webpack:///./src/pay.tsx?hash=abc#frag",
+            "../../../../etc/passwd",
+            null,
+            "file:///C:/Users/dev/repo/src/util.ts"
+        ],
+        "sourcesContent": [
+            "SECRET_INTERNAL_SOURCE_CODE_DO_NOT_RETAIN_1",
+            "SECRET_INTERNAL_SOURCE_CODE_DO_NOT_RETAIN_2",
+            "SECRET_INTERNAL_SOURCE_CODE_DO_NOT_RETAIN_3",
+            null,
+            "SECRET_INTERNAL_SOURCE_CODE_DO_NOT_RETAIN_5"
+        ],
+        "names": ["chargeCard", "  handleCheckout\n"],
+        "ignoreList": [2],
+        "mappings": "AAAAA,KCCEC"
+    }"#)
+
+    let slim = sourcemap_decode(raw)?
+    assert slim.version == 3
+    assert slim.file == "dist/app.min.js"
+    assert slim.sources.len() == 5
+    assert slim.sources[0] == "pkg/src/checkout.ts"
+    assert slim.sources[1] == "src/pay.tsx"
+    assert slim.sources[2] == "etc/passwd"
+    assert slim.sources[3] == ""
+    assert slim.sources[4] == "Users/dev/repo/src/util.ts"
+    assert slim.names == ["chargeCard", "handleCheckout"]
+    assert slim.mappings == "AAAAA,KCCEC"
+    assert slim.line_count == 1
+    assert slim.segment_count == 2
+
+    // Verify SlimSourceMap JSON serialization contains no sourcesContent and round-trips cleanly.
+    let encoded = std.json.encode(slim)
+    assert !encoded.contains("SECRET_INTERNAL_SOURCE_CODE")
+    assert !encoded.contains("sourcesContent")
+    let decoded: SlimSourceMap = std.json.decode(encoded)?
+    assert decoded == slim
+    sourcemap_validate_slim(decoded)?
+
+    // Optional names omitted + empty mappings + CRLF XSSI prefix.
+    let minimal = ")]}'\r\n{\"version\":3,\"sources\":[],\"mappings\":\"\"}"
+    let slim_min = sourcemap_decode(minimal)?
+    assert slim_min.sources.is_empty()
+    assert slim_min.names.is_empty()
+    assert slim_min.line_count == 0
+    assert slim_min.segment_count == 0
+}
+
+test "SourceMap source path sanitizer handles bundlers, traversal, Windows paths, opaque schemes, and Unicode" {
+    assert sourcemap_sanitize_source("", "webpack:///./src/components/Button.tsx?1234") == "src/components/Button.tsx"
+    assert sourcemap_sanitize_source("", "webpack://my-app/./src/index.ts") == "src/index.ts"
+    assert sourcemap_sanitize_source("", "webpack-internal:///./app/page.tsx") == "app/page.tsx"
+    assert sourcemap_sanitize_source("src", "nested/../app.ts") == "src/app.ts"
+    assert sourcemap_sanitize_source("src/", "../../outside/lib.ts") == "outside/lib.ts"
+    assert sourcemap_sanitize_source("", "C:\\repo\\src\\main.ts") == "repo/src/main.ts"
+    assert sourcemap_sanitize_source("", "file:///C:/repo/src/main.ts") == "repo/src/main.ts"
+    assert sourcemap_sanitize_source("", "data:text/javascript;base64,AAAA") == ""
+    assert sourcemap_sanitize_source("", "javascript:void(0)") == ""
+    assert sourcemap_sanitize_source("", "src/\u{0000}evil.ts") == ""
+    assert sourcemap_sanitize_source("", "././..") == ""
+    assert sourcemap_sanitize_source("", "src/café/日本語.ts") == "src/café/日本語.ts"
+
+    // Over-long Unicode path truncates cleanly on a UTF-8 char boundary.
+    let long_seg = std.text.repeat("é", 400)
+    let sanitized = sourcemap_sanitize_source("", "src/$long_seg.ts")
+    assert sanitized.len() <= SOURCEMAP_MAX_SOURCE_BYTES
+    assert sanitized.starts_with("src/")
+}
+
+test "SourceMap VLQ decoder adheres to ECMA-426 32-bit signed integer boundaries" {
+    let cases: Vec<(str, i64)> = [
+        ("A", 0),
+        ("B", SOURCEMAP_I32_MIN),
+        ("C", 1),
+        ("D", -1),
+        ("e", 15),
+        ("f", -15),
+        ("gB", 16),
+        ("hB", -16),
+        ("+/////D", SOURCEMAP_I32_MAX),
+        ("//////D", -SOURCEMAP_I32_MAX),
+    ]
+    for c in cases {
+        let bytes = std.bytes.of_str(c.0)
+        let pos: u64 = 0
+        let v = vlq_decode_one(bytes.view_of(), mut pos, bytes.len())?
+        assert v == c.1
+        assert pos == bytes.len()
+    }
+
+    // Overflow beyond 32-bit signed (+2147483648) and continuation-bit flooding fail cleanly.
+    for bad in ["+/////E", "//////E", "gggggggg", "+//////A"] {
+        let bytes = std.bytes.of_str(bad)
+        let pos: u64 = 0
+        let res = try vlq_decode_one(bytes.view_of(), mut pos, bytes.len())
+        assert res is .Err(.SegmentBounds)
+    }
+
+    // Truncated VLQ and invalid Base64 characters fail cleanly.
+    for bad in ["g", "g+", "gg", "!", "=", " "] {
+        let bytes = std.bytes.of_str(bad)
+        let pos: u64 = 0
+        let res = try vlq_decode_one(bytes.view_of(), mut pos, bytes.len())
+        assert res is .Err(.InvalidMappings)
+    }
+}
+
+test "SourceMap bounded single-pass batch resolution handles gaps, UTF-16 columns, missing columns, and 20-query cap" {
+    // Line 1 (0-based 0):
+    //   genCol 0  -> src 0 ("src/a.ts"), origLine 9 (1-based 10), origCol 0 (1-based 1), name 0 ("init")
+    //   genCol 10 -> unmapped 1-field gap
+    //   genCol 20 -> src 1 ("src/b.ts"), origLine 41 (1-based 42), origCol 4 (1-based 5), no name
+    // Line 2 (0-based 1): empty (unmapped)
+    // Line 3 (0-based 2):
+    //   genCol 6  -> src 0 ("src/a.ts"), origLine 20 (1-based 21), origCol 2 (1-based 3), name 1 ("renderEmoji")
+    //   genCol 14 -> src 2 (null -> ""), origLine 25, origCol 0 (resolves to unmapped)
+    //   genCol 18 -> src 0 ("src/a.ts"), origLine 21 (1-based 22), origCol 0 (1-based 1), name 1 ("renderEmoji")
+    // Line 4 (0-based 3): out-of-order segments on same line (genCol 30, then genCol 5, then genCol 12)
+    let line1 = "${test_seg5(0, 0, 9, 0, 0)},${test_vlq_encode(10)},${test_seg4(10, 1, 32, 4)}"
+    let line3 = "${test_seg5(6, -1, -21, -2, 1)},${test_seg4(8, 2, 5, -2)},${test_seg5(4, -2, -4, 0, 0)}"
+    let line4 = "${test_seg4(30, 0, 10, 0)},${test_seg4(-25, 0, -5, 2)},${test_seg4(7, 0, 2, 1)}"
+    let mappings = "$line1;;$line3;$line4"
+
+    let json = "{\"version\":3,\"sources\":[\"src/a.ts\",\"src/b.ts\",null],\"names\":[\"init\",\"renderEmoji\"],\"mappings\":\"$mappings\"}"
+    let slim = sourcemap_decode(json)?
+
+    // Build a batch of 20 unsorted queries covering every case (including UTF-16 offset after surrogate pair).
+    let queries: Vec<SourceMapQuery> = [
+        SourceMapQuery { line: 3, column: .Some(10) },         // 0: line 3, col 10 (0-based 9 >= 6, < 14) -> a.ts:21:3 renderEmoji
+        SourceMapQuery { line: 1, column: .Some(1) },          // 1: exact hit at genCol 0 -> a.ts:10:1 init
+        SourceMapQuery { line: 1, column: .Some(10) },         // 2: genCol 9 (< 10 gap) -> a.ts:10:1 init
+        SourceMapQuery { line: 1, column: .Some(11) },         // 3: exact hit on 1-field unmapped gap (genCol 10) -> None
+        SourceMapQuery { line: 1, column: .Some(16) },         // 4: inside unmapped gap (genCol 15) -> None
+        SourceMapQuery { line: 1, column: .Some(21) },         // 5: exact hit after gap (genCol 20) -> b.ts:42:5, no name
+        SourceMapQuery { line: 1, column: .Some(25) },         // 6: past last segment on line 1 -> b.ts:42:5
+        SourceMapQuery { line: 2, column: .Some(1) },          // 7: empty line -> None
+        SourceMapQuery { line: 3, column: .Some(6) },          // 8: before first segment on line 3 (genCol 5 < 6) -> None
+        SourceMapQuery { line: 3, column: .Some(15) },         // 9: segment pointing to null source -> None
+        SourceMapQuery { line: 3, column: .Some(20) },         // 10: UTF-16 col 20 (0-based 19 >= 18) -> a.ts:22:1 renderEmoji
+        SourceMapQuery { line: 4, column: .Some(15) },         // 11: unsorted line 4, col 14 -> GLB is genCol 12
+        SourceMapQuery { line: 4, column: .Some(8) },          // 12: unsorted line 4, col 7 -> GLB is genCol 5
+        SourceMapQuery { line: 4, column: .Some(35) },         // 13: unsorted line 4, col 34 -> GLB is genCol 30
+        SourceMapQuery { line: 4, column: .Some(5) },          // 14: before smallest genCol 5 -> None
+        SourceMapQuery { line: 1, column: .None },             // 15: missing column -> safely None
+        SourceMapQuery { line: 1, column: .Some(0) },          // 16: zero column -> safely None
+        SourceMapQuery { line: 0, column: .Some(1) },          // 17: zero line -> safely None
+        SourceMapQuery { line: 999, column: .Some(1) },        // 18: beyond map line_count -> None
+        SourceMapQuery { line: std.u64.MAX, column: .Some(std.u64.MAX) }, // 19: huge coords -> safely None
+    ]
+    assert queries.len() == SOURCEMAP_MAX_BATCH
+
+    let out = sourcemap_resolve_batch(slim, queries.view_of())?
+    assert out.len() == 20
+
+    assert out[0] == .Some(SourceMapLocation { source: "src/a.ts", line: 21, column: 3, name: .Some("renderEmoji") })
+    assert out[1] == .Some(SourceMapLocation { source: "src/a.ts", line: 10, column: 1, name: .Some("init") })
+    assert out[2] == .Some(SourceMapLocation { source: "src/a.ts", line: 10, column: 1, name: .Some("init") })
+    assert out[3] is .None
+    assert out[4] is .None
+    assert out[5] == .Some(SourceMapLocation { source: "src/b.ts", line: 42, column: 5, name: .None })
+    assert out[6] == .Some(SourceMapLocation { source: "src/b.ts", line: 42, column: 5, name: .None })
+    assert out[7] is .None
+    assert out[8] is .None
+    assert out[9] is .None
+    assert out[10] == .Some(SourceMapLocation { source: "src/a.ts", line: 22, column: 1, name: .Some("renderEmoji") })
+    assert out[11] == .Some(SourceMapLocation { source: "src/a.ts", line: 29, column: 4, name: .None })
+    assert out[12] == .Some(SourceMapLocation { source: "src/a.ts", line: 27, column: 3, name: .None })
+    assert out[13] == .Some(SourceMapLocation { source: "src/a.ts", line: 32, column: 1, name: .None })
+    assert out[14] is .None
+    assert out[15] is .None
+    assert out[16] is .None
+    assert out[17] is .None
+    assert out[18] is .None
+    assert out[19] is .None
+
+    // Single-position convenience helper matches batch.
+    assert sourcemap_resolve_one(slim, 1, .Some(21))? == out[5]
+
+    // Empty batch succeeds without error.
+    let empty: Vec<SourceMapQuery> = []
+    assert sourcemap_resolve_batch(slim, empty.view_of())?.is_empty()
+
+    // Exceeding SOURCEMAP_MAX_BATCH (21 queries) fails with BatchTooLarge.
+    queries.push(SourceMapQuery { line: 1, column: .Some(1) })
+    let over = try sourcemap_resolve_batch(slim, queries.view_of())
+    assert over is .Err(.BatchTooLarge)
+}
+
+test "SourceMap decoder rejects malformed JSON, unsupported versions, index maps, and out-of-bounds segments" {
+    assert (try sourcemap_decode("")) is .Err(.InvalidJson)
+    assert (try sourcemap_decode("[]")) is .Err(.InvalidJson)
+    assert (try sourcemap_decode(r#"{"version":3,"sources":[],"mappings":""} trailing"#)) is .Err(.InvalidJson)
+    assert (try sourcemap_decode(r#"{"version":2,"sources":[],"mappings":""}"#)) is .Err(.UnsupportedVersion)
+    assert (try sourcemap_decode(r#"{"version":3.5,"sources":[],"mappings":""}"#)) is .Err(.UnsupportedVersion)
+    assert (try sourcemap_decode(r#"{"version":"3","sources":[],"mappings":""}"#)) is .Err(.InvalidField)
+    assert (try sourcemap_decode(r#"{"version":3,"sections":[]}"#)) is .Err(.UnsupportedIndexMap)
+    assert (try sourcemap_decode(r#"{"version":3,"sources":[]}"#)) is .Err(.MissingField)
+    assert (try sourcemap_decode(r#"{"version":3,"version":3,"sources":[],"mappings":""}"#)) is .Err(.DuplicateField)
+    assert (try sourcemap_decode(r#"{"version":3,"sources":[123],"mappings":""}"#)) is .Err(.InvalidField)
+    assert (try sourcemap_decode(r#"{"version":3,"sources":[],"names":[null],"mappings":""}"#)) is .Err(.InvalidField)
+
+    // Deeply nested hostile JSON in ignored field hits std.json depth limit cleanly.
+    let deep = "{\"version\":3,\"sources\":[],\"mappings\":\"\",\"extra\":${std.text.repeat("[", 200)}${std.text.repeat("]", 200)}}"
+    assert (try sourcemap_decode(deep)) is .Err(.InvalidJson)
+
+    // Invalid segment field counts: 2, 3, and 6 fields.
+    assert (try sourcemap_decode(r#"{"version":3,"sources":["a.ts"],"names":["f"],"mappings":"AA"}"#)) is .Err(.SegmentBounds)
+    assert (try sourcemap_decode(r#"{"version":3,"sources":["a.ts"],"names":["f"],"mappings":"AAA"}"#)) is .Err(.SegmentBounds)
+    assert (try sourcemap_decode(r#"{"version":3,"sources":["a.ts"],"names":["f"],"mappings":"AAAAAA"}"#)) is .Err(.SegmentBounds)
+
+    // Out-of-bounds source index, name index, and negative deltas.
+    assert (try sourcemap_decode(r#"{"version":3,"sources":[],"mappings":"AAAA"}"#)) is .Err(.SegmentBounds)
+    assert (try sourcemap_decode(r#"{"version":3,"sources":["a.ts"],"mappings":"ACAA"}"#)) is .Err(.SegmentBounds)
+    assert (try sourcemap_decode(r#"{"version":3,"sources":["a.ts"],"mappings":"AAAAA"}"#)) is .Err(.SegmentBounds)
+    assert (try sourcemap_decode(r#"{"version":3,"sources":["a.ts"],"names":["f"],"mappings":"AAAAC"}"#)) is .Err(.SegmentBounds)
+    assert (try sourcemap_decode(r#"{"version":3,"sources":["a.ts"],"mappings":"DAAA"}"#)) is .Err(.SegmentBounds)
+    assert (try sourcemap_decode(r#"{"version":3,"sources":["a.ts"],"mappings":"AADA"}"#)) is .Err(.SegmentBounds)
+    assert (try sourcemap_decode(r#"{"version":3,"sources":["a.ts"],"mappings":"AAAD"}"#)) is .Err(.SegmentBounds)
+    assert (try sourcemap_decode(r#"{"version":3,"sources":["a.ts"],"mappings":"AAAA,g"}"#)) is .Err(.InvalidMappings)
+    assert !sourcemap_error_message(.SegmentBounds).is_empty()
+
+    // Over-long source or name entries fail cleanly via pre-allocation raw-length cap.
+    let big_src = std.text.repeat("a", 3000)
+    assert (try sourcemap_decode("{\"version\":3,\"sources\":[\"$big_src\"],\"mappings\":\"\"}")) is .Err(.TooLarge)
+    let big_name = std.text.repeat("b", 1200)
+    assert (try sourcemap_decode("{\"version\":3,\"sources\":[],\"names\":[\"$big_name\"],\"mappings\":\"\"}")) is .Err(.TooLarge)
+
+    // Null sourceRoot and file fields are valid per ECMA-426; trailing/empty commas do not trap.
+    let nullable = sourcemap_decode(r#"{"version":3,"file":null,"sourceRoot":null,"sources":["a.ts"],"mappings":"AAAA,,KAAA,"}"#)?
+    assert nullable.file == ""
+    assert sourcemap_resolve_one(nullable, 1, .Some(6))? == .Some(SourceMapLocation { source: "a.ts", line: 1, column: 1, name: .None })
+
+    // Tampered SlimSourceMap loaded from storage fails cleanly in resolve_batch instead of trapping.
+    let tampered = SlimSourceMap { version: 3, sources: [], names: [], mappings: "AAAA", line_count: 1, segment_count: 1 }
+    let q: Vec<SourceMapQuery> = [SourceMapQuery { line: 1, column: .Some(1) }]
+    assert (try sourcemap_resolve_batch(tampered, q.view_of())) is .Err(.SegmentBounds)
+    let bad_ver = SlimSourceMap { version: 2, sources: ["a.ts"], names: [], mappings: "AAAA", line_count: 1, segment_count: 1 }
+    assert (try sourcemap_resolve_batch(bad_ver, q.view_of())) is .Err(.UnsupportedVersion)
+}

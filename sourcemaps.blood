@@ -1,0 +1,181 @@
+namespace ekg
+
+// Only the local CLI can add or remove maps. Neither an incoming stack nor an
+// agent can name a file to open on the collector, or cause a fetch from a CDN.
+priv fn migrate_sourcemaps() needs {sql.Db} fails {sql.Error} {
+    sql.exec_script("""
+        CREATE TABLE IF NOT EXISTS source_maps (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,project TEXT NOT NULL,service TEXT NOT NULL,
+            version TEXT NOT NULL,bundle TEXT NOT NULL,digest TEXT NOT NULL,added_ms INTEGER NOT NULL,
+            stored_bytes INTEGER NOT NULL,sources INTEGER NOT NULL,names INTEGER NOT NULL,
+            lines INTEGER NOT NULL,segments INTEGER NOT NULL,slim TEXT NOT NULL,
+            UNIQUE(project,service,version,bundle)
+        );
+        CREATE INDEX IF NOT EXISTS source_map_list ON source_maps(project,id DESC);
+        """)?
+}
+
+@derive(std.Json,sql.Row)
+priv struct MapInfo {
+    id:i64, project:str, service:str, version:str, bundle:str, digest:str, added_ms:i64,
+    stored_bytes:i64, sources:i64, names:i64, lines:i64, segments:i64,
+}
+
+priv fn map_columns() -> sql.Query {
+    sql"id,project,service,version,bundle,digest,added_ms,stored_bytes,sources,names,lines,segments"
+}
+
+priv struct MapTarget {project:str, service:str, version:str}
+
+priv fn map_identity(service:str,version:str) fails {Invalid} {
+    if service.is_empty() || version.is_empty() || service.len()>256 || version.len()>256 ||
+       service.trim()!=service || version.trim()!=version ||
+       sanitize_issue_text(service,256)!=service || sanitize_issue_text(version,256)!=version ||
+       sourcemap_has_control_byte(service) || sourcemap_has_control_byte(version) {
+        fail Invalid {reason:"Use the exact service and service.version labels, up to 256 bytes each"}
+    }
+}
+
+// Bundle identity is either an exact origin + path, or an explicitly registered
+// path across origins. Never reduce an address to just the basename.
+priv fn map_bundle(raw:str) -> str fails {Invalid} {
+    let base=sourcemap_strip_query_fragment(raw.trim())
+    if base.is_empty() || base.len()>STACK_MAX_BUNDLE_BYTES || sourcemap_has_control_byte(base) {
+        fail Invalid {reason:"Use a JavaScript bundle URL or path up to 1024 bytes"}
+    }
+    let key=sourcemap_normalize_bundle(base)
+    if stack_is_pseudo_bundle(key) || stack_missing_url_path(key) || key.ends_with("/") ||
+       key.contains("/../") || key.starts_with("../") || key.contains(" ") ||
+       key.contains("<") || key.contains(">") || key.contains("\"") {
+        fail Invalid {reason:"Use a bundle URL or path without traversal, spaces or markup"}
+    }
+    let path=sourcemap_sanitize_source("",key)
+    if path.is_empty() || path.len()>=SOURCEMAP_MAX_SOURCE_BYTES || sanitize_issue_text(path,512)!=path {
+        fail Invalid {reason:"Use a public bundle path under 512 bytes without private data"}
+    }
+    if sourcemap_scheme_sep(key).is_some() {
+        if !key.starts_with("https://") && !key.starts_with("http://") {
+            fail Invalid {reason:"Use an HTTP(S) bundle URL or a release-relative path"}
+        }
+        return key
+    }
+    path
+}
+
+priv fn map_safe_name(raw:str) -> str {
+    if raw.is_empty() || raw.len()>160 || raw.contains("/") || raw.contains("\\") || raw.contains("@") ||
+        raw.contains("?") || raw.contains("#") || raw.contains("=") || raw.contains(" ") ||
+        raw.contains("<") || raw.contains(">") || issue_is_secret_token(raw) || exk_is_secret_token(raw) {
+        return ""
+    }
+    raw.clone()
+}
+
+priv fn map_safe_source(raw:str) -> str {
+    if raw.is_empty() {return ""}
+    let parts=raw.split("/")
+    let out:Vec<str> = []
+    let start=if !parts.is_empty() && names("Users home private tmp root").contains(parts[0]) {parts.len()-1} else {0}
+    for i in start..parts.len() {
+        let part=parts[i]
+        if exk_is_secret_token(part) || issue_is_secret_token(part) || issue_is_email_token(part) || part.contains("=") ||
+           part.contains("<") || part.contains(">") {out.push("[redacted]")}
+        else {out.push(part.clone())}
+    }
+    sanitize_issue_text(std.text.join(out,"/"),SOURCEMAP_MAX_SOURCE_BYTES)
+}
+
+priv fn store_map(target:MapTarget,bundle:str,raw:[u8],confirm:bool,t:i64)
+    -> MapInfo needs {sql.Db} fails {sql.Error,Invalid} {
+    let project=target.project
+    let service=target.service
+    let version=target.version
+    map_identity(service,version)?
+    let key=map_bundle(bundle)?
+    let map=sourcemap_decode_bytes(raw) catch {
+        err => fail Invalid {reason:sourcemap_error_message(err)}
+    }
+    if map.segment_count==0 || map.sources.is_empty() {fail Invalid {reason:"The source map contains no source locations"}}
+    // No raw map, source text, sourceRoot, local filename, unknown fields or
+    // query strings enter the database, even if two inputs have identical maps.
+    map.file=""
+    for value in mut map.sources {value=map_safe_source(value)}
+    for value in mut map.names {value=map_safe_name(value)}
+    let slim=std.json.encode(map)
+    if slim.len()>SOURCEMAP_MAX_RAW_BYTES {fail Invalid {reason:"The compact map exceeds 16 MiB"}}
+    let digest=content_digest(slim)
+    sql.tx_write({mut tx =>
+        let existing=tx.query_opt<MapInfo>(sql"""
+            SELECT ${map_columns()} FROM source_maps
+            WHERE project=$project AND service=$service AND version=$version AND bundle=$key
+            """)?
+        if existing is .Some(info) {
+            if info.digest==digest {return info}
+            if !confirm {fail Invalid {reason:"A different map exists for this bundle and version. Check the release or add --confirm to replace it."}}
+            let _=tx.exec(sql"DELETE FROM source_maps WHERE project=$project AND id=${info.id}")?
+        }
+        let row=tx.returning_one<Id>(sql"""
+            INSERT INTO source_maps(project,service,version,bundle,digest,added_ms,stored_bytes,sources,names,lines,segments,slim)
+            VALUES($project,$service,$version,$key,$digest,$t,${slim.len().to_i64()},${map.sources.len().to_i64()},
+              ${map.names.len().to_i64()},${map.line_count.to_i64()},${map.segment_count.to_i64()},$slim) RETURNING id
+            """)?
+        tx.query_one<MapInfo>(sql"SELECT ${map_columns()} FROM source_maps WHERE id=${row.id}")?
+    })?
+}
+
+priv fn list_maps(project:str,v:std.json.Value,limit:i64) -> str needs {sql.Db} fails {sql.Error} {
+    let where=sql"project=$project"
+    let service=get(v,"service")
+    let version=get(v,"version")
+    let before=integer(v,"before",0)
+    if !service.is_empty() {where=sql"$where AND service=$service"}
+    if !version.is_empty() {where=sql"$where AND version=$version"}
+    if before>0 {where=sql"$where AND id<$before"}
+    let rows=sql"""
+        SELECT ${map_columns()} FROM source_maps WHERE $where ORDER BY id DESC LIMIT ${limit+1}
+        """.query_as<MapInfo>()?
+    let next:i64=0
+    if rows.len()>limit.to_u64() {
+        rows.truncate(limit.to_u64())
+        next=rows[rows.len()-1].id
+    }
+    """
+    {"count":${rows.len()},"next_before":$next,"items":${std.json.encode(rows)}}
+    """
+}
+
+priv fn local_map_change(cfg:Settings,action:str,v:std.json.Value,t:i64)
+    -> str needs {sql.Db,std.sys.Fs} fails {sql.Error,Invalid} {
+    if !get(v,"project").is_empty() && get(v,"project")!=cfg.project {fail Invalid {reason:"Pass the project as --project NAME"}}
+    if action=="remove" {
+        validate_arguments(Operation {name:"sourcemaps_remove",description:"Remove a local map",required:"id confirm",write:true,destructive:true},v)?
+        let id=integer(v,"id",0)
+        if id<1 {fail Invalid {reason:"Choose an id from ekg sourcemaps list"}}
+        let n=sql"DELETE FROM source_maps WHERE project=${cfg.project} AND id=$id".exec()?
+        if n==0 {fail Invalid {reason:"Map unavailable in this project. Refresh ekg sourcemaps list."}}
+        return """
+            {"removed":true,"id":$id}
+            """
+    }
+    validate_arguments(Operation {name:"sourcemaps_add",description:"Register a local map",required:"service version bundle file",optional:"confirm",write:true},v)?
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(get(v,"file"),SOURCEMAP_MAX_RAW_BYTES)
+        ?? fail Invalid {reason:"Use a local regular source map file up to 16 MiB. Symlinks cannot be imported."}
+    let target=MapTarget {project:cfg.project.clone(),service:get(v,"service"),version:get(v,"version")}
+    let info=store_map(target,get(v,"bundle"),bytes.view_of(),
+        field(v,"confirm").as_bool() ?? false,t)?
+    std.json.encode(info)
+}
+
+priv fn map_cli(cfg:Settings,args:Vec<str>,action:str,read_only:bool)
+    -> Answer needs {sql.Db,std.sys.Stdio,std.sys.Fs,std.sys.Clock} {
+    let hint="Run ekg sourcemaps --help"
+    if read_only {return command_error("read_only","Changing local maps requires write access",hint)}
+    let input=cli_inputs(args,2,"sourcemaps_$action") catch {
+        Invalid {reason}=>return command_error("invalid_arguments",reason,hint)
+    }
+    let json=local_map_change(cfg,action,input,now()) catch {
+        Invalid {reason}=>return command_error("invalid_arguments",reason,hint)
+        err=>return command_error("storage","Source map storage unavailable ($err)","Run ekg doctor --json")
+    }
+    Answer {ok:true,json}
+}

@@ -1,0 +1,410 @@
+namespace ekg
+
+// Native JS stack-frame parser for Chrome/Node (V8), Firefox (SpiderMonkey),
+// and Safari (JavaScriptCore). Pure linear byte scanner: no regexes, no
+// filesystem or network calls, bounded memory and CPU.
+//
+// Primary format references:
+// - V8 Stack Trace API (Chrome, Edge, Node.js): https://v8.dev/docs/stack-trace-api
+// - SpiderMonkey JS engine docs (Firefox):      https://firefox-source-docs.mozilla.org/js/index.html
+// - JavaScriptCore source (Safari, WebKit):     https://github.com/WebKit/WebKit/tree/main/Source/JavaScriptCore
+// - MDN Error.prototype.stack overview:         https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Error/stack
+
+priv const STACK_MAX_INPUT_BYTES: u64 = 65_536
+priv const STACK_MAX_LINES: u64 = 256
+priv const STACK_MAX_LINE_BYTES: u64 = 2048
+priv const STACK_MAX_FRAMES: u64 = 64
+priv const STACK_MAX_FUNC_BYTES: u64 = 256
+priv const STACK_MAX_BUNDLE_BYTES: u64 = 1024
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum StackFrameStyle {
+    V8,
+    AtFormat,
+    Bare,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct StackFrame {
+    style: StackFrameStyle,
+    function_name: str = "",
+    bundle: str,
+    bundle_path: str,
+    line: u64,
+    column: Option<u64> = .None,
+}
+
+priv struct ParsedLocation {
+    bundle: str,
+    bundle_path: str,
+    line: u64,
+    column: Option<u64>,
+}
+
+priv fn stack_clean_func(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    let capped = if trimmed.len() <= STACK_MAX_FUNC_BYTES {
+        trimmed
+    } else {
+        trimmed[0..trimmed.floor_char_boundary(STACK_MAX_FUNC_BYTES)].clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(capped.len())
+    for i in 0..capped.len() {
+        let b = capped.byte(i)
+        if b < 0x20 || b == 0x7F { continue }
+        out.push_byte(b)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn stack_is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn stack_parse_pos_u64(s: str) -> Option<u64> {
+    if s.len() > 10 || !stack_is_all_digits(s) { return .None }
+    let v = std.num.parse_u64(s) ?? return .None
+    if v > SOURCEMAP_MAX_ONE_BASED { return .None }
+    .Some(v)
+}
+
+priv fn stack_rfind_byte(s: str, target: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == target { return .Some(i) }
+    }
+    .None
+}
+
+// Strip URL userinfo (user:pass@) from hierarchical URLs so credentials are never retained.
+priv fn stack_strip_userinfo(s: str) -> str {
+    let .Some(colon) = sourcemap_scheme_sep(s) else { return s.clone() }
+    let auth_start = colon + 3
+    if auth_start >= s.len() { return s.clone() }
+    let auth_end = s.find_from("/", auth_start) ?? s.len()
+    let at_pos: Option<u64> = .None
+    for i in auth_start..auth_end {
+        if s.byte(i) == '@' { at_pos = .Some(i) }
+    }
+    let .Some(at) = at_pos else { return s.clone() }
+    let head = s[0..auth_start]
+    let tail = s[at + 1..s.len()]
+    "$head$tail"
+}
+
+// Normalize a bundle URL/path for storage association: strips query, fragment,
+// URL userinfo, backslashes, and control characters.
+priv fn sourcemap_normalize_bundle(raw_location: str) -> str {
+    let trimmed = raw_location.trim()
+    if trimmed.is_empty() || sourcemap_has_control_byte(trimmed) { return "" }
+    let no_qf = sourcemap_strip_query_fragment(trimmed)
+    let slashed = sourcemap_normalize_slashes(no_qf)
+    let cleaned = stack_strip_userinfo(slashed)
+    if cleaned.is_empty() || sourcemap_is_opaque_scheme(cleaned) { return "" }
+    if cleaned.len() <= STACK_MAX_BUNDLE_BYTES { return cleaned }
+    // Truncation could alias an unrelated release artifact with the same prefix.
+    ""
+}
+
+priv fn stack_is_pseudo_bundle(b: str) -> bool {
+    if b.is_empty() { return true }
+    if b == "<anonymous>" || b == "[native code]" || b == "native" ||
+       b == "eval" || b == "unknown" || b == "<unknown>" {
+        return true
+    }
+    if b.starts_with("wasm-function[") || b.starts_with("<") && b.ends_with(">") {
+        return true
+    }
+    false
+}
+
+// Check if `target` ends as a bare "<scheme>://<host>" with no path slash,
+// which indicates a trailing ":<num>" was a URL port rather than a line number.
+priv fn stack_missing_url_path(target: str) -> bool {
+    let .Some(colon) = sourcemap_scheme_sep(target) else { return false }
+    let after = colon + 3
+    if after >= target.len() { return true }
+    let slash = target.find_from("/", after) ?? return true
+    let _ = slash
+    false
+}
+
+// Parse "<bundle_url_or_path>:<line>[:<column>]" (also handles Firefox
+// "<bundle_url_or_path> line <line> > eval:<l>:<c>" wrapper).
+priv fn stack_parse_location(raw: str) -> Option<ParsedLocation> {
+    let loc = raw.trim()
+    if loc.is_empty() || loc.len() > STACK_MAX_LINE_BYTES { return .None }
+
+    // Firefox eval/Function wrapper: "https://app.example.com/app.js line 10 > eval:1:1"
+    let lp = loc.find(" line ") ?? 0
+    if lp > 0 {
+        let rest_start = lp + 6
+        if rest_start < loc.len() {
+            let gt = loc.find_from(" > ", rest_start) ?? 0
+            if gt > rest_start {
+                let outer_line_str = loc[rest_start..gt]
+                if stack_parse_pos_u64(outer_line_str) is .Some(outer_line) && outer_line >= 1 {
+                    let outer_bundle = sourcemap_normalize_bundle(loc[0..lp])
+                    if !stack_is_pseudo_bundle(outer_bundle) && !stack_missing_url_path(outer_bundle) {
+                        let bp = sourcemap_sanitize_source("", outer_bundle)
+                        if !bp.is_empty() {
+                            return .Some(ParsedLocation {
+                                bundle: outer_bundle,
+                                bundle_path: bp,
+                                line: outer_line,
+                                column: .None,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let .Some(c1) = stack_rfind_byte(loc, ':') else { return .None }
+    let part1 = loc[c1 + 1..loc.len()]
+    let .Some(n1) = stack_parse_pos_u64(part1) else { return .None }
+
+    let prefix1 = loc[0..c1]
+    let line: u64 = 0
+    let col: Option<u64> = .None
+    let raw_bundle = ""
+
+    if stack_rfind_byte(prefix1, ':') is .Some(c2) {
+        let part2 = prefix1[c2 + 1..prefix1.len()]
+        let candidate = prefix1[0..c2]
+        if stack_is_all_digits(part2) && !candidate.is_empty() && !stack_missing_url_path(candidate) {
+            let .Some(n2) = stack_parse_pos_u64(part2) else { return .None }
+            if n2 < 1 { return .None }
+            line = n2
+            col = if n1 >= 1 { .Some(n1) } else { .None }
+            raw_bundle = candidate.clone()
+        }
+    }
+
+    if raw_bundle.is_empty() {
+        if n1 < 1 { return .None }
+        if stack_missing_url_path(prefix1) { return .None }
+        line = n1
+        col = .None
+        raw_bundle = prefix1.clone()
+    }
+
+    let bundle = sourcemap_normalize_bundle(raw_bundle)
+    if stack_is_pseudo_bundle(bundle) { return .None }
+    if stack_missing_url_path(bundle) { return .None }
+    let bundle_path = sourcemap_sanitize_source("", bundle)
+    if bundle_path.is_empty() { return .None }
+
+    .Some(ParsedLocation { bundle, bundle_path, line, column: col })
+}
+
+// Find the matching '(' for a trailing ')' in a V8 frame.
+priv fn stack_find_matching_lparen(s: str) -> Option<u64> {
+    if s.is_empty() || s.byte(s.len() - 1) != ')' { return .None }
+    let depth: u64 = 0
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        let b = s.byte(i)
+        if b == ')' {
+            depth += 1
+        } else if b == '(' {
+            if depth == 0 { return .None }
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+    }
+    .None
+}
+
+// Parse V8 "eval at fn (https://app.example.com/a.js:10:5), <anonymous>:1:1" inner text
+// iteratively (bounded depth, no recursion).
+priv fn stack_parse_v8_eval_inner(inner: str) -> Option<ParsedLocation> {
+    let cur = inner.clone()
+    for _ in 0..4 {
+        let .Some(comma) = stack_rfind_byte(cur, ',') else { return .None }
+        let right = cur[comma + 1..cur.len()].trim()
+        if stack_parse_location(right) is .Some(loc) {
+            return .Some(move loc)
+        }
+        let left = cur[0..comma].trim()
+        let .Some(lp) = stack_find_matching_lparen(left) else { return .None }
+        let origin = left[lp + 1..left.len() - 1].trim()
+        if !origin.starts_with("eval at ") {
+            return stack_parse_location(origin)
+        }
+        cur = origin
+    }
+    .None
+}
+
+priv fn stack_parse_v8(rest: str) -> Option<StackFrame> {
+    let body = rest.trim()
+    if body.is_empty() { return .None }
+
+    if body.ends_with(")") {
+        if stack_find_matching_lparen(body) is .Some(lp) {
+            let func = stack_clean_func(body[0..lp])
+            let inner = body[lp + 1..body.len() - 1].trim()
+            let parsed = if inner.starts_with("eval at ") {
+                stack_parse_v8_eval_inner(inner)
+            } else {
+                stack_parse_location(inner)
+            }
+            if parsed is .Some(loc) {
+                return .Some(StackFrame {
+                    style: .V8,
+                    function_name: func,
+                    bundle: loc.bundle,
+                    bundle_path: loc.bundle_path,
+                    line: loc.line,
+                    column: loc.column,
+                })
+            }
+            return .None
+        }
+    }
+
+    // Bare V8 location without parens: "at https://example.com/app.js:1:2"
+    // or Node/V8 async anonymous frame: "at async file:///srv/app/dist/server.mjs:10:5"
+    let bare_loc = if body.starts_with("async ") { body[6..body.len()].trim() } else { body.clone() }
+    let bare_fn = if body.starts_with("async ") { "async" } else { "" }
+    if stack_parse_location(bare_loc) is .Some(loc) {
+        return .Some(StackFrame {
+            style: .V8,
+            function_name: bare_fn,
+            bundle: loc.bundle,
+            bundle_path: loc.bundle_path,
+            line: loc.line,
+            column: loc.column,
+        })
+    }
+    .None
+}
+
+priv fn stack_valid_at_func_prefix(prefix: str) -> bool {
+    if prefix.len() > STACK_MAX_FUNC_BYTES { return false }
+    if prefix.contains("://") || prefix.contains(": ") { return false }
+    !sourcemap_has_control_byte(prefix)
+}
+
+priv fn stack_parse_at_format(trimmed: str) -> Option<StackFrame> {
+    let at_pos = trimmed.find("@") ?? return .None
+    let func_raw = trimmed[0..at_pos]
+    if !stack_valid_at_func_prefix(func_raw) { return .None }
+    let loc_raw = trimmed[at_pos + 1..trimmed.len()]
+    if loc_raw.is_empty() { return .None }
+
+    // Reject lines like "user@host:5432" where loc has no '/' and no dot-file extension
+    // with a column, or where func_raw looks like prose with multiple words unless
+    // it matches known JSC/JS prefixes ("global code", "module code", "eval code",
+    // "get ", "set ", "async ", "new ", "bound ").
+    if func_raw.contains(" ") {
+        let ok_space = func_raw == "global code" || func_raw == "module code" ||
+            func_raw == "eval code" || func_raw.starts_with("get ") ||
+            func_raw.starts_with("set ") || func_raw.starts_with("async ") ||
+            func_raw.starts_with("new ") || func_raw.starts_with("bound ")
+        if !ok_space { return .None }
+    }
+
+    let .Some(loc) = stack_parse_location(loc_raw) else { return .None }
+    .Some(StackFrame {
+        style: .AtFormat,
+        function_name: stack_clean_func(func_raw),
+        bundle: loc.bundle,
+        bundle_path: loc.bundle_path,
+        line: loc.line,
+        column: loc.column,
+    })
+}
+
+priv fn stack_parse_bare(trimmed: str) -> Option<StackFrame> {
+    // Only accept bare frames that clearly start like a JS bundle URL or path
+    // so prose or arbitrary "key:123" lines are never misparsed as frames.
+    let starts_bundle = trimmed.starts_with("https://") || trimmed.starts_with("http://") ||
+        trimmed.starts_with("file://") || trimmed.starts_with("webpack://") ||
+        trimmed.starts_with("/") || trimmed.starts_with("./") || trimmed.starts_with("../")
+    if !starts_bundle { return .None }
+    if trimmed.contains(" ") { return .None }
+
+    let .Some(loc) = stack_parse_location(trimmed) else { return .None }
+    .Some(StackFrame {
+        style: .Bare,
+        function_name: "",
+        bundle: loc.bundle,
+        bundle_path: loc.bundle_path,
+        line: loc.line,
+        column: loc.column,
+    })
+}
+
+// Parse one JS stack trace line (Chrome/Node V8, Firefox SpiderMonkey, Safari JSC, or bare URL/path).
+priv fn sourcemap_parse_frame(line: str) -> Option<StackFrame> {
+    if line.is_empty() || line.len() > STACK_MAX_LINE_BYTES { return .None }
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+
+    if trimmed.starts_with("at ") {
+        return stack_parse_v8(trimmed[3..trimmed.len()])
+    }
+    if trimmed.starts_with("at\t") {
+        return stack_parse_v8(trimmed[3..trimmed.len()])
+    }
+    if trimmed.contains("@") {
+        if stack_parse_at_format(trimmed) is .Some(frame) {
+            return .Some(move frame)
+        }
+    }
+    stack_parse_bare(trimmed)
+}
+
+// Parse up to `min(max_frames, STACK_MAX_FRAMES)` frames from a multi-line JS stack trace.
+priv fn sourcemap_parse_stack_limit(raw: str, max_frames: u64) -> Vec<StackFrame> {
+    let cap = std.num.min(max_frames, STACK_MAX_FRAMES)
+    if cap == 0 || raw.is_empty() { return [] }
+
+    let limit_bytes = std.num.min(raw.len(), STACK_MAX_INPUT_BYTES)
+    let bounded = if limit_bytes == raw.len() {
+        raw
+    } else {
+        raw[0..raw.floor_char_boundary(limit_bytes)].clone()
+    }
+
+    let frames: Vec<StackFrame> = []
+    let lines_seen: u64 = 0
+    let pos: u64 = 0
+    let n = bounded.len()
+
+    while pos < n && lines_seen < STACK_MAX_LINES && frames.len() < cap {
+        let start = pos
+        while pos < n && bounded.byte(pos) != 10 { pos += 1 }
+        let end = pos
+        if end > start && bounded.byte(end - 1) == 13 { end -= 1 }
+        if pos < n && bounded.byte(pos) == 10 { pos += 1 }
+        lines_seen += 1
+
+        if end - start > STACK_MAX_LINE_BYTES { continue }
+        let line = bounded[start..end]
+        if sourcemap_parse_frame(line) is .Some(frame) {
+            frames.push(move frame)
+        }
+    }
+    frames
+}
+
+priv fn sourcemap_parse_stack(raw: str) -> Vec<StackFrame> {
+    sourcemap_parse_stack_limit(raw, STACK_MAX_FRAMES)
+}
+
+// Convert a parsed StackFrame into a SourceMapQuery for bounded batch resolution.
+priv fn sourcemap_frame_query(frame: StackFrame) -> SourceMapQuery {
+    SourceMapQuery { line: frame.line, column: frame.column }
+}
