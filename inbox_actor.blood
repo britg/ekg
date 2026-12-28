@@ -1,0 +1,609 @@
+namespace ekg
+
+// Account-scoped provider author correlation and suggested-reply eligibility.
+// Raw provider actor IDs are normalized in memory only, hashed with a per-account
+// random salt before storage, and never exposed in ordinary responses, search or logs.
+
+@derive(sql.Row)
+priv struct InboxAuthorSalt {
+    salt: str,
+    self_key: str,
+}
+
+priv struct InboxAuthorScope {
+    project: str,
+    account: str,
+    salt: str,
+}
+
+@derive(sql.Row)
+priv struct InboxAuthorMeta {
+    inbox_id: i64,
+    author_key: str,
+    identity_kind: str,
+    is_self: i64,
+    is_nested: i64,
+    account_verified: i64,
+}
+
+@derive(std.Json)
+priv struct SuggestedReplyEligibility {
+    eligible: bool,
+    reasons: Vec<str>,
+    author_state: str,
+    author_comments: i64,
+    repeat_author: bool,
+}
+
+@derive(std.Json)
+priv struct InboxEntry {
+    id: i64, project: str, account: str, network: str, platform: str, track_id: i64,
+    remote_id: str, root_id: str, parent_id: str, kind: str, author: str, body: str, url: str,
+    campaign: str, state: str, created_ms: i64, imported_ms: i64,
+    suggested_reply: SuggestedReplyEligibility,
+}
+
+priv fn inbox_safe_token(raw: str, max_len: u64) -> str {
+    if !no_lines(raw) { return "" }
+    let s = raw.trim()
+    if s.is_empty() || s.len() > max_len || s == "." || s == ".." { return "" }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b == 127 { return "" }
+    }
+    s.clone()
+}
+
+priv fn inbox_clean_author_id(raw: str) -> str {
+    let s = inbox_safe_token(raw, 256)
+    if s == "0" { return "" }
+    s
+}
+
+priv fn inbox_json_id(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    if x.as_str() is .Some(s) { return s }
+    if x.as_i64() is .Some(n) {
+        if n > 0 { return "$n" }
+        return ""
+    }
+    ""
+}
+
+priv fn inbox_origin_host(base: str) -> str {
+    let raw = base.trim()
+    if !no_lines(raw) || raw.is_empty() { return "" }
+    let origin = if raw.ends_with("/") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+    if !allowed_address(origin) || origin.contains("?") || origin.contains("#") { return "" }
+    let parts = origin.split("/")
+    if parts.len() != 3 { return "" }
+    lower(parts[2])
+}
+
+priv fn inbox_linkedin_actor_urn(raw: str) -> str {
+    let s = inbox_safe_token(raw, 128)
+    if linkedin_valid_actor_urn(s) { return s }
+    let parts = s.split(":")
+    if parts.len() == 4 && parts[0] == "urn" && parts[1] == "li" &&
+       (parts[2] == "member" || parts[2] == "company") && social_comment_pos_digits(parts[3], 32) {
+        return s
+    }
+    ""
+}
+
+priv fn inbox_normalize_author_id(platform: str, raw: str) -> str {
+    match platform {
+        "github" | "x" | "instagram" | "facebook" | "threads" | "wordpress" | "devto" => {
+            let s = inbox_safe_token(raw, 64)
+            if social_comment_pos_digits(s, 64) { s } else { "" }
+        }
+        "youtube" => {
+            let s = inbox_safe_token(raw, 64)
+            if s != "0" && youtube_valid_channel_id(s) { s } else { "" }
+        }
+        "bluesky" => {
+            let s = inbox_safe_token(raw, 256)
+            if bsky_valid_did(s) { s } else { "" }
+        }
+        "mastodon" => {
+            let s = inbox_safe_token(raw, 64)
+            if s != "0" && slug(s) { s } else { "" }
+        }
+        "linkedin" => inbox_linkedin_actor_urn(raw)
+        "tiktok" => {
+            let s = inbox_safe_token(raw, 128)
+            if s != "0" && social_comment_token_chars(s, 128, true) { s } else { "" }
+        }
+        _ => ""
+    }
+}
+
+priv fn inbox_bsky_uri_did(uri: str) -> str {
+    if !no_lines(uri) || !uri.starts_with("at://") || uri.contains("?") || uri.contains("#") { return "" }
+    let parts = uri.split("/")
+    if parts.len() != 5 || parts[3].is_empty() || parts[4].is_empty() { return "" }
+    inbox_normalize_author_id("bluesky", parts[2])
+}
+
+priv fn inbox_bridge_author_id(platform: str, v: std.json.Value) -> str {
+    if !names("instagram facebook youtube linkedin tiktok x threads bluesky").contains(platform) { return "" }
+    let user = field(v, "user")
+    let raw = first(inbox_json_id(user, "id"),
+              first(inbox_json_id(user, "user_id"),
+              first(inbox_json_id(user, "did"),
+              first(inbox_json_id(user, "channel_id"),
+              first(inbox_json_id(v, "author_id"),
+              first(inbox_json_id(v, "user_id"),
+              first(inbox_json_id(field(v, "from"), "id"),
+                    if platform == "linkedin" { inbox_json_id(v, "actor") } else { "" })))))))
+    inbox_normalize_author_id(platform, raw)
+}
+
+priv fn inbox_strip_at(raw: str) -> str {
+    let s = inbox_safe_token(raw, 256)
+    if s.starts_with("@") { return s[1..s.len()].clone() }
+    s
+}
+
+priv fn inbox_youtube_handle(raw: str) -> str {
+    let s = inbox_safe_token(raw, 64)
+    if !s.starts_with("@") { return "" }
+    let handle = s[1..s.len()].clone()
+    if !social_comment_token_chars(handle, 63, true) { return "" }
+    "@${lower(handle)}"
+}
+
+priv fn inbox_bluesky_handle(raw: str) -> str {
+    let s = inbox_strip_at(raw)
+    if !bsky_valid_handle(s) { return "" }
+    lower(s)
+}
+
+priv fn inbox_mastodon_handle(base: str, raw: str) -> str {
+    let s = inbox_strip_at(raw)
+    if s.is_empty() || s.len() > 256 { return "" }
+    let host = inbox_origin_host(base)
+    let parts = s.split("@")
+    if parts.len() == 1 {
+        let user = parts[0]
+        if !social_comment_token_chars(user, 64, true) || host.is_empty() { return "" }
+        return "${lower(user)}@$host"
+    }
+    if parts.len() == 2 {
+        let user = parts[0]
+        let domain = lower(parts[1])
+        let ok_domain = (!host.is_empty() && domain == host) || repost_valid_handle(domain)
+        if !social_comment_token_chars(user, 64, true) || !ok_domain { return "" }
+        return "${lower(user)}@$domain"
+    }
+    ""
+}
+
+priv fn inbox_x_handle(raw: str) -> str {
+    let s = inbox_strip_at(raw)
+    if s.is_empty() || s.len() > 64 || digits(s) { return "" }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'
+        if !ok { return "" }
+    }
+    lower(s)
+}
+
+priv fn inbox_dotted_handle(raw: str) -> str {
+    let s = inbox_strip_at(raw)
+    if s.is_empty() || s.len() > 64 || s.contains("-") || !social_comment_token_chars(s, 64, true) { return "" }
+    lower(s)
+}
+
+priv fn inbox_github_handle(raw: str) -> str {
+    let s = inbox_strip_at(raw)
+    if s.is_empty() || s.len() > 64 { return "" }
+    let core = if s.ends_with("[bot]") { s[0..s.len() - 5].clone() } else { s.clone() }
+    if core.is_empty() || core.starts_with("-") || core.ends_with("-") || !social_comment_token_chars(core, 64, false) {
+        return ""
+    }
+    lower(s)
+}
+
+priv fn inbox_hn_handle(raw: str) -> str {
+    let s = inbox_safe_token(raw, 64)
+    if !social_comment_token_chars(s, 64, false) { return "" }
+    lower(s)
+}
+
+priv fn inbox_devto_handle(raw: str) -> str {
+    let s = inbox_strip_at(raw)
+    if !social_comment_token_chars(s, 64, false) { return "" }
+    lower(s)
+}
+
+priv fn inbox_platform_handle(platform: str, base: str, raw: str) -> str {
+    match platform {
+        "youtube" => inbox_youtube_handle(raw)
+        "bluesky" => inbox_bluesky_handle(raw)
+        "mastodon" => inbox_mastodon_handle(base, raw)
+        "x" => inbox_x_handle(raw)
+        "instagram" | "threads" | "tiktok" => inbox_dotted_handle(raw)
+        "github" => inbox_github_handle(raw)
+        "hn" => inbox_hn_handle(raw)
+        "devto" => inbox_devto_handle(raw)
+        _ => ""
+    }
+}
+
+priv fn inbox_actor_platform(a: Account) -> str {
+    if a.network == "upload-post" {
+        let p = bridge_platform(a)
+        if names("instagram facebook youtube linkedin tiktok x threads bluesky").contains(p) { return p }
+        return ""
+    }
+    if names("github hn bluesky mastodon x instagram facebook threads youtube linkedin wordpress devto").contains(a.network) {
+        return a.network.clone()
+    }
+    ""
+}
+
+priv fn inbox_expects_provider_id(platform: str) -> bool {
+    !names("threads hn").contains(platform)
+}
+
+priv fn inbox_comment_id(platform: str, comment: Comment) -> str {
+    let id = inbox_normalize_author_id(platform, comment.author_id)
+    if !id.is_empty() { return id }
+    if platform == "linkedin" { return inbox_normalize_author_id("linkedin", comment.author) }
+    ""
+}
+
+priv fn inbox_account_id(a: Account, platform: str) -> str {
+    if a.network == "upload-post" {
+        let extra = bridge_extra(a)
+        if platform == "facebook" { return inbox_normalize_author_id("facebook", extra) }
+        if platform == "linkedin" {
+            if social_comment_pos_digits(extra, 32) { return "urn:li:organization:$extra" }
+            return inbox_normalize_author_id("linkedin", extra)
+        }
+        return ""
+    }
+    match platform {
+        "youtube" => first(
+            inbox_normalize_author_id("youtube", a.subject_id),
+            inbox_normalize_author_id("youtube", a.actor),
+        )
+        "bluesky" => first(
+            inbox_normalize_author_id("bluesky", a.subject_id),
+            inbox_normalize_author_id("bluesky", a.actor),
+        )
+        "mastodon" => inbox_normalize_author_id("mastodon", a.subject_id)
+        "x" => first(
+            inbox_normalize_author_id("x", a.subject_id),
+            inbox_normalize_author_id("x", a.actor),
+        )
+        "instagram" | "facebook" | "threads" => first(
+            inbox_normalize_author_id(platform, a.subject_id),
+            inbox_normalize_author_id(platform, a.actor),
+        )
+        "linkedin" => {
+            let actor = inbox_normalize_author_id("linkedin", a.actor)
+            if !actor.is_empty() { return actor }
+            let sub = inbox_safe_token(a.subject_id, 64)
+            if linkedin_valid_person_id(sub) { "urn:li:person:$sub" } else { "" }
+        }
+        "github" | "wordpress" | "devto" => inbox_normalize_author_id(platform, a.subject_id)
+        _ => ""
+    }
+}
+
+priv fn inbox_account_handle(a: Account, platform: str) -> str {
+    if a.network == "upload-post" { return "" }
+    match platform {
+        "youtube" | "bluesky" | "mastodon" | "x" => first(
+            inbox_platform_handle(platform, a.base, a.subject_handle),
+            inbox_platform_handle(platform, a.base, a.actor),
+        )
+        "instagram" | "threads" | "github" | "devto" => inbox_platform_handle(platform, a.base, a.subject_handle)
+        _ => ""
+    }
+}
+
+priv fn inbox_canonical_id(platform: str, base: str, cid: str) -> str {
+    if platform.is_empty() || cid.is_empty() { return "" }
+    if platform == "mastodon" || platform == "wordpress" {
+        let host = inbox_origin_host(base)
+        if host.is_empty() { return "" }
+        return "$platform:$host:id:$cid"
+    }
+    "$platform:id:$cid"
+}
+
+priv fn inbox_account_canonical_id(a: Account) -> str {
+    let platform = inbox_actor_platform(a)
+    let aid = inbox_account_id(a, platform)
+    inbox_canonical_id(platform, a.base, aid)
+}
+
+priv fn inbox_self(a: Account, comment: Comment) -> bool {
+    let platform = inbox_actor_platform(a)
+    if platform.is_empty() { return false }
+    let cid = inbox_comment_id(platform, comment)
+    let aid = inbox_account_id(a, platform)
+    if !cid.is_empty() && !aid.is_empty() { return cid == aid }
+    let chandle = inbox_platform_handle(platform, a.base, comment.author)
+    let ahandle = inbox_account_handle(a, platform)
+    !chandle.is_empty() && !ahandle.is_empty() && chandle == ahandle
+}
+
+priv fn inbox_is_nested(a: Account, remote: str, comment: Comment) -> bool {
+    if comment.parent_id.is_empty() { return false }
+    let platform = inbox_actor_platform(a)
+    if names("wordpress devto youtube linkedin instagram facebook").contains(platform) {
+        return true
+    }
+    if !remote.is_empty() && comment.parent_id == remote { return false }
+    if !comment.root_id.is_empty() && comment.parent_id == comment.root_id { return false }
+    true
+}
+
+priv fn inbox_opaque_key(scope: InboxAuthorScope, canonical: str) -> str {
+    if scope.salt.is_empty() || canonical.is_empty() { return "" }
+    content_digest(launch_tuple(["inbox-author-v1", scope.salt.clone(), scope.project.clone(), scope.account.clone(), canonical.clone()]))
+}
+
+priv fn ensure_inbox_salt(tx: sql.Tx, project: str, a: Account, t: i64) -> InboxAuthorSalt
+    needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        INSERT OR IGNORE INTO inbox_author_salts(project,account,salt,self_key,created_ms)
+        VALUES($project,${a.id},lower(hex(randomblob(32))),'',$t)
+        """)?
+    let row = tx.query_one<InboxAuthorSalt>(sql"""
+        SELECT salt,self_key FROM inbox_author_salts WHERE project=$project AND account=${a.id}
+        """)?
+    let canonical = inbox_account_canonical_id(a)
+    if !canonical.is_empty() {
+        let scope = InboxAuthorScope { project: project.clone(), account: a.id.clone(), salt: row.salt.clone() }
+        let computed = inbox_opaque_key(scope, canonical)
+        if !computed.is_empty() && row.self_key != computed {
+            let _ = tx.exec(sql"""
+                UPDATE inbox_author_salts SET self_key=$computed WHERE project=$project AND account=${a.id}
+                """)?
+            return InboxAuthorSalt { salt: row.salt, self_key: computed }
+        }
+    }
+    row
+}
+
+priv fn save_inbox_author(
+    tx: sql.Tx,
+    project: str,
+    a: Account,
+    remote: str,
+    inbox_id: i64,
+    comment: Comment,
+    keys: InboxAuthorSalt,
+    t: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let platform = inbox_actor_platform(a)
+    let cid = inbox_comment_id(platform, comment)
+    let chandle = inbox_platform_handle(platform, a.base, comment.author)
+    let aid = inbox_account_id(a, platform)
+    let ahandle = inbox_account_handle(a, platform)
+    let canonical = ""
+    let identity_kind = "unknown"
+    if !cid.is_empty() {
+        canonical = inbox_canonical_id(platform, a.base, cid)
+        if !canonical.is_empty() { identity_kind = "provider_id" }
+    } else if !chandle.is_empty() {
+        identity_kind = "handle"
+        if !inbox_expects_provider_id(platform) {
+            canonical = "$platform:handle:$chandle"
+        }
+    }
+    let scope = InboxAuthorScope { project: project.clone(), account: a.id.clone(), salt: keys.salt.clone() }
+    let author_key = inbox_opaque_key(scope, canonical)
+    let self_hit = inbox_self(a, comment) || (!author_key.is_empty() && !keys.self_key.is_empty() && author_key == keys.self_key)
+    let nested = inbox_is_nested(a, remote, comment)
+    let verified = if self_hit { true }
+                   else if identity_kind == "handle" && !inbox_expects_provider_id(platform) { !ahandle.is_empty() }
+                   else { !aid.is_empty() || !keys.self_key.is_empty() || !ahandle.is_empty() }
+    let self_flag: i64 = if self_hit { 1 } else { 0 }
+    let nested_flag: i64 = if nested { 1 } else { 0 }
+    let verified_flag: i64 = if verified { 1 } else { 0 }
+    let tracked_flag: i64 = if !remote.is_empty() { 1 } else { 0 }
+    let _ = tx.exec(sql"""
+        INSERT INTO inbox_item_authors(inbox_id,project,account,author_key,identity_kind,is_self,is_nested,account_verified,updated_ms)
+        VALUES($inbox_id,$project,${a.id},$author_key,$identity_kind,$self_flag,$nested_flag,$verified_flag,$t)
+        ON CONFLICT(inbox_id) DO UPDATE SET
+            author_key=CASE WHEN excluded.author_key<>'' THEN excluded.author_key ELSE inbox_item_authors.author_key END,
+            identity_kind=CASE
+                WHEN excluded.identity_kind='provider_id' THEN 'provider_id'
+                WHEN inbox_item_authors.identity_kind='provider_id' THEN 'provider_id'
+                WHEN excluded.identity_kind='handle' THEN 'handle'
+                ELSE inbox_item_authors.identity_kind
+            END,
+            is_self=CASE WHEN excluded.is_self=1 THEN 1 ELSE inbox_item_authors.is_self END,
+            is_nested=CASE
+                WHEN $tracked_flag=1 THEN excluded.is_nested
+                WHEN excluded.is_nested=1 THEN 1
+                ELSE inbox_item_authors.is_nested
+            END,
+            account_verified=CASE WHEN excluded.account_verified=1 THEN 1 ELSE inbox_item_authors.account_verified END,
+            updated_ms=excluded.updated_ms
+        """)?
+}
+
+priv fn inbox_account_for(accounts: Vec<Account>, project: str, id: str) -> Option<Account> {
+    for a in accounts {
+        if a.id == id && (a.project.is_empty() || a.project == project) { return .Some(a.clone()) }
+    }
+    .None
+}
+
+priv fn inbox_item_eligibility(row: InboxItem, accounts: Option<Vec<Account>> = .None) -> SuggestedReplyEligibility
+    needs { sql.Db } fails { sql.Error } {
+    let meta = sql"""
+        SELECT inbox_id,author_key,identity_kind,is_self,is_nested,account_verified
+        FROM inbox_item_authors WHERE inbox_id=${row.id}
+        """.query_opt<InboxAuthorMeta>()?
+    let salt_row = sql"""
+        SELECT salt,self_key FROM inbox_author_salts WHERE project=${row.project} AND account=${row.account}
+        """.query_opt<InboxAuthorSalt>()?
+    let disconnected = false
+    let cannot_reply = false
+    let runtime_self = false
+    let runtime_verified = false
+    if accounts is .Some(list) {
+        if inbox_account_for(list, row.project, row.account) is .Some(a) {
+            if a.network != row.network || post_platform(a) != row.platform {
+                disconnected = true
+            } else {
+                if !reply_capable(a) { cannot_reply = true }
+                let canonical = inbox_account_canonical_id(a)
+                if !canonical.is_empty() {
+                    runtime_verified = true
+                    if salt_row is .Some(sr) && meta is .Some(m) && !m.author_key.is_empty() {
+                        let scope = InboxAuthorScope { project: row.project.clone(), account: row.account.clone(), salt: sr.salt.clone() }
+                        if inbox_opaque_key(scope, canonical) == m.author_key {
+                            runtime_self = true
+                        }
+                    }
+                }
+            }
+        } else {
+            disconnected = true
+        }
+    } else {
+        let disabled = sql"""
+            SELECT count(*) FROM connections WHERE project=${row.project} AND id=${row.account} AND enabled=0
+            """.scalar<i64>()?
+        if disabled > 0 { disconnected = true }
+    }
+    if salt_row is .Some(sr) && !sr.self_key.is_empty() {
+        runtime_verified = true
+        if meta is .Some(m) && !m.author_key.is_empty() && m.author_key == sr.self_key { runtime_self = true }
+    }
+    let author_comments: i64 = 0
+    if !disconnected && meta is .Some(m) && !m.author_key.is_empty() {
+        author_comments = sql"""
+            SELECT count(*) FROM inbox_item_authors a
+            JOIN inbox_items i ON i.id=a.inbox_id
+            WHERE a.project=${row.project} AND a.account=${row.account}
+              AND a.author_key=${m.author_key} AND i.state<>'expired'
+            """.scalar<i64>()?
+    }
+    let reasons: Vec<str> = []
+    if disconnected {
+        reasons.push("account_disconnected")
+    } else if cannot_reply {
+        reasons.push("account_cannot_reply")
+    }
+    let author_state = "unknown"
+    if !disconnected && meta is .Some(m) {
+        let self_hit = m.is_self != 0 || runtime_self
+        if self_hit { reasons.push("self") }
+        if m.is_nested != 0 { reasons.push("nested") }
+        let uncertain_id = m.identity_kind == "handle" && inbox_expects_provider_id(row.platform)
+        if !self_hit {
+            if m.identity_kind == "unknown" {
+                reasons.push("unknown_author")
+            } else if uncertain_id {
+                reasons.push("uncertain_author")
+            } else if m.author_key.is_empty() {
+                reasons.push("unknown_author")
+            }
+            if m.account_verified == 0 && !runtime_verified {
+                reasons.push("uncertain_account")
+            }
+        }
+        author_state = if self_hit { "self" }
+                       else if uncertain_id { "uncertain" }
+                       else if m.identity_kind == "unknown" || m.author_key.is_empty() { "unknown" }
+                       else if m.account_verified == 0 && !runtime_verified { "uncertain" }
+                       else { "known" }
+    } else if !disconnected {
+        reasons.push("unknown_author")
+    }
+    SuggestedReplyEligibility {
+        eligible: reasons.is_empty(),
+        reasons,
+        author_state,
+        author_comments,
+        repeat_author: author_comments > 1,
+    }
+}
+
+priv fn inbox_entry(row: InboxItem, accounts: Option<Vec<Account>> = .None) -> InboxEntry
+    needs { sql.Db } fails { sql.Error } {
+    let suggested_reply = inbox_item_eligibility(row, accounts)?
+    InboxEntry {
+        id: row.id, project: row.project.clone(), account: row.account.clone(), network: row.network.clone(),
+        platform: row.platform.clone(), track_id: row.track_id, remote_id: row.remote_id.clone(),
+        root_id: row.root_id.clone(), parent_id: row.parent_id.clone(), kind: row.kind.clone(),
+        author: row.author.clone(), body: row.body.clone(), url: row.url.clone(), campaign: row.campaign.clone(),
+        state: row.state.clone(), created_ms: row.created_ms, imported_ms: row.imported_ms,
+        suggested_reply,
+    }
+}
+
+priv fn inbox_reason_label(code: str) -> str {
+    match code {
+        "self" => "own comment"
+        "nested" => "nested reply"
+        "unknown_author" => "unknown author"
+        "uncertain_author" => "uncertain author"
+        "uncertain_account" => "unverified account identity"
+        "account_disconnected" => "account disconnected"
+        "account_cannot_reply" => "account cannot reply"
+        _ => code.clone()
+    }
+}
+
+priv fn inbox_reason_summary(reasons: Vec<str>) -> str {
+    let labels: Vec<str> = []
+    for code in reasons { labels.push(inbox_reason_label(code)) }
+    std.text.join(labels, ", ")
+}
+
+priv fn inbox_account_has_self_key(project: str, account_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let key = sql"""
+        SELECT self_key FROM inbox_author_salts WHERE project=$project AND account=$account_id
+        """.scalar_opt<str>()? ?? ""
+    !key.is_empty()
+}
+
+priv fn inbox_resolve_owner(a: Account, project: str) -> Account needs { sql.Db, Transport } fails { sql.Error } {
+    let resolved = a.clone()
+    if !inbox_account_id(resolved, inbox_actor_platform(resolved)).is_empty() { return resolved }
+    if inbox_account_has_self_key(project, resolved.id)? { return resolved }
+    if resolved.network == "mastodon" && !resolved.secret.is_empty() && !resolved.base.is_empty() {
+        let res = Transport.send(Outgoing {
+            address: "${resolved.base}/api/v1/accounts/verify_credentials",
+            headers: bearer(resolved.secret),
+            timeout_ms: 10000,
+        })
+        if accepted(res) {
+            let data = response_data(res)
+            let id = inbox_normalize_author_id("mastodon", inbox_json_id(data, "id"))
+            if !id.is_empty() {
+                resolved.subject_id = id
+                if resolved.subject_handle.is_empty() {
+                    let acct = get(data, "acct")
+                    if !acct.is_empty() { resolved.subject_handle = acct }
+                }
+            }
+        }
+        return resolved
+    }
+    if resolved.network == "wordpress" && !resolved.secret.is_empty() && !resolved.base.is_empty() {
+        let res = Transport.send(Outgoing {
+            address: "${wp_root(resolved)}/users/me?_fields=id",
+            headers: wp_headers(resolved),
+            timeout_ms: 10000,
+        })
+        if accepted(res) {
+            let id = inbox_normalize_author_id("wordpress", inbox_json_id(response_data(res), "id"))
+            if !id.is_empty() { resolved.subject_id = id }
+        }
+        return resolved
+    }
+    resolved
+}
