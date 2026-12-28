@@ -1,0 +1,498 @@
+namespace ekg
+
+priv const HANDLED_SCAN_LIMIT: i64 = 4000
+priv const HANDLED_MAX_SAMPLES: u64 = 20
+priv const HANDLED_MAX_TYPES_PER_OP: u64 = 5
+priv const HANDLED_MAX_EVENTS_PER_SAMPLE: u64 = 5
+priv const HANDLED_OPS_MAX_BYTES: u64 = 256_000
+priv const HANDLED_SAMPLES_MAX_BYTES: u64 = 128_000
+
+@derive(std.Json)
+priv struct HandledExceptionEvent {
+    at_ns: Option<i64> = .None, offset_ms: Option<f64> = .None,
+    exception_type: str = "", exception_message: str = "", escaped: Option<bool> = .None,
+    dropped_attributes: i64 = 0, truncated: bool = false,
+}
+
+@derive(std.Json)
+priv struct HandledExceptionSample {
+    signal_id: i64, at_ms: i64, trace_id: str, span_id: str, source: str, name: str,
+    level: str, otel_status: str, span_kind: str, duration_ms: f64,
+    version: str = "", environment: str = "", exception_events: i64 = 0,
+    events: Vec<HandledExceptionEvent> = [], dropped_events: i64 = 0, truncated: bool = false,
+    inspect_call: Option<AuditStep> = .None, dashboard_path: str = "",
+}
+
+@derive(std.Json)
+priv struct HandledExceptionOperation {
+    source: str, name: str, handled_spans: i64 = 0, ok_spans: i64 = 0, unset_spans: i64 = 0,
+    exception_events: i64 = 0, distinct_traces: i64 = 0, untraced_spans: i64 = 0,
+    dropped_event_spans: i64 = 0, failed_exception_spans: i64 = 0,
+    operation_spans: i64 = 0, operation_failed_spans: i64 = 0, operation_failure_pct: f64 = 0.0,
+    exception_types: Vec<str> = [], first_ms: i64 = 0, last_ms: i64 = 0,
+    sample_trace_id: str = "", sample_span_id: str = "", sample_otel_status: str = "", search_path: str = "",
+}
+
+@derive(std.Json)
+priv struct HandledExceptionTotals {
+    handled_spans: i64 = 0, ok_spans: i64 = 0, unset_spans: i64 = 0, exception_events: i64 = 0,
+    distinct_traces: i64 = 0, untraced_spans: i64 = 0, dropped_event_spans: i64 = 0,
+    sdk_dropped_event_spans: i64 = 0, failed_exception_spans: i64 = 0, failed_unset_or_ok_spans: i64 = 0,
+    total_spans_in_scope: i64 = 0, failed_spans_in_scope: i64 = 0, failure_pct: Option<f64> = .None,
+    request_denominator_scope: str = "project_entry", requests: i64 = 0, failed_requests: i64 = 0,
+    request_failure_pct: Option<f64> = .None,
+}
+
+@derive(std.Json)
+priv struct HandledExceptionsReport {
+    project: str, window: Window, span_scope: str,
+    source_filter: str = "", name_filter: str = "", q_filter: str = "",
+    otel_status_filter: str = "", version_filter: str = "", environment_filter: str = "",
+    totals: HandledExceptionTotals, operations: Vec<HandledExceptionOperation> = [],
+    samples: Vec<HandledExceptionSample> = [], operations_truncated: bool = false,
+    samples_truncated: bool = false, scan_limit: i64 = HANDLED_SCAN_LIMIT,
+    scanned_spans: i64 = 0, scan_truncated: bool = false,
+    dashboard_path: str = "", notes: Vec<str> = [], next: Vec<AuditStep> = [],
+}
+
+priv struct HandledQuery {
+    project: str, window: Window, range: str = "24h", fixed: bool = false,
+    source: str = "", name: str = "", q: str = "", otel_status: str = "",
+    version: str = "", environment: str = "", span_scope: str = "all", limit: i64 = 25,
+}
+
+@derive(sql.Row, Copy)
+priv struct HandledScopeTotalsRow { total_spans: i64, failed_spans: i64, sdk_dropped_event_spans: i64 }
+
+@derive(sql.Row, Copy)
+priv struct HandledEntryDenomRow { requests: i64, failed: i64 }
+
+@derive(sql.Row, Copy)
+priv struct HandledExceptionCountRow {
+    handled_spans: i64, ok_spans: i64, unset_spans: i64,
+    failed_exception_spans: i64, failed_unset_or_ok_spans: i64,
+}
+
+@derive(sql.Row)
+priv struct HandledOpDenomRow {
+    source: str, name: str, operation_spans: i64, operation_failed_spans: i64, failed_exception_spans: i64,
+}
+
+priv struct HandledOpBuilder {
+    raw_source: str, raw_name: str, op: HandledExceptionOperation, traces: Set<str>, types: Set<str>,
+}
+
+priv fn handled_exception_event_ids_sql() -> sql.Query {
+    sql"SELECT signal_id FROM span_event_names WHERE name COLLATE NOCASE='exception'"
+}
+
+priv fn handled_validate_query(mut h: HandledQuery) fails { Invalid } {
+    if !slug(h.project) { fail Invalid { reason: "Use a project slug of 1–64 letters, digits, dots, dashes or underscores" } }
+    if h.window.start < 0 || h.window.end <= h.window.start || h.window.end > MAX_TIME || h.window.end - h.window.start > 30 * DAY {
+        fail Invalid { reason: "Choose an ordered time window of up to 30 days." }
+    }
+    if !h.otel_status.is_empty() {
+        h.otel_status = lower(h.otel_status.trim())
+        if h.otel_status == "error" { fail Invalid { reason: "Handled exceptions exclude error span status. Use ok or unset here, or use ekg_issues and ekg_search_signals with otel_status=error for failed spans." } }
+        if h.otel_status != "ok" && h.otel_status != "unset" { fail Invalid { reason: "Use ok or unset for otel_status in handled_exceptions." } }
+    }
+    h.span_scope = first(lower(h.span_scope.trim()), "all")
+    if !names("all project root server entry").contains(h.span_scope) { fail Invalid { reason: "Use all, project, root, server or entry for span_scope." } }
+    if h.source.len() > 256 || !no_lines(h.source) { fail Invalid { reason: "Use a single-line service source up to 256 bytes." } }
+    if h.name.len() > 8192 || !no_lines(h.name) { fail Invalid { reason: "Use a single-line operation name." } }
+    if h.version.len() > 256 || !no_lines(h.version) || h.environment.len() > 128 || !no_lines(h.environment) { fail Invalid { reason: "Use single-line version and environment filters." } }
+    if h.q.len() > 256 || !no_lines(h.q) { fail Invalid { reason: "Use a single-line search string up to 256 bytes." } }
+    h.limit = std.num.clamp<i64>(h.limit, 1, 200)
+}
+
+priv fn handled_query_from_json(project: str, w: Window, v: std.json.Value, limit: i64) -> HandledQuery fails { Invalid } {
+    let has_from = v.get_view("from_ms").is_some(); let has_to = v.get_view("to_ms").is_some()
+    if (has_from || has_to) && v.get_view("range").is_some() { fail Invalid { reason: "Use range or explicit from_ms and to_ms bounds." } }
+    if has_from != has_to { fail Invalid { reason: "Supply both inclusive from_ms and to_ms bounds." } }
+    let chosen = w; let fixed = false
+    if has_from && has_to {
+        let a = integer(v, "from_ms", -1); let b = integer(v, "to_ms", -1)
+        if a < 0 || b < a || b >= MAX_TIME || b - a >= 30 * DAY { fail Invalid { reason: "Use ordered inclusive millisecond bounds, up to 30 days." } }
+        chosen = Window { start: a, end: b + 1 }; fixed = true
+    }
+    let q = HandledQuery {
+        project: project.clone(), window: chosen, range: first(get(v, "range"), "24h"), fixed,
+        source: get(v, "source"), name: get(v, "name"), q: short(get(v, "q"), 256),
+        otel_status: get(v, "otel_status"), version: get(v, "version"),
+        environment: get(v, "environment"), span_scope: first(get(v, "span_scope"), "all"), limit,
+    }
+    handled_validate_query(mut q)?
+    q
+}
+
+priv fn handled_from_and_where(h: HandledQuery, include_name: bool = true) -> (sql.Query, sql.Query, sql.Query) {
+    let prefix = if h.span_scope == "project" { sql"WITH ${local_server_children_cte_sql(h.project, h.window.start, h.window.end)}" } else { sql"" }
+    let from = if h.span_scope == "project" { sql"FROM signals LEFT JOIN local_children lc ON lc.child_id=signals.id" } else { sql"FROM signals" }
+    let where = sql"signals.project=${h.project} AND signals.kind='span' AND signals.at_ms>=${h.window.start} AND signals.at_ms<${h.window.end}"
+    if h.span_scope == "project" { where = sql"$where AND ${project_entry_span_sql()}" }
+    else if h.span_scope == "root" { where = sql"$where AND signals.parent_id=''" }
+    else if h.span_scope == "server" { where = sql"$where AND ${is_server_span_sql()}" }
+    else if h.span_scope == "entry" { where = sql"$where AND (${request_root()} OR (${is_server_span_sql()}))" }
+    if !h.source.is_empty() { where = sql"$where AND signals.source=${h.source}" }
+    if include_name && !h.name.is_empty() { where = sql"$where AND signals.name=${h.name}" }
+    if !h.version.is_empty() { where = sql"$where AND ${release_version()}=${h.version}" }
+    if !h.environment.is_empty() { where = sql"$where AND ${release_environment()}=${h.environment}" }
+    (prefix, from, where)
+}
+
+priv fn handled_inspect_step(project: str, s: HandledExceptionSample, scope: ToolScope, ops: Vec<Operation>) -> Option<AuditStep> {
+    if !valid_id(s.trace_id, 32) || !valid_id(s.span_id, 16) { return .None }
+    let plan = NextCalls { scope: scope.clone(), project: project.clone(), range: "", ops: ops.clone() }
+    let args = std.json.object()
+    args.push("trace_id", quoted(s.trace_id)); args.push("span_id", quoted(s.span_id))
+    offer(mut plan, "inspect_span", "Inspect this span's exception event and preserved ${s.otel_status} SDK status.", args.finish())
+    if plan.calls.is_empty() { .None } else { .Some(plan.calls[0].clone()) }
+}
+
+priv fn handled_span_dashboard_path(h: HandledQuery, trace_id: str, span_id: str) -> str {
+    if trace_id.is_empty() || span_id.is_empty() { return "" }
+    let path = "/trace?project=${url(h.project)}&trace_id=${url(trace_id)}&span_id=${url(span_id)}"
+    if h.fixed { path.push("&from=${h.window.start}&to=${h.window.end - 1}") }
+    else if !h.range.is_empty() { path.push("&range=${url(h.range)}") }
+    "$path#inspect-span"
+}
+
+priv fn handled_url_path(h: HandledQuery, page: str, raw_source: str, raw_name: str, include_q: bool) -> str {
+    if !query_value_safe(raw_source) || !query_value_safe(raw_name) ||
+       !query_value_safe(h.version) || !query_value_safe(h.environment) || (include_q && !query_value_safe(h.q)) { return "" }
+    let path = "/$page?project=${url(h.project)}&range=${url(h.range)}"
+    if h.fixed { path.push("&from=${h.window.start}&to=${h.window.end - 1}") }
+    if page == "traces" { path.push("&event_name=exception") }
+    if !h.otel_status.is_empty() { path.push("&otel_status=${url(h.otel_status)}") }
+    if page == "traces" || h.span_scope != "all" { path.push("&span_scope=${url(h.span_scope)}") }
+    if !raw_source.is_empty() { path.push("&source=${url(raw_source)}") }
+    if !raw_name.is_empty() { path.push("&name=${url(raw_name)}") }
+    if include_q && !h.q.is_empty() { path.push("&q=${url(h.q)}") }
+    if !h.version.is_empty() { path.push("&version=${url(h.version)}") }
+    if !h.environment.is_empty() { path.push("&environment=${url(h.environment)}") }
+    if path.len() > 4096 { "" } else { path }
+}
+
+priv fn count_raw_exception_events(data: std.json.Value) -> i64 {
+    let count: i64 = 0
+    for ev in items(field(data, "otel.events")) { if span_event_is_exception(ev) { count += 1 } }
+    count
+}
+
+priv fn handled_extract_sample(s: Signal, h: HandledQuery, needle: str) -> (HandledExceptionSample, bool) {
+    let root = std.json.Value.parse(s.attrs) ?? .Null
+    let otel_status = inspect_status(get(field(root, "otel.status"), "code"))
+    let span_kind = inspect_kind(get(root, "otel.span.kind"))
+    let version = sanitize_issue_text(get(root, "service.version"), 128)
+    let environment = sanitize_issue_text(first(get(root, "deployment.environment.name"), get(root, "deployment.environment")), 128)
+    let (views, total_exc, dropped_events, views_trunc) = span_exception_views(root, s, SPAN_EVENTS_MAX_COUNT, SPAN_EVENTS_MAX_JSON_BYTES)
+    let safe_source = span_link_safe_service(s.source); let safe_name = inspect_label(s.name, 160)
+    let matched = needle.is_empty() || lower(safe_source).contains(needle) || lower(safe_name).contains(needle)
+    let events: Vec<HandledExceptionEvent> = []; let truncated = views_trunc
+    for v in views {
+        let ex_type = first(get(v.attributes, "exception.type"), get(v.attributes, "error.type"))
+        let ex_msg = first(get(v.attributes, "exception.message"), get(v.attributes, "error.message"))
+        let escaped: Option<bool> = if v.attributes.get_view("exception.escaped") is .Some(x) { x.as_bool() } else { .None }
+        let first_match = !matched && (lower(ex_type).contains(needle) || lower(ex_msg).contains(needle))
+        if first_match { matched = true }
+        if events.len() >= HANDLED_MAX_EVENTS_PER_SAMPLE {
+            truncated = true
+            if !first_match { continue }
+        }
+        let event = HandledExceptionEvent {
+            at_ns: v.at_ns, offset_ms: v.offset_ms, exception_type: ex_type, exception_message: ex_msg,
+            escaped, dropped_attributes: v.dropped_attributes, truncated: v.truncated,
+        }
+        if events.len() < HANDLED_MAX_EVENTS_PER_SAMPLE { events.push(event) }
+        else { events[events.len()-1] = event }
+    }
+    let trace_id = if valid_id(lower(s.trace_id), 32) { lower(s.trace_id) } else { "" }
+    let span_id = if valid_id(lower(s.span_id), 16) { lower(s.span_id) } else { "" }
+    let sample = HandledExceptionSample {
+        signal_id: s.id, at_ms: s.at_ms, trace_id: trace_id.clone(), span_id: span_id.clone(),
+        source: safe_source, name: safe_name, level: span_link_safe_level(s.level), otel_status, span_kind,
+        duration_ms: std.num.max<f64>(0.0, s.value), version, environment,
+        exception_events: std.num.max<i64>(total_exc, events.len().to_i64()),
+        events, dropped_events, truncated, dashboard_path: handled_span_dashboard_path(h, trace_id, span_id),
+    }
+    (sample, matched)
+}
+
+priv fn handled_exception_span_count(project: str, w: Window, source: str = "") -> i64 needs { sql.Db } fails { sql.Error } {
+    let status = signal_status_code(sql"signals.attrs")
+    let where = sql"signals.project=$project AND signals.kind='span' AND signals.at_ms>=${w.start} AND signals.at_ms<${w.end}"
+    if !source.is_empty() { where = sql"$where AND signals.source=$source" }
+    sql"""
+        SELECT count(*) FROM signals
+        WHERE $where AND signals.level NOT IN ('error','fatal') AND $status <> 'error'
+          AND signals.id IN (${handled_exception_event_ids_sql()})
+        """.scalar<i64>()?
+}
+
+priv fn handled_search_next_args(q: HandledQuery, failed_only: bool = false) -> std.json.Value {
+    let args = std.json.object()
+    args.push("kind", quoted("span")); args.push("event_name", quoted("exception"))
+    if q.fixed { args.push("from_ms", std.json.Value.from_i64(q.window.start)); args.push("to_ms", std.json.Value.from_i64(q.window.end - 1)) }
+    if failed_only { args.push("min_level", quoted("error")) }
+    else if !q.otel_status.is_empty() { args.push("otel_status", quoted(q.otel_status)) }
+    if !q.source.is_empty() { args.push("source", quoted(q.source)) }
+    if !q.name.is_empty() { args.push("name", quoted(q.name)) }
+    if !q.version.is_empty() { args.push("version", quoted(q.version)) }
+    if !q.environment.is_empty() { args.push("environment", quoted(q.environment)) }
+    args.push("span_scope", quoted(q.span_scope))
+    args.finish()
+}
+
+priv fn handled_exceptions(h: HandledQuery, scope: ToolScope = ToolScope {}) -> HandledExceptionsReport
+    needs { sql.Db } fails { sql.Error, Invalid } {
+    let q = h.clone()
+    handled_validate_query(mut q)?
+    let needle = lower(q.q.trim())
+    let status_sql = signal_status_code(sql"signals.attrs")
+    let (prefix, from, where) = handled_from_and_where(q, true)
+    let ops_catalog = operations()
+    let report = HandledExceptionsReport {
+        project: q.project.clone(), window: q.window, span_scope: q.span_scope.clone(),
+        source_filter: q.source.clone(), name_filter: q.name.clone(), q_filter: q.q.clone(),
+        otel_status_filter: q.otel_status.clone(), version_filter: q.version.clone(),
+        environment_filter: q.environment.clone(), totals: HandledExceptionTotals {},
+        dashboard_path: handled_url_path(q, "handled-exceptions", q.source, q.name, true),
+    }
+    let kept_samples: Vec<HandledExceptionSample> = []
+
+    sql.tx_with(.ReadOnly, { mut tx =>
+        // 1. Entry request denominator: project-entry unfiltered, service-entry when source-filtered.
+        if q.source.is_empty() {
+            let p_where = sql"signals.project=${q.project} AND signals.kind='span' AND signals.at_ms>=${q.window.start} AND signals.at_ms<${q.window.end}"
+            if !q.version.is_empty() { p_where = sql"$p_where AND ${release_version()}=${q.version}" }
+            if !q.environment.is_empty() { p_where = sql"$p_where AND ${release_environment()}=${q.environment}" }
+            let d = tx.query_one<HandledEntryDenomRow>(sql"""
+                WITH ${local_server_children_cte_sql(q.project, q.window.start, q.window.end)}
+                SELECT count(*) FILTER (WHERE ${project_entry_span_sql()}) AS requests,
+                       count(*) FILTER (WHERE signals.level IN ('error','fatal') AND ${project_entry_span_sql()}) AS failed
+                FROM signals LEFT JOIN local_children lc ON lc.child_id=signals.id WHERE $p_where
+                """)?
+            report.totals.request_denominator_scope = "project_entry"
+            report.totals.requests = d.requests; report.totals.failed_requests = d.failed
+        } else {
+            let s_where = sql"signals.id IN (SELECT id FROM service_entries)"
+            if !q.version.is_empty() { s_where = sql"$s_where AND ${release_version()}=${q.version}" }
+            if !q.environment.is_empty() { s_where = sql"$s_where AND ${release_environment()}=${q.environment}" }
+            let d = tx.query_one<HandledEntryDenomRow>(sql"""
+                WITH ${service_diag_entry_cte_sql(q.project, q.source, q.window.start, q.window.end)}
+                SELECT count(*) AS requests, count(*) FILTER (WHERE signals.level IN ('error','fatal')) AS failed
+                FROM signals WHERE $s_where
+                """)?
+            report.totals.request_denominator_scope = "service_entry"
+            report.totals.requests = d.requests; report.totals.failed_requests = d.failed
+        }
+        if report.totals.requests > 0 { report.totals.request_failure_pct = .Some(percentage(report.totals.failed_requests, report.totals.requests)) }
+
+        // 2. Scoped span denominator & SDK-reported dropped events.
+        let st = tx.query_one<HandledScopeTotalsRow>(sql"""
+            $prefix
+            SELECT count(*) AS total_spans,
+                count(*) FILTER (WHERE signals.level IN ('error','fatal')) AS failed_spans,
+                count(*) FILTER (WHERE instr(signals.attrs,'"otel.dropped_events_count"')>0
+                    AND coalesce(CAST(json_extract(signals.attrs,'$$."otel.dropped_events_count"') AS INTEGER),0)>0) AS sdk_dropped_event_spans
+            $from WHERE $where
+            """)?
+        report.totals.total_spans_in_scope = st.total_spans; report.totals.failed_spans_in_scope = st.failed_spans
+        report.totals.sdk_dropped_event_spans = st.sdk_dropped_event_spans
+        if st.total_spans > 0 { report.totals.failure_pct = .Some(percentage(st.failed_spans, st.total_spans)) }
+
+        // 3. Exact exception-span breakdown.
+        let ex = tx.query_one<HandledExceptionCountRow>(sql"""
+            $prefix
+            SELECT
+                count(*) FILTER (WHERE signals.level NOT IN ('error','fatal') AND $status_sql <> 'error') AS handled_spans,
+                count(*) FILTER (WHERE signals.level NOT IN ('error','fatal') AND $status_sql = 'ok') AS ok_spans,
+                count(*) FILTER (WHERE signals.level NOT IN ('error','fatal') AND $status_sql = 'unset') AS unset_spans,
+                count(*) FILTER (WHERE signals.level IN ('error','fatal') OR $status_sql = 'error') AS failed_exception_spans,
+                count(*) FILTER (WHERE signals.level IN ('error','fatal') AND $status_sql <> 'error') AS failed_unset_or_ok_spans
+            $from WHERE $where AND signals.id IN (${handled_exception_event_ids_sql()})
+            """)?
+        report.totals.failed_exception_spans = ex.failed_exception_spans
+        report.totals.failed_unset_or_ok_spans = ex.failed_unset_or_ok_spans
+
+        // 4. Bounded scan of non-error exception spans.
+        let status_filter = if q.otel_status.is_empty() { sql"$status_sql <> 'error'" } else { sql"$status_sql = ${q.otel_status}" }
+        let rows = tx.query_as<Signal>(sql"""
+            $prefix SELECT signals.* $from
+            WHERE $where AND signals.level NOT IN ('error','fatal') AND $status_filter
+              AND signals.id IN (${handled_exception_event_ids_sql()})
+            ORDER BY signals.at_ms DESC, signals.id DESC LIMIT ${HANDLED_SCAN_LIMIT + 1}
+            """)?
+        if rows.len() > HANDLED_SCAN_LIMIT.to_u64() { report.scan_truncated = true; rows = rows.slice(0, HANDLED_SCAN_LIMIT.to_u64()) }
+        report.scanned_spans = rows.len().to_i64()
+
+        let builders: Vec<HandledOpBuilder> = []; let by_op = std.Map.new<str, u64>(); let all_traces = std.Set.new<str>()
+        let matched_spans: i64 = 0; let matched_ok: i64 = 0; let matched_unset: i64 = 0
+        let kept_ok = false; let kept_unset = false
+
+        for row in rows {
+            let (sample, matched) = handled_extract_sample(row, q, needle)
+            if sample.exception_events == 0 || !matched { continue }
+            matched_spans += 1
+            if sample.otel_status == "ok" { matched_ok += 1 } else { matched_unset += 1 }
+            report.totals.exception_events += sample.exception_events
+            if sample.dropped_events > 0 { report.totals.dropped_event_spans += 1 }
+            let valid_ids = !sample.trace_id.is_empty() && !sample.span_id.is_empty()
+            if valid_ids { all_traces.insert(sample.trace_id.clone()) } else { report.totals.untraced_spans += 1 }
+
+            let key = "${row.source.len()}:${row.source}${row.name}"
+            let idx = by_op.get(key) ?? builders.len()
+            if idx == builders.len() {
+                by_op.insert(key, idx)
+                builders.push(HandledOpBuilder {
+                    raw_source: row.source.clone(), raw_name: row.name.clone(),
+                    op: HandledExceptionOperation {
+                        source: sample.source.clone(), name: sample.name.clone(),
+                        first_ms: row.at_ms, last_ms: row.at_ms,
+                        search_path: handled_url_path(q, "traces", row.source, row.name, false),
+                    },
+                    traces: std.Set.new<str>(), types: std.Set.new<str>(),
+                })
+            }
+            builders[idx].op.handled_spans += 1
+            if sample.otel_status == "ok" { builders[idx].op.ok_spans += 1 } else { builders[idx].op.unset_spans += 1 }
+            builders[idx].op.exception_events += sample.exception_events
+            if sample.dropped_events > 0 { builders[idx].op.dropped_event_spans += 1 }
+            if row.at_ms < builders[idx].op.first_ms { builders[idx].op.first_ms = row.at_ms }
+            if row.at_ms > builders[idx].op.last_ms { builders[idx].op.last_ms = row.at_ms }
+            if valid_ids {
+                builders[idx].traces.insert(sample.trace_id.clone())
+                if builders[idx].op.sample_trace_id.is_empty() {
+                    builders[idx].op.sample_trace_id = sample.trace_id.clone()
+                    builders[idx].op.sample_span_id = sample.span_id.clone()
+                    builders[idx].op.sample_otel_status = sample.otel_status.clone()
+                }
+            } else { builders[idx].op.untraced_spans += 1 }
+            for ev in sample.events {
+                if !ev.exception_type.is_empty() && builders[idx].op.exception_types.len() < HANDLED_MAX_TYPES_PER_OP {
+                    let typ = short(ev.exception_type, 128)
+                    if !builders[idx].types.contains(typ) { builders[idx].types.insert(typ.clone()); builders[idx].op.exception_types.push(typ) }
+                }
+            }
+            let is_ok = sample.otel_status == "ok"
+            if kept_samples.len() < HANDLED_MAX_SAMPLES {
+                if is_ok { kept_ok = true } else { kept_unset = true }
+                kept_samples.push(sample)
+            } else {
+                report.samples_truncated = true
+                if (is_ok && !kept_ok) || (!is_ok && !kept_unset) {
+                    if is_ok { kept_ok = true } else { kept_unset = true }
+                    kept_samples[kept_samples.len() - 1] = sample
+                }
+            }
+        }
+
+        if needle.is_empty() {
+            report.totals.handled_spans = if q.otel_status == "ok" { ex.ok_spans } else if q.otel_status == "unset" { ex.unset_spans } else { ex.handled_spans }
+            report.totals.ok_spans = if q.otel_status == "unset" { 0 } else { ex.ok_spans }
+            report.totals.unset_spans = if q.otel_status == "ok" { 0 } else { ex.unset_spans }
+        } else {
+            report.totals.handled_spans = matched_spans; report.totals.ok_spans = matched_ok; report.totals.unset_spans = matched_unset
+        }
+        report.totals.distinct_traces = all_traces.len().to_i64()
+
+        for b in mut builders { b.op.distinct_traces = b.traces.len().to_i64() }
+        builders.sort_by { a, b =>
+            if a.op.handled_spans != b.op.handled_spans { b.op.handled_spans.cmp(a.op.handled_spans) }
+            else if a.op.exception_events != b.op.exception_events { b.op.exception_events.cmp(a.op.exception_events) }
+            else if a.op.last_ms != b.op.last_ms { b.op.last_ms.cmp(a.op.last_ms) }
+            else if a.op.source != b.op.source { a.op.source.cmp(b.op.source) }
+            else { a.op.name.cmp(b.op.name) }
+        }
+        if builders.len() > q.limit.to_u64() { report.operations_truncated = true; builders = builders.slice(0, q.limit.to_u64()) }
+
+        // 5. Grouped failure denominators for all selected operations in one query.
+        if !builders.is_empty() {
+            let pairs: Vec<std.json.Value> = []
+            for b in builders { let p: Vec<std.json.Value> = [quoted(b.raw_source), quoted(b.raw_name)]; pairs.push(.List(p.items)) }
+            let target_json = std.json.Value.List(pairs.items).encode()
+            let (_, op_from, op_where) = handled_from_and_where(q, false)
+            let denom_cte = if q.span_scope == "project" {
+                sql"WITH ${local_server_children_cte_sql(q.project, q.window.start, q.window.end)}, target_ops(op_source,op_name) AS (SELECT json_extract(value,'$$[0]'),json_extract(value,'$$[1]') FROM json_each($target_json))"
+            } else {
+                sql"WITH target_ops(op_source,op_name) AS (SELECT json_extract(value,'$$[0]'),json_extract(value,'$$[1]') FROM json_each($target_json))"
+            }
+            let denom_rows = tx.query_as<HandledOpDenomRow>(sql"""
+                $denom_cte
+                SELECT signals.source AS source, signals.name AS name,
+                    count(*) AS operation_spans,
+                    count(*) FILTER (WHERE signals.level IN ('error','fatal')) AS operation_failed_spans,
+                    count(*) FILTER (WHERE (signals.level IN ('error','fatal') OR $status_sql = 'error')
+                        AND EXISTS (SELECT 1 FROM span_event_names se WHERE se.signal_id=signals.id AND se.name COLLATE NOCASE='exception')) AS failed_exception_spans
+                $op_from JOIN target_ops t ON t.op_source=signals.source AND t.op_name=signals.name
+                WHERE $op_where GROUP BY signals.source, signals.name
+                """)?
+            let denom_map = std.Map.new<str, u64>()
+            for i in 0..denom_rows.len() { denom_map.insert("${denom_rows[i].source.len()}:${denom_rows[i].source}${denom_rows[i].name}", i) }
+            let ops_bytes: u64 = 0
+            for b in mut builders {
+                let di = denom_map.get("${b.raw_source.len()}:${b.raw_source}${b.raw_name}") ?? denom_rows.len()
+                if di < denom_rows.len() {
+                    let d = denom_rows[di]
+                    b.op.operation_spans = d.operation_spans; b.op.operation_failed_spans = d.operation_failed_spans
+                    b.op.failed_exception_spans = d.failed_exception_spans
+                    b.op.operation_failure_pct = percentage(d.operation_failed_spans, d.operation_spans)
+                }
+                let size = std.json.encode(b.op).len() + 1
+                if !report.operations.is_empty() && ops_bytes + size > HANDLED_OPS_MAX_BYTES { report.operations_truncated = true; break }
+                ops_bytes += size; report.operations.push(b.op.clone())
+            }
+        }
+    })?
+
+    let samples_bytes: u64 = 0
+    for s in mut kept_samples {
+        s.inspect_call = handled_inspect_step(q.project, s, scope, ops_catalog)
+        let size = std.json.encode(s).len() + 1
+        if !report.samples.is_empty() && samples_bytes + size > HANDLED_SAMPLES_MAX_BYTES { report.samples_truncated = true; break }
+        samples_bytes += size; report.samples.push(s.clone())
+    }
+
+    report.notes.push("Counts cover retained non-error spans with an exception event (original SDK status ok or unset). These events are excluded from service failure rates, error groups, incident rules, SLO error budgets and release error counts.")
+    let denom_label = if report.totals.request_denominator_scope == "service_entry" { "service-entry requests for ${q.source}" } else { "project-entry requests" }
+    report.notes.push("Actual failure denominators report $denom_label and scoped spans (span_scope=${q.span_scope}); denominators and failed_exception_spans exclude q and otel_status filters.")
+    if !needle.is_empty() { report.notes.push("Text searches use sanitized service and operation names and the first $SPAN_EVENTS_MAX_COUNT exception previews per span, up to $SPAN_EVENTS_MAX_JSON_BYTES bytes.") }
+    if report.totals.handled_spans == 0 {
+        if report.totals.failed_exception_spans > 0 { report.notes.push("No non-error spans with exception events matched this window, while ${counted(report.totals.failed_exception_spans, "failed span")} recorded exception events (see Errors / ekg_issues).") }
+        else { report.notes.push("No retained non-error spans with exception events matched this window and filter.") }
+    }
+    if report.totals.failed_unset_or_ok_spans > 0 { report.notes.push("${counted(report.totals.failed_unset_or_ok_spans, "failed span")} had an exception event and failed status (such as HTTP 5xx) even though the SDK left otel_status unset or ok; those remain counted under failed requests and Errors.") }
+    if report.totals.sdk_dropped_event_spans > 0 { report.notes.push("${counted(report.totals.sdk_dropped_event_spans, "span")} in this window reported SDK-dropped events (droppedEventsCount > 0); unexported exception events cannot be reconstructed.") }
+    if report.totals.untraced_spans > 0 { report.notes.push("${counted(report.totals.untraced_spans, "handled-exception span")} lacked a valid 32-hex trace_id and 16-hex span_id and cannot be opened in span inspection.") }
+    if report.scan_truncated {
+        if !needle.is_empty() { report.notes.push("Scan truncated at the newest $HANDLED_SCAN_LIMIT matching non-error exception spans before applying q; matched totals, operation counts, event totals, distinct_traces and samples reflect only those scanned spans.") }
+        else { report.notes.push("Scan truncated at the newest $HANDLED_SCAN_LIMIT non-error exception spans; totals.handled_spans/ok_spans/unset_spans are exact across the window, while operation rows, event totals, distinct_traces and samples cover only the newest $HANDLED_SCAN_LIMIT spans.") }
+    }
+    if report.operations_truncated { report.notes.push("Showing ${report.operations.len()} affected operations (capped by limit=${q.limit} or response byte budget). Narrow filters or time window to inspect more.") }
+    if report.samples_truncated { report.notes.push("Showing ${report.samples.len()} representative samples (capped by sample count or response byte budget).") }
+
+    let plan = NextCalls { scope: scope.clone(), project: q.project.clone(), range: if q.fixed { "" } else { q.range.clone() }, ops: ops_catalog }
+    for sample in report.samples {
+        if !sample.trace_id.is_empty() && !sample.span_id.is_empty() {
+            let args = std.json.object()
+            args.push("trace_id", quoted(sample.trace_id)); args.push("span_id", quoted(sample.span_id))
+            offer(mut plan, "inspect_span", "Inspect the exception event and preserved ${sample.otel_status} SDK status on ${sample.source} ${sample.name}.", args.finish())
+            break
+        }
+    }
+    if report.totals.failed_exception_spans > 0 {
+        if q.fixed { offer(mut plan, "search_signals", "Inspect failed spans with exception events in this exact time window.", handled_search_next_args(q, true)) }
+        else { offer(mut plan, "issues", "Review failed spans and error groups separately from handled exceptions.") }
+    }
+    if !report.operations.is_empty() {
+        offer(mut plan, "search_signals", "List individual spans carrying an exception event across levels in the same window and scope.", handled_search_next_args(q, false))
+    }
+    report.next = plan.calls
+    report
+}
+
+priv fn handled_exceptions_report(project: str, w: Window, v: std.json.Value, limit: i64, scope: ToolScope)
+    -> HandledExceptionsReport needs { sql.Db } fails { sql.Error, Invalid } {
+    let q = handled_query_from_json(project, w, v, limit)?
+    handled_exceptions(q, scope)?
+}
