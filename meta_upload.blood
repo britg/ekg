@@ -1,0 +1,416 @@
+namespace ekg
+
+priv const META_RUPLOAD_HOST: str = "rupload.facebook.com"
+priv const META_FB_PHOTO_MAX: i64 = 10_000_000
+priv const META_FB_PHOTO_WARN: i64 = 4_000_000
+priv const META_FB_REEL_MIN_MS: i64 = 3_000
+priv const META_FB_REEL_MAX_MS: i64 = 90_000
+priv const META_IG_REEL_MAX_MS: i64 = 900_000
+priv const META_FB_REEL_UPLOAD: str = "fb-reel-upload:"
+priv const META_FB_REEL_PUB: str = "fb-reel:"
+
+priv fn meta_api_version(a: Account) -> str {
+    first(a.version, "v27.0")
+}
+
+// Meta's official Content Publishing docs restrict upload_type=resumable on
+// rupload.facebook.com to Facebook Login for Business (graph.facebook.com).
+// Instagram Login (graph.instagram.com) remains on the public URL / EKG_ORIGIN path.
+priv fn meta_ig_facebook_login(a: Account) -> bool {
+    a.network == "instagram" && a.channel == "facebook"
+}
+
+priv fn meta_fb_photo_mime(mime: str) -> bool {
+    names("image/jpeg image/png image/gif").contains(mime)
+}
+
+priv fn meta_id(raw: str) -> bool {
+    !raw.is_empty() && raw.len() <= 128 && slug(raw)
+}
+
+priv fn meta_version_segment(s: str) -> bool {
+    if s.len() < 2 || s.len() > 16 || !s.starts_with("v") { return false }
+    let body = s[1..s.len()].clone()
+    let parts = body.split(".")
+    if parts.len() == 1 { return digits(parts[0]) }
+    if parts.len() == 2 { return digits(parts[0]) && digits(parts[1]) }
+    false
+}
+
+// Validate a Meta rupload destination before sending OAuth credentials or file
+// bytes. Only https://rupload.facebook.com/<prefix>/<id> or
+// https://rupload.facebook.com/<prefix>/<version>/<id> is accepted.
+priv fn meta_rupload_url(value: str, prefix: str, expected_id: str) -> bool {
+    if !meta_id(expected_id) || value.len() > 2048 || !upload_url(value, META_RUPLOAD_HOST) {
+        return false
+    }
+    if value.contains("?") || value.contains("#") || value.contains("..") { return false }
+    let root = "https://$META_RUPLOAD_HOST/$prefix/"
+    if !value.starts_with(root) { return false }
+    let tail = value[root.len()..value.len()].clone()
+    if tail == expected_id { return true }
+    let parts = tail.split("/")
+    parts.len() == 2 && meta_version_segment(parts[0]) && parts[1] == expected_id
+}
+
+priv fn meta_rupload_auth(credential: str) -> Vec<str> {
+    if credential.is_empty() { return [] }
+    ["Authorization: OAuth $credential"]
+}
+
+priv fn meta_direct_mime(a: Account, m: Attachments, mime: str, total_attachments: u64) -> bool {
+    if !m.reply_to.is_empty() || total_attachments != 1 { return false }
+    if meta_ig_facebook_login(a) {
+        return m.media_type != "image" && video_container(mime)
+    }
+    if a.network == "facebook" {
+        if m.media_type == "reel" { return video_container(mime) }
+        if m.media_type != "video" && meta_fb_photo_mime(mime) { return true }
+    }
+    false
+}
+
+// Eligibility check for attachments_for() when deciding whether a local asset
+// stays in batch.files instead of minting a public EKG_ORIGIN signed grant.
+priv fn meta_direct_file(a: Account, m: Attachments, f: Asset, total_attachments: u64) -> bool {
+    meta_direct_mime(a, m, f.mime, total_attachments)
+}
+
+// Eligibility check for inspect_attachments() and previews() to bypass the
+// EKG_ORIGIN requirement only for officially supported native Meta uploads.
+priv fn meta_direct_post(a: Account, m: Attachments, checks: Vec<MediaReview>) -> bool {
+    m.urls.len() == 1 && checks.len() == 1 && meta_direct_mime(a, m, checks[0].mime, 1)
+}
+
+// Supplemental media checks for Meta local publishing paths (called from
+// file_issues / inspect_attachments during integration).
+priv fn validate_meta_media(f: Asset, network: str, media_type: str, mut r: MediaReview) {
+    let image = f.mime.starts_with("image/")
+    let video = f.mime.starts_with("video/")
+    if network == "instagram" && video {
+        if !video_container(f.mime) {
+            r.issues.push("Use MP4 or MOV for native Instagram video.")
+        } else {
+            if f.duration_ms is .Some(ms) {
+                if ms < 3000 || ms > META_IG_REEL_MAX_MS {
+                    r.issues.push("Use an Instagram video between 3 seconds and 15 minutes long.")
+                }
+            }
+            if f.video_codec is .Some(codec) && !names("avc1 avc3 hvc1 hev1").contains(codec) {
+                r.warnings.push("Instagram Reels work best with H.264 or HEVC video.")
+            }
+        }
+    } else if network == "facebook" {
+        if image {
+            if !meta_fb_photo_mime(f.mime) {
+                r.issues.push("Use a JPEG, PNG or GIF image for Facebook Page photos.")
+            }
+            if f.total_bytes > META_FB_PHOTO_MAX {
+                r.issues.push("Use an image up to 10 MB for Facebook Page photos.")
+            } else if f.total_bytes > META_FB_PHOTO_WARN {
+                r.warnings.push("Facebook recommends keeping Page photos under 4 MB for reliable upload.")
+            }
+        } else if video && media_type == "reel" {
+            if !video_container(f.mime) {
+                r.issues.push("Use MP4 or MOV for Facebook Page Reels.")
+            } else {
+                if f.mime == "video/quicktime" {
+                    r.warnings.push("Facebook recommends MP4 (H.264/AAC) for Page Reels.")
+                }
+                if f.duration_ms is .Some(ms) {
+                    if ms < META_FB_REEL_MIN_MS || ms > META_FB_REEL_MAX_MS {
+                        r.issues.push("Use a Facebook Page Reel between 3 and 90 seconds long.")
+                    }
+                }
+                let w = f.width ?? 0
+                let h = f.height ?? 0
+                if w > 0 && h > 0 {
+                    if w < 540 || h < 960 {
+                        r.issues.push("Facebook Page Reels require at least 540×960 pixels.")
+                    } else if w >= h {
+                        r.warnings.push("Facebook Page Reels are designed for vertical 9:16 video.")
+                    }
+                }
+            }
+        }
+    }
+    r.compatible = r.issues.is_empty()
+}
+
+priv fn meta_preview_warnings(a: Account, m: Attachments, checks: Vec<MediaReview>, has_origin: bool) -> Vec<str> {
+    let notes: Vec<str> = []
+    if has_origin || checks.len() != 1 || m.urls.len() != 1 || !m.reply_to.is_empty() { return notes }
+    let mime = checks[0].mime
+    if a.network == "instagram" && a.channel != "facebook" && video_container(mime) && m.media_type != "image" {
+        notes.push("Instagram Login uses graph.instagram.com, which requires EKG_ORIGIN or a public HTTPS video_url. Connect via Facebook Login (channel=\"facebook\") for direct local Reel uploads.")
+    }
+    if a.network == "facebook" && video_container(mime) && m.media_type != "reel" {
+        notes.push("Set media_type to \"reel\" to upload a Facebook Page Reel directly without EKG_ORIGIN, or configure EKG_ORIGIN for standard Page videos.")
+    }
+    notes
+}
+
+priv fn meta_rupload_send(a: Account, address: str, move payload: Vec<u8>) -> Reply needs { Transport } {
+    let total = payload.len().to_i64()
+    let headers = meta_rupload_auth(a.secret)
+    headers.push("offset: 0")
+    headers.push("file_size: $total")
+    headers.push("Content-Type: application/octet-stream")
+    Transport.send(Outgoing {
+        method: "POST",
+        address: address.clone(),
+        headers,
+        payload,
+        timeout_ms: 600000,
+    })
+}
+
+// Start and upload a single local Instagram Reel using Meta's resumable upload
+// protocol on graph.facebook.com + rupload.facebook.com/ig-api-upload/.
+priv fn meta_ig_upload_reel(cfg: Settings, a: Account, p: Post, m: Attachments, clip: Asset) -> Delivery
+    needs { Transport, sql.Db, std.sys.Fs } {
+    if !meta_ig_facebook_login(a) {
+        return failed("Native Instagram resumable upload requires Facebook Login (channel=\"facebook\"). Set EKG_ORIGIN for Instagram Login.")
+    }
+    if !video_container(clip.mime) || clip.total_bytes <= 0 || clip.total_bytes > MEDIA_MAX {
+        return failed("Attach a valid local MP4 or MOV video for Instagram Reels.")
+    }
+    let fields: Vec<(str, str)> = [
+        ("media_type", "REELS"),
+        ("upload_type", "resumable"),
+        ("caption", post_caption(p, m)),
+    ]
+    let init = graph_post(a, "${url(a.actor)}/media", fields)
+    if !accepted(init) { return rejection(init, true) }
+    let obj = response_data(init)
+    let id = get(obj, "id")
+    if !meta_id(id) { return failed("Instagram did not return a valid media container id.") }
+    let raw_uri = get(obj, "uri")
+    let destination = if raw_uri.is_empty() {
+        "https://$META_RUPLOAD_HOST/ig-api-upload/${meta_api_version(a)}/$id"
+    } else {
+        raw_uri
+    }
+    if !meta_rupload_url(destination, "ig-api-upload", id) {
+        return failed("Instagram returned an unexpected upload destination. No video was sent.")
+    }
+    let job = "container:$id"
+    if !reserve_upload(p, job) {
+        return failed("Unable to save the Instagram container identifier. No video was sent.")
+    }
+    let bytes = file_payload(cfg, clip) ?? return file_failure()
+    let up = meta_rupload_send(a, destination, move bytes)
+    if up.status == 429 || up.status == 0 && (up.error == 6 || up.error == 7) {
+        return rejection(up, true)
+    }
+    if up.status == 0 || up.status == 408 || up.status >= 500 {
+        return processing(job, "Checking whether Instagram received the Reel upload", 30)
+    }
+    if !accepted(up) { return rejection(up, false) }
+    if field(response_data(up), "success").as_bool() is .Some(false) {
+        return failed("Instagram did not accept the Reel video upload.")
+    }
+    processing(job, "Preparing Instagram Reel", 60)
+}
+
+// Adapter hook for Instagram that supports native local single Reels while
+// preserving remote URL, carousel, reply and container polling behavior.
+priv fn publish_meta_instagram(cfg: Settings, a: Account, p: Post, batch: MediaBatch) -> Delivery
+    needs { Transport, sql.Db, std.sys.Fs } {
+    let m = batch.media
+    if !m.reply_to.is_empty() || p.remote_id.starts_with("children:") || p.remote_id.starts_with("container:") {
+        return publish_container(a, p, m)
+    }
+    if !p.remote_id.is_empty() {return uncertain("Check the existing Instagram upload before continuing.",p.remote_id)}
+    if batch.files.len() == 1 && m.urls.is_empty() {
+        return meta_ig_upload_reel(cfg, a, p, m, batch.files[0])
+    }
+    if !batch.files.is_empty() {
+        return failed("Set EKG_ORIGIN to publish Instagram photos or carousels from local files.")
+    }
+    publish_container(a, p, m)
+}
+
+// Direct multipart single-photo upload to a Facebook Page (/{page-id}/photos).
+priv fn meta_fb_upload_photo(cfg: Settings, a: Account, p: Post, m: Attachments, photo: Asset) -> Delivery
+    needs { Transport, std.sys.Fs, std.sys.Random } {
+    if !meta_fb_photo_mime(photo.mime) || photo.total_bytes <= 0 || photo.total_bytes > META_FB_PHOTO_MAX {
+        return failed("Attach a local JPEG, PNG or GIF up to 10 MB for Facebook Page photos.")
+    }
+    let bytes = file_payload(cfg, photo) ?? return file_failure()
+    let form = upload_form() catch { Invalid { reason } => return failed(reason) }
+    add_part_file(mut form, "source", photo, bytes.view_of())
+    let caption = post_caption(p, m)
+    if !caption.is_empty() { add_part(mut form, "message", caption) }
+    if !m.alt.is_empty() { add_part(mut form, "alt_text_custom", m.alt) }
+    let endpoint = "${graph_root(a)}/${url(a.actor)}/photos"
+    let res = Transport.send(multipart_post(move form, endpoint, bearer(a.secret)))
+    graph_receipt(res)
+}
+
+priv fn meta_fb_reel_start(cfg: Settings, a: Account, p: Post, clip:Option<Asset>, hosted:str) -> Delivery
+    needs { Transport, sql.Db, std.sys.Fs } {
+    if clip is .Some(file) {
+        if !video_container(file.mime) || file.total_bytes<=0 || file.total_bytes>MEDIA_MAX || !hosted.is_empty() {
+            return failed("Attach a valid local MP4 or MOV video for Facebook Page Reels.")
+        }
+    } else if !hosted.starts_with("https://") || !allowed_address(hosted) {
+        return failed("Provide an accessible HTTPS video URL for this Reel.")
+    }
+    let start = graph_post(a, "${url(a.actor)}/video_reels", [("upload_phase", "start")])
+    if !accepted(start) { return rejection(start, true) }
+    let obj = response_data(start)
+    let video_id = get(obj, "video_id")
+    if !meta_id(video_id) { return failed("Facebook did not return a valid Reel video id.") }
+    let raw_url = get(obj, "upload_url")
+    let destination = if raw_url.is_empty() {
+        "https://$META_RUPLOAD_HOST/video-upload/${meta_api_version(a)}/$video_id"
+    } else {
+        raw_url
+    }
+    if !meta_rupload_url(destination, "video-upload", video_id) {
+        return failed("Facebook returned an unexpected Reel upload destination. No video was sent.")
+    }
+    let job = "$META_FB_REEL_UPLOAD$video_id"
+    if !reserve_upload(p, job) {
+        return failed("Unable to save the Facebook Reel upload identifier. No video was sent.")
+    }
+    let up=if clip is .Some(file) {
+        let bytes=file_payload(cfg,file) ?? return file_failure()
+        meta_rupload_send(a,destination,move bytes)
+    } else {
+        let headers=meta_rupload_auth(a.secret)
+        headers.push("file_url: $hosted")
+        Transport.send(Outgoing {method:"POST",address:destination,headers,timeout_ms:60000})
+    }
+    if up.status == 429 || up.status == 0 && (up.error == 6 || up.error == 7) {return rejection(up,true)}
+    if up.status == 0 || up.status == 408 || up.status >= 500 {
+        return processing(job, "Checking whether Facebook received the Reel upload", 20)
+    }
+    if !accepted(up) { return rejection(up, false) }
+    if field(response_data(up), "success").as_bool() is .Some(false) {
+        return failed("Facebook did not accept the Reel video upload.")
+    }
+    processing(job, "Finalizing Facebook Reel", 10)
+}
+
+priv fn meta_fb_done(state:str) -> bool {state=="completed" || state=="complete"}
+
+priv fn meta_fb_phase_bad(state: str) -> bool {
+    state == "error" || state == "expired"
+}
+
+priv fn meta_fb_reel_finish(a: Account, p: Post, m: Attachments) -> Delivery needs { Transport } {
+    let video_id = p.remote_id[META_FB_REEL_UPLOAD.len()..p.remote_id.len()].clone()
+    if !meta_id(video_id) {
+        return uncertain("Check the existing Facebook Reel upload before continuing.", p.remote_id)
+    }
+    let status_res = Transport.send(Outgoing {
+        address: "${graph_root(a)}/${url(video_id)}?fields=status",
+        headers: bearer(a.secret),
+    })
+    if !accepted(status_res) { return poll_problem(status_res, p) }
+    let st = field(response_data(status_res), "status")
+    let video_status = lower(get(st, "video_status"))
+    let up_status = lower(get(field(st, "uploading_phase"), "status"))
+    let proc_status = lower(get(field(st, "processing_phase"), "status"))
+    let pub_phase = field(st, "publishing_phase")
+    let pub_status = lower(get(pub_phase, "status"))
+    let pub_state = lower(get(pub_phase, "publish_status"))
+    if meta_fb_phase_bad(video_status) || meta_fb_phase_bad(up_status) ||
+       meta_fb_phase_bad(proc_status) || meta_fb_phase_bad(pub_status) || meta_fb_phase_bad(pub_state) {
+        return failed("Facebook could not process the Reel upload.")
+    }
+    if meta_fb_done(pub_status) || pub_status=="in_progress" || pub_state=="published" || pub_state=="scheduled" {
+        return uncertain("Facebook reports this Reel is already publishing or published. Check the Page first.", "$META_FB_REEL_PUB$video_id")
+    }
+    if !meta_fb_done(up_status) {
+        return processing(p.remote_id, "Waiting for Facebook Reel upload", 15)
+    }
+    let fields: Vec<(str, str)> = [
+        ("upload_phase", "finish"),
+        ("video_id", video_id.clone()),
+        ("video_state", "PUBLISHED"),
+        ("description", post_caption(p, m)),
+    ]
+    if !m.title.is_empty() { fields.push(("title", m.title.clone())) }
+    let res = graph_post(a, "${url(a.actor)}/video_reels", fields)
+    if res.status == 429 { return poll_problem(res, p) }
+    if !accepted(res) {
+        if res.status == 0 && (res.error == 6 || res.error == 7) {
+            return post_rejection(res, p.remote_id)
+        }
+        return post_rejection(res, "$META_FB_REEL_PUB$video_id")
+    }
+    let obj = response_data(res)
+    if field(obj, "success").as_bool() is .Some(false) {
+        return failed("Facebook declined to publish the Reel.")
+    }
+    let post_id = get(obj, "post_id")
+    let next_job = if meta_id(post_id) { "$META_FB_REEL_PUB$video_id:$post_id" } else { "$META_FB_REEL_PUB$video_id" }
+    processing(next_job, "Facebook is processing the Reel", 20)
+}
+
+priv fn meta_fb_reel_poll(a: Account, p: Post) -> Delivery needs { Transport } {
+    let raw = p.remote_id[META_FB_REEL_PUB.len()..p.remote_id.len()].clone()
+    let parts = raw.split(":")
+    let video_id = parts[0].clone()
+    let saved_post = if parts.len() == 2 { parts[1].clone() } else { "" }
+    if parts.len() > 2 || !meta_id(video_id) || (!saved_post.is_empty() && !meta_id(saved_post)) {
+        return uncertain("Check the Facebook Page Reel before continuing.", p.remote_id)
+    }
+    let res = Transport.send(Outgoing {
+        address: "${graph_root(a)}/${url(video_id)}?fields=status",
+        headers: bearer(a.secret),
+    })
+    if !accepted(res) { return poll_problem(res, p) }
+    let st = field(response_data(res), "status")
+    let video_status = lower(get(st, "video_status"))
+    let up_status = lower(get(field(st, "uploading_phase"), "status"))
+    let proc_status = lower(get(field(st, "processing_phase"), "status"))
+    let pub_phase = field(st, "publishing_phase")
+    let pub_status = lower(get(pub_phase, "status"))
+    let pub_state = lower(get(pub_phase, "publish_status"))
+    if meta_fb_phase_bad(video_status) || meta_fb_phase_bad(up_status) ||
+       meta_fb_phase_bad(proc_status) || meta_fb_phase_bad(pub_status) || meta_fb_phase_bad(pub_state) {
+        return failed("Facebook could not process or publish the Reel.")
+    }
+    // "ready" confirms processing only. Publication needs a separate acknowledgement.
+    let done = pub_state=="published" || meta_fb_done(pub_status) && pub_state.is_empty()
+    if done {
+        let receipt = first(saved_post, first(get(pub_phase, "post_id"), video_id))
+        if !meta_id(receipt) {return uncertain("Check the Facebook Reel ID on the Page.",p.remote_id)}
+        return sent(receipt, "https://www.facebook.com/reel/$video_id/")
+    }
+    processing(p.remote_id, "Facebook is processing the Reel", 20)
+}
+
+// Adapter hook for Facebook Pages that supports local single photo (multipart)
+// and local single Reel (video_reels + rupload) while preserving remote URLs.
+priv fn publish_meta_facebook(cfg: Settings, a: Account, p: Post, batch: MediaBatch) -> Delivery
+    needs { Transport, sql.Db, std.sys.Fs, std.sys.Random } {
+    let m = batch.media
+    if !m.reply_to.is_empty() { return publish_facebook(a, p, m) }
+    if p.remote_id.starts_with(META_FB_REEL_UPLOAD) {
+        return meta_fb_reel_finish(a, p, m)
+    }
+    if p.remote_id.starts_with(META_FB_REEL_PUB) {
+        return meta_fb_reel_poll(a, p)
+    }
+    if !p.remote_id.is_empty() {return uncertain("Check the existing Facebook upload before continuing.",p.remote_id)}
+    if m.media_type=="reel" && batch.files.is_empty() && m.urls.len()==1 {
+        return meta_fb_reel_start(cfg,a,p,.None,m.urls[0])
+    }
+    if batch.files.len() == 1 && m.urls.is_empty() {
+        let file = batch.files[0]
+        if m.media_type == "reel" && video_container(file.mime) {
+            return meta_fb_reel_start(cfg,a,p,.Some(file.clone()),"")
+        }
+        if m.media_type != "video" && meta_fb_photo_mime(file.mime) {
+            return meta_fb_upload_photo(cfg, a, p, m, file)
+        }
+        return failed("Set EKG_ORIGIN for this Facebook local media file, or use media_type=\"reel\" for a local Page Reel.")
+    }
+    if m.media_type=="reel" {return failed("Attach one MP4 or MOV video for a Page Reel.")}
+    publish_facebook(a, p, m)
+}
