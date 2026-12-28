@@ -1,0 +1,161 @@
+namespace ekg
+
+// Date totals and each breakdown are independent. Google may hide queries,
+// collapse canonical pages, or limit detail while still returning property totals.
+priv const SEARCH_DETAIL:u64 = 1000
+priv const SEARCH_HISTORY:i64 = 62
+
+priv struct SearchFact {
+    day:i64,kind:str,label:str,clicks:i64,impressions:i64,position:f64,
+}
+
+priv struct SearchBatch {
+    response:Reply=Reply {status:200},
+    problem:str="", first:i64=0, through:i64=0, starts:Vec<i64>=[],
+    totals:Vec<SearchFact>=[], details:Vec<SearchFact>=[],
+    limited_pages:Vec<i64>=[],limited_queries:Vec<i64>=[],
+}
+
+@derive(std.Json)
+priv struct SearchSync {
+    property:str, timezone:str, requested_from:str, data_through:str,
+    reported_days:i64,details:i64,limited:bool,
+}
+
+priv fn google_request(a:Account,kind:str,start:i64,end:i64) -> Outgoing {
+    let dims:Vec<std.json.Value>=[quoted("date")]
+    if kind!="total" {dims.push(quoted(kind))}
+    let body=std.json.object()
+    body.push("startDate",quoted(search_date(start)))
+    body.push("endDate",quoted(search_date(end)))
+    body.push("dimensions",.List(dims.items))
+    body.push("dataState",quoted("final"))
+    body.push("type",quoted("web"))
+    body.push("aggregationType",quoted(if kind=="page" {"auto"} else {"byProperty"}))
+    body.push("rowLimit",std.json.Value.from_i64(SEARCH_DETAIL.to_i64()))
+    let request=json_post("$SEARCH_API/${url(a.actor)}/searchAnalytics/query",bearer(a.secret),body.finish().encode())
+    request.timeout_ms=12000
+    request
+}
+
+priv fn google_reply(res:Reply) -> Reply {
+    if res.status==403 || res.status==429 {
+        let problem=field(response_data(res),"error")
+        let limited=res.status==429 || get(problem,"status")=="RESOURCE_EXHAUSTED"
+        for row in items(field(problem,"errors")) {
+            if names("quotaExceeded rateLimitExceeded userRateLimitExceeded dailyLimitExceeded").contains(get(row,"reason")) {limited=true}
+        }
+        if limited {return Reply {status:429,retry_after:std.num.max<i64>(600,res.retry_after)}}
+    }
+    res.clone()
+}
+
+priv fn search_count(v:std.json.Value,key:str) -> Option<i64> {
+    let n=field(v,key).as_f64()?
+    if !std.f64.is_finite(n) || n<0.0 || n>1.0e12 || n.to_i64().to_f64()!=n {return .None}
+    .Some(n.to_i64())
+}
+
+priv fn search_rows(reply:Reply,property:str,kind:str,start:i64,end:i64) -> Option<Vec<SearchFact>> {
+    let data=response_data(reply)
+    if !data.is_object() || data.get_view("error").is_some() {return .None}
+    let rows=field(data,"rows")
+    if !rows.is_array() && (data.get_view("rows").is_some() || get(data,"responseAggregationType").is_empty()) {return .None}
+    if rows.len()>SEARCH_DETAIL {return .None}
+    let list:Vec<SearchFact>=[]
+    let seen=std.Set.new<i64>()
+    for r in items(rows) {
+        let keys=items(field(r,"keys"))
+        if keys.len()!=if kind=="total" {1} else {2} {return .None}
+        let date=keys[0].as_str()?
+        let day=std.time.days_from_civil(std.time.parse_date(date) ?? return .None)
+        if day<start || day>end || date!=search_date(day) {return .None}
+        let label=""
+        if kind=="total" {
+            if seen.contains(day) {return .None}
+            let _=seen.insert(day)
+        } else {
+            let raw=keys[1].as_str()?
+            if kind=="page" {
+                label=search_page_key(property,raw)?
+            } else {
+                if raw.is_empty() || raw.len()>4096 || !no_lines(raw) {return .None}
+                label=raw
+            }
+        }
+        let clicks=search_count(r,"clicks")?
+        let impressions=search_count(r,"impressions")?
+        let position=field(r,"position").as_f64()?
+        if !std.f64.is_finite(position) || position<0.0 || position>1.0e7 || impressions==0 && clicks>0 {return .None}
+        list.push(SearchFact {day,label,kind:kind.clone(),clicks,impressions,position})
+    }
+    .Some(list)
+}
+
+priv fn fetch_search_rows(cfg:Settings,project:str,a:Account,t:i64,mut batch:SearchBatch,kind:str,start:i64,end:i64)
+    -> bool needs {sql.Db,Transport,std.sys.Fs} fails {sql.Error} {
+    let res=read_authorized(cfg,project,a,t) { profile => Transport.send(google_request(profile,kind,start,end)) }?
+    let reply=google_reply(res)
+    if !accepted(reply) {
+        batch.problem=if reply.status==401 {reconnect_hint(a)} else {sync_error(reply,false)}
+        batch.response=Reply {status:reply.status,retry_after:reply.retry_after}
+        return false
+    }
+    let facts=search_rows(reply,a.actor,kind,start,end) ?? {
+        batch.response=Reply {status:502}
+        batch.problem="Search Console returned an invalid date, page or measurement. Prior search data was kept."
+        return false
+    }
+    if kind=="total" {
+        for row in facts {batch.through=std.num.max<i64>(batch.through,row.day)}
+        batch.totals=facts
+    } else {
+        if facts.len()==SEARCH_DETAIL {
+            let day=start
+            while day<=end {
+                if kind=="page" {batch.limited_pages.push(day)} else {batch.limited_queries.push(day)}
+                day+=1
+            }
+        }
+        for row in facts {batch.details.push(row.clone())}
+    }
+    true
+}
+
+priv fn fetch_search(cfg:Settings,project:str,a:Account,t:i64,zone:Zone) -> SearchBatch
+    needs {sql.Db,Transport,std.sys.Fs} fails {sql.Error,Invalid} {
+    let today=wall_time(zone,t)/DAY
+    let earliest=std.num.max<i64>(today-SEARCH_HISTORY,wall_time(zone,t-cfg.retention*DAY)/DAY)
+    if search_midnight(zone,earliest)?<t-cfg.retention*DAY {earliest+=1}
+    let latest=sql"""
+        SELECT day FROM search_days WHERE project=$project AND account=${a.id} AND property=${a.actor}
+        ORDER BY day DESC LIMIT 1
+        """.scalar_opt<i64>()? ?? 0
+    let first_day=std.num.max<i64>(earliest,latest-2)
+    let batch=SearchBatch {first:first_day}
+    if today<=first_day {
+        batch.problem="No complete Pacific day fits the retention window. Increase EKG_RETENTION_DAYS to cover reporting lag."
+        batch.response=Reply {status:422}
+        return batch
+    }
+    if !fetch_search_rows(cfg,project,a,t,mut batch,"total",first_day,today-1)? {return batch}
+    if batch.through==0 || batch.through<latest {
+        batch.problem="No new final web search dates were available. Check the property, retention and reporting lag. Previous results were kept."
+        batch.response=Reply {status:200}
+        return batch
+    }
+    // Small date blocks bound response memory and avoid a page x query cross
+    // product. After backfill, only the last three dates and new days are read.
+    let start=first_day
+    while start<=batch.through {
+        let end=std.num.min<i64>(start+6,batch.through)
+        for kind in ["page","query"] {
+            if !fetch_search_rows(cfg,project,a,t,mut batch,kind,start,end)? {return batch}
+        }
+        while start<=end {
+            batch.starts.push(search_midnight(zone,start)?)
+            start+=1
+        }
+    }
+    batch
+}
