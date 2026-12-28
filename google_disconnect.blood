@@ -1,0 +1,206 @@
+namespace ekg
+
+priv struct GoogleChoice {
+    account:str, local_only:bool=false, remove_client:bool=false, approval:str="",
+}
+
+// Never serialize the token or client registration, even on provider errors.
+priv struct GoogleAccess {
+    stored:str, registration:str, target:str="", client_id:str="", kind:str="missing",
+}
+
+@derive(std.Json)
+priv struct GoogleReview {
+    project:str,account:str,network:str,actor:str,connected:bool,credential:str,
+    local_only:bool,remove_client:bool,client_on_disk:bool,
+    same_client_profiles:Vec<str>,impact:GoogleImpact,blocked:bool,
+    effect:str,warning:str,kept:str,
+    review_token:str="",expires_ms:i64=0,
+}
+
+priv fn google_choice(args:Vec<str>,project:str) -> GoogleChoice fails {Invalid} {
+    let id=args.get(2) ?? ""
+    let usage=Invalid {reason:"Preview with ekg secret revoke ACCOUNT --project NAME [--local-only] [--remove-client]. Repeat exactly with --review-token TOKEN --confirm after reviewing the impact."}
+    if !slug(id) || id.starts_with("--") {fail usage}
+    let seen:Vec<str>=[]
+    let out=GoogleChoice {account:id}
+    let i:u64=3
+    while i<args.len() {
+        let key=args[i]
+        if seen.contains(key) {fail usage}
+        seen.push(key.clone())
+        i+=1
+        if key=="--local-only" {out.local_only=true}
+        else if key=="--remove-client" {out.remove_client=true}
+        else if key=="--project" || key=="--review-token" {
+            let value=args.get(i) ?? fail usage
+            if value.starts_with("--") || value.is_empty() {fail usage}
+            if key=="--project" && value!=project {fail usage}
+            if key=="--review-token" {
+                if value.len()!=64 || !slug(value) {fail usage}
+                out.approval=value
+            }
+            i+=1
+        } else if key!="--confirm" && key!="--json" {fail usage}
+    }
+    if seen.contains("--confirm")!=(!out.approval.is_empty()) {fail usage}
+    out
+}
+
+priv fn google_file(path:str) -> str needs {std.sys.Fs} fails {Invalid} {
+    let present=std.sys.Fs.exists(path) ?? fail Invalid {reason:"Cannot check the local Google credential file."}
+    if present {read_secret(path)?} else {""}
+}
+
+priv fn google_access(cfg:Settings,c:Connection) -> GoogleAccess needs {std.sys.Fs} fails {Invalid} {
+    let record=google_file(secret_path(cfg.home,c.id))?
+    let client=google_file(client_path(cfg,c.id))?
+    let access=GoogleAccess {stored:record.clone(),registration:client.clone()}
+    if (try std.json.decode<ClientRegistration>(client)) is .Ok(reg) && reg.network==c.network {
+        access.client_id=reg.client_id.clone()
+    }
+    if record.is_empty() {return access}
+    if c.channel=="api-key" {access.kind="api_key";return access}
+    if record.starts_with(OAUTH_PREFIX) {
+        let .Some(g)=decode_grant(record,c.network) else {access.kind="unreadable_grant";return access}
+        access.client_id=g.client_id.clone()
+        access.kind=if g.refresh_token.is_empty() {"access_token"} else {"refresh_token"}
+        access.target=first(g.refresh_token,g.access_token)
+    } else {
+        access.kind="access_token"
+        access.target=record.clone()
+    }
+    access
+}
+
+priv fn google_neighbors(cfg:Settings,c:Connection,access:GoogleAccess) -> Vec<str>
+    needs {sql.Db,std.sys.Fs} fails {sql.Error} {
+    let result:Vec<str>=[]
+    if access.client_id.is_empty() {return result}
+    let rows=sql"""
+        SELECT * FROM connections WHERE id<>${c.id} AND network IN ('youtube','search-console')
+            AND channel<>'api-key' ORDER BY project,id
+        """.query_as<Connection>()?
+    for other in rows {
+        let related=google_access(cfg,other) ?? continue
+        if !related.target.is_empty() && related.client_id==access.client_id {
+            result.push("${other.project}/${other.id}")
+        }
+    }
+    result
+}
+
+priv fn google_review(c:Connection,choice:GoogleChoice,access:GoogleAccess,neighbors:Vec<str>,impact:GoogleImpact) -> GoogleReview {
+    let warning=if choice.local_only {
+        "No request to Google. Authorizations held by Google or other applications remain unchanged."
+    } else {
+        "Google revocation affects this Google user's scopes across every OAuth client in the same Google Cloud project. Other apps and profiles may need to reconnect. The same-client list is a partial hint and cannot identify all affected grants."
+    }
+    let effect="Disable this account, purge its imported data, pause its dependent rules and search digests, and remove its local access credential."
+    if choice.remove_client {effect.push(" Also delete this profile's OAuth client registration.")}
+    if google_blocked(impact) {effect.push(" Cancel queued posts and wait for in-flight changes and digests before a new preview.")}
+    GoogleReview {project:c.project.clone(),account:c.id.clone(),network:c.network.clone(),actor:c.actor.clone(),connected:c.enabled==1,
+        credential:access.kind.clone(),client_on_disk:!access.registration.is_empty(),local_only:choice.local_only,
+        remove_client:choice.remove_client,same_client_profiles:neighbors.clone(),blocked:google_blocked(impact),impact:impact.clone(),
+        effect,warning,kept:"Other profiles' local data, profile binding, authored posts, drafts, media, delivery history and backups remain. No remote content is deleted."}
+}
+
+priv fn google_review_binding(review:GoogleReview,access:GoogleAccess,nonce:str) -> str {
+    content_digest(launch_tuple([nonce.clone(),std.json.encode(review),content_digest(access.stored),content_digest(access.registration)]))
+}
+
+priv fn google_prepare(cfg:Settings,c:Connection,choice:GoogleChoice,access:GoogleAccess,t:i64) -> GoogleReview
+    needs {sql.Db,std.sys.Fs,std.sys.Random} fails {sql.Error,Invalid} {
+    if !choice.local_only && access.target.is_empty() {
+        fail Invalid {reason:"No usable Google OAuth token is stored. Use --local-only for a local purge. Manage any remaining access at https://myaccount.google.com/connections."}
+    }
+    let neighbors=google_neighbors(cfg,c,access)?
+    let nonce=if choice.approval.is_empty() {token() ?? fail Invalid {reason:"Cannot create a review."}} else {choice.approval.clone()}
+    let hash=content_digest(nonce)
+    sql.tx_write({mut tx =>
+        let current=tx.query_opt<Connection>(sql"SELECT * FROM connections WHERE id=${c.id} AND project=${c.project}")? ??
+            fail Invalid {reason:"Google profile unavailable."}
+        if current.network!=c.network || current.actor!=c.actor || current.enabled!=c.enabled || current.channel!=c.channel {
+            fail Invalid {reason:"The Google account changed. Start a fresh preview."}
+        }
+        let impact=google_impact(tx,c)?
+        let review=google_review(c,choice,access,neighbors,impact)
+        let binding=google_review_binding(review,access,nonce)
+        if choice.approval.is_empty() {
+            let _=tx.exec(sql"DELETE FROM google_reviews WHERE expires_ms<=$t OR (account=${c.id} AND project=${c.project})")?
+            if !review.blocked {
+                review.review_token=nonce.clone()
+                review.expires_ms=t+10*MINUTE
+                let _=tx.exec(sql"""
+                    INSERT INTO google_reviews(token_hash,project,account,binding,expires_ms)
+                    VALUES($hash,${c.project},${c.id},$binding,${review.expires_ms})
+                    """)?
+            }
+        } else {
+            let count=tx.exec(sql"""
+                DELETE FROM google_reviews WHERE token_hash=$hash AND project=${c.project} AND account=${c.id}
+                    AND binding=$binding AND expires_ms>$t
+                """)?
+            if count!=1 || review.blocked {fail Invalid {reason:"Review expired, used, blocked or changed. Preview the exact Google disconnect again."}}
+            google_disable(mut tx,c,t)?
+        }
+        review
+    })?
+}
+
+priv fn google_revoke_token(access:GoogleAccess) -> (str,i64) needs {Transport} fails {Invalid} {
+    let request=form_post("https://oauth2.googleapis.com/revoke",[],[("token",access.target.clone())])
+    let result=Transport.send(request)
+    if result.status==200 && result.error==0 {return ("revoked",200)}
+    if result.status==400 && !result.invalid_text && result.error==0 && get(response_data(result),"error")=="invalid_token" {
+        return ("invalid_token",400)
+    }
+    fail Invalid {reason:"Google revocation unconfirmed (HTTP ${result.status}). The profile is disabled and imported data was removed. The credential is retained for a new preview and retry. Use --local-only after verifying access in your Google account."}
+}
+
+priv fn google_locked(cfg:Settings,choice:GoogleChoice,t:i64) -> str
+    needs {std.sys.Fs,sql.Db,std.sys.Random,Transport} fails {sql.Error,Invalid,std.sys.IoError} {
+    let id=choice.account
+    let c=sql"""
+        SELECT * FROM connections WHERE id=$id AND project=${cfg.project} AND network IN ('youtube','search-console')
+        """.query_opt<Connection>()? ?? fail Invalid {reason:"Choose a managed YouTube or Search Console profile in this project."}
+    let access=google_access(cfg,c)?
+    let review=google_prepare(cfg,c,choice,access,t)?
+    if choice.approval.is_empty() {return std.json.encode(review)}
+    // No SQL transaction spans the Google request. The disabled binding and
+    // pending flag prevent a concurrent reactivation until cleanup finishes.
+    let no_call:i64=0
+    let (result,status)=if choice.local_only {("not_requested",no_call)} else {google_revoke_token(access)?}
+    invalidate_login(cfg,id)?
+    if sql"SELECT COUNT(*) FROM login_flows WHERE account=$id".scalar<i64>()?>0 {
+        fail Invalid {reason:"Access is disabled. Remove the pending sign-in on the host, then finish with a fresh --local-only review."}
+    }
+    if !access.stored.is_empty() {std.sys.Fs.remove(secret_path(cfg.home,id))?}
+    let removed=choice.remove_client && !access.registration.is_empty()
+    if removed {std.sys.Fs.remove(client_path(cfg,id))?}
+    let _=sql"UPDATE google_cleanup SET pending=0 WHERE account=$id AND project=${c.project}".exec()?
+    let note=match result {
+        "revoked" => "Google accepted the revocation. Other clients in that Google project might need to reconnect."
+        "invalid_token" => "Google reported an invalid token. Local cleanup finished. Verify any remaining grant at https://myaccount.google.com/connections."
+        _ => "Local cleanup finished. Manage Google access separately at https://myaccount.google.com/connections."
+    }
+    """
+    {"project":${j(c.project)},"account":${j(id)},"disabled":true,"purged":true,"local_only":${choice.local_only},
+    "credential_removed":${!access.stored.is_empty()},"client_removed":$removed,"remote":${j(result)},"revoked":${result=="revoked"},
+    "http_status":$status,"impact":${std.json.encode(review.impact)},"note":${j(note)}}
+    """
+}
+
+priv fn google_disconnect(cfg:Settings,args:Vec<str>) -> str
+    needs {std.sys.Fs,sql.Db,std.sys.Random,std.sys.Clock,Transport} fails {sql.Error,Invalid} {
+    if cfg.demo || cfg.home.is_empty() {fail Invalid {reason:"Run this command on the collector host."}}
+    let choice=google_choice(args,cfg.project)?
+    if cfg.accounts.any({a=>a.id==choice.account}) {fail Invalid {reason:"Host-configured profiles must be disconnected in the host configuration."}}
+    ensure_secret_dir(cfg.home)?
+    std.sys.Fs.with_lock(credential_lock(cfg.home,choice.account),.Exclusive) {
+        google_locked(cfg,choice,now())?
+    } catch {
+        std.sys.IoError {..} => fail Invalid {reason:"Could not finish local credential cleanup. Check directory ownership and the account state, then start a new preview."}
+        e=>fail e
+    }
+}

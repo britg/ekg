@@ -1,0 +1,263 @@
+namespace ekg
+
+priv layer GoogleRevokeFixture(status:i64):Transport {
+    fn send(req:Outgoing) -> Reply {
+        assert status!=0
+        assert req.method=="POST" && req.address=="https://oauth2.googleapis.com/revoke"
+        assert req.headers.contains("Content-Type: application/x-www-form-urlencoded")
+        assert (std.text.from_utf8_slice(req.payload.view_of()) ?? "")=="token=refresh-code"
+        if status==400 {return Reply {status,body:r#"{"error":"invalid_token","error_description":"do not show"}"#}}
+        Reply {status,body:if status==200 {""} else {"do not show"}}
+    }
+}
+
+priv fn grant_profile_fixture(cfg:Settings) -> Account needs {sql.Db,std.sys.Fs} fails {sql.Error,Invalid,std.sys.IoError} {
+    let registration=std.json.Value.parse(r#"{"account":"profile","network":"youtube","actor":"UC1234567890123456789012","sync_minutes":5}"#) ?? .Null
+    let _=add_connection(cfg,"shop",registration)?
+    let other=std.json.Value.parse(r#"{"account":"other","network":"search-console","actor":"sc-domain:shop.example","sync_minutes":0}"#) ?? .Null
+    let _=add_connection(cfg,"second",other)?
+    ensure_secret_dir(cfg.home)?
+    let grant=GrantData {network:"youtube",client_id:"client-one",client_secret:"secret-never-print",access_token:"access-value",
+        refresh_token:"refresh-code",expires_at_ms:0,refresh_expires_at_ms:0}
+    replace_credential(secret_path(cfg.home,"profile"),encode_grant(grant)?)?
+    grant.network="search-console"
+    grant.refresh_token="other-refresh"
+    replace_credential(secret_path(cfg.home,"other"),encode_grant(grant)?)?
+    account(connected(cfg,"shop")?,"shop","profile") ?? fail Invalid {reason:"Missing fixture"}
+}
+
+priv fn google_test_request(approval:str="",local:bool=false) -> Vec<str> {
+    let args=["secret","revoke","profile","--project","shop"]
+    if local {args.push("--local-only")}
+    if !approval.is_empty() {args.push("--review-token");args.push(approval.clone());args.push("--confirm")}
+    args
+}
+
+test "local Google purge isolates provider imports, pauses relevant alerts and preserves owner content" {
+    let cfg=Settings {project:"shop",home:"/vault"}
+    provide {std.sys.Host,sql.sqlite.Memory,GoogleRevokeFixture(0)} {
+        provide {std.sys.MemFs()} {
+            migrate()?
+            let a=grant_profile_fixture(cfg)?
+            let t=now()-MINUTE
+            let _=sql"""
+                INSERT INTO posts(project,created_ms,due_ms,target,body,media,campaign,state,next_ms)
+                VALUES('shop',$t,0,'profile','Keep this draft','{}','','draft',0)
+                """.exec()?
+            let _=sql"""
+                INSERT INTO tracked_posts(id,project,account,network,platform,remote_id,created_ms)
+                VALUES(10,'shop','profile','youtube','youtube','clip_123456',$t),(11,'shop','second','youtube','youtube','clip_123456',$t)
+                """.exec()?
+            let _=sql"INSERT INTO post_metrics VALUES(10,$t,'views',100),(11,$t,'views',200)".exec()?
+            let _=sql"INSERT INTO post_publications VALUES(10,$t,'provider'),(11,$t,'provider')".exec()?
+            let _=sql"INSERT INTO youtube_reports VALUES('shop','profile','yt','daily','',7,$t,${t+DAY},'{}')".exec()?
+            let _=sql"INSERT INTO sync_state(project,account,status,checked_ms) VALUES('shop','profile',-1,$t)".exec()?
+            let _=sql"INSERT INTO inbox_feeds(project,account,track_id) VALUES('shop','profile',10)".exec()?
+            let _=sql"""
+                INSERT INTO inbox_items(project,account,network,platform,track_id,remote_id,root_id,parent_id,kind,author,body,url,campaign,created_ms,imported_ms)
+                VALUES('shop','profile','youtube','youtube',10,'abc','','','comment','Imported user','Imported message','','',$t,$t)
+                """.exec()?
+            sql.tx_write({mut tx =>
+                insert_batch(mut tx,[
+                    Signal {project:"shop",source:"profile",at_ms:t,kind:"social",name:"views",attrs:r#"{"network":"youtube"}"#},
+                    Signal {project:"shop",source:"profile",at_ms:t,kind:"conversation",name:"comment",attrs:r#"{"platform":"youtube"}"#},
+                    Signal {project:"shop",source:"profile",at_ms:t,kind:"log",name:"Keep local logs",attrs:r#"{"network":"youtube"}"#},
+                    Signal {project:"shop",source:"profile",at_ms:t,kind:"social",name:"manual"},
+                    Signal {project:"second",source:"profile",at_ms:t,kind:"social",name:"views",attrs:r#"{"network":"youtube"}"#}
+                ])?
+            })?
+            let _=add_rule("shop",std.json.Value.parse(r#"{"name":"Video","metric":"post_total","signal_name":"views","track_id":10,"threshold":5}"#)?,t)?
+            let _=add_rule("shop",std.json.Value.parse(r#"{"name":"Service","metric":"requests","source":"profile","threshold":5}"#)?,t)?
+            let preview=google_disconnect(cfg,google_test_request("",true))?
+            assert !preview.contains("refresh-code") && !preview.contains("access-value") && !preview.contains("client-one")
+            let plan=std.json.decode<GoogleReview>(preview)?
+            assert plan.same_client_profiles.contains("second/other") && !plan.blocked
+            assert plan.impact.authored_posts_kept==1 && plan.impact.post_metrics==1 && plan.impact.active_rules==1
+            assert plan.impact.signals==2 && plan.impact.inbox_items==1 && plan.impact.reports==1
+            let wrong_mode:Option<str>=try google_disconnect(cfg,google_test_request(plan.review_token))
+            assert wrong_mode.is_none()
+            let ok=std.json.Value.parse(google_disconnect(cfg,google_test_request(plan.review_token,true))?)?
+            assert get(ok,"remote")=="not_requested" && get(ok,"credential_removed")=="true"
+            assert !std.sys.Fs.exists(secret_path(cfg.home,"profile"))?
+            assert read_secret(secret_path(cfg.home,"other"))?.contains("other-refresh")
+            assert sql"SELECT count(*) FROM posts WHERE body='Keep this draft'".scalar<i64>()?==1
+            assert sql"SELECT count(*) FROM signals".scalar<i64>()?==3
+            assert sql"SELECT count(*) FROM signals WHERE kind='log'".scalar<i64>()?==1
+            assert sql"SELECT count(*) FROM rules WHERE active=1 AND name='Service'".scalar<i64>()?==1
+            assert sql"SELECT count(*) FROM rules WHERE active=1 AND name='Video'".scalar<i64>()?==0
+            assert sql"SELECT count(*) FROM tracked_posts".scalar<i64>()?==1
+            assert sql"SELECT total FROM post_metrics".scalar<i64>()?==200
+            assert sql"SELECT track_id FROM post_publications".scalar<i64>()?==11
+            assert sql"SELECT count(*) FROM sync_state".scalar<i64>()?==0
+            assert sql"SELECT count(*) FROM inbox_items".scalar<i64>()?==0
+            assert sql"SELECT count(*) FROM inbox_feeds".scalar<i64>()?==0
+            assert sql"SELECT count(*) FROM youtube_reports".scalar<i64>()?==0
+            sql.tx_write({mut tx =>
+                let stale:Option<()>=try require_google_connection(tx,"shop",a,t)
+                assert stale.is_none()
+            })?
+        }
+    }
+}
+
+test "Google revocation prefers refresh tokens, never sends a query parameter and can retry a transient failure" {
+    let cfg=Settings {project:"shop",home:"/vault"}
+    provide {std.sys.Host,sql.sqlite.Memory,GoogleRevokeFixture(503)} {
+        provide {std.sys.MemFs()} {
+            migrate()?
+            let _=grant_profile_fixture(cfg)?
+            let plan=std.json.decode<GoogleReview>(google_disconnect(cfg,google_test_request())?)?
+            assert plan.credential=="refresh_token"
+            let err:Option<str>=try google_disconnect(cfg,google_test_request(plan.review_token))
+            assert err.is_none() && read_secret(secret_path(cfg.home,"profile"))?.contains("refresh-code")
+            assert account(connected(cfg,"shop")?,"shop","profile").is_none()
+            assert sql"SELECT pending FROM google_cleanup WHERE account='profile'".scalar<i64>()?==1
+            let params=std.json.Value.parse(r#"{"account":"profile","network":"youtube","actor":"UC1234567890123456789012","sync_minutes":5}"#)?
+            let blocked:Option<AccountInfo>=try add_connection(cfg,"shop",params)
+            assert blocked.is_none()
+            let retry=std.json.decode<GoogleReview>(google_disconnect(cfg,google_test_request())?)?
+            assert !retry.connected && !retry.blocked
+            provide {GoogleRevokeFixture(200)} {
+                let done=google_disconnect(cfg,google_test_request(retry.review_token))?
+                assert get(std.json.Value.parse(done)?,"remote")=="revoked"
+                assert !done.contains("refresh-code") && !done.contains("do not show")
+            }
+            assert !std.sys.Fs.exists(secret_path(cfg.home,"profile"))?
+            let restored=add_connection(cfg,"shop",params)?
+            assert !restored.can_publish && restored.token_state=="missing"
+        }
+    }
+}
+
+test "Google disconnect requires a fresh review and distinguishes an invalid token from confirmed revocation" {
+    let cfg=Settings {project:"shop",home:"/vault"}
+    provide {std.sys.Host,sql.sqlite.Memory,GoogleRevokeFixture(400)} {
+        provide {std.sys.MemFs()} {
+            migrate()?
+            let _=grant_profile_fixture(cfg)?
+            let plan=std.json.decode<GoogleReview>(google_disconnect(cfg,google_test_request())?)?
+            let _=sql"""
+                INSERT INTO posts(project,created_ms,due_ms,target,body,media,campaign,state,next_ms)
+                VALUES('shop',0,1,'profile','Next launch','{}','','queued',1)
+                """.exec()?
+            let denied:Option<str>=try google_disconnect(cfg,google_test_request(plan.review_token))
+            assert denied.is_none()
+            let pending=std.json.decode<GoogleReview>(google_disconnect(cfg,google_test_request())?)?
+            assert pending.blocked && pending.review_token.is_empty() && pending.impact.pending_posts==1
+            let _=sql"UPDATE posts SET state='cancelled'".exec()?
+            let current=std.json.decode<GoogleReview>(google_disconnect(cfg,google_test_request())?)?
+            let result=google_disconnect(cfg,google_test_request(current.review_token))?
+            let data=std.json.Value.parse(result)?
+            assert get(data,"remote")=="invalid_token" && get(data,"revoked")=="false" && get(data,"purged")=="true"
+            assert !result.contains("do not show") && !result.contains("refresh-code")
+            assert sql"SELECT count(*) FROM posts WHERE state='cancelled'".scalar<i64>()?==1
+        }
+    }
+}
+
+test "Google disconnect option parsing rejects flags not included in the review" {
+    let cases:Vec<Vec<str>>=[
+        ["secret","revoke","--local-only"],["secret","revoke","here","--confirm"],
+        ["secret","revoke","here","--project","another"],["secret","revoke","here","--remove-cli"],
+        ["secret","revoke","here","--review-token"],["secret","revoke","here","--confirm","--review-token","short"],
+        ["secret","revoke","here","--local-only","--local-only"]
+    ]
+    for bad in cases {assert (try google_choice(bad,"shop")).is_err()}
+}
+
+test "managed YouTube invalidation clears imports after seven days unless access is restored" {
+    let cfg=Settings {project:"shop",home:"/vault"}
+    provide {std.sys.Host,sql.sqlite.Memory,GoogleRevokeFixture(0)} {
+        provide {std.sys.MemFs()} {
+            migrate()?
+            let _=grant_profile_fixture(cfg)?
+            let t=now()
+            let _=sql"""
+                INSERT INTO tracked_posts(project,account,network,platform,remote_id,created_ms)
+                    VALUES('shop','profile','youtube','youtube','clip_123456',$t)
+                """.exec()?
+            mark_expired("shop","profile",t)?
+            maintain_google(cfg,t+7*DAY-1)?
+            assert sql"SELECT count(*) FROM tracked_posts".scalar<i64>()?==1
+            reset_credential("profile")?
+            maintain_google(cfg,t+7*DAY)?
+            assert sql"SELECT count(*) FROM tracked_posts".scalar<i64>()?==1
+            mark_expired("shop","profile",t+8*DAY)?
+            maintain_google(cfg,t+15*DAY)?
+            assert sql"SELECT count(*) FROM tracked_posts".scalar<i64>()?==0
+            assert sql"SELECT pending FROM google_cleanup".scalar<i64>()?==0
+            assert sql"SELECT count(*) FROM expired_credentials".scalar<i64>()?==1
+            assert read_secret(secret_path(cfg.home,"profile"))?.contains("refresh-code")
+        }
+    }
+}
+
+test "YouTube readings and imported titles expire independently of longer signal retention" {
+    let cfg=Settings {project:"shop",retention:365}
+    provide {std.sys.Host,sql.sqlite.Memory} {
+        migrate()?
+        let t=now()
+        let _=sql"""
+            INSERT INTO tracked_posts(id,project,account,network,platform,remote_id,created_ms,title)
+            VALUES(1,'shop','main','youtube','youtube','video1',$t,'Original'),
+                (2,'shop','main','youtube','youtube','video2',$t,'Imported'),
+                (3,'shop','blog','wordpress','wordpress','article',$t,'Article')
+            """.exec()?
+        let _=sql"INSERT INTO post_metrics VALUES(1,$t,'views',1),(2,$t,'views',2),(3,$t,'views',3)".exec()?
+        sql.tx_write({mut tx =>
+            youtube_import_title(tx,1,"Original",t,true)?
+            youtube_import_title(tx,2,"Imported",t,true)?
+            youtube_import_title(tx,1,"Updated",t+DAY,false)?
+            let _=tx.exec(sql"UPDATE tracked_posts SET title='My own override' WHERE id=2")?
+            insert_batch(mut tx,[
+                Signal {project:"shop",source:"main",at_ms:t,kind:"social",name:"views",attrs:r#"{"network":"youtube"}"#},
+                Signal {project:"shop",source:"main",at_ms:t,kind:"log",name:"service log"}
+            ])?
+        })?
+        maintain_google(cfg,t+30*DAY+1)?
+        assert sql"SELECT title FROM tracked_posts WHERE id=1".scalar<str>()?=="Updated"
+        assert sql"SELECT title FROM tracked_posts WHERE id=2".scalar<str>()?=="My own override"
+        assert sql"SELECT track_id FROM post_metrics".scalar<i64>()?==3
+        assert sql"SELECT kind FROM signals".scalar<str>()?=="log"
+        maintain_google(cfg,t+31*DAY+1)?
+        assert sql"SELECT title FROM tracked_posts WHERE id=1".scalar<str>()?==""
+        assert sql"SELECT count(*) FROM youtube_imports".scalar<i64>()?==0
+    }
+}
+
+test "the public privacy page is separate from authenticated accounts and Google requires active consent" {
+    let cfg=Settings {project:"shop",home:"/vault",owner_key:"private",privacy_url:"https://example.org/privacy"}
+    provide {std.sys.Host,sql.sqlite.Memory,GoogleRevokeFixture(0)} {
+        provide {std.sys.MemFs(),App(cfg)} {
+            migrate()?
+            let _=grant_profile_fixture(cfg)?
+            let page=http.call(.Get,"/privacy")
+            let body=response_text(page)
+            assert page.status==200 && body.contains("https://example.org/privacy") && body.contains("myaccount.google.com/connections")
+            assert body.contains("youtube.com/t/terms") && !body.contains("secret-never-print")
+            assert http.call(.Get,"/accounts").status==401
+            assert google_consent("youtube").contains("data_terms") && google_consent("search-console").contains("required")
+            assert google_consent("mastodon").is_empty()
+            let missing:Option<http.Response>=try login_launch(cfg,"shop","session",now(),[("account","profile"),("mode","read")])
+            assert missing.is_none()
+            assert sql"SELECT count(*) FROM login_flows".scalar<i64>()?==0
+        }
+    }
+}
+
+test "sign-in shows every permission and selects only the least access" {
+    let profile=Connection {id:"profile",project:"shop",network:"youtube",channel:"analytics",
+        actor:"",base:"",version:"",sync_minutes:0,enabled:1}
+    for network in names("youtube search-console tiktok facebook linkedin mastodon instagram threads pinterest x") {
+        profile.network=network.clone()
+        let choices=login_access(profile)
+        assert choices.contains("value=\"read\" checked")
+        assert !choices.contains("value=\"publish\" checked")
+        assert choices.contains("value=\"publish\"")== (network!="search-console")
+        assert choices.contains("value=\"read-comments\"")== (network=="facebook")
+        assert choices.contains("value=\"publish-comments\"")== (network=="facebook" || network=="linkedin")
+        let google=names("youtube search-console").contains(network)
+        assert google_consent(network).contains("name=\"data_terms\"")==google
+        assert !google_consent(network).contains("checked")
+    }
+}

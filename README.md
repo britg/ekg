@@ -393,6 +393,23 @@ Open `connect_url` as the owner. Check the requested permissions. Start with rea
 - For a remote collector, set `EKG_ORIGIN` to its HTTPS origin and preserve the Host header at the reverse proxy. Keep callback query strings out of access logs. The default loopback link works in a browser on the collector machine.
 - The browser request and review each expire after ten minutes. Discarding an authorization leaves the old credential in place locally. Revoke unwanted grants at the provider. `ekg secret remove ACCOUNT --kind client` removes the client registration from this collector. The active access credential is separate.
 
+### Disconnect Google and remove imported data
+
+Open `/privacy` on the collector to review where data goes. Set `EKG_PRIVACY_URL` to your public HTTPS privacy or contact page without credentials, a query or a fragment. The person connecting a Google account reviews the terms and requested access in their browser. Agents must leave that step to the account owner.
+
+**Disable on this collector** in Accounts stops scheduled access and clears cached YouTube Analytics or Search Console reports. It keeps the local grant. To disconnect a managed YouTube or Search Console profile and delete imported data, preview on the collector host.
+
+```sh
+ekg secret revoke studio --project shop
+# Review the account, impact, shared clients and scope before confirming.
+ekg secret revoke studio --project shop --review-token TOKEN --confirm
+```
+
+- [Google revocation](https://developers.google.com/identity/protocols/oauth2/web-server#tokenrevoke) can affect **all OAuth clients in the same Google Cloud project** for this Google user. The matching local client list cannot identify every affected app. Use `--local-only` on **both** commands for a local purge without contacting Google. Use this for an API key and manage the key in Google Cloud. Add `--remove-client` on both commands to discard the profile’s local client registration too.
+- Resolve outstanding posts and changes and let active digests finish first. A review expires after ten minutes. If the impact or credential changes, preview again. Confirmation first disables the profile, clears imported observations, inbox items, tracked metrics and reports, and pauses dependent rules and digests. It keeps the profile binding, authored material, delivery history and backups. Published content stays on the platform.
+- Check `revoked` and `remote` separately from local cleanup. If Google cannot confirm revocation, ekg keeps the profile disabled and retains the credential for a fresh review and retry. If Google reports an invalid token, local cleanup completes. Check [Google Account connections](https://myaccount.google.com/connections) for remaining grants. Host-configured accounts must be managed at their source.
+- With jobs running, saved YouTube Analytics reports expire within seven days. Imported YouTube counters, titles and comment text age out after 30 days even on a longer retention setting. Seven days of continuous credential rejection or removal on a managed YouTube profile trigger cleanup of imported channel data. Run the explicit command for immediate removal. See the [YouTube developer policies](https://developers.google.com/youtube/terms/developer-policies) and [Google API Services User Data Policy](https://developers.google.com/terms/api-services-user-data-policy) before hosting for others.
+
 ### Existing OAuth credentials
 
 For renewable grants from X, YouTube, Search Console, TikTok and eligible LinkedIn applications, pipe one JSON object to `ekg secret set ACCOUNT --kind oauth --stdin`. Include `client_id` (or TikTok's `client_key`), `access_token`, `refresh_token`, and `client_secret` if the client requires it. Provide `expires_in` in seconds at issue time or `expires_at_ms` for an existing token. Set `refresh_expires_at_ms` if known. The collector renews on demand near expiry or once after a 401. Store rotated credentials only on the host. Use the provider's authorization flow to get the first grant.
