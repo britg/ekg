@@ -50,9 +50,25 @@ priv fn import_token() -> str needs { std.sys.Random } fails { Invalid } {
 }
 
 priv fn import_binding(project:str,a:Account,origin:str) -> str {
-    let cred=content_digest(a.secret)
+    let cred=if a.managed && a.renewable && !a.grant_identity.is_empty() {
+        "grant:${a.grant_identity}"
+    } else {
+        "secret:${content_digest(a.secret)}"
+    }
+    let mg=if a.managed { "1" } else { "0" }
+    let rn=if a.renewable { "1" } else { "0" }
     let ro=if a.read_only { "1" } else { "0" }
-    content_digest("$project\u{0}${a.id}\u{0}${a.network}\u{0}${a.actor}\u{0}${a.channel}\u{0}$origin\u{0}${a.version}\u{0}${a.subject_id}\u{0}$ro\u{0}$cred")
+    let an=if a.analytics { "1" } else { "0" }
+    content_digest("$project\u{0}${a.id}\u{0}${a.network}\u{0}${a.actor}\u{0}${a.channel}\u{0}$origin\u{0}${a.version}\u{0}${a.subject_id}\u{0}$mg\u{0}$rn\u{0}$ro\u{0}$an\u{0}$cred")
+}
+
+priv fn active_import_account(cfg:Settings,project:str,a:Account,origin:str,binding:str) -> Option<Account>
+    needs { sql.Db,std.sys.Fs } fails { sql.Error } {
+    let fresh=account(connected(cfg,project)?,project,a.id) ?? return .None
+    if !can_import(fresh) || fresh.expired || (needs_secret(fresh) && fresh.secret.is_empty()) { return .None }
+    let resolved=import_origin(fresh) ?? return .None
+    if resolved!=origin || !std.crypto.ct_eq(import_binding(project,fresh,resolved),binding) { return .None }
+    .Some(fresh)
 }
 
 priv fn decode_seen_cursors(raw:str) -> Vec<str> {
@@ -280,6 +296,7 @@ priv fn handle_import_failure(project:str,a:Account,lease:str,res:Reply,resuming
     }
     if res.status==401 {
         let hint=reconnect_hint(a)
+        let _=sql"DELETE FROM post_import_runs WHERE project=$project AND account=${a.id} AND claim_token=$lease".exec()?
         if result.pages_fetched==0 { fail Invalid {reason:hint} }
         result.has_more=false
         result.next_cursor=""
@@ -315,7 +332,7 @@ priv fn handle_import_failure(project:str,a:Account,lease:str,res:Reply,resuming
     true
 }
 
-priv fn run_import_pages(cfg:Settings,project:str,a:Account,origin:str,limit:i64,max_pages:i64,resuming:bool,claim:ClaimedImport,t:i64)
+priv fn run_import_pages(cfg:Settings,project:str,a:Account,origin:str,binding:str,limit:i64,max_pages:i64,resuming:bool,claim:ClaimedImport,t:i64)
     -> ImportResult needs { sql.Db,std.sys.Fs,Transport,std.sys.Random,std.sys.Clock } fails { sql.Error,Invalid } {
     let result=ImportResult {
         account:a.id.clone(),cached:a.network=="upload-post",resumed:resuming,
@@ -325,45 +342,60 @@ priv fn run_import_pages(cfg:Settings,project:str,a:Account,origin:str,limit:i64
     let seen=claim.seen.clone()
     let active_token=claim.active_token.clone()
     let scope=current.scope.clone()
-    if a.network=="mastodon" {
+    if a.network=="mastodon" || a.network=="youtube" {
+        let .Some(check_a)=active_import_account(cfg,project,a,origin,binding)? else {
+            let _=sql"DELETE FROM post_import_runs WHERE project=$project AND account=${a.id} AND claim_token=${claim.lease}".exec()?
+            fail Invalid {reason:"Account credential or configuration changed during import. Start a fresh import."}
+        }
         let page_t=std.num.max<i64>(t,now())
-        let me=read_authorized(cfg,project,a,page_t) { authorized => Transport.send(profile_request(authorized)?) }?
-        if !accepted(me) {
-            let _=handle_import_failure(project,a,claim.lease,me,resuming,active_token,mut result,page_t)?
-            return result
+        if check_a.network=="mastodon" {
+            let me=read_authorized(cfg,project,check_a,page_t) { authorized => Transport.send(profile_request(authorized)?) }?
+            if !accepted(me) {
+                let _=handle_import_failure(project,check_a,claim.lease,me,resuming,active_token,mut result,page_t)?
+                return result
+            }
+            let id=get(response_data(me),"id")
+            if !digits(id) { fail Invalid {reason:"Could not verify the Mastodon profile"} }
+            if !scope.is_empty() && id!=scope {
+                let msg="Mastodon account identity changed since the import cursor was saved. Start a fresh import."
+                clear_import_cursor(project,check_a,claim.lease,ImportStop {reason:"identity_changed",detail:msg.clone()},page_t)?
+                fail Invalid {reason:msg}
+            }
+            scope=id
+        } else {
+            let channel=read_authorized(cfg,project,check_a,page_t) { authorized => youtube_channel_response(authorized)? }?
+            if !accepted(channel) {
+                let _=handle_import_failure(project,check_a,claim.lease,channel,resuming,active_token,mut result,page_t)?
+                return result
+            }
+            let playlist=youtube_uploads_playlist(response_data(channel))?
+            if !scope.is_empty() && playlist!=scope {
+                let msg="YouTube uploads playlist changed since the import cursor was saved. Start a fresh import."
+                clear_import_cursor(project,check_a,claim.lease,ImportStop {reason:"identity_changed",detail:msg.clone()},page_t)?
+                fail Invalid {reason:msg}
+            }
+            scope=playlist
         }
-        let id=get(response_data(me),"id")
-        if !digits(id) { fail Invalid {reason:"Could not verify the Mastodon profile"} }
-        if !scope.is_empty() && id!=scope {
-            let msg="Mastodon account identity changed since the import cursor was saved. Start a fresh import."
-            clear_import_cursor(project,a,claim.lease,ImportStop {reason:"identity_changed",detail:msg.clone()},page_t)?
-            fail Invalid {reason:msg}
-        }
-        scope=id
-    } else if a.network=="youtube" {
-        let page_t=std.num.max<i64>(t,now())
-        let channel=read_authorized(cfg,project,a,page_t) { authorized => youtube_channel_response(authorized)? }?
-        if !accepted(channel) {
-            let _=handle_import_failure(project,a,claim.lease,channel,resuming,active_token,mut result,page_t)?
-            return result
-        }
-        let playlist=youtube_uploads_playlist(response_data(channel))?
-        if !scope.is_empty() && playlist!=scope {
-            let msg="YouTube uploads playlist changed since the import cursor was saved. Start a fresh import."
-            clear_import_cursor(project,a,claim.lease,ImportStop {reason:"identity_changed",detail:msg.clone()},page_t)?
-            fail Invalid {reason:msg}
-        }
-        scope=playlist
     }
     for page_idx in 0..max_pages {
+        let .Some(page_a)=active_import_account(cfg,project,a,origin,binding)? else {
+            let detail="Account credential or configuration changed during import. Start a fresh import."
+            let _=sql"DELETE FROM post_import_runs WHERE project=$project AND account=${a.id} AND claim_token=${claim.lease}".exec()?
+            if result.pages_fetched==0 { fail Invalid {reason:detail} }
+            result.has_more=false
+            result.next_cursor=""
+            result.stop_reason="credential_changed"
+            result.stop_detail=detail
+            break
+        }
         let page_t=std.num.max<i64>(t,now())
         let res=Reply {status:0}
         let next_info=NextCursor {}
         let rows:Vec<std.json.Value> = []
-        if a.network=="youtube" {
-            let list=read_authorized(cfg,project,a,page_t) { authorized => youtube_playlist_response(authorized,limit,scope,current.token)? }?
+        if page_a.network=="youtube" {
+            let list=read_authorized(cfg,project,page_a,page_t) { authorized => youtube_playlist_response(authorized,limit,scope,current.token)? }?
             if !accepted(list) {
-                let _=handle_import_failure(project,a,claim.lease,list,resuming,active_token,mut result,page_t)?
+                let _=handle_import_failure(project,page_a,claim.lease,list,resuming,active_token,mut result,page_t)?
                 break
             }
             let list_data=response_data(list)
@@ -379,21 +411,21 @@ priv fn run_import_pages(cfg:Settings,project:str,a:Account,origin:str,limit:i64
                 if !yt_remote_key(next_tok) { fail Invalid {reason:"YouTube returned an invalid pagination token."} }
                 next_info=NextCursor { cursor:.Some(ProviderCursor {kind:"youtube",token:next_tok,scope:scope.clone()}) }
             }
-            res=read_authorized(cfg,project,a,page_t) { authorized => youtube_videos_response(authorized,ids)? }?
+            res=read_authorized(cfg,project,page_a,page_t) { authorized => youtube_videos_response(authorized,ids)? }?
             if !accepted(res) {
-                let _=handle_import_failure(project,a,claim.lease,res,resuming,active_token,mut result,page_t)?
+                let _=handle_import_failure(project,page_a,claim.lease,res,resuming,active_token,mut result,page_t)?
                 break
             }
-            rows=import_rows(a,response_data(res))?
+            rows=import_rows(page_a,response_data(res))?
         } else {
-            res=read_authorized(cfg,project,a,page_t) { authorized => import_page_response(authorized,limit,current,scope)? }?
+            res=read_authorized(cfg,project,page_a,page_t) { authorized => import_page_response(authorized,limit,current,scope)? }?
             if !accepted(res) {
-                let _=handle_import_failure(project,a,claim.lease,res,resuming,active_token,mut result,page_t)?
+                let _=handle_import_failure(project,page_a,claim.lease,res,resuming,active_token,mut result,page_t)?
                 break
             }
             let data=response_data(res)
-            rows=import_rows(a,data)?
-            next_info=next_import_cursor(a,origin,res,data,rows.len().to_i64(),limit,current,scope)?
+            rows=import_rows(page_a,data)?
+            next_info=next_import_cursor(page_a,origin,res,data,rows.len().to_i64(),limit,current,scope)?
         }
         let candidates:Vec<ImportedPost> = []
         let page_scanned:i64=0
@@ -401,14 +433,14 @@ priv fn run_import_pages(cfg:Settings,project:str,a:Account,origin:str,limit:i64
         for item in rows {
             if page_scanned>=limit { break }
             page_scanned+=1
-            if read_import(a,item,page_t) is .Some(row) {
+            if read_import(page_a,item,page_t) is .Some(row) {
                 if row.published_ms>0 && (page_oldest==0 || row.published_ms<page_oldest) { page_oldest=row.published_ms }
                 if row.captured_ms>=page_t-DAY*cfg.retention { candidates.push(row) }
             }
         }
         let next_pages_done=result.progress.pages+1
         let has_more=false
-        let next_cursor_val=ProviderCursor {kind:a.network.clone()}
+        let next_cursor_val=ProviderCursor {kind:page_a.network.clone()}
         let next_cursor_json=""
         let fresh_token=""
         let fresh_hash=""
@@ -444,13 +476,13 @@ priv fn run_import_pages(cfg:Settings,project:str,a:Account,origin:str,limit:i64
         }
         let seen_json=encode_seen_cursors(seen)
         let page_result=sql.tx_write({ mut tx =>
-            require_google_connection(tx,project,a,page_t)?
+            require_google_connection(tx,project,page_a,page_t)?
             let owned=tx.scalar<i64>(sql"""
-                SELECT count(*) FROM post_import_runs WHERE project=$project AND account=${a.id} AND claim_token=${claim.lease}
+                SELECT count(*) FROM post_import_runs WHERE project=$project AND account=${page_a.id} AND claim_token=${claim.lease}
                 """)?
             if owned!=1 { fail Invalid {reason:"Import lease expired while saving progress. Check tracked posts before resuming."} }
-            let local=ImportResult {account:a.id.clone(),scanned:page_scanned,cached:a.network=="upload-post"}
-            for p in candidates { store_import(mut tx,project,a,p,page_t,claim.started_ms,mut local)? }
+            let local=ImportResult {account:page_a.id.clone(),scanned:page_scanned,cached:page_a.network=="upload-post"}
+            for p in candidates { store_import(mut tx,project,page_a,p,page_t,claim.started_ms,mut local)? }
             local.skipped=page_scanned-local.added-local.refreshed
             let next_scanned=result.progress.scanned+page_scanned
             let next_added=result.progress.added+local.added
@@ -465,7 +497,7 @@ priv fn run_import_pages(cfg:Settings,project:str,a:Account,origin:str,limit:i64
                     oldest_published_ms=$page_oldest,stop_reason=$stop_reason,stop_detail=$stop_detail,
                     retry_after_ms=0,updated_ms=$page_t,expires_ms=${page_t+IMPORT_CURSOR_TTL},
                     claim_until_ms=${page_t+IMPORT_CLAIM_TTL}
-                WHERE project=$project AND account=${a.id} AND claim_token=${claim.lease}
+                WHERE project=$project AND account=${page_a.id} AND claim_token=${claim.lease}
                 """)?
             local
         })?
@@ -527,7 +559,7 @@ priv fn import_posts(cfg:Settings,project:str,v:std.json.Value,size:i64,t:i64) -
     let lease=import_token()?
     let claim=claim_import_run(project,a,binding,resuming,cursor_token,lease,t)?
     if !claim.ok { fail Invalid {reason:claim.error} }
-    let outcome=run_import_pages(cfg,project,a,origin,limit,max_pages,resuming,claim,t) catch {
+    let outcome=run_import_pages(cfg,project,a,origin,binding,limit,max_pages,resuming,claim,t) catch {
         err => {
             release_import_claim(project,a.id,claim.lease)?
             fail err
