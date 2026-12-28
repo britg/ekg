@@ -18,6 +18,7 @@ The [installer](https://ekg-blood.vercel.app/install.sh) puts one binary in `~/.
 curl -fsSL https://ekg-blood.vercel.app/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 ekg version
+export EKG_PROJECT=shop
 ekg init --json
 ekg up --json
 ekg doctor --json
@@ -25,7 +26,7 @@ ekg doctor --json
 
 For manual installation, choose the matching archive on [GitHub Releases](https://github.com/britg/ekg/releases), download `SHA256SUMS`, and verify the archive using `sha256sum` or `shasum -a 256`. Extract `ekg` into a directory on your PATH. To upgrade, back up the data directory and any separate database, stop ekg, install the new binary and restart.
 
-Use `ekg up` to start a local background collector. Repeated calls reuse it. Before sending telemetry, check that `running` and `listener.same_database` are true in `ekg doctor --json`. Keep `EKG_HOME`, `EKG_DB` and `EKG_PORT` consistent between the collector, CLI and agent. Only one collector can run per database path.
+Use `ekg up` to start a local background collector. Repeated calls reuse it. Before sending telemetry, check that `running` and `listener.same_database` are true in `ekg doctor --json`. Replace `shop` with your project slug. Keep `EKG_PROJECT`, `EKG_HOME`, `EKG_DB` and `EKG_PORT` consistent between the collector, CLI and agent. The `--project` flag applies to one invocation. Use `start_command` and `doctor_command` from `ekg init --project shop --json` to carry those settings forward. Only one collector can run per database path.
 
 Use `ekg down` to stop a background collector. Start it again after a reboot or to pick up new environment settings. Use `ekg start` for foreground diagnostics or under a [service manager](deploy/README.md). Stop a foreground process from its terminal or service manager.
 
@@ -122,6 +123,14 @@ ekg otel --protocol grpc --project shop --stack python --source storefront
 Use the returned `local_setup` in a private shell. The gRPC endpoint accepts unary Export calls for traces, logs and metrics, including gzip payloads. Omit `/v1` paths and use lowercase metadata keys. Direct HTTP/2 on the host is cleartext. For remote apps set `EKG_GRPC_ORIGIN` to your trusted HTTPS endpoint and keep the direct port on a private network. The [Compose overlay](deploy/README.md#optional-otlp-over-grpc) handles TLS and routes HTTP and gRPC on one hostname.
 
 **How requests are counted** — a server span whose upstream parent is outside this project's stored trace counts once. Internal framework startup and Node DNS or socket client spans stay in the trace explorer. In the span explorer, use `span_scope=project` for request entries or `root` to inspect strict roots. The setup probe counts as traffic. It does not create a human session.
+
+## Read the evidence
+
+Ask “Does my project have life?” or call `ekg_diagnose` for the project and range. Check `coverage` before treating activity as demand. Non-production tags and loopback website activity are labeled separately. One session shows observed activity. Two distinct sessions with events, views or tracked clicks, or an incoming conversation, count as active. A session alone cannot establish a returning person.
+
+A failing request, check or open incident takes priority over a positive service label. Some signals only confirm instrumentation. Without errors, a period with fewer than 20 requests and fewer than two checks is early evidence. A period with logs or metrics alone is observed. A small sample can put one slow request at p95. Missing uptime and empty prior windows remain explicit. These labels summarize the selected data and provide no guarantee of availability.
+
+Social counters compare each account, metric and unit separately. `ekg_social_series` and `ekg_diagnose` return `samples`, `previous_samples`, `baseline`, `baseline_ms`, `baseline_window` and `delta`. For a daily sync that moves from 35 followers yesterday to 42 today, the change is +7 even with only one reading each day. A value of `previous` compares the last reading in each period. A value of `current` compares the first and last in this period when no prior reading exists. A value of `none` means the delta is unknown.
 
 ## Audit the setup
 
@@ -685,7 +694,7 @@ Error notifications are opt-in. Create an alert route with `--topics incidents,e
 
 Open **Project digests**, ask your agent to “summarize this week in ekg”, or run `ekg digest --project orbit`. This local preview works without a destination. Read the change in sessions, page views, goal completions, service errors, p95, uptime, AI costs, posts, tagged visits, conversations and audience counts. The last lines flag today's open incidents, delivery problems and setup warnings.
 
-A daily report covers the preceding 24 hours and a weekly report covers seven days. ekg compares the preceding equal period only when retention covers both and each has signals. Audience deltas require paired accounts and units. A campaign gain counts distinct tagged sessions. Treat missing data as unknown. The default goal is the exact event `signup`.
+A daily report covers the preceding 24 hours and a weekly report covers seven days. ekg compares the preceding equal period only when retention covers both and each has signals. Audience deltas require paired accounts and units. The digest lists changes since the first reading separately. It accepts the native count unit or the metric name as the unit, and counts a profile once for each of followers, subscribers and stars. A campaign gain counts distinct tagged sessions. Treat missing data as unknown. The default goal is the exact event `signup`.
 
 To include Google Search totals, add `--search-account site` to the preview and approved schedule. The digest includes the last final date and aggregate figures only. Search terms, landing pages, property names and profile IDs stay local. Existing schedules omit search data until reviewed again.
 
