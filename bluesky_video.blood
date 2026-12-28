@@ -1,0 +1,118 @@
+namespace ekg
+
+priv const BSKY_JOB:str="bsky-video:"
+
+priv struct BskyVideo {
+    job:str="",did:str="",blob:std.json.Value=std.json.Value.Null,
+    pending:Option<Delivery> = .None,
+}
+
+priv fn bsky_issue(issue:Delivery) -> BskyVideo {BskyVideo {pending:.Some(issue.clone())}}
+
+priv fn bsky_blob(v:std.json.Value) -> Option<std.json.Value> {
+    let ref=get(field(v,"ref"),"$$link")
+    let size=integer(v,"size",0)
+    if get(v,"$$type")!="blob" || !can_address(ref) || size<1 || size>300000000 || get(v,"mimeType")!="video/mp4" {
+        return .None
+    }
+    let raw="""
+        {"$$type":"blob","ref":{"$$link":${j(ref)}},"mimeType":"video/mp4","size":$size}
+        """
+    let minimal=std.json.Value.parse(raw) ?? return .None
+    .Some(minimal)
+}
+
+priv fn bsky_job_id(s:str) -> bool {
+    if !can_address(s) || s.len()>400 {return false}
+    for i in 0..s.len() {
+        let c=s.byte(i)
+        if !(c>='0' && c<='9' || c>='a' && c<='z' || c>='A' && c<='Z' || c=='-' || c=='_' || c==':' || c=='.') {return false}
+    }
+    true
+}
+
+// The direct upload can return a flat job. Polling wraps it in jobStatus.
+// A previously processed upload can return a useful blob alongside an error.
+priv fn bsky_job(res:Reply,old:str,expected_did:str) -> BskyVideo {
+    let raw=response_data(res)
+    let data=if field(raw,"jobStatus").is_object() {field(raw,"jobStatus")} else {raw.clone()}
+    let id=get(data,"jobId")
+    let did=get(data,"did")
+    let state=get(data,"state")
+    let duplicate=first(get(data,"error"),get(raw,"error"))=="already_exists" || first(get(data,"message"),get(raw,"message"))=="already_exists"
+    if !accepted(res) && !(res.status==409 && duplicate) {
+        return bsky_issue(failed("Bluesky could not accept this video (HTTP ${res.status}). Verify the account, format and daily quota."))
+    }
+    if !can_address(did) || !did.starts_with("did:") || !expected_did.is_empty() && did!=expected_did ||
+        !bsky_job_id(id) || !old.is_empty() && id!=old {
+        return bsky_issue(failed("Bluesky returned an unexpected video job or account. No post was requested."))
+    }
+    let job="$BSKY_JOB$id"
+    if bsky_blob(field(data,"blob")) is .Some(blob) {
+        return BskyVideo {job,did,blob}
+    }
+    if state=="JOB_STATE_COMPLETED" || state=="JOB_STATE_FAILED" && !(duplicate && old.is_empty()) {
+        return bsky_issue(failed("Bluesky did not produce a usable video. Check the original and upload limits."))
+    }
+    if state.is_empty() && !duplicate {return bsky_issue(failed("Bluesky returned an incomplete job response."))}
+    bsky_issue(processing(job,"Bluesky is processing the video",10))
+}
+
+priv fn bsky_poll(p:Post) -> BskyVideo needs {Transport} {
+    if !p.remote_id.starts_with(BSKY_JOB) {
+        return bsky_issue(uncertain("Check the existing Bluesky upload before continuing.",p.remote_id))
+    }
+    let id=p.remote_id[BSKY_JOB.len()..p.remote_id.len()]
+    if !bsky_job_id(id) {return bsky_issue(failed("Check the Bluesky video job identifier."))}
+    let r=Transport.send(Outgoing {address:"$BSKY_VIDEO.getJobStatus?jobId=${url(id)}"})
+    if r.status==0 || r.status==408 || r.status==429 || r.status>=500 || r.status==404 && p.attempts<=3 {
+        return bsky_issue(processing(p.remote_id,"Waiting for Bluesky video status",std.num.max<i64>(15,r.retry_after)))
+    }
+    bsky_job(r,id,"")
+}
+
+priv fn bsky_upload_video(cfg:Settings,a:Account,p:Post,user:std.json.Value,clip:Asset,t:i64) -> BskyVideo
+    needs {Transport,std.sys.Fs,sql.Db} {
+    let b=bsky_video_access(a,user) catch {Invalid {reason} => return bsky_issue(failed(reason))}
+    if !b.limits.can_upload {return bsky_issue(failed(b.limits.message))}
+    if (b.limits.remaining_daily_bytes ?? MEDIA_MAX)<clip.total_bytes {
+        return bsky_issue(failed("This video exceeds the remaining Bluesky upload quota. Choose a smaller file or wait for the next quota window."))
+    }
+    let jwt=get(user,"accessJwt")
+    let did=get(user,"did")
+    let token=bsky_service(a,jwt,b.audience,"com.atproto.repo.uploadBlob",t/1000+1800) catch {
+        Invalid {reason} => return bsky_issue(failed(reason))
+    }
+    let headers=bearer(token)
+    headers.push("Content-Type: video/mp4")
+    let address="$BSKY_VIDEO.uploadVideo?did=${url(did)}&name=ekg-${p.id}.mp4"
+    let payload=file_payload(cfg,clip) ?? return bsky_issue(file_failure())
+    let reply=Transport.send(Outgoing {method:"POST",address,headers,payload,timeout_ms:600000})
+    if reply.status==0 || reply.status==408 || reply.status>=500 {
+        return bsky_issue(failed("Bluesky video upload was not confirmed. No post was requested. Check quota before retrying."))
+    }
+    let result=bsky_job(reply,"",did)
+    let ref=if result.pending is .Some(outcome) {outcome.remote_id.clone()} else {result.job.clone()}
+    if !ref.is_empty() && !reserve_upload(p,ref) {
+        return bsky_issue(uncertain("Verify the Bluesky upload. Its receipt could not be saved.",ref))
+    }
+    result
+}
+
+priv fn bsky_ratio(asset:Asset) -> Option<std.json.Value> {
+    let w=asset.width ?? return .None
+    let h=asset.height ?? return .None
+    let ratio=std.json.object()
+    ratio.push("width",std.json.Value.from_i64(w))
+    ratio.push("height",std.json.Value.from_i64(h))
+    .Some(ratio.finish())
+}
+
+priv fn bsky_video_embed(result:BskyVideo,clip:Asset,alt:str) -> std.json.Value {
+    let embed=std.json.object()
+    embed.push("$$type",quoted("app.bsky.embed.video"))
+    embed.push("video",result.blob)
+    if !alt.is_empty() {embed.push("alt",quoted(alt))}
+    if bsky_ratio(clip) is .Some(ratio) {embed.push("aspectRatio",ratio)}
+    embed.finish()
+}
