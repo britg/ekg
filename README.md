@@ -1055,6 +1055,12 @@ Use `ekg issue detail --project shop --id ID` to inspect recent occurrences, exc
 
 Error notifications are opt-in. Create an alert route with `--topics incidents,errors` and inspect `ekg error-policy get --project shop`. Once the destination is approved, set the policy with `ekg error-policy set --project shop --enabled --environments production --services 'api*' --route-ids ID --daily-cap 20 --confirm`. Choose the actual route ID, service pattern and environment. The policy can filter first occurrences and regressions separately. Raw stacks stay out of notification payloads.
 
+### Combine related errors
+
+Open **Errors → Combine related error groups** and choose fingerprints from the same service and project. Review the primary group, traces, triage state, and duplicate notifications before confirming. Counts are live. New errors follow the combined group while each original fingerprint keeps its own history. A change to the selection, triage, or notification impact needs a fresh review.
+
+Agents can use `ekg_issue_combine_preview` with `issue_keys` and a `primary_issue_key`, then `ekg_issue_combine` with the same arguments, `review_token` and `confirm`. Inspect the audit trail with `ekg_issue_combines`. Use **Preview undo** on one member or **Preview undo all** on the primary to see the states and counts that will return. Changes made to the primary remain there after undo.
+
 ### Verify a fix on real traffic
 
 Open an error under **Errors → Verify a fix or snooze this error**. An agent can use `ekg_issue_preview`, apply the approved change with `ekg_issue_change` and read `ekg_issue_checks`. Checks stay visible across time windows, including after the last example leaves retention.
