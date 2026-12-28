@@ -1,0 +1,135 @@
+namespace ekg
+
+@derive(sql.Row)
+priv struct TimedSpan {
+    id: i64, span_id: str, parent_id: str, source: str, name: str,
+    at_ms: i64, start_ns: i64, value: f64,
+}
+
+@derive(std.Json)
+priv struct SpanTiming {
+    id: i64, span_id: str, parent_id: str, source: str, name: str, depth: u64,
+    offset_ms: f64, duration_ms: f64, self_ms: f64, child_ms: f64, children: u64,
+}
+
+@derive(std.Json)
+priv struct ServiceTime { source: str, spans: u64, self_ms: f64, share_pct: f64 }
+
+@derive(std.Json)
+priv struct TraceAnalysis {
+    trace_id: str, duration_ms: f64, spans_analyzed: u64, truncated: bool,
+    missing_parents: u64, duplicate_ids: u64, time_by_source: Vec<ServiceTime>,
+    repeated_queries: Vec<RepeatedQuery>, timings: Vec<SpanTiming>,
+}
+
+priv fn descending(a: f64, b: f64) -> std.Ordering {
+    if a > b { .Less } else if a < b { .Greater } else { .Equal }
+}
+
+priv fn trace_analysis(project: str, trace: str) -> TraceAnalysis needs { sql.Db } fails { sql.Error } {
+    let input = sql"""
+        SELECT id,span_id,parent_id,source,substr(name,1,160) AS name,at_ms,value,
+            coalesce(cast(json_extract(attrs,'$$."otel.start_ns"') AS INTEGER),0) AS start_ns
+        FROM signals WHERE project=$project AND trace_id=$trace AND kind='span'
+        ORDER BY at_ms,id LIMIT 2001
+        """.query_as<TimedSpan>()?
+    let partial = input.len() > 2000
+    if partial { input = input.slice(0,2000) }
+    for s in mut input {
+        if s.start_ns / 1_000_000 != s.at_ms { s.start_ns = s.at_ms * 1_000_000 }
+    }
+    input.sort_by { a,b => a.start_ns.cmp(b.start_ns) }
+    let timing: Vec<SpanTiming> = []
+    let by_span = std.Map.new<str,u64>()
+    let covered: Vec<f64> = []
+    let duration = 0.0
+    let duplicates: u64 = 0
+    for i in 0..input.len() {
+        let s = input[i]
+        let offset = (s.start_ns-input[0].start_ns).to_f64()/1_000_000.0
+        duration = std.num.max<f64>(duration,offset+s.value)
+        if !s.span_id.is_empty() {
+            if by_span.contains(s.span_id) { duplicates += 1 } else { by_span.insert(s.span_id.clone(),i) }
+        }
+        timing.push(SpanTiming { id: s.id,span_id: s.span_id.clone(),parent_id: s.parent_id.clone(),
+            source: s.source.clone(),name: s.name.clone(),depth: 0,
+            offset_ms: offset,duration_ms: s.value,self_ms: s.value,child_ms: 0.0,children: 0 })
+        covered.push(offset)
+    }
+    // Children arrive in start order. Clip them to the parent and subtract
+    // their union so concurrent calls never double-count wall time.
+    let missing: u64 = 0
+    for i in 0..input.len() {
+        let child = input[i]
+        if child.parent_id.is_empty() { continue }
+        let .Some(idx) = by_span.get_cloned(child.parent_id) else { missing += 1; continue }
+        if i == idx { missing += 1; continue }
+        let a = std.num.max<f64>(covered[idx],timing[i].offset_ms)
+        let b = std.num.min<f64>(timing[idx].offset_ms+timing[idx].duration_ms,timing[i].offset_ms+timing[i].duration_ms)
+        timing[idx].children += 1
+        if b > a {
+            timing[idx].child_ms += b-a
+            covered[idx] = b
+        }
+        let ancestor = idx
+        let depth: u64 = 0
+        while depth < 32 && ancestor != i {
+            depth += 1
+            let .Some(next) = by_span.get_cloned(input[ancestor].parent_id) else { break }
+            ancestor = next
+        }
+        timing[i].depth = depth
+    }
+    let combined = 0.0
+    let service: Vec<ServiceTime> = []
+    let lookup = std.Map.new<str,u64>()
+    for s in mut timing {
+        s.self_ms = std.num.max<f64>(0.0,s.duration_ms-s.child_ms)
+        combined += s.self_ms
+        let idx = lookup.get(s.source) ?? service.len()
+        if idx == service.len() {
+            lookup.insert(s.source.clone(),idx)
+            service.push(ServiceTime { source: s.source.clone(),spans: 0,self_ms: 0.0,share_pct: 0.0 })
+        }
+        service[idx].spans += 1
+        service[idx].self_ms += s.self_ms
+    }
+    if combined > 0.0 { for item in mut service { item.share_pct = 100.0*item.self_ms/combined } }
+    service.sort_by { a,b => descending(a.self_ms,b.self_ms) }
+    let repeats = repetitions(project,Window { start: 0,end: MAX_TIME },Breakdown { limit: 12 },trace,5)?
+    TraceAnalysis { trace_id: trace.clone(),duration_ms: duration,spans_analyzed: timing.len(),timings: timing,
+        truncated: partial, missing_parents: missing, duplicate_ids: duplicates, time_by_source: service, repeated_queries: repeats }
+}
+
+priv fn trace_hotspots(project: str, trace: str, limit: u64) -> TraceAnalysis needs { sql.Db } fails { sql.Error } {
+    let result = trace_analysis(project,trace)?
+    result.timings.sort_by { a,b => descending(a.self_ms,b.self_ms) }
+    if result.timings.len() > limit { result.timings = result.timings.slice(0,limit) }
+    if result.time_by_source.len() > 100 { result.time_by_source = result.time_by_source.slice(0,100) }
+    result
+}
+
+test "trace self time clips overlapping direct children and uses submillisecond start precision" {
+    provide { std.sys.Host,sql.sqlite.Memory } {
+        migrate()?
+        let root = Signal { at_ms: 100, kind:"span", source:"api", name:"GET", span_id:"p", trace_id:"one", value:200.0 }
+        record([root.clone(),
+            Signal { source:"storage",span_id:"db",parent_id:"p",at_ms:110,value:140.0,..root.clone() },
+            Signal { source:"cache",span_id:"c",parent_id:"p",at_ms:251,value:30.0,..root.clone() }])?
+        let p = trace_analysis("default","one")?
+        assert p.timings[0].self_ms == 30.0 && p.timings[0].children == 2
+        assert p.time_by_source[0].source == "storage" && p.time_by_source[0].share_pct == 70.0
+        let second = Signal { trace_id:"two",at_ms:100,value:10.0,..root }
+        record([second.clone(),
+            Signal { span_id:"a",parent_id:"p",at_ms:100,value:4.0,attrs:r#"{"otel.start_ns":100500000}"#,..second.clone() },
+            Signal { span_id:"b",parent_id:"p",at_ms:102,value:4.0,..second.clone() },
+            Signal { span_id:"c",parent_id:"p",at_ms:109,value:5.0,..second.clone() },
+            Signal { span_id:"d",parent_id:"a",at_ms:101,value:1.5,..second.clone() },
+            Signal { span_id:"e",parent_id:"unknown",at_ms:109,value:1.0,..second }])?
+        let q = trace_analysis("default","two")?
+        assert q.timings[0].child_ms == 6.5 && q.timings[0].self_ms == 3.5
+        assert q.timings[1].offset_ms == 0.5 && q.timings[1].self_ms == 2.5
+        assert q.missing_parents == 1 && q.duration_ms == 14.0
+        assert trace_hotspots("other","two",1)?.timings.is_empty()
+    }
+}

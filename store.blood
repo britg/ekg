@@ -15,6 +15,14 @@ priv fn migrate() needs { sql.Db } fails { sql.Error } {
         CREATE INDEX IF NOT EXISTS signals_trace ON signals(project, trace_id, at_ms);
         CREATE INDEX IF NOT EXISTS signals_session ON signals(project, session_id, at_ms);
         CREATE INDEX IF NOT EXISTS signals_campaign ON signals(project, campaign, at_ms);
+        CREATE TABLE IF NOT EXISTS signal_groups (
+            signal_id INTEGER PRIMARY KEY REFERENCES signals(id) ON DELETE CASCADE,
+            db_system TEXT NOT NULL, label TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS group_cursor (
+            id INTEGER PRIMARY KEY, through_id INTEGER NOT NULL, until_id INTEGER NOT NULL
+        );
+        INSERT OR IGNORE INTO group_cursor(id,through_id,until_id) SELECT 1,0,coalesce(max(id),0) FROM signals;
         CREATE TABLE IF NOT EXISTS issue_states (
             project TEXT NOT NULL, source TEXT NOT NULL, name TEXT NOT NULL, state TEXT NOT NULL,
             changed_ms INTEGER NOT NULL, through_id INTEGER NOT NULL,
@@ -123,6 +131,7 @@ priv fn migrate() needs { sql.Db } fails { sql.Error } {
             id TEXT PRIMARY KEY, expires_ms INTEGER NOT NULL, csrf TEXT NOT NULL
         );
         """)?
+    backfill_groups()?
 }
 
 @derive(std.Json, sql.Row)
@@ -159,12 +168,18 @@ priv fn record(batch: Vec<Signal>) needs { sql.Db } fails { sql.Error } {
 }
 
 priv fn insert_batch(mut tx: sql.Tx, batch: Vec<Signal>) needs { sql.Db } fails { sql.Error } {
-        for s in batch {
-            let _ = tx.exec(sql"""
-                INSERT INTO signals(project,at_ms,kind,source,name,level,value,unit,trace_id,span_id,parent_id,session_id,campaign,attrs)
-                VALUES(${s.project},${s.at_ms},${s.kind},${s.source},${s.name},${s.level},${s.value},${s.unit},${s.trace_id},${s.span_id},${s.parent_id},${s.session_id},${s.campaign},${s.attrs})
-                """)?
+    for s in batch {
+        let stmt = sql"""
+            INSERT INTO signals(project,at_ms,kind,source,name,level,value,unit,trace_id,span_id,parent_id,session_id,campaign,attrs)
+            VALUES(${s.project},${s.at_ms},${s.kind},${s.source},${s.name},${s.level},${s.value},${s.unit},${s.trace_id},${s.span_id},${s.parent_id},${s.session_id},${s.campaign},${s.attrs})
+            """
+        let (system,label) = group_label(s)
+        if label.is_empty() { let _ = tx.exec(stmt)? }
+        else {
+            let row = tx.returning_one<Id>(sql"$stmt RETURNING id")?
+            save_group(mut tx,row.id,system,label)?
         }
+    }
 }
 
 priv struct Filter {
@@ -183,11 +198,13 @@ priv struct Filter {
     min_ms: f64 = -1.0,
     sort: str = "",
     scope: str = "",
+    attr_key: str = "", attr_val: str = "", http_status: i64 = 0, min_status: i64 = 0,
+    group_label: str = "", db_system: str = "",
     limit: i64 = 100,
 }
 
-priv fn search(f: Filter) -> Vec<Signal> needs { sql.Db } fails { sql.Error } {
-    let query = sql"SELECT * FROM signals WHERE project=${f.project} AND at_ms BETWEEN ${f.start} AND ${f.end}"
+priv fn signal_where(f: Filter) -> sql.Query {
+    let query = sql"project=${f.project} AND at_ms BETWEEN ${f.start} AND ${f.end}"
     if !f.kind.is_empty() { query = sql"$query AND kind=${f.kind}" }
     if !f.source.is_empty() { query = sql"$query AND source=${f.source}" }
     if !f.level.is_empty() { query = sql"$query AND level=${f.level}" }
@@ -202,6 +219,35 @@ priv fn search(f: Filter) -> Vec<Signal> needs { sql.Db } fails { sql.Error } {
         query = sql"$query AND kind='span' AND value>=${std.num.max<f64>(f.min_ms,0.0)}"
         if f.scope != "all" { query = sql"$query AND parent_id=''" }
     }
+    if !f.attr_key.is_empty() {
+        let path = "$$.\"${f.attr_key}\""
+        if f.attr_val.is_empty() { query = sql"$query AND json_type(attrs,$path) IS NOT NULL" }
+        else {
+            query = sql"""
+                $query AND (CASE json_type(attrs,$path) WHEN 'true' THEN 'true' WHEN 'false' THEN 'false'
+                    ELSE cast(json_extract(attrs,$path) AS TEXT) END)=${f.attr_val}
+                """
+        }
+    }
+    if f.http_status != 0 || f.min_status != 0 {
+        let code = sql"""
+            cast(coalesce(json_extract(attrs,'$$."http.response.status_code"'),json_extract(attrs,'$$."http.status_code"')) AS INTEGER)
+            """
+        if f.http_status != 0 { query = sql"$query AND $code=${f.http_status}" }
+        if f.min_status != 0 { query = sql"$query AND $code>=${f.min_status}" }
+    }
+    if !f.group_label.is_empty() || !f.db_system.is_empty() {
+        let group = sql"SELECT signal_id FROM signal_groups WHERE 1=1"
+        if !f.group_label.is_empty() { group = sql"$group AND label=${f.group_label}" }
+        if !f.db_system.is_empty() { group = sql"$group AND db_system=${f.db_system}" }
+        query = sql"$query AND id IN ($group)"
+    }
+    query
+}
+
+priv fn search(f: Filter) -> Vec<Signal> needs { sql.Db } fails { sql.Error } {
+    let conditions = signal_where(f)
+    let query = sql"SELECT * FROM signals WHERE $conditions"
     if f.sort == "slowest" {
         if f.before > 0 {
             let cursor = sql"SELECT value FROM signals WHERE project=${f.project} AND id=${f.before}".scalar_opt<f64>()? ?? return []

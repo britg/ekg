@@ -1,0 +1,129 @@
+namespace ekg
+
+priv struct Breakdown {
+    source: str = "", q: str = "", rank_by: str = "", scope: str = "",
+    system: str = "", level: str = "", limit: i64 = 50,
+}
+
+priv fn breakdown(v: std.json.Value, limit: i64) -> Breakdown {
+    Breakdown { source: get(v,"source"), q: short(get(v,"q"),256), rank_by: get(v,"rank_by"),
+        scope: get(v,"span_scope"), system: get(v,"db_system"), level: get(v,"level"), limit }
+}
+
+@derive(std.Json, sql.Row)
+priv struct OperationStats {
+    source: str, name: str, db_system: str, fingerprint: str, calls: i64,
+    errors: i64, error_pct: f64, rate_per_s: f64, total_ms: f64, mean_ms: f64,
+    p50_ms: f64, p95_ms: f64, p99_ms: f64, max_ms: f64, example_trace_id: str,
+    previous_calls: i64, previous_error_pct: Option<f64>, previous_p95_ms: Option<f64>, delta_p95_pct: Option<f64>,
+}
+
+priv fn operation_stats(project: str, w: Window, f: Breakdown, db: bool)
+    -> Vec<OperationStats> needs { sql.Db } fails { sql.Error, Invalid } {
+    if !f.scope.is_empty() && !names("root all").contains(f.scope) { fail Invalid { reason: "Use root or all for span_scope" } }
+    let root = if db { "all" } else { "root" }
+    let label = if db { sql"g.label" } else { sql"s.name" }
+    let system = if db { sql"g.db_system" } else { sql"''" }
+    let from = if db { sql"signals s JOIN signal_groups g ON g.signal_id=s.id AND g.db_system<>''" } else { sql"signals s" }
+    let where = sql"s.project=$project AND s.kind='span' AND s.at_ms>=${w.start-(w.end-w.start)} AND s.at_ms<${w.end}"
+    if first(f.scope,root) == "root" { where = sql"$where AND s.parent_id=''" }
+    if !f.source.is_empty() { where = sql"$where AND s.source=${f.source}" }
+    if !f.q.is_empty() { where = sql"$where AND instr(lower($label),lower(${f.q}))>0" }
+    if db && !f.system.is_empty() { where = sql"$where AND g.db_system=${f.system}" }
+    let order = match first(f.rank_by,if db { "total_ms" } else { "calls" }) {
+        "calls" => sql"calls DESC"
+        "total_ms" => sql"total_ms DESC"
+        "p95_ms" => sql"p95_ms DESC"
+        "errors" => sql"errors DESC"
+        "error_pct" => sql"error_pct DESC"
+        "delta_p95_pct" => sql"delta_p95_pct DESC"
+        _ => fail Invalid { reason: "Rank by calls, total_ms, p95_ms, errors, error_pct or delta_p95_pct" }
+    }
+    let seconds = (w.end-w.start).to_f64()/1000.0
+    sql"""
+        WITH spans AS (
+          SELECT s.source,$label AS name,$system AS db_system,s.value AS ms,s.id,s.trace_id,
+            CASE WHEN s.level IN ('error','fatal') THEN 1 ELSE 0 END AS failed,
+            CASE WHEN s.at_ms>=${w.start} THEN 1 ELSE 0 END AS recent
+          FROM $from WHERE $where
+        ), ranked AS (
+          SELECT *,row_number() OVER (PARTITION BY source,name,db_system,recent ORDER BY ms,id) AS r,
+            count(*) OVER (PARTITION BY source,name,db_system,recent) AS n
+          FROM spans
+        ), grouped AS (
+          SELECT source,name,db_system,CASE WHEN db_system<>'' THEN name ELSE '' END AS fingerprint,
+            sum(recent) AS calls,sum(failed*recent) AS errors,
+            100.0*sum(failed*recent)/nullif(sum(recent),0) AS error_pct,
+            sum(recent)/$seconds AS rate_per_s,
+            sum(ms) FILTER (WHERE recent=1) AS total_ms,
+            avg(ms) FILTER (WHERE recent=1) AS mean_ms,
+            max(ms) FILTER (WHERE recent=1 AND r=(n*50+99)/100) AS p50_ms,
+            max(ms) FILTER (WHERE recent=1 AND r=(n*95+99)/100) AS p95_ms,
+            max(ms) FILTER (WHERE recent=1 AND r=(n*99+99)/100) AS p99_ms,
+            max(ms) FILTER (WHERE recent=1) AS max_ms,
+            max(trace_id) FILTER (WHERE recent=1 AND r=n) AS example_trace_id,
+            count(*)-sum(recent) AS previous_calls,
+            100.0*sum(failed) FILTER (WHERE recent=0)/nullif(count(*)-sum(recent),0) AS previous_error_pct,
+            max(ms) FILTER (WHERE recent=0 AND r=(n*95+99)/100) AS previous_p95_ms
+          FROM ranked GROUP BY source,name,db_system HAVING sum(recent)>0
+        )
+        SELECT *,100.0*(p95_ms-previous_p95_ms)/nullif(previous_p95_ms,0) AS delta_p95_pct
+        FROM grouped ORDER BY $order,source,name LIMIT ${f.limit}
+        """.query_as<OperationStats>()?
+}
+
+@derive(std.Json,sql.Row)
+priv struct RepeatedQuery {
+    trace_id: str, source: str, db_system: str, fingerprint: str, calls: i64, total_ms: f64, max_ms: f64,
+}
+
+priv fn repetitions(project: str, w: Window, f: Breakdown, trace: str, threshold: i64)
+    -> Vec<RepeatedQuery> needs { sql.Db } fails { sql.Error } {
+    let filter = sql"s.project=$project AND s.trace_id<>'' AND s.kind='span' AND g.db_system<>''"
+    if f.scope == "root" { filter = sql"$filter AND s.parent_id=''" }
+    if trace.is_empty() { filter = sql"$filter AND s.at_ms>=${w.start} AND s.at_ms<${w.end}" }
+    else { filter = sql"$filter AND s.trace_id=$trace" }
+    if !f.source.is_empty() { filter = sql"$filter AND s.source=${f.source}" }
+    if !f.system.is_empty() { filter = sql"$filter AND g.db_system=${f.system}" }
+    if !f.q.is_empty() { filter = sql"$filter AND instr(lower(g.label),lower(${f.q}))>0" }
+    sql"""
+        SELECT s.trace_id,s.source,g.db_system,g.label AS fingerprint,count(*) AS calls,
+            sum(s.value) AS total_ms,max(s.value) AS max_ms
+        FROM signals s JOIN signal_groups g ON g.signal_id=s.id WHERE $filter
+        GROUP BY s.trace_id,s.source,g.db_system,g.label HAVING count(*)>=$threshold
+        ORDER BY calls DESC,total_ms DESC,s.trace_id LIMIT ${f.limit}
+        """.query_as<RepeatedQuery>()?
+}
+
+@derive(std.Json,sql.Row)
+priv struct LogPattern {
+    source: str, level: str, pattern: str, count: i64, previous_count: i64, delta: i64,
+    is_new: bool, latest_ms: i64, sample_trace_id: str,
+}
+
+priv fn log_patterns(project: str, w: Window, f: Breakdown) -> Vec<LogPattern>
+    needs { sql.Db } fails { sql.Error,Invalid } {
+    let filter = sql"s.project=$project AND s.kind='log' AND s.at_ms>=${w.start-(w.end-w.start)} AND s.at_ms<${w.end}"
+    if !f.source.is_empty() { filter = sql"$filter AND s.source=${f.source}" }
+    if !f.level.is_empty() { filter = sql"$filter AND s.level=${f.level}" }
+    if !f.q.is_empty() { filter = sql"$filter AND instr(lower(g.label),lower(${f.q}))>0" }
+    let order = match first(f.rank_by,"delta") {
+        "count" => sql"count DESC"
+        "delta" => sql"delta DESC"
+        "new" => sql"is_new DESC"
+        "recent" => sql"latest_ms DESC"
+        _ => fail Invalid { reason: "Rank patterns by count, delta, new or recent" }
+    }
+    sql"""
+        WITH grouped AS (
+            SELECT s.source,s.level,g.label AS pattern,
+                count(*) FILTER (WHERE s.at_ms>=${w.start}) AS count,
+                count(*) FILTER (WHERE s.at_ms<${w.start}) AS previous_count,
+                max(s.at_ms) AS latest_ms,max(s.trace_id) FILTER (WHERE s.at_ms>=${w.start}) AS sample_trace_id
+            FROM signals s JOIN signal_groups g ON s.id=g.signal_id WHERE $filter
+            GROUP BY s.source,s.level,g.label HAVING max(s.at_ms)>=${w.start}
+        )
+        SELECT *,count-previous_count AS delta,previous_count=0 AS is_new
+        FROM grouped ORDER BY $order,count DESC,source,pattern LIMIT ${f.limit}
+        """.query_as<LogPattern>()?
+}

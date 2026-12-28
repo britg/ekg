@@ -1,0 +1,117 @@
+namespace ekg
+
+priv fn status_filter(s: str) -> i64 fails { Invalid } {
+    if s.is_empty() { return 0 }
+    let n = std.num.parse_i64(s) ?? 0
+    if n < 100 || n > 599 { fail Invalid { reason: "Enter an HTTP status between 100 and 599" } }
+    n
+}
+
+priv fn allowed_key(key: str) -> bool {
+    !key.is_empty() && key.len() <= 256 && no_lines(key) && !key.contains("\"") && !key.contains("\\")
+}
+
+priv fn validate_filter(f: Filter) fails { Invalid } {
+    if !f.attr_key.is_empty() && !allowed_key(f.attr_key) { fail Invalid { reason: "Use a single attribute name without quotes or backslashes" } }
+    if !f.attr_val.is_empty() && f.attr_key.is_empty() { fail Invalid { reason: "Set attr_key with attr_val" } }
+    if f.attr_val.len() > 2048 || f.group_label.len() > 2048 || f.db_system.len() > 64 { fail Invalid { reason: "Filter value too long" } }
+    if f.http_status > 0 && f.min_status > 0 { fail Invalid { reason: "Set http_status or min_status" } }
+}
+
+@derive(std.Json)
+priv struct FacetOption { value: str, count: u64 }
+
+@derive(std.Json)
+priv struct Facet { key: str, count: u64 = 0, distinct: u64 = 0, values: Vec<FacetOption> = [] }
+
+@derive(std.Json)
+priv struct FacetReport { sampled: u64, truncated: bool, items: Vec<Facet> }
+
+@derive(sql.Row)
+priv struct FacetRow { source: str, level: str, kind: str, attrs: str }
+
+priv struct FacetStore {
+    dimensions: std.Map<str,u64> = std.Map.new<str,u64>(),
+    counters: std.Map<str,u64> = std.Map.new<str,u64>(),
+    groups: Vec<Facet> = [],
+    truncated: bool = false,
+}
+
+priv fn facet_add(mut store: FacetStore, key: str, value: str) {
+    if value.is_empty() || value.len()>256 || value=="[redacted]" || !allowed_key(key) || !no_lines(value) || sensitive(key) { return }
+    let index = store.dimensions.get(key) ?? store.groups.len()
+    if index == store.groups.len() {
+        if index >= 128 { store.truncated = true; return }
+        store.dimensions.insert(key.clone(),index)
+        store.groups.push(Facet { key: key.clone() })
+    }
+    let pair = "$index:$value"
+    let pos = store.counters.get(pair) ?? store.groups[index].values.len()
+    if pos == store.groups[index].values.len() {
+        if store.counters.len() >= 20000 { store.truncated = true; return }
+        store.counters.insert(pair,pos)
+        store.groups[index].values.push(FacetOption { value: value.clone(),count: 0 })
+        store.groups[index].distinct += 1
+    }
+    store.groups[index].count += 1
+    store.groups[index].values[pos].count += 1
+}
+
+priv fn facets(f: Filter, limit: u64, value_limit: u64) -> FacetReport needs { sql.Db } fails { sql.Error } {
+    let conditions = signal_where(f)
+    let sample = sql"""
+        SELECT source,level,kind,CASE WHEN length(attrs)<=8192 THEN attrs ELSE '' END AS attrs
+        FROM signals WHERE $conditions ORDER BY id DESC LIMIT 1001
+        """.query_as<FacetRow>()?
+    let store = FacetStore {}
+    let excluded = names("source level kind otel.start_ns session.id")
+    let sampled = std.num.min<u64>(sample.len(),1000)
+    for i in 0..sampled {
+        let s = sample[i]
+        facet_add(mut store,"source",s.source)
+        facet_add(mut store,"level",s.level)
+        facet_add(mut store,"kind",s.kind)
+        if s.attrs.is_empty() { store.truncated = true; continue }
+        let data = std.json.Value.parse(s.attrs) ?? continue
+        let .Object { keys,values } = data else { continue }
+        let seen = std.Set.new<str>()
+        for k in 0..keys.len() {
+            let key = keys[k]
+            if excluded.contains(key) || seen.contains(key) { continue }
+            let v = values[k]
+            if v.is_null() || v.is_array() || v.is_object() { continue }
+            facet_add(mut store,key,string(v))
+            seen.insert(key.clone())
+        }
+    }
+    let result = store.groups
+    result.sort_by { a,b => if a.count != b.count { b.count.cmp(a.count) } else { a.key.cmp(b.key) } }
+    if result.len() > limit { result = result.slice(0,limit) }
+    for group in mut result {
+        group.values.sort_by { a,b => if a.count != b.count { b.count.cmp(a.count) } else { a.value.cmp(b.value) } }
+        if group.values.len() > value_limit { group.values = group.values.slice(0,value_limit) }
+    }
+    FacetReport { sampled, truncated: sample.len()>1000 || store.truncated, items:result }
+}
+
+test "attribute filters use exact dotted names and typed HTTP codes with scoped facet counts" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        let s = Signal { project:"p", at_ms:100, kind:"span", source:"checkout",name:"request",
+            attrs:r#"{"http.route":"/pay","http.response.status_code":503,"service.version":"2.0","cache":true,"authorization":"omit"}"# }
+        record([s.clone(),Signal { attrs:r#"{"http.route":"/payment","http.status_code":"200","cache":false}"#, ..s.clone() },
+            Signal { project:"o",..s }])?
+        let f = Filter { project:"p",attr_key:"http.route",attr_val:"/pay" }
+        assert search(f)?.len() == 1
+        assert search(Filter { project:"p",min_status:500 })?.len()==1
+        assert search(Filter { project:"p",http_status:200 })?.len()==1
+        assert search(Filter { project:"p",attr_key:"cache",attr_val:"false" })?.len()==1
+        assert search(Filter { project:"p",attr_key:"service.version" })?.len()==1
+        let report = facets(Filter { project:"p" },25,10)?
+        assert report.sampled == 2 && !report.truncated && !std.json.encode(report).contains("omit")
+        let route = for item in report.items { if item.key == "http.route" { break item.distinct } } else { 0 }
+        assert route==2
+        assert (try validate_filter(Filter { project:"p",attr_key:"a\".x" })).is_err()
+        assert (try status_filter("600")).is_err()
+    }
+}
