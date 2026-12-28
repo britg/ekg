@@ -1,0 +1,576 @@
+namespace ekg
+
+priv const PINTEREST_API_PROD: str = "https://api.pinterest.com/v5"
+priv const PINTEREST_API_SANDBOX: str = "https://api-sandbox.pinterest.com/v5"
+priv const PINTEREST_JOB: str = "pinterest:"
+priv const PINTEREST_IMAGE_MAX: i64 = 20_000_000
+priv const PINTEREST_BASE64_WARN: i64 = 10_000_000
+priv const PINTEREST_COVER_MAX: i64 = 10_485_760
+priv const PINTEREST_VIDEO_MIN_MS: i64 = 4_000
+priv const PINTEREST_VIDEO_MAX_MS: i64 = 900_000
+
+@derive(std.Json)
+priv struct PinterestBoard {
+    id: str,
+    name: str,
+    privacy: str,
+    secret: bool,
+    channel: str,
+    owner: str = "",
+    description: str = "",
+    pin_count: Option<i64> = .None,
+    follower_count: Option<i64> = .None,
+    requires_secret_scope: bool = false,
+}
+
+@derive(std.Json)
+priv struct PinterestBoards {
+    account: str,
+    sandbox: bool,
+    privacy_filter: str,
+    channel:str="",can_bind:bool=false,
+    boards: Vec<PinterestBoard> = [],
+    next_bookmark: str = "",
+    truncated: bool = false,
+    note: str = "",
+}
+
+priv fn pinterest_sandbox(a: Account) -> bool {
+    a.version == "sandbox"
+}
+
+priv fn pinterest_root(a: Account) -> str {
+    if pinterest_sandbox(a) { PINTEREST_API_SANDBOX.clone() } else { PINTEREST_API_PROD.clone() }
+}
+
+priv fn pinterest_numeric_id(raw: str) -> bool {
+    !raw.is_empty() && raw.len() <= 64 && digits(raw) && raw != "0"
+}
+
+priv fn pinterest_media_id(raw: str) -> bool {
+    !raw.is_empty() && raw.len() <= 128 && slug(raw)
+}
+
+// Channel format: "<board_id>" or "<board_id>:<board_section_id>".
+priv fn pinterest_board_channel(channel: str) -> (str, str) fails { Invalid } {
+    let trimmed = channel.trim()
+    if trimmed.is_empty() || !no_lines(trimmed) {
+        fail Invalid { reason: "Set channel to a numeric Pinterest board ID (or board_id:section_id)." }
+    }
+    let parts = trimmed.split(":")
+    if parts.len() == 1 {
+        if !pinterest_numeric_id(parts[0]) {
+            fail Invalid { reason: "Set channel to a numeric Pinterest board ID." }
+        }
+        return (parts[0].clone(), "")
+    }
+    if parts.len() == 2 {
+        if !pinterest_numeric_id(parts[0]) || !pinterest_numeric_id(parts[1]) {
+            fail Invalid { reason: "Use numeric Pinterest IDs for board_id:section_id." }
+        }
+        return (parts[0].clone(), parts[1].clone())
+    }
+    fail Invalid { reason: "Set channel to a numeric Pinterest board ID (or board_id:section_id)." }
+}
+
+priv fn pinterest_validate_profile(a: Account) fails { Invalid } {
+    if !a.base.is_empty() {
+        fail Invalid { reason: "Pinterest uses a fixed provider host. Leave base empty." }
+    }
+    if !a.version.is_empty() && a.version != "v5" && a.version != "sandbox" {
+        fail Invalid { reason: "Leave Pinterest version empty (or v5) for production, or set sandbox for Trial/Sandbox." }
+    }
+    if !a.actor.is_empty() && (a.actor.len() > 256 || !no_lines(a.actor)) {
+        fail Invalid { reason: "Invalid Pinterest account identifier." }
+    }
+    if !a.channel.is_empty() {
+        let _ = pinterest_board_channel(a.channel)?
+    }
+}
+
+priv fn pinterest_headers(a: Account) -> Vec<str> fails { Invalid } {
+    if a.secret.is_empty() || !no_lines(a.secret) {
+        fail Invalid { reason: "Missing Pinterest OAuth access token." }
+    }
+    ["Authorization: Bearer ${a.secret}", "Accept: application/json"]
+}
+
+// Pinterest video uploads use presigned S3 POST URLs that must never receive
+// the Pinterest OAuth Bearer token and must stay on Pinterest's upload bucket.
+priv fn pinterest_upload_url_allowed(value: str) -> bool {
+    if value.len() > 2048 || !value.starts_with("https://") || !allowed_address(value) { return false }
+    let parts = value.split("/")
+    if parts.len() < 4 { return false }
+    let host = lower(parts[2])
+    if host == "pinterest-media-upload.s3-accelerate.amazonaws.com" ||
+       host == "pinterest-media-upload.s3.amazonaws.com" {
+        return true
+    }
+    if host.starts_with("pinterest-media-upload.s3.") && host.ends_with(".amazonaws.com") {
+        let aws_region = host[26..host.len() - 14]
+        if aws_region.is_empty() || aws_region.len() > 32 { return false }
+        for i in 0..aws_region.len() {
+            let c = aws_region.byte(i)
+            if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn pinterest_copy_limits(text: str, m: Attachments) fails { Invalid } {
+    if std.text.grapheme_count(m.title) > 100 {
+        fail Invalid { reason: "Pinterest titles allow at most 100 characters." }
+    }
+    if std.text.grapheme_count(text) > 800 {
+        fail Invalid { reason: "Pinterest descriptions allow at most 800 characters." }
+    }
+    if std.text.grapheme_count(m.alt) > 500 {
+        fail Invalid { reason: "Pinterest alt text allows at most 500 characters." }
+    }
+    let link = m.link.trim()
+    if !link.is_empty() && (!link.starts_with("https://") || !allowed_address(link) || link.len() > 2048) {
+        fail Invalid { reason: "Use an HTTPS destination link up to 2048 bytes for Pinterest." }
+    }
+}
+
+priv fn pinterest_validate_post(a: Account, d: Draft) fails { Invalid } {
+    pinterest_validate_profile(a)?
+    let _ = pinterest_board_channel(a.channel)?
+    let m = d.media
+    if !m.reply_to.is_empty() {
+        fail Invalid { reason: "Pinterest does not support API comment replies." }
+    }
+    if !m.first_comment.is_empty() {
+        fail Invalid { reason: "First comment is unsupported on pinterest." }
+    }
+    if !m.visibility.is_empty() {
+        fail Invalid { reason: "Pinterest visibility follows the target board (PUBLIC or SECRET). Leave visibility empty." }
+    }
+    pinterest_copy_limits(d.text, m)?
+    if !m.media_type.is_empty() && !names("image video").contains(m.media_type) {
+        fail Invalid { reason: "Use image or video for Pinterest media_type." }
+    }
+    if m.urls.len() != 1 {
+        fail Invalid { reason: "Attach one local image, HTTPS image URL, or local video for Pinterest." }
+    }
+    let src = m.urls[0]
+    let local = src.starts_with("asset:") && slug(src[6..src.len()])
+    if !local {
+        if !src.starts_with("https://") || !allowed_address(src) {
+            fail Invalid { reason: "Use an HTTPS image URL or a local asset reference for Pinterest." }
+        }
+        if document_url(m, src) {
+            fail Invalid { reason: "Pinterest does not accept PDF documents." }
+        }
+        if is_video(m, src) {
+            fail Invalid { reason: "Pinterest video Pins require a local MP4 or MOV imported with ekg media add FILE." }
+        }
+    }
+    if !m.thumbnail.is_empty() {
+        if !local || !m.thumbnail.starts_with("asset:") || !slug(m.thumbnail[6..m.thumbnail.len()]) {
+            fail Invalid { reason: "Use a local JPEG or PNG thumbnail asset only with a local Pinterest video." }
+        }
+    }
+}
+
+priv fn pinterest_file_issues(f: Asset, role: str = "attachment") -> MediaReview {
+    let r = MediaReview {
+        network: "pinterest", role: role.clone(), reference: f.reference.clone(), mime: f.mime.clone(),
+        total_bytes: f.total_bytes, width: f.width, height: f.height, aspect_ratio: f.aspect_ratio,
+        duration_ms: f.duration_ms, video_codec: f.video_codec.clone(), rotation: f.rotation, frame_rate: f.frame_rate,
+    }
+    let width = f.width ?? 0
+    let height = f.height ?? 0
+    if f.stored_bytes != f.total_bytes {
+        r.issues.push("Finish uploading the file before attaching it.")
+    }
+    if f.exif_detected {
+        r.warnings.push("The original includes EXIF metadata. Remove sensitive location or camera details before sharing.")
+    }
+    if role == "thumbnail" {
+        if !names("image/jpeg image/png").contains(f.mime) || f.animated == .Some(true) || f.total_bytes > PINTEREST_COVER_MAX {
+            r.issues.push("Use a still local JPEG or PNG up to 10 MiB as a Pinterest video cover image.")
+        }
+        r.compatible = r.issues.is_empty()
+        return r
+    }
+    if f.mime.starts_with("image/") {
+        if width == 0 {
+            r.warnings.push("Image dimensions are unknown. Check the original file before publication.")
+        }
+        if !names("image/jpeg image/png").contains(f.mime) || f.animated == .Some(true) {
+            r.issues.push("Pinterest inline image uploads require a still JPEG or PNG file.")
+        }
+        if f.total_bytes > PINTEREST_IMAGE_MAX {
+            r.issues.push("Use a JPEG or PNG up to 20 MB for Pinterest.")
+        } else if f.total_bytes > PINTEREST_BASE64_WARN {
+            r.warnings.push("Large local images are base64-encoded inside JSON; consider compressing under 10 MB for faster delivery.")
+        }
+        if width > 0 && height > 0 && (width > height || height * 10 > width * 21) {
+            r.warnings.push("Pinterest recommends a 2:3 vertical image (for example 1000×1500); wider or taller images may crop in feeds.")
+        }
+    } else if f.mime.starts_with("video/") {
+        if !names("video/mp4 video/quicktime").contains(f.mime) {
+            r.issues.push("Use an MP4 or MOV video for native Pinterest.")
+        } else {
+            let ms = f.duration_ms ?? 0
+            if ms < PINTEREST_VIDEO_MIN_MS || ms > PINTEREST_VIDEO_MAX_MS {
+                r.issues.push("Use a Pinterest video with a readable duration between 4 seconds and 15 minutes.")
+            }
+            if f.video_codec is .Some(codec) && !names("avc1 avc3 hvc1 hev1").contains(codec) {
+                r.issues.push("Use H.264 or H.265 video encoding for Pinterest.")
+            }
+        }
+    } else {
+        r.issues.push("Use a local JPEG or PNG image (up to 20 MB) or an MP4/MOV video (4 seconds to 15 minutes) for native Pinterest.")
+    }
+    r.compatible = r.issues.is_empty()
+    r
+}
+
+// Explicit privacy default: list only PUBLIC boards unless include_secret=true.
+// Secret boards require the separate boards:read_secret OAuth scope.
+priv fn pinterest_boards_request(a: Account, privacy: str = "PUBLIC", bookmark: str = "", page_size: i64 = 100)
+    -> Outgoing fails { Invalid } {
+    pinterest_validate_profile(a)?
+    let headers = pinterest_headers(a)?
+    if !names("PUBLIC PROTECTED SECRET PUBLIC_AND_SECRET ALL").contains(privacy) {
+        fail Invalid { reason: "Use PUBLIC, PROTECTED, SECRET, PUBLIC_AND_SECRET or ALL for Pinterest board privacy." }
+    }
+    if !bookmark.is_empty() && (bookmark.len() > 2048 || !no_lines(bookmark)) {
+        fail Invalid { reason: "Invalid Pinterest board bookmark." }
+    }
+    let size = std.num.clamp<i64>(page_size, 1, 250)
+    let address = "${pinterest_root(a)}/boards?page_size=$size&privacy=${url(privacy)}"
+    if !bookmark.is_empty() {
+        address.push("&bookmark=${url(bookmark)}")
+    }
+    Outgoing { address, headers, timeout_ms: 10000 }
+}
+
+priv fn pinterest_optional_count(v: std.json.Value, key: str) -> Option<i64> {
+    let n = pinterest_count(v, key)
+    if n >= 0 { .Some(n) } else { .None }
+}
+
+priv fn pinterest_parse_board(row: std.json.Value) -> Option<PinterestBoard> {
+    if !row.is_object() { return .None }
+    let id = get(row, "id").trim()
+    let name = short(get(row, "name").replace("\u{0}", "").trim(), 128)
+    if !pinterest_numeric_id(id) || name.is_empty() { return .None }
+    let privacy = get(row, "privacy").trim()
+    if privacy!="PUBLIC" && privacy!="SECRET" {return .None}
+    let secret = privacy == "SECRET"
+    let owner = short(get(field(row, "owner"), "username").replace("\u{0}", "").trim(), 128)
+    let description = short(get(row, "description").replace("\u{0}", "").trim(), 240)
+    .Some(PinterestBoard {
+        id: id.clone(),
+        name,
+        privacy,
+        secret,
+        channel: id,
+        owner,
+        description,
+        pin_count: pinterest_optional_count(row, "pin_count"),
+        follower_count: pinterest_optional_count(row, "follower_count"),
+        requires_secret_scope: secret,
+    })
+}
+
+// Traverses up to 5 pages so Pinterest Sandbox empty-items-with-bookmark pages
+// are skipped cleanly without following arbitrary remote URLs.
+priv fn pinterest_list_boards(a: Account, include_secret: bool = false, limit: i64 = 50)
+    -> PinterestBoards needs { Transport } fails { Invalid } {
+    pinterest_validate_profile(a)?
+    let max_items = std.num.clamp<i64>(limit, 1, 250)
+    let privacy = if include_secret { "PUBLIC_AND_SECRET" } else { "PUBLIC" }
+    let page_size = if pinterest_sandbox(a) { 250 } else { std.num.min<i64>(100, max_items) }
+    let boards: Vec<PinterestBoard> = []
+    let seen: Vec<str> = []
+    let bookmark = ""
+    let truncated = false
+    for _ in 0..5 {
+        let req = pinterest_boards_request(a, privacy, bookmark, page_size)?
+        let res = Transport.send(req)
+        if !accepted(res) {
+            if res.status == 401 { fail Invalid { reason: "Pinterest rejected the access token (HTTP 401). Reconnect the account." } }
+            if res.status == 403 {
+                let scope = if include_secret { "boards:read and boards:read_secret" } else { "boards:read" }
+                fail Invalid { reason: "Pinterest denied board listing (HTTP 403). Verify $scope scope." }
+            }
+            if res.status == 429 { fail Invalid { reason: "Pinterest rate limited board listing (HTTP 429). Try again later." } }
+            if res.status == 0 { fail Invalid { reason: "Pinterest board listing failed (network error ${res.error})." } }
+            fail Invalid { reason: "Pinterest board listing failed (HTTP ${res.status})." }
+        }
+        let data = response_data(res)
+        let rows = field(data, "items")
+        if !rows.is_array() {
+            fail Invalid { reason: "Pinterest returned an unexpected boards response." }
+        }
+        for row in items(rows) {
+            if boards.len().to_i64() >= max_items { truncated = true; break }
+            if pinterest_parse_board(row) is .Some(b) {
+                if !include_secret && b.secret { continue }
+                if seen.contains(b.id) { continue }
+                seen.push(b.id.clone())
+                boards.push(b)
+            }
+        }
+        let next = get(data, "bookmark").trim()
+        if next.is_empty() || next == bookmark {
+            bookmark = ""
+            break
+        }
+        bookmark = next
+        if boards.len().to_i64() >= max_items {
+            truncated = true
+            break
+        }
+    }
+    if !bookmark.is_empty() { truncated = true }
+    let note = if pinterest_sandbox(a) {
+        "Pinterest Sandbox lists only sandbox boards visible to the app owner."
+    } else if include_secret {
+        "Includes SECRET boards. Publishing to a secret board also requires pins:write_secret."
+    } else {
+        "Showing PUBLIC boards only. Pass include_secret=true with boards:read_secret to include secret boards."
+    }
+    PinterestBoards {
+        account: a.id.clone(),
+        sandbox: pinterest_sandbox(a),
+        privacy_filter: privacy,
+        boards,
+        next_bookmark: bookmark,
+        truncated,
+        note,
+    }
+}
+
+priv fn pinterest_verify_board(a: Account, board_id: str, allow_secret: bool = false)
+    -> PinterestBoard needs { Transport } fails { Invalid } {
+    pinterest_validate_profile(a)?
+    let (id, _) = pinterest_board_channel(board_id)?
+    let headers = pinterest_headers(a)?
+    let res = Transport.send(Outgoing { address: "${pinterest_root(a)}/boards/${url(id)}", headers, timeout_ms: 10000 })
+    if !accepted(res) {
+        if res.status == 401 { fail Invalid { reason: "Pinterest rejected the access token (HTTP 401). Reconnect the account." } }
+        if res.status == 403 { fail Invalid { reason: "Pinterest denied access to board $id (HTTP 403). Check boards:read (or boards:read_secret for secret boards)." } }
+        if res.status == 404 { fail Invalid { reason: "Pinterest board $id was not found for this account." } }
+        if res.status == 429 { fail Invalid { reason: "Pinterest rate limited board lookup (HTTP 429). Try again later." } }
+        if res.status == 0 { fail Invalid { reason: "Pinterest board lookup failed (network error ${res.error})." } }
+        fail Invalid { reason: "Pinterest board lookup failed (HTTP ${res.status})." }
+    }
+    let board = pinterest_parse_board(response_data(res)) ?? fail Invalid { reason: "Pinterest returned an incomplete board response." }
+    if board.id != id {
+        fail Invalid { reason: "Pinterest returned a different board ID than requested." }
+    }
+    if board.secret && !allow_secret {
+        fail Invalid { reason: "Board $id is SECRET. Choose a public board for this connection." }
+    }
+    board
+}
+
+priv fn pinterest_pin_body(board_id: str, section_id: str, p: Post, m: Attachments, media_source: std.json.Value) -> str {
+    let body = std.json.object()
+    body.push("board_id", quoted(board_id))
+    if !section_id.is_empty() { body.push("board_section_id", quoted(section_id)) }
+    if !m.title.trim().is_empty() { body.push("title", quoted(m.title.trim())) }
+    if !p.body.trim().is_empty() { body.push("description", quoted(p.body.trim())) }
+    if !m.link.trim().is_empty() { body.push("link", quoted(m.link.trim())) }
+    if !m.alt.trim().is_empty() { body.push("alt_text", quoted(m.alt.trim())) }
+    body.push("media_source", media_source)
+    body.finish().encode()
+}
+
+priv fn pinterest_pin_receipt(res: Reply, expected_board: str, job: str) -> Delivery {
+    if !accepted(res) {
+        if !job.is_empty() { return post_rejection(res, job) }
+        return rejection(res, false)
+    }
+    let data = response_data(res)
+    let id = get(data, "id").trim()
+    if !pinterest_numeric_id(id) {
+        return uncertain("Pinterest accepted the request without returning a valid Pin ID. Check the board before retrying.", job)
+    }
+    let delivery = sent(id, pinterest_post_url(id))
+    let actual_board = get(data, "board_id").trim()
+    if !actual_board.is_empty() {
+        delivery.remote_channel = short(actual_board, 64)
+        if actual_board != expected_board {
+            delivery.note = "Pinterest saved the Pin to board ${short(actual_board, 64)} instead of ${short(expected_board, 64)}."
+        }
+    } else {
+        delivery.remote_channel = expected_board.clone()
+    }
+    delivery
+}
+
+priv fn pinterest_video_source(cfg: Settings, p: Post, m: Attachments, media_id: str)
+    -> std.json.Value needs { sql.Db, std.sys.Fs } fails { Invalid } {
+    let src = std.json.object()
+    src.push("source_type", quoted("video_id"))
+    src.push("media_id", quoted(media_id))
+    if !m.thumbnail.is_empty() {
+        let available: Option<Asset> = try asset_named(p.project, m.thumbnail)
+        let cover = available ?? fail Invalid { reason: "Pinterest cover thumbnail asset is unavailable." }
+        let check = pinterest_file_issues(cover, "thumbnail")
+        assert_media(check)?
+        let bytes = file_payload(cfg, cover)?
+        src.push("cover_image_content_type", quoted(cover.mime))
+        src.push("cover_image_data", quoted(std.enc.base64_str(bytes.view_of(), .Standard)))
+    } else {
+        src.push("cover_image_key_frame_time", std.json.Value.from_i64(1))
+    }
+    src.finish()
+}
+
+priv fn pinterest_video_upload(cfg: Settings, a: Account, p: Post, m: Attachments, file: Asset, headers: Vec<str>)
+    -> Delivery needs { Transport, sql.Db, std.sys.Fs, std.sys.Random } {
+    if !m.thumbnail.is_empty() {
+        let available: Option<Asset> = try asset_named(p.project, m.thumbnail)
+        let cover = available ?? return failed("Pinterest cover thumbnail asset is unavailable.")
+        let check = pinterest_file_issues(cover, "thumbnail")
+        if !check.compatible { return failed(std.text.join(check.issues, " ")) }
+    }
+    let reg = Transport.send(json_post("${pinterest_root(a)}/media", headers, r#"{"media_type":"video"}"#))
+    if !accepted(reg) { return rejection(reg, true) }
+    let data = response_data(reg)
+    let media_id = get(data, "media_id").trim()
+    let target = get(data, "upload_url").trim()
+    let params = field(data, "upload_parameters")
+    if !pinterest_media_id(media_id) || !pinterest_upload_url_allowed(target) {
+        return failed("Pinterest did not return a valid video upload destination.")
+    }
+    let .Object { keys, values } = params else {
+        return failed("Pinterest did not return upload parameters for the video.")
+    }
+    if keys.len() == 0 {
+        return failed("Pinterest returned empty upload parameters for the video.")
+    }
+    let form = upload_form() ?? return file_failure()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let value = values[i].as_str() ?? return failed("Pinterest returned a non-string upload parameter.")
+        if key.is_empty() || !no_lines(key) || !no_lines(value) {
+            return failed("Pinterest returned an invalid upload parameter.")
+        }
+        add_part(mut form, key, value)
+    }
+    let job = "$PINTEREST_JOB$media_id"
+    if !reserve_upload(p, job) {
+        return uncertain("Unable to record the Pinterest video upload. Check the board before retrying.", job)
+    }
+    let bytes = file_payload(cfg, file) ?? return uncertain("Pinterest video upload could not read the file.", job)
+    add_part_file(mut form, "file", file, bytes.view_of())
+    // Never forward the Pinterest OAuth Bearer token to S3 presigned upload URLs.
+    let req = multipart_post(move form, target, [])
+    req.timeout_ms = 120000
+    let up = Transport.send(req)
+    if !accepted(up) {
+        if up.status == 0 || up.status == 408 || up.status == 429 || up.status >= 500 {
+            return processing(job, "Checking Pinterest after an unconfirmed video upload", 20)
+        }
+        return failed("Pinterest storage rejected the video upload (HTTP ${up.status}). Check file format and size.")
+    }
+    processing(job, "Waiting for Pinterest to process the video", 15)
+}
+
+priv fn pinterest_video_poll(cfg: Settings, a: Account, p: Post, m: Attachments, board_id: str, section_id: str, headers: Vec<str>)
+    -> Delivery needs { Transport, sql.Db, std.sys.Fs } {
+    let media_id = p.remote_id[PINTEREST_JOB.len()..p.remote_id.len()]
+    if !pinterest_media_id(media_id) {
+        return uncertain("Invalid Pinterest media job reference. Check the board before retrying.", p.remote_id)
+    }
+    let status_res = Transport.send(Outgoing {
+        address: "${pinterest_root(a)}/media/${url(media_id)}",
+        headers: headers.clone(),
+        timeout_ms: 15000,
+    })
+    if !accepted(status_res) { return poll_problem(status_res, p) }
+    let state = lower(get(response_data(status_res), "status").trim())
+    if state == "registered" || state == "processing" {
+        return processing(p.remote_id, "Pinterest is processing the video", 15)
+    }
+    if state == "failed" {
+        return failed("Pinterest could not process this video. Check format, codec, duration (4s–15m) and size.")
+    }
+    if state != "succeeded" {
+        return uncertain("Pinterest returned an unexpected media status. Check the board before retrying.", p.remote_id)
+    }
+    let src = pinterest_video_source(cfg, p, m, media_id) catch {
+        Invalid { reason } => return failed(reason)
+    }
+    let body = pinterest_pin_body(board_id, section_id, p, m, src)
+    let req = json_post("${pinterest_root(a)}/pins", headers, body)
+    req.timeout_ms = 90000
+    pinterest_pin_receipt(Transport.send(req), board_id, p.remote_id)
+}
+
+priv fn publish_pinterest(cfg: Settings, a: Account, p: Post, batch: MediaBatch)
+    -> Delivery needs { Transport, sql.Db, std.sys.Fs, std.sys.Random } {
+    pinterest_oauth_require_publish(a) catch { Invalid { reason } => return failed(reason) }
+    let (board_id, section_id) = pinterest_board_channel(a.channel) catch { Invalid { reason } => return failed(reason) }
+    let headers = pinterest_headers(a) catch { Invalid { reason } => return failed(reason) }
+    let m = batch.media
+    pinterest_copy_limits(p.body, m) catch { Invalid { reason } => return failed(reason) }
+    if p.remote_id.starts_with(PINTEREST_JOB) {
+        return pinterest_video_poll(cfg, a, p, m, board_id, section_id, headers)
+    }
+    if !p.remote_id.is_empty() {
+        return uncertain("Unexpected Pinterest upload state. Check the board before retrying.", p.remote_id)
+    }
+    if batch.files.len() == 1 && m.urls.is_empty() {
+        let file = batch.files[0]
+        let check = pinterest_file_issues(file)
+        if !check.compatible { return failed(std.text.join(check.issues, " ")) }
+        if file.mime.starts_with("video/") {
+            return pinterest_video_upload(cfg, a, p, m, file, headers)
+        }
+        if !m.thumbnail.is_empty() {
+            return failed("Custom thumbnails apply only to Pinterest video Pins.")
+        }
+        let bytes = file_payload(cfg, file) ?? return file_failure()
+        let src = std.json.object()
+        src.push("source_type", quoted("image_base64"))
+        src.push("content_type", quoted(file.mime))
+        src.push("data", quoted(std.enc.base64_str(bytes.view_of(), .Standard)))
+        src.push("is_standard", .Bool(true))
+        let body = pinterest_pin_body(board_id, section_id, p, m, src.finish())
+        let req = json_post("${pinterest_root(a)}/pins", headers, body)
+        req.timeout_ms = 90000
+        return pinterest_pin_receipt(Transport.send(req), board_id, "")
+    }
+    if batch.files.is_empty() && m.urls.len() == 1 {
+        let href = m.urls[0]
+        if !href.starts_with("https://") || !allowed_address(href) {
+            return failed("Use an HTTPS image URL for Pinterest.")
+        }
+        if document_url(m, href) || is_video(m, href) {
+            return failed("Pinterest remote URLs support images only. Import local MP4/MOV videos with ekg media add FILE.")
+        }
+        if !m.thumbnail.is_empty() {
+            return failed("Custom thumbnails apply only to local Pinterest video Pins.")
+        }
+        let src = std.json.object()
+        src.push("source_type", quoted("image_url"))
+        src.push("url", quoted(href))
+        src.push("is_standard", .Bool(true))
+        let body = pinterest_pin_body(board_id, section_id, p, m, src.finish())
+        let req = json_post("${pinterest_root(a)}/pins", headers, body)
+        req.timeout_ms = 30000
+        return pinterest_pin_receipt(Transport.send(req), board_id, "")
+    }
+    failed("Attach one local JPEG/PNG image, HTTPS image URL, or local MP4/MOV video for Pinterest.")
+}
+
+priv fn pinterest_integration() -> Integration {
+    Integration {
+        network: "pinterest",
+        capabilities: ["publish", "analytics"],
+        fields: [],
+        credential: "Browser sign-in or OAuth user access token. Read user_accounts, boards and pins. Publishing adds boards:write and pins:write.",
+        documentation: "https://developers.pinterest.com/docs/api/v5/",
+        setup: "Leave actor and channel empty for browser sign-in and choose a public board under Accounts or with ekg_pinterest_boards and ekg_pinterest_bind. For a known destination, set channel to board_id or board_id:section_id. Use version sandbox only with a sandbox credential. Attach one local JPEG, PNG, MP4 or MOV or an HTTPS image. Use a Business account for analytics.",
+    }
+}
