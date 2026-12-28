@@ -27,19 +27,27 @@ priv fn plan_upload_post_migration(
         up_collect_history(extra_history, mut history, mut export_warnings)
     }
 
-    // Parse all job objects once and collect active job_id tokens for replacement detection.
+    // Parse all job objects once and collect active identity tokens for replacement detection.
     let parsed_jobs: Vec<Option<ParsedJob>> = []
-    let active_job_tokens: Vec<str> = []
+    let active_id_tokens: Vec<str> = []
     for raw in raw_jobs {
         if !raw.is_object() {
             parsed_jobs.push(.None)
             continue
         }
         let pj = up_parse_job(raw, mut export_warnings)
-        if !pj.job_id.is_empty() && (pj.status.is_empty() || pj.status == "scheduled") {
+        let job_active = (pj.status.is_empty() || pj.status == "scheduled") &&
+                         up_bool(field(pj.raw, "success")) != .Some(false) &&
+                         up_bool(field(pj.raw, "fallback_to_inbox")) != .Some(true) &&
+                         first(get(pj.raw, "error"), get(pj.raw, "error_message")).trim().is_empty()
+        if job_active {
             for p in pj.platforms {
-                let jtok = up_id_token(UpIdRef { profile: pj.profile_username.clone(), platform: p.clone(), kind: "job", value: pj.job_id.clone() })
-                if !active_job_tokens.contains(jtok) { active_job_tokens.push(jtok) }
+                let mut_w: Vec<str> = []
+                if up_job_platform_result(pj.raw, p, mut mut_w).is_some() { continue }
+                let (_, _, toks) = up_source_identity(pj, p)
+                for tok in toks {
+                    if !active_id_tokens.contains(tok) { active_id_tokens.push(tok.clone()) }
+                }
             }
         }
         parsed_jobs.push(.Some(pj))
@@ -112,6 +120,12 @@ priv fn plan_upload_post_migration(
             let job_tok = if pj.job_id.is_empty() { "" } else {
                 up_id_token(UpIdRef { profile: pj.profile_username.clone(), platform: platform.clone(), kind: "job", value: pj.job_id.clone() })
             }
+            let ext_tok = if pj.external_id.is_empty() { "" } else {
+                up_id_token(UpIdRef { profile: pj.profile_username.clone(), platform: platform.clone(), kind: "ext", value: pj.external_id.clone() })
+            }
+            let req_tok = if pj.request_id.is_empty() { "" } else {
+                up_id_token(UpIdRef { profile: pj.profile_username.clone(), platform: platform.clone(), kind: "req", value: pj.request_id.clone() })
+            }
             item.dedupe_key = dedupe_key.clone()
             if pj.job_id.is_empty() && !source_key.is_empty() {
                 item.warnings.push("Missing job_id; using $source_key for replay deduplication.")
@@ -157,15 +171,19 @@ priv fn plan_upload_post_migration(
                     continue
                 }
                 if kind == "failed" {
-                    item.warnings.push("Upload-Post history shows an earlier failed attempt for this job/platform; review before rescheduling.")
+                    item.status = "failed_source"
+                    item.reason = "Upload-Post history records an explicit failure for this job/platform."
+                    item.guidance = "Failed Upload-Post attempts never become ready drafts; inspect the failure and compose a fresh draft manually if you still want to publish."
+                    plan.report.items.push(item); item_bindings.push(""); item_media_json.push("")
+                    continue
                 }
             }
 
-            // 2. Check explicit per-platform results and source job status (fail closed on partial/unknown).
-            if up_job_platform_result(pj.raw, platform) is .Some((rst, rreason)) {
+            // 2. Check explicit per-platform results, top-level delivery/failure markers and source job status (fail closed on partial/unknown).
+            if up_job_platform_result(pj.raw, platform, mut export_warnings) is .Some((rst, rreason, rguidance)) {
                 item.status = rst
                 item.reason = rreason
-                item.guidance = "Inspect Upload-Post history and the live destination before deciding; do not duplicate."
+                item.guidance = rguidance
                 plan.report.items.push(item); item_bindings.push(""); item_media_json.push("")
                 continue
             }
@@ -191,11 +209,23 @@ priv fn plan_upload_post_migration(
                 item.status = "cancelled"
                 item.reason = "Source job status is '${pj.status}'."
                 item.guidance = "Already cancelled in Upload-Post; nothing to transfer."
-                if up_find_existing_post(tx, project, "", id_tokens, src_tok, "", "", active_job_tokens, false)? is .Some(p) {
+                if up_find_existing_post(tx, UpExistingLookup {
+                    project: project.clone(),
+                    tokens: id_tokens.clone(),
+                    src_tok: src_tok.clone(),
+                    active_tokens: active_id_tokens.clone(),
+                })? is .Some((p, _, _)) {
                     item.existing_post_id = p.id
                     item.existing_state = p.state.clone()
                     item.warnings.push("Previously imported as local post #${p.id} (state: ${p.state}); review or cancel it in ekg if no longer wanted.")
                 }
+                plan.report.items.push(item); item_bindings.push(""); item_media_json.push("")
+                continue
+            }
+            if up_job_top_result(pj, platform) is .Some((tst, treason, tguidance)) {
+                item.status = tst
+                item.reason = treason
+                item.guidance = tguidance
                 plan.report.items.push(item); item_bindings.push(""); item_media_json.push("")
                 continue
             }
@@ -347,12 +377,20 @@ priv fn plan_upload_post_migration(
             }
 
             // 8. Check whether this source job was already imported (or replaced after cancel).
-            let allow_replace = pj.external_id.is_empty() && pj.request_id.is_empty()
-            let existing = up_find_existing_post(
-                tx, project, acct.id, id_tokens, src_tok, draft.text, media_json, active_job_tokens, allow_replace,
-            )?
-            if existing is .Some(p) {
-                let diffs = up_existing_changes(p, acct.id, parsed_due, draft, job_tok)?
+            let copy_digest = up_copy_digest(draft.text, media_json)
+            let existing = up_find_existing_post(tx, UpExistingLookup {
+                project: project.clone(),
+                target: acct.id.clone(),
+                tokens: id_tokens.clone(),
+                src_tok: src_tok.clone(),
+                body: draft.text.clone(),
+                media_json: media_json.clone(),
+                copy_digest: copy_digest.clone(),
+                active_tokens: active_id_tokens.clone(),
+                allow_replacement_match: pj.external_id.is_empty(),
+            })?
+            if existing is .Some((p, meta, replaced)) {
+                let diffs = up_existing_changes(p, meta, acct.id, parsed_due, draft, job_tok, req_tok, replaced)?
                 item.post_id = p.id
                 item.existing_post_id = p.id
                 item.existing_state = p.state.clone()
@@ -371,7 +409,7 @@ priv fn plan_upload_post_migration(
                     item.action = "reused_existing"
                     item.reason = "Already imported as local post #${p.id} (state: ${p.state})."
                     item.guidance = "Preserved existing post #${p.id}; replay will not create a duplicate."
-                    if p.state == "sent" || p.state == "queued" {
+                    if p.state != "draft" {
                         item.warnings.push("Local post #${p.id} is already '${p.state}'; ensure the original Upload-Post job is cancelled so it cannot publish twice.")
                     }
                 }
@@ -419,8 +457,7 @@ priv fn plan_upload_post_migration(
                 "Ready to save as a private draft on confirmation. Cancel Upload-Post job ${pj.job_id} before scheduling in ekg."
             }
             let src_label = first(pj.job_id, source_key)
-            let tags = up_note_tags(src_tok, id_tokens)
-            let note = "Imported from Upload-Post ($src_label, $platform). Private draft — cancel the original Upload-Post job before scheduling. $tags"
+            let note = "Imported from Upload-Post ($src_label, $platform). Private draft — cancel the original Upload-Post job before scheduling."
             let idx = plan.report.items.len()
             seen_entries.push(SeenExportEntry {
                 item_index: idx, tokens: id_tokens, job_id: pj.job_id.clone(),
@@ -429,7 +466,10 @@ priv fn plan_upload_post_migration(
             plan.report.items.push(item)
             item_bindings.push(launch_binding(acct))
             item_media_json.push(media_json)
-            plan.drafts.push(MigrationDraftPlan { index: idx, draft, note, binding: launch_binding(acct) })
+            plan.drafts.push(MigrationDraftPlan {
+                index: idx, draft, note, binding: launch_binding(acct),
+                src_token: src_tok, job_token: job_tok, ext_token: ext_tok, req_token: req_tok, copy_digest,
+            })
         }
     }
 
@@ -498,6 +538,10 @@ priv fn apply_upload_post_migration(cfg: Settings, project: str, v: std.json.Val
             let created = insert_copy(mut tx, cfg, project, d, d, t)?
             let full_note = if created.note.is_empty() { entry.note.clone() } else { "${entry.note} ${created.note}" }
             let _ = tx.exec(sql"UPDATE posts SET note=$full_note WHERE id=${created.id} AND project=$project AND state='draft'")?
+            let _ = tx.exec(sql"""
+                INSERT OR REPLACE INTO upload_post_imports(post_id,project,src_token,job_token,ext_token,req_token,copy_digest)
+                VALUES(${created.id},$project,${entry.src_token},${entry.job_token},${entry.ext_token},${entry.req_token},${entry.copy_digest})
+                """)?
             plan.report.items[entry.index].action = "created_draft"
             plan.report.items[entry.index].post_id = created.id
         }

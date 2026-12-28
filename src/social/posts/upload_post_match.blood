@@ -169,15 +169,7 @@ priv fn up_check_draft(
     ready
 }
 
-priv fn up_post_matches_tokens(p: Post, dedupe: str, tokens: Vec<str>) -> bool {
-    for tok in tokens {
-        if dedupe == tok || p.note.contains(tok) { return true }
-    }
-    false
-}
-
-priv fn up_note_job_token(note: str) -> str {
-    let marker = "upm:job:"
+priv fn up_note_token(note: str, marker: str) -> str {
     let parts = note.split(marker)
     if parts.len() < 2 { return "" }
     let tail = parts[1]
@@ -185,39 +177,85 @@ priv fn up_note_job_token(note: str) -> str {
     "$marker${tail[0..24]}"
 }
 
-priv fn up_find_existing_post(
-    tx: sql.Tx,
-    project: str,
-    target: str,
-    tokens: Vec<str>,
-    src_tok: str,
-    body: str,
-    media_json: str,
-    active_job_tokens: Vec<str>,
-    allow_replacement_match: bool,
-) -> Option<Post> needs { sql.Db } fails { sql.Error, Invalid } {
-    if tokens.is_empty() { return .None }
-    let rows = tx.query_as<Post>(sql"SELECT * FROM posts WHERE project=$project AND dedupe LIKE 'upm:%' ORDER BY id")?
-    let cross_target: Option<Post> = .None
-    for p in rows {
-        let dedupe = tx.scalar<str>(sql"SELECT coalesce(dedupe,'') FROM posts WHERE id=${p.id}")?
-        if up_post_matches_tokens(p, dedupe, tokens) {
-            if !target.is_empty() && p.target == target { return .Some(p.clone()) }
-            if cross_target.is_none() { cross_target = .Some(p.clone()) }
+priv fn up_legacy_import_meta(p: Post) -> UploadPostImport {
+    UploadPostImport {
+        post_id: p.id,
+        src_token: up_note_token(p.note, "upm:src:"),
+        job_token: up_note_token(p.note, "upm:job:"),
+        ext_token: up_note_token(p.note, "upm:ext:"),
+        req_token: up_note_token(p.note, "upm:req:"),
+    }
+}
+
+priv fn up_post_matches_tokens(p: Post, dedupe: str, meta: UploadPostImport, tokens: Vec<str>) -> bool {
+    for tok in tokens {
+        if dedupe == tok ||
+           (!meta.ext_token.is_empty() && meta.ext_token == tok) ||
+           (!meta.job_token.is_empty() && meta.job_token == tok) ||
+           (!meta.req_token.is_empty() && meta.req_token == tok) ||
+           p.note.contains(tok) {
+            return true
         }
     }
-    if cross_target.is_some() { return cross_target }
-    if !allow_replacement_match || target.is_empty() || src_tok.is_empty() { return .None }
-    // Detect cancel-and-recreate without external_id/request_id: same source
-    // profile+platform, same target, same copy+media, and the old job_id is no
-    // longer active in the current export.
+    false
+}
+
+priv fn up_meta_active(dedupe: str, meta: UploadPostImport, active_tokens: Vec<str>) -> bool {
+    if !meta.job_token.is_empty() && active_tokens.contains(meta.job_token) { return true }
+    if !meta.ext_token.is_empty() && active_tokens.contains(meta.ext_token) { return true }
+    if !meta.req_token.is_empty() && active_tokens.contains(meta.req_token) { return true }
+    if meta.job_token.is_empty() && meta.ext_token.is_empty() && meta.req_token.is_empty() &&
+       !dedupe.is_empty() && active_tokens.contains(dedupe) {
+        return true
+    }
+    false
+}
+
+priv fn up_find_existing_post(
+    tx: sql.Tx,
+    q: UpExistingLookup,
+) -> Option<(Post, UploadPostImport, bool)> needs { sql.Db } fails { sql.Error, Invalid } {
+    if q.tokens.is_empty() { return .None }
+    let rows = tx.query_as<Post>(sql"""
+        SELECT p.* FROM posts p
+        LEFT JOIN upload_post_imports u ON u.post_id=p.id
+        WHERE p.project=${q.project} AND (u.post_id IS NOT NULL OR p.dedupe LIKE 'upm:%')
+        ORDER BY p.id
+        """)?
+    let metas: Vec<UploadPostImport> = []
+    let dedupes: Vec<str> = []
+    let cross_target: Option<(Post, UploadPostImport, bool)> = .None
     for p in rows {
-        if p.target != target || !p.note.contains(src_tok) { continue }
-        let old_job = up_note_job_token(p.note)
-        if !old_job.is_empty() && active_job_tokens.contains(old_job) { continue }
+        let dedupe = tx.scalar<str>(sql"SELECT coalesce(dedupe,'') FROM posts WHERE id=${p.id}")?
+        let meta = tx.query_opt<UploadPostImport>(sql"""
+            SELECT post_id, src_token, job_token, ext_token, req_token, copy_digest
+            FROM upload_post_imports WHERE post_id=${p.id}
+            """)? ?? up_legacy_import_meta(p)
+        if up_post_matches_tokens(p, dedupe, meta, q.tokens) {
+            if !q.target.is_empty() && p.target == q.target { return .Some((p.clone(), meta, false)) }
+            if cross_target.is_none() { cross_target = .Some((p.clone(), meta.clone(), false)) }
+        }
+        metas.push(meta)
+        dedupes.push(dedupe)
+    }
+    if cross_target.is_some() { return cross_target }
+    if !q.allow_replacement_match || q.target.is_empty() || q.src_tok.is_empty() { return .None }
+    // Detect cancel-and-recreate without a stable external_id (including fresh
+    // job_id and request_id): same source profile+platform, same target, same
+    // current or originally imported copy+media, and the old source IDs are no
+    // longer active in the current export.
+    for i in 0..rows.len() {
+        let p = rows[i].clone()
+        let meta = metas[i].clone()
+        let dedupe = dedupes[i].clone()
+        if p.target != q.target { continue }
+        if meta.src_token != q.src_tok && !p.note.contains(q.src_tok) { continue }
+        if up_meta_active(dedupe, meta, q.active_tokens) { continue }
         let existing_media = std.json.encode(post_copy(p)?.media)
-        if p.body == body && existing_media == media_json {
-            return .Some(p.clone())
+        let same_current = p.body == q.body && existing_media == q.media_json
+        let same_origin = !q.copy_digest.is_empty() && !meta.copy_digest.is_empty() && meta.copy_digest == q.copy_digest
+        if same_current || same_origin {
+            return .Some((p, meta, true))
         }
     }
     .None
@@ -225,10 +263,13 @@ priv fn up_find_existing_post(
 
 priv fn up_existing_changes(
     p: Post,
+    meta: UploadPostImport,
     target: str,
     due_ms: i64,
     draft: Draft,
     job_tok: str,
+    req_tok: str,
+    matched_by_replacement: bool,
 ) -> Vec<str> fails { Invalid } {
     let diffs: Vec<str> = []
     if p.state == "cancelled" || p.state == "canceled" {
@@ -237,9 +278,16 @@ priv fn up_existing_changes(
     if !target.is_empty() && p.target != target {
         diffs.push("destination changed (${p.target} -> $target)")
     }
-    let old_job = up_note_job_token(p.note)
+    let old_job = first(meta.job_token, up_note_token(p.note, "upm:job:"))
     if !job_tok.is_empty() && !old_job.is_empty() && old_job != job_tok {
         diffs.push("replaced source job_id")
+    }
+    let old_req = first(meta.req_token, up_note_token(p.note, "upm:req:"))
+    if !req_tok.is_empty() && !old_req.is_empty() && old_req != req_tok {
+        diffs.push("replaced source request_id")
+    }
+    if matched_by_replacement && !diffs.contains("replaced source job_id") && !diffs.contains("replaced source request_id") {
+        diffs.push("replaced source job")
     }
     if p.due_ms != due_ms {
         diffs.push("rescheduled time (${stamp(p.due_ms)} -> ${stamp(due_ms)})")
@@ -276,10 +324,4 @@ priv fn up_conflict_diffs(prev: SeenExportEntry, job_id: str, target: str, due_m
         diffs.push("changed media or platform options")
     }
     diffs
-}
-
-priv fn up_note_tags(src_tok: str, tokens: Vec<str>) -> str {
-    let all: Vec<str> = [src_tok.clone()]
-    for tok in tokens { all.push(tok.clone()) }
-    "[ref:${std.text.join(all, " ")}]"
 }

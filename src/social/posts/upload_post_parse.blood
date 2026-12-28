@@ -96,6 +96,33 @@ priv fn up_extract_jobs(export: std.json.Value, mut warnings: Vec<str>) -> Vec<s
     fail Invalid { reason: "Export does not match an Upload-Post schedule or history JSON shape. Supply scheduled_posts, a single scheduled job, or history/in_progress." }
 }
 
+priv fn up_id_str(val: std.json.Value) -> str {
+    if val.as_str_view() is .Some(s) { return short(s.trim(), 160) }
+    if val.as_i64() is .Some(n) && n > 0 { return "$n" }
+    ""
+}
+
+priv fn up_result_post_id(v: std.json.Value) -> str {
+    for key in ["platform_post_id", "post_id", "publish_id"] {
+        let val = field(v, key)
+        if val.is_null() { continue }
+        let raw = if val.is_array() {
+            let arr = items(val)
+            if arr.is_empty() { "" } else { up_id_str(arr[0]) }
+        } else { up_id_str(val) }
+        if !raw.is_empty() { return raw }
+    }
+    ""
+}
+
+priv fn up_result_url(v: std.json.Value) -> (str, bool) {
+    let raw = first(get(v, "post_url"), first(get(v, "url"), first(get(v, "permalink"), get(v, "share_url")))).trim()
+    if raw.is_empty() { return ("", false) }
+    let (clean, _, _) = up_inspect_url(raw)
+    if clean.is_empty() || clean.starts_with("[") { return ("", true) }
+    (clean, false)
+}
+
 priv fn up_parse_history_item(v: std.json.Value, in_progress: bool, mut warnings: Vec<str>) -> Option<HistoryEntry> {
     if !v.is_object() { return .None }
     up_scan_secrets(v, mut warnings)
@@ -106,16 +133,9 @@ priv fn up_parse_history_item(v: std.json.Value, in_progress: bool, mut warnings
     let profile = first(get(v, "profile_username"), get(v, "user")).trim()
     let status = lower(first(get(v, "status"), get(v, "state")).trim())
     if job_id.is_empty() && external_id.is_empty() && request_id.is_empty() && platform.is_empty() { return .None }
-    let post_url_raw = first(get(v, "post_url"), get(v, "url")).trim()
-    let safe_url = if post_url_raw.is_empty() { "" } else {
-        let (clean, _, _) = up_inspect_url(post_url_raw)
-        if clean.starts_with("[unsafe-protocol:") || clean == "[invalid-url]" { "" } else { clean }
-    }
-    let post_id_val = field(v, "platform_post_id")
-    let post_id = if post_id_val.is_array() {
-        let arr = items(post_id_val)
-        if arr.is_empty() { "" } else { string(arr[0]) }
-    } else { string(post_id_val) }
+    let (safe_url, _) = up_result_url(v)
+    let post_id = up_result_post_id(v)
+    let err_msg = short(first(get(v, "error"), get(v, "error_message")).trim(), 200)
     .Some(HistoryEntry {
         job_id,
         external_id,
@@ -128,8 +148,9 @@ priv fn up_parse_history_item(v: std.json.Value, in_progress: bool, mut warnings
         success: up_bool(field(v, "success")),
         in_progress,
         fallback_to_inbox: up_bool(field(v, "fallback_to_inbox")) == .Some(true),
-        platform_post_id: short(post_id.trim(), 160),
+        platform_post_id: post_id,
         post_url: safe_url,
+        error: err_msg,
         title: short(first(get(v, "post_title"), get(v, "title")).trim(), 200),
         caption: short(first(get(v, "post_caption"), get(v, "caption")).trim(), 300),
     })
@@ -174,7 +195,8 @@ priv fn up_history_kind(h: HistoryEntry) -> str {
        names("completed published sent posted succeeded").contains(h.status) {
         return "already_sent"
     }
-    if h.success == .Some(false) && (h.status.is_empty() || names("failed error").contains(h.status)) {
+    if (h.success == .Some(false) && (h.status.is_empty() || names("failed error").contains(h.status))) ||
+       (h.success.is_none() && (names("failed error").contains(h.status) || !h.error.is_empty())) {
         return "failed"
     }
     "unknown"
@@ -221,32 +243,74 @@ priv fn up_match_history(
 }
 
 // Inspect per-platform result inside a job's optional results object/array.
-priv fn up_job_platform_result(job: std.json.Value, platform: str) -> Option<(str, str)> {
+priv fn up_job_platform_result(job: std.json.Value, platform: str, mut warnings: Vec<str>) -> Option<(str, str, str)> {
     let results = field(job, "results")
     if results.is_null() { return .None }
     let entry = std.json.Value.Null
-    if results.is_object() {
-        entry = field(results, platform)
-        if entry.is_null() && platform == "x" { entry = field(results, "twitter") }
+    if results is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if up_norm_platform(keys[i]) == platform { entry = values[i].clone(); break }
+        }
     } else if results.is_array() {
         for r in items(results) {
             if up_norm_platform(get(r, "platform")) == platform { entry = r.clone(); break }
         }
     }
     if !entry.is_object() { return .None }
+    up_scan_secrets(entry, mut warnings)
     let st = lower(first(get(entry, "status"), get(entry, "state")).trim())
-    if up_bool(field(entry, "success")) == .Some(true) || !get(entry, "platform_post_id").trim().is_empty() ||
-       names("completed published sent posted succeeded").contains(st) {
-        return .Some(("already_sent", "Source job results confirm '$platform' already published."))
-    }
-    if names("processing in_progress publishing sending uploading running").contains(st) {
-        return .Some(("in_progress", "Source job results report '$platform' is currently publishing."))
+    let succ = up_bool(field(entry, "success"))
+    let inbox = up_bool(field(entry, "fallback_to_inbox")) == .Some(true)
+    let pid = up_result_post_id(entry)
+    let (purl, bad_url) = up_result_url(entry)
+    let err_msg = first(get(entry, "error"), get(entry, "error_message")).trim()
+    if names("processing in_progress publishing sending uploading running queued pending").contains(st) {
+        return .Some(("in_progress", "Source job results report '$platform' is currently publishing.", "Wait for Upload-Post to finish and inspect the live destination before deciding."))
     }
     if st.contains("partial") || st == "completed_with_errors" {
-        return .Some(("blocked", "Source job results report partially fulfilled state '$st' for '$platform'."))
+        return .Some(("blocked", "Source job results report partially fulfilled state '$st' for '$platform'.", "Fail-closed: inspect Upload-Post and the live destination before deciding; do not duplicate."))
     }
-    if !st.is_empty() && !names("scheduled failed error").contains(st) {
-        return .Some(("blocked", "Unrecognized source result status '$st' for '$platform'."))
+    if succ == .Some(true) || inbox || !pid.is_empty() || !purl.is_empty() ||
+       names("completed published sent posted succeeded").contains(st) {
+        let url_note = if purl.is_empty() { "" } else { " ($purl)" }
+        if inbox {
+            return .Some(("already_sent", "Source job results confirm '$platform' was already delivered to creator inbox$url_note.", "Finish or discard it in the destination app. Do not re-draft in ekg."))
+        }
+        let g = if pid.is_empty() { "Skip migration; already submitted." }
+                else { "Skip migration; optionally track metrics with ekg post track (remote_id $pid)." }
+        return .Some(("already_sent", "Source job results confirm '$platform' already submitted$url_note.", g))
+    }
+    if bad_url {
+        return .Some(("blocked", "Source job results for '$platform' include an invalid or unsafe result URL.", "Fail-closed: inspect Upload-Post and the live destination before deciding; do not duplicate."))
+    }
+    if succ == .Some(false) || names("failed error").contains(st) || !err_msg.is_empty() {
+        return .Some(("failed_source", "Source job results report an explicit failure for '$platform'.", "Failed Upload-Post attempts never become ready drafts; inspect the failure and compose a fresh draft manually if you still want to publish."))
+    }
+    if st == "scheduled" { return .None }
+    .Some(("blocked", "Unrecognized or incomplete source result for '$platform' ('${first(st, "missing status")}').", "Fail-closed: inspect Upload-Post and the live destination before deciding; do not duplicate."))
+}
+
+// Check top-level job delivery/failure fields (provider result URLs, inbox fallback,
+// explicit failure / success=false) without mistaking an API envelope success=true.
+priv fn up_job_top_result(pj: ParsedJob, platform: str) -> Option<(str, str, str)> {
+    let inbox = up_bool(field(pj.raw, "fallback_to_inbox")) == .Some(true)
+    let pid = up_result_post_id(pj.raw)
+    let (purl, bad_url) = up_result_url(pj.raw)
+    if inbox || !pid.is_empty() || !purl.is_empty() {
+        let url_note = if purl.is_empty() { "" } else { " ($purl)" }
+        if inbox {
+            return .Some(("already_sent", "Source job confirms '$platform' was already delivered to creator inbox$url_note.", "Finish or discard it in the destination app. Do not re-draft in ekg."))
+        }
+        let g = if pid.is_empty() { "Skip migration; already submitted." }
+                else { "Skip migration; optionally track metrics with ekg post track (remote_id $pid)." }
+        return .Some(("already_sent", "Source job confirms '$platform' already submitted$url_note.", g))
+    }
+    if bad_url {
+        return .Some(("blocked", "Source job includes an invalid or unsafe result URL.", "Fail-closed: inspect Upload-Post and the live destination before deciding; do not duplicate."))
+    }
+    let err_msg = first(get(pj.raw, "error"), get(pj.raw, "error_message")).trim()
+    if up_bool(field(pj.raw, "success")) == .Some(false) || !err_msg.is_empty() {
+        return .Some(("failed_source", "Source job reports an explicit failure.", "Failed Upload-Post attempts never become ready drafts; inspect the failure and compose a fresh draft manually if you still want to publish."))
     }
     .None
 }
