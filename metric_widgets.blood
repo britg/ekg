@@ -1,0 +1,164 @@
+namespace ekg
+
+priv fn trend_metric(v:std.json.Value) -> MetricQuery {
+    MetricQuery {name:get(v,"name"),source:get(v,"source"),unit:get(v,"unit"),
+        attr_key:get(v,"attr_key"),attr_val:get(v,"attr_val"),limit:1,buckets:48}
+}
+
+priv fn validate_metric_trend(v:std.json.Value) fails {Invalid} {
+    let stat=get(v,"stat")
+    if stat.is_empty() {
+        if !get(v,"attr_key").is_empty() || !get(v,"attr_val").is_empty() {
+            fail Invalid {reason:"Choose a metric statistic before filtering a trend by label"}
+        }
+        return
+    }
+    if get(v,"series")=="social" || rank_stat_kind(stat)==.Unknown {
+        fail Invalid {reason:"Choose a supported statistic for a metric trend. Social trends use the latest reading."}
+    }
+    validate_metric_query("p",Window {start:0,end:MINUTE},trend_metric(v))?
+}
+
+// Keep the same TrendPoint array contract as existing dashboard widgets.
+// For these trends a point contains one derived value for the whole interval.
+priv fn metric_widget_points(c:Panel,q:MetricQuery,stat:str,mut note:str) -> std.json.Value needs {sql.Db} fails {sql.Error} {
+    let points:Vec<TrendPoint> = []
+    let opts=RankOptions {query:q.clone(),stat:stat.clone()}
+    let ranking=metric_rank(c.project,c.w,opts) catch {
+        Invalid {reason} => {note=reason;return widget_value(points)}
+        e => fail e
+    }
+    if ranking.items.is_empty() {return widget_value(points)}
+    let row=ranking.items[0]
+    let partial=false
+    for b in row.intervals {
+        if b.partial {partial=true}
+        let .Some(n)=b.value else {continue}
+        points.push(TrendPoint {source:q.source.clone(),name:q.name.clone(),unit:ranking.value_unit.clone(),
+            slot:b.slot,at_ms:c.w.start+b.slot*ranking.bucket_ms,samples:b.samples.to_i64(),
+            low:n,mean:n,high:n,latest:n})
+    }
+    if partial || row.partial {
+        note="Some intervals have partial coverage or fewer reporting series. Gaps mark missing estimates."
+    }
+    if row.value.is_none() {
+        for cause in row.caveats {
+            if cause.code=="incompatible_histograms" || cause.code=="missing_distribution" {
+                note=cause.message.clone()
+                let empty:Vec<TrendPoint> = []
+                return widget_value(empty)
+            }
+        }
+    }
+    widget_value(points)
+}
+
+priv fn board_reading(current:RuleMeasurement,previous:RuleMeasurement,mut note:str) -> BoardStat {
+    let now=current.value
+    let prior=previous.value
+    if !current.blocked.is_empty() {
+        note=check_reason(Evaluation {at_ms:0,reason:current.blocked.clone()})
+        now=.None
+    } else if current.partial {note="Partial coverage. Inspect the metric for details."}
+    if !previous.blocked.is_empty() {prior=.None}
+    if now.is_some() && prior.is_some() && current.unit!=previous.unit {
+        note="Unit changed. The prior value is unavailable."
+        prior=.None
+    }
+    let change:Option<f64> = if now.is_some() && prior.is_some() {.Some((now ?? 0.0)-(prior ?? 0.0))} else {.None}
+    BoardStat {current:now,previous:prior,delta:change}
+}
+
+priv fn metric_trend_spec(q:MetricQuery,stat:str) -> std.json.Value {
+    let widget=std.json.object()
+    widget.push("kind",quoted("trend"))
+    widget.push("series",quoted("metric"))
+    widget.push("source",quoted(q.source))
+    widget.push("name",quoted(q.name))
+    widget.push("stat",quoted(stat))
+    if !q.unit.is_empty() {widget.push("unit",quoted(q.unit))}
+    if !q.attr_key.is_empty() {
+        widget.push("attr_key",quoted(q.attr_key))
+        widget.push("attr_val",quoted(q.attr_val))
+    }
+    widget.finish()
+}
+
+priv fn metric_stat_spec(q:MetricQuery,stat:str) -> std.json.Value {
+    let widget=std.json.object()
+    widget.push("kind",quoted("pulse_stat"))
+    widget.push("source",quoted(q.source))
+    widget.push("signal_name",quoted(q.name))
+    widget.push("metric",quoted(metric_rule_name(stat)))
+    if !q.unit.is_empty() {widget.push("unit",quoted(q.unit))}
+    if !q.attr_key.is_empty() {
+        widget.push("attr_key",quoted(q.attr_key))
+        widget.push("attr_val",quoted(q.attr_val))
+    }
+    widget.finish()
+}
+
+// Offer actions only when the target can express the exact selection.
+// For example, an absent label cannot be represented as an equality filter.
+priv fn ranked_scope(q:MetricQuery,row:RankedMetric,labels:Vec<str>) -> Option<MetricQuery> {
+    let scope=MetricQuery {group_by:"",series_id:"",after_series:"",..q.clone()}
+    for key in labels {
+        if key=="@series" {return .None}
+        let value=get(row.group,key)
+        if value.is_empty() || !no_lines(value) {return .None}
+        if key=="@source" {scope.source=value;continue}
+        if !scope.attr_key.is_empty() && scope.attr_key!=key {return .None}
+        scope.attr_key=key.clone()
+        scope.attr_val=value
+    }
+    if scope.source.is_empty() || scope.name!=scope.name.trim() || scope.source!=scope.source.trim() {return .None}
+    if (try validate_widget(metric_trend_spec(scope,"avg"))).is_err() {return .None}
+    .Some(scope)
+}
+
+priv fn rank_actions(c:Panel,q:MetricQuery,r:MetricRanking,row:RankedMetric,boards:Vec<Board>) -> str {
+    let .Some(scope)=ranked_scope(q,row,r.group_by) else {return ""}
+    scope.unit=r.unit.clone()
+    let alert="${filtered(c,"alerts","metric",metric_rule_name(r.stat))}&source=${url(scope.source)}&signal_name=${url(scope.name)}"
+    alert.push("&unit=${url(scope.unit)}&attr_key=${url(scope.attr_key)}&attr_val=${url(scope.attr_val)}#new-rule")
+    let buttons=""
+    let line=attr(metric_trend_spec(scope,r.stat).encode())
+    let value=attr(metric_stat_spec(scope,r.stat).encode())
+    for board in boards {
+        if board.widgets.len()>=12 {continue}
+        buttons.push("""
+            ${form_open(c,"dashboard_pin")}${board_fields(board)}
+            <div class="row"><b>${esc(board.title)}</b><span class="space"></span>
+            <button name="widget" value="$line">Pin trend</button>
+            <button name="widget" value="$value">Pin value</button></div></form>
+            """)
+    }
+    let pin=if buttons.is_empty() {anchor(link(c,"dashboards"),"Manage dashboards")} else {
+        """
+        <details class="metric-notes"><summary>Pin to dashboard</summary><div class="pad stack">$buttons</div></details>
+        """
+    }
+    "<div class=\"row\">${anchor(alert,"Set an alert →")}$pin</div>"
+}
+
+priv fn board_metric_choices(c:Panel) -> str needs {sql.Db} fails {sql.Error} {
+    let examples=sql"""
+        SELECT * FROM signals WHERE id IN (
+            SELECT max(id) FROM signals WHERE kind='metric' AND project=${c.project}
+                AND at_ms>=${c.w.start} AND at_ms<${c.w.end} AND ${recorded_metric()}
+            GROUP BY source,name,unit ORDER BY source,name,unit LIMIT 80
+        ) ORDER BY source,name,unit
+        """.query_as<Signal>()?
+    let options=""
+    for s in examples {
+        let stat=metric_default_stat(metric_reduce_window([s.clone()],c.w,.None))
+        if stat.is_empty() {continue}
+        let q=MetricQuery {name:s.name.clone(),source:s.source.clone(),unit:s.unit.clone()}
+        let spec=metric_trend_spec(q,stat)
+        if (try validate_widget(spec)).is_err() {continue}
+        let label="${s.source} · ${short(s.name,100)} · ${stat_title(stat)} ${s.unit}"
+        options.push(select_option(spec.encode(),label,""))
+    }
+    if options.is_empty() {return ""}
+    "<optgroup label=\"Technical trends\">$options</optgroup>"
+}

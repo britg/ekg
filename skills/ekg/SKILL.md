@@ -45,7 +45,7 @@ For a slowdown, call `ekg_diagnose_service` with the service name in `source` an
 
 Before enabling an alert, use `ekg_rule_preview` in the observe profile for one hour. Check samples, skipped comparisons and episodes. Use `ekg_rule_history` to explain a saved rule. A skipped check can leave an incident open. Confirm the scope and notification destinations with the owner before enabling delivery.
 
-For a metric spike, discover instrument names with `ekg_metrics` in the observe profile. Use `ekg_metric_query` to separate labels, inspect counter resets and coverage, and open a retained exemplar with `ekg_trace`. Treat missing estimates as unknown.
+For a metric spike, discover instruments with `ekg_metrics` in the observe profile. Use `ekg_metric_rank` with `stat` and `group_by` to compare services (`@source`), hosts or routes. Use `rate` for monotonic sums, `p95` for histograms and `avg` for gauges. Inspect `partial`, `contributing` and `caveats`. Pass a returned `series_id` from `series_ids` to `ekg_metric_query` with the same window to check labels, resets and trace exemplars. Open a retained example with `ekg_trace`. Treat missing estimates as unknown.
 
 For a failure, start with `ekg_issues`. Use the full `issue_key` in `ekg_issue_detail` to follow one cause across releases. Inspect samples before grouping symptoms. Use `ekg_search_signals` with that key only when raw occurrences are needed. Preview triage with `ekg_issue_preview` and get approval before `ekg_issue_change`. To verify a fix, identify the exact service.version and environment. Read `ekg_issue_checks` for waiting requests or a regression. Never infer that a release is fixed from silence alone.
 
