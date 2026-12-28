@@ -735,7 +735,7 @@ ekg inbox feeds --project shop
 
 Inbox results and `ekg inbox context` report `suggested_reply`. A verified account and a stable provider ID are required for reply eligibility. Display names and handles alone never qualify. Counts cover retained comments for that account only. The author key stays private. Disconnecting a profile or replacing its managed credential clears the association. For host-configured accounts, run `ekg secret resume ACCOUNT_ID` after a credential change to clear earlier matches. A suggestion never sends a reply.
 
-A custom Bluesky `base` must serve both profile notifications and public thread reads. Tracked threads use `app.bsky.feed.getPostThread` without a token. They preserve the account identity from the last verified login until it changes or you reset it.
+Bluesky uses the public AppView for tracked threads and the configured server for profile login. An HTTP loopback server handles both for a local installation. Even an empty notification sync updates the verified account identity.
 
 On the first successful import of a feed, messages published over 24 hours ago start as read. Use `ekg inbox --state all` for history. To catch up, filter the Inbox by account or use `ekg inbox read-through --account repo --id 42` with an actual local inbox ID from that account. It marks matching unread messages up to and including that ID. Archived messages and newer imports keep their state. Supply `--track-id`, `--campaign`, `--kind` or `--q` to narrow the action.
 
