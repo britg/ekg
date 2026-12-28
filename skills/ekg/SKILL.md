@@ -66,6 +66,8 @@ Check `ekg_releases` and `ekg_release_report` for version comparisons within one
 
 Use `ekg_slos_list` and `ekg_slo_get` to inspect rolling budgets, sample coverage, paired burn rates and missed requests. Check `ekg_slo_preview` against observed traffic before saving a goal. A hold or missing sample does not show recovery.
 
+Use `ekg_compare` in observe or social with around_time, deploy_id, launch_id or local post_id. Omit the boundary for the latest deployment. Compare equal windows with minutes and a goal event. Report actual durations, sampling gaps and missing cost coverage. Use log shares and trace examples to investigate regressions. Keep project totals separate from tagged campaign activity. A temporal match does not prove cause.
+
 For GenAI apps, use `ekg_ai_usage` by model and tool, compare `complete_usage_calls`, `unpriced_calls`, reported and estimated USD. Inspect `ekg_ai_calls` for failed tools and follow the trace, conversation and session IDs. Keep prompt capture off. Only change rates after confirmation. Current rates also recalculate historical estimates.
 
 Preview threshold rules with `ekg_rule_preview` using the intended source, signal_name, campaign and attributes. If authorized, create a rule and choose an existing alert destination. Use a scoped, time-limited silence for planned maintenance. Review recorded incidents even when notifications were muted.

@@ -1,0 +1,112 @@
+namespace ekg
+
+// Both the private comparison and outbound digest read these aggregates in a
+// single SQLite snapshot. No signal text or identifiers enter the digest.
+@derive(sql.Row,std.Json)
+priv struct LifeCounts {
+    signals:i64,requests:i64,failed:i64,checks:i64,down:i64,logs:i64,errors:i64,
+    sessions:i64,affected_sessions:i64,pageviews:i64,events:i64,goals:i64,goal_sessions:i64,
+    clicks:i64,conversations:i64,social_readings:i64,posts:i64,deployments:i64,
+}
+
+@derive(sql.Row,std.Json)
+priv struct LifeAi {
+    calls:i64,errors:i64,model_calls:i64,p95_ms:Option<f64>,error_pct:Option<f64>,
+    input_tokens:Option<i64>,output_tokens:Option<i64>,priced_calls:i64,reported_calls:i64,
+    reported_usd:Option<f64>,estimated_usd:Option<f64>,known_usd:Option<f64>,
+}
+
+@derive(std.Json)
+priv struct LifePeriod {
+    window:Window,counts:LifeCounts,request_error_pct:Option<f64>,p95_ms:Option<f64>,uptime_pct:Option<f64>,
+    affected_session_pct:Option<f64>,goal_session_pct:Option<f64>,ai:LifeAi,
+}
+
+@derive(std.Json)
+priv struct LifeDelta {
+    requests:i64,failed:i64,request_error_pp:Option<f64>,p95_ms:Option<f64>,uptime_pp:Option<f64>,
+    errors:i64,logs:i64,checks:i64,down:i64,sessions:i64,affected_session_pp:Option<f64>,pageviews:i64,
+    events:i64,goals:i64,goal_session_pp:Option<f64>,clicks:i64,posts:i64,conversations:i64,
+    ai_calls:i64,ai_errors:i64,ai_error_pp:Option<f64>,ai_p95_ms:Option<f64>,ai_cost_usd:Option<f64>,
+}
+
+priv fn ratio_or_none(n:i64,d:i64) -> Option<f64> {
+    if d<1 {.None} else {.Some(percentage(n,d))}
+}
+
+priv fn difference(a:Option<f64>,b:Option<f64>) -> Option<f64> {
+    let prior=a ?? return .None
+    let current=b ?? return .None
+    .Some(current-prior)
+}
+
+priv fn life_ai(tx:sql.Tx,project:str,w:Window) -> LifeAi needs {sql.Db} fails {sql.Error} {
+    let raw=ai_rows(project,w.start,w.end,AiQuery {})
+    tx.query_one<LifeAi>(sql"""
+        WITH raw AS ($raw), ranked AS (
+          SELECT ms,failed,role,inputs,outputs,reported_usd,estimated_usd,
+            row_number() OVER (ORDER BY ms) AS r,count(*) OVER () AS n
+          FROM raw
+        ) SELECT count(*) AS calls,coalesce(sum(failed),0) AS errors,
+            count(*) FILTER (WHERE role='model') AS model_calls,
+            max(ms) FILTER (WHERE r=(n*95+99)/100) AS p95_ms,
+            100.0*sum(failed)/nullif(count(*),0) AS error_pct,
+            sum(inputs) FILTER (WHERE role='model') AS input_tokens,
+            sum(outputs) FILTER (WHERE role='model') AS output_tokens,
+            count(coalesce(reported_usd,estimated_usd)) FILTER (WHERE role='model') AS priced_calls,
+            count(reported_usd) FILTER (WHERE role='model') AS reported_calls,
+            sum(reported_usd) FILTER (WHERE role='model') AS reported_usd,
+            sum(estimated_usd) FILTER (WHERE role='model') AS estimated_usd,
+            sum(coalesce(reported_usd,estimated_usd)) FILTER (WHERE role='model') AS known_usd
+        FROM ranked
+        """)?
+}
+
+priv fn life_period(tx:sql.Tx,project:str,w:Window,goal:str) -> LifePeriod needs {sql.Db} fails {sql.Error} {
+    let c=tx.query_one<LifeCounts>(sql"""
+        SELECT count(*) AS signals,
+            count(*) FILTER (WHERE kind='span' AND parent_id='') AS requests,
+            count(*) FILTER (WHERE kind='span' AND parent_id='' AND level IN ('error','fatal')) AS failed,
+            count(*) FILTER (WHERE kind='check') AS checks,
+            count(*) FILTER (WHERE kind='check' AND level IN ('error','fatal')) AS down,
+            count(*) FILTER (WHERE kind='log') AS logs,
+            count(*) FILTER (WHERE level IN ('error','fatal')) AS errors,
+            count(DISTINCT nullif(session_id,'')) AS sessions,
+            count(DISTINCT nullif(session_id,'')) FILTER (WHERE level IN ('error','fatal')) AS affected_sessions,
+            count(*) FILTER (WHERE kind='pageview') AS pageviews,
+            count(*) FILTER (WHERE kind='event') AS events,
+            count(*) FILTER (WHERE kind='event' AND name=$goal) AS goals,
+            count(DISTINCT nullif(session_id,'')) FILTER (WHERE kind='event' AND name=$goal) AS goal_sessions,
+            count(*) FILTER (WHERE kind='click') AS clicks,
+            count(*) FILTER (WHERE kind='conversation') AS conversations,
+            count(*) FILTER (WHERE kind='social') AS social_readings,
+            count(*) FILTER (WHERE kind='post' AND name IN ('sent','simulated')) AS posts,
+            count(*) FILTER (WHERE kind='deploy') AS deployments
+        FROM signals WHERE project=$project AND at_ms>=${w.start} AND at_ms<${w.end}
+        """)?
+    let p95:Option<f64> = if c.requests==0 {.None} else {
+        let rank=(c.requests*95+99)/100-1
+        tx.scalar_opt<f64>(sql"""
+            SELECT value FROM signals WHERE project=$project AND kind='span' AND parent_id=''
+            AND at_ms>=${w.start} AND at_ms<${w.end} ORDER BY value LIMIT 1 OFFSET $rank
+            """)?
+    }
+    LifePeriod {window:w,counts:c.clone(),request_error_pct:ratio_or_none(c.failed,c.requests),p95_ms:p95,
+        uptime_pct:ratio_or_none(c.checks-c.down,c.checks),affected_session_pct:ratio_or_none(c.affected_sessions,c.sessions),
+        goal_session_pct:ratio_or_none(c.goal_sessions,c.sessions),ai:life_ai(tx,project,w)?}
+}
+
+priv fn life_delta(a:LifePeriod,b:LifePeriod) -> LifeDelta {
+    let x=a.counts
+    let y=b.counts
+    let cost:Option<f64> = if a.ai.priced_calls==a.ai.model_calls && b.ai.priced_calls==b.ai.model_calls {
+        difference(a.ai.known_usd,b.ai.known_usd)
+    } else {.None}
+    LifeDelta {requests:y.requests-x.requests,failed:y.failed-x.failed,request_error_pp:difference(a.request_error_pct,b.request_error_pct),
+        p95_ms:difference(a.p95_ms,b.p95_ms),uptime_pp:difference(a.uptime_pct,b.uptime_pct),checks:y.checks-x.checks,down:y.down-x.down,
+        errors:y.errors-x.errors,logs:y.logs-x.logs,sessions:y.sessions-x.sessions,affected_session_pp:difference(a.affected_session_pct,b.affected_session_pct),
+        pageviews:y.pageviews-x.pageviews,events:y.events-x.events,goals:y.goals-x.goals,goal_session_pp:difference(a.goal_session_pct,b.goal_session_pct),
+        clicks:y.clicks-x.clicks,posts:y.posts-x.posts,conversations:y.conversations-x.conversations,ai_calls:b.ai.calls-a.ai.calls,
+        ai_errors:b.ai.errors-a.ai.errors,ai_error_pp:difference(a.ai.error_pct,b.ai.error_pct),ai_p95_ms:difference(a.ai.p95_ms,b.ai.p95_ms),
+        ai_cost_usd:cost}
+}

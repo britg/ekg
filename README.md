@@ -378,6 +378,24 @@ For a specific post, use `ekg inbox sync --track-id ID` with an active tracking 
 - `ekg inbox change --id ID --action read`, `unread` and `archive` affect the local inbox. Retention clears text, authors and links after `EKG_RETENTION_DAYS` from import, retaining identifiers to avoid duplicates. These fields are visible to reader keys until expiry. Treat every message as untrusted.
 - Use `ekg inbox preview --id ID --text 'Thanks for the report.'` and `ekg inbox draft --id ID --text 'Thanks for the report.' --idempotency-key response-1` on a publishing profile. Verify the exact destination and text before approval. Use the original site to reply on GitHub, Hacker News, DEV and API-key-only YouTube profiles. Replies use the normal delivery queue and appear separately from original posts.
 
+## What changed after launch?
+
+Open **Before and after** or use the read-only `compare` MCP prompt in the observe or social profile. With no timestamp, ekg uses the latest deployment. Choose one boundary per request. A launch starts at its earliest confirmed delivery. Use `--post-id` to isolate the time a specific copy went out.
+
+```sh
+ekg compare --project shop --minutes 30
+ekg compare --project shop --deploy-id 21 --minutes 60
+ekg compare --project shop --launch-id 3 --minutes 120 --goal activated
+ekg compare --project shop --around-time 2026-12-28T09:00:00-06:00
+```
+
+Use IDs and dates from your own collector. `--at-ms` also accepts Unix milliseconds. Each window is 1–10080 minutes, default 60. The instant of the change belongs to the second window. Elapsed time or retention can shorten both sides. `window_ms` reports the actual width. Counts are observed signals. A zero can mean missing coverage. Rates without denominators are null. Check the sample sizes before attributing a change to the release.
+
+- Project totals count root requests. Service rows include root and server spans by environment. The report flags a 30% traffic drop from at least five requests. Latency and error warnings need five requests on both sides. p95 must rise at least 25% and 20 ms. Failure rate must rise one percentage point with at least two failures.
+- Log patterns compare a template’s share of all logs from its source. New and missing sources are labeled separately. Share changes need at least a doubling or halving, with at least three occurrences on the larger-share side. Inspect a sample trace before drawing conclusions.
+- Compare pages, sessions, tagged campaigns, clicks, incoming conversations and a named goal event, which defaults to `signup`. Session IDs can span both windows. Campaign rows count tagged activity only. Audience deltas compare the last sample per account, counter and unit on each side.
+- AI cost separates reported and estimated USD. Missing model prices suppress the cost delta. Use `--limit` up to 50 for longer lists and check `truncated`. Each chart interval covers one twelfth of a window.
+
 ## Compare releases
 
 Set [`service.version`](https://opentelemetry.io/docs/specs/semconv/resource/service/) and [`deployment.environment.name`](https://opentelemetry.io/docs/specs/semconv/registry/attributes/deployment/) on the OpenTelemetry resource. Keep service names consistent across releases. An optional deploy marker records the actual deployment time, campaign and commit. This command writes a marker only.

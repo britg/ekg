@@ -1,0 +1,95 @@
+namespace ekg
+
+@derive(sql.Row,std.Json)
+priv struct ServiceShift {
+    source:str,environment:str,requests_before:i64,requests_after:i64,rate_before:f64,rate_after:f64,
+    errors_before:i64,errors_after:i64,error_before_pct:Option<f64>,error_after_pct:Option<f64>,error_delta_pp:Option<f64>,
+    p95_before_ms:Option<f64>,p95_after_ms:Option<f64>,p95_delta_ms:Option<f64>,sample_trace_id:str,
+    latency_up:bool,error_rate_up:bool,throughput_drop:bool,
+}
+
+priv fn service_changes(tx:sql.Tx,project:str,w:Window,limit:i64) -> Vec<ServiceShift> needs {sql.Db} fails {sql.Error} {
+    let prior=w.start-(w.end-w.start)
+    let seconds=(w.end-w.start).to_f64()/1000.0
+    tx.query_as<ServiceShift>(sql"""
+        WITH sample AS (
+            SELECT id,source,${release_environment()} AS environment,trace_id,value AS ms,
+              CASE WHEN level IN ('error','fatal') THEN 1 ELSE 0 END AS failed,
+              CASE WHEN at_ms>=${w.start} THEN 1 ELSE 0 END AS recent
+            FROM signals WHERE project=$project AND at_ms>=$prior AND at_ms<${w.end} AND ${release_inlet()}
+        ), ranked AS (
+            SELECT *,row_number() OVER (PARTITION BY source,environment,recent ORDER BY ms,id) AS r,
+              count(*) OVER (PARTITION BY source,environment,recent) AS n
+            FROM sample
+        ), stats AS (
+            SELECT source,environment,count(*)-sum(recent) AS requests_before,sum(recent) AS requests_after,
+              sum(failed*(1-recent)) AS errors_before,sum(failed*recent) AS errors_after,
+              max(ms) FILTER (WHERE recent=0 AND r=(n*95+99)/100) AS p95_before_ms,
+              max(ms) FILTER (WHERE recent=1 AND r=(n*95+99)/100) AS p95_after_ms,
+              coalesce(max(nullif(trace_id,'')) FILTER (WHERE recent=1 AND failed=1),
+                max(nullif(trace_id,'')) FILTER (WHERE recent=1 AND r=n),
+                max(trace_id) FILTER (WHERE recent=1),'') AS sample_trace_id
+            FROM ranked GROUP BY source,environment
+        ), rates AS (
+            SELECT *,requests_before/$seconds AS rate_before,requests_after/$seconds AS rate_after,
+              100.0*errors_before/nullif(requests_before,0) AS error_before_pct,
+              100.0*errors_after/nullif(requests_after,0) AS error_after_pct,
+              p95_after_ms-p95_before_ms AS p95_delta_ms
+            FROM stats
+        ), scored AS (
+            SELECT *,error_after_pct-error_before_pct AS error_delta_pp,
+              CASE WHEN min(requests_before,requests_after)>=5 AND p95_delta_ms>=20 AND p95_after_ms>=1.25*p95_before_ms THEN 1 ELSE 0 END AS latency_up,
+              CASE WHEN min(requests_before,requests_after)>=5 AND errors_after>=2 AND error_after_pct>=error_before_pct+1 THEN 1 ELSE 0 END AS error_rate_up,
+              CASE WHEN requests_before>=5 AND requests_after*10<=requests_before*7 THEN 1 ELSE 0 END AS throughput_drop
+            FROM rates
+        )
+        SELECT * FROM scored ORDER BY (latency_up+error_rate_up+throughput_drop) DESC,
+            requests_after+requests_before DESC,source,environment LIMIT $limit
+        """)?
+}
+
+@derive(sql.Row,std.Json)
+priv struct PatternShift {
+    source:str,level:str,pattern:str,change:str,count_before:i64,count_after:i64,
+    source_logs_before:i64,source_logs_after:i64,share_before_pct:Option<f64>,share_after_pct:Option<f64>,sample_trace_id:str,
+}
+
+priv fn pattern_changes(tx:sql.Tx,project:str,w:Window,limit:i64) -> Vec<PatternShift> needs {sql.Db} fails {sql.Error} {
+    let prior=w.start-(w.end-w.start)
+    // Group both periods by the same fingerprint. Each share uses this source's
+    // log volume, so proportional growth alone cannot flag a pattern.
+    tx.query_as<PatternShift>(sql"""
+        WITH grouped AS (
+            SELECT s.source,s.level,g.label AS pattern,
+              count(*) FILTER (WHERE s.at_ms<${w.start}) AS count_before,
+              count(*) FILTER (WHERE s.at_ms>=${w.start}) AS count_after,
+              coalesce(max(nullif(s.trace_id,'')) FILTER (WHERE s.at_ms>=${w.start}),
+                max(s.trace_id) FILTER (WHERE s.at_ms<${w.start}),'') AS sample_trace_id
+            FROM signals s JOIN signal_groups g ON g.signal_id=s.id
+            WHERE s.project=$project AND s.kind='log' AND s.at_ms>=$prior AND s.at_ms<${w.end}
+            GROUP BY s.source,s.level,g.label
+        ), samples AS (
+            SELECT *,sum(count_before) OVER (PARTITION BY source) AS source_logs_before,
+                sum(count_after) OVER (PARTITION BY source) AS source_logs_after
+            FROM grouped
+        ), shares AS (
+            SELECT *,100.0*count_before/nullif(source_logs_before,0) AS share_before_pct,
+                100.0*count_after/nullif(source_logs_after,0) AS share_after_pct
+            FROM samples
+        ), changes AS (
+            SELECT *,CASE
+                WHEN source_logs_before=0 THEN 'new_source'
+                WHEN source_logs_after=0 THEN 'quiet_source'
+                WHEN count_before=0 THEN 'new'
+                WHEN count_after=0 THEN 'gone'
+                WHEN share_after_pct>=share_before_pct*2 AND count_after>=3 THEN 'share_up'
+                WHEN share_before_pct>=share_after_pct*2 AND count_before>=3 THEN 'share_down'
+                ELSE '' END AS change
+            FROM shares
+        )
+        SELECT * FROM changes WHERE change<>'' ORDER BY
+            (level IN ('error','fatal')) DESC,(change IN ('new','share_up')) DESC,
+            abs(coalesce(share_after_pct,0)-coalesce(share_before_pct,0)) DESC,
+            count_after+count_before DESC,source,level,pattern LIMIT $limit
+        """)?
+}

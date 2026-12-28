@@ -1,0 +1,98 @@
+namespace ekg
+
+@derive(sql.Row,std.Json)
+priv struct ChangeMarker {kind:str,id:i64,at_ms:i64,source:str,name:str,campaign:str}
+
+priv fn change_marker(tx:sql.Tx,project:str,v:std.json.Value,t:i64) -> ChangeMarker needs {sql.Db} fails {sql.Error,Invalid} {
+    let mode=""
+    for key in ["deploy_id","launch_id","post_id","around_time","at_ms"] {
+        if v.get_view(key).is_none() {continue}
+        if !mode.is_empty() {fail Invalid {reason:"Choose one deployment, launch, published post or timestamp"}}
+        mode=key.clone()
+    }
+    let id=integer(v,mode,0)
+    if !mode.is_empty() && mode!="around_time" && id<=0 {fail Invalid {reason:"Supply a positive $mode"}}
+    if mode=="at_ms" || mode=="around_time" {
+        let at=if mode=="at_ms" {id} else {scheduled_at(get(v,mode))?}
+        return ChangeMarker {kind:"time",id:0,at_ms:at,source:"",name:"Custom timestamp",campaign:""}
+    }
+    if mode=="launch_id" {
+        return tx.query_opt<ChangeMarker>(sql"""
+            SELECT 'launch' AS kind,l.id,p.sent_ms AS at_ms,p.target AS source,l.campaign AS name,l.campaign
+            FROM launches l JOIN launch_items i ON i.launch_id=l.id JOIN posts p ON p.id=i.post_id
+            WHERE l.project=$project AND p.project=$project AND l.id=$id AND p.sent_ms>0
+              AND p.state IN ('sent','simulated','unpublished') ORDER BY p.sent_ms,p.id LIMIT 1
+            """)? ?? fail Invalid {reason:"Choose a launch in this project with at least one confirmed delivery"}
+    }
+    if mode=="post_id" {
+        return tx.query_opt<ChangeMarker>(sql"""
+            SELECT 'post' AS kind,id,sent_ms AS at_ms,target AS source,'Publication' AS name,campaign
+            FROM posts WHERE project=$project AND id=$id AND sent_ms>0 AND state IN ('sent','simulated','unpublished')
+            """)? ?? fail Invalid {reason:"Choose a sent post in this project using its local delivery ID"}
+    }
+    tx.query_opt<ChangeMarker>(sql"""
+        SELECT kind,id,at_ms,source,substr(name,1,256) AS name,campaign FROM signals
+        WHERE project=$project AND kind='deploy' AND ($id=0 OR id=$id) AND at_ms<$t ORDER BY at_ms DESC,id DESC LIMIT 1
+        """)? ?? fail Invalid {reason:"No matching deploy in this project. Supply around_time, launch_id or post_id."}
+}
+
+@derive(std.Json)
+priv struct ChangeReport {
+    project:str,marker:ChangeMarker,goal:str,requested_minutes:i64,window_ms:i64,shortened_by:str,
+    before:LifePeriod,after:LifePeriod,delta:LifeDelta,timeline:Vec<LifeSlice>,
+    services:Vec<ServiceShift>,patterns:Vec<PatternShift>,pages:Vec<PageShift>,campaigns:Vec<CampaignShift>,audience:Vec<AudienceShift>,
+    truncated:Vec<str>,notes:Vec<str>,
+    method:str="Equal [start,end) windows. The marker belongs to after. Deltas are after minus before. pp means percentage points. Observed counts can be zero when telemetry is missing. Project requests are roots. Services count roots and server spans by environment. Flags require five samples on each side for p95 (+25% and 20ms) or failure rate (+1pp with two failures), five prior samples for a 30% traffic drop. Log shares are per source. Audience compares the last observations. AI estimates use current rates. Time proximity alone cannot show causation.",
+}
+
+priv fn trim_changes<T:std.Clone>(mut entries:Vec<T>,limit:u64,label:str,mut truncated:Vec<str>) {
+    if entries.len()>limit {
+        entries=entries.slice(0,limit)
+        truncated.push(label.clone())
+    }
+}
+
+priv fn compare(cfg:Settings,project:str,v:std.json.Value,t:i64) -> ChangeReport needs {sql.Db} fails {sql.Error,Invalid} {
+    let minutes=integer(v,"minutes",60)
+    let limit=integer(v,"limit",10)
+    let goal=first(get(v,"goal"),"signup")
+    if minutes<1 || minutes>10080 || limit<1 || limit>50 || !no_lines(goal) || goal.trim().is_empty() || goal.len()>128 {
+        fail Invalid {reason:"Choose 1–10080 minutes on each side, a limit from 1 to 50 and a single-line goal event up to 128 bytes"}
+    }
+    sql.tx({mut tx =>
+        let mark=change_marker(tx,project,v,t)?
+        let oldest=std.num.max<i64>(0,t-cfg.retention*DAY)
+        if mark.at_ms<=oldest || mark.at_ms>=t {fail Invalid {reason:"Choose a past moment inside the retention window"}}
+        let width=std.num.min<i64>(minutes*MINUTE,std.num.min<i64>(mark.at_ms-oldest,t-mark.at_ms))
+        let shortened=if width==minutes*MINUTE {""} else if width==t-mark.at_ms {"elapsed"} else {"retention"}
+        let w=Window {start:mark.at_ms,end:mark.at_ms+width}
+        let before=life_period(tx,project,Window {start:w.start-width,end:w.start},goal)?
+        let after=life_period(tx,project,w,goal)?
+        let delta=life_delta(before,after)
+        let timeline=life_slices(tx,project,w,goal)?
+        let services=service_changes(tx,project,w,limit+1)?
+        let patterns=pattern_changes(tx,project,w,limit+1)?
+        let pages=page_changes(tx,project,w,limit+1)?
+        let campaigns=campaign_changes(tx,project,w,goal,mark.campaign,limit+1)?
+        let audience=audience_changes(tx,project,w,limit+1)?
+        let truncated:Vec<str> = []
+        trim_changes(mut services,limit.to_u64(),"services",mut truncated)
+        trim_changes(mut patterns,limit.to_u64(),"patterns",mut truncated)
+        trim_changes(mut pages,limit.to_u64(),"pages",mut truncated)
+        trim_changes(mut campaigns,limit.to_u64(),"campaigns",mut truncated)
+        trim_changes(mut audience,limit.to_u64(),"audience",mut truncated)
+        let notes:Vec<str> = []
+        if shortened=="elapsed" {notes.push("Only part of the requested time has elapsed. Both windows were shortened equally.")}
+        if shortened=="retention" {notes.push("Both windows were shortened to stay inside configured retention.")}
+        if before.counts.signals==0 || after.counts.signals==0 {notes.push("At least one window has no signals. Check collection before drawing conclusions.")}
+        if before.counts.requests<5 || after.counts.requests<5 {notes.push("Too few project requests for a reliable latency comparison.")}
+        if before.counts.sessions==0 || after.counts.sessions==0 {notes.push("Session IDs are missing on at least one side. Visitors and conversions may be undercounted.")}
+        if before.ai.priced_calls<before.ai.model_calls || after.ai.priced_calls<after.ai.model_calls {
+            notes.push("Unpriced model calls make total cost incomplete. The cost delta is withheld.")
+        }
+        if !mark.campaign.is_empty() {notes.push("Totals include the whole project. Check the matching campaign row for tagged activity.")}
+        if cfg.demo {notes.push("This project uses simulated observations.")}
+        ChangeReport {project:project.clone(),marker:mark,goal:goal.clone(),requested_minutes:minutes,window_ms:width,
+            shortened_by:shortened,before,after,delta,timeline,services,patterns,pages,campaigns,audience,truncated,notes}
+    })?
+}
