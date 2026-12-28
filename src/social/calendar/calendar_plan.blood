@@ -1,0 +1,720 @@
+namespace ekg
+
+@derive(std.Json)
+priv struct CalendarCollision {
+    kind: str,
+    target: str,
+    due_ms: i64,
+    scheduled_at: str,
+    other_row: i64 = 0,
+    existing_post_id: i64 = 0,
+    existing_state: str = "",
+    detail: str,
+}
+
+@derive(std.Json)
+priv struct CalendarDraftPreview {
+    target: str,
+    network: str,
+    action: str,
+    dedupe_key: str,
+    existing_post_id: i64 = 0,
+    existing_state: str = "",
+    characters: u64 = 0,
+    suggested_limit: u64 = 0,
+    media_ready: bool = true,
+    warnings: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct CalendarRowPreview {
+    row: i64,
+    line: i64 = 0,
+    row_id: str = "",
+    status: str,
+    targets: Vec<str> = [],
+    local_time: str = "",
+    timezone: str = "",
+    utc_offset: str = "",
+    due_ms: i64 = 0,
+    scheduled_at: str = "",
+    campaign: str = "",
+    text: str = "",
+    media: Vec<str> = [],
+    drafts: Vec<CalendarDraftPreview> = [],
+    errors: Vec<CalendarFieldError> = [],
+    collisions: Vec<CalendarCollision> = [],
+    warnings: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct CalendarImportPreview {
+    project: str,
+    format: str,
+    default_timezone: str = "",
+    default_campaign: str = "",
+    idempotency_key: str = "",
+    total_rows: u64 = 0,
+    valid_rows: u64 = 0,
+    invalid_rows: u64 = 0,
+    already_imported_rows: u64 = 0,
+    collision_count: u64 = 0,
+    drafts_to_create: u64 = 0,
+    drafts_already_imported: u64 = 0,
+    can_import: bool = false,
+    can_import_valid_only: bool = false,
+    review_token: str = "",
+    delivery_queue_note: str = "Preview only. Nothing was saved or queued. Approved imports create private drafts only and never enter the delivery queue.",
+    rows: Vec<CalendarRowPreview> = [],
+    guidance: str = "",
+    next: Vec<AuditStep> = [],
+}
+
+@derive(sql.Row)
+priv struct ExistingSlotPost {
+    id: i64,
+    state: str,
+    due_ms: i64,
+    dedupe: str,
+}
+
+priv struct CalendarImportInput {
+    content: str,
+    format: str = "auto",
+    timezone: str = "",
+    campaign: str = "",
+    idempotency_key: str = "",
+    review_token: str = "",
+    confirm: bool = false,
+    skip_invalid: bool = false,
+}
+
+priv struct PreparedTarget {
+    target: str,
+    network: str,
+    account_binding: str,
+    draft: Draft,
+    dedupe_key: str,
+    action: str,
+    existing_post_id: i64 = 0,
+    existing_state: str = "",
+    asset_fingerprints: Vec<str> = [],
+    preview: CalendarDraftPreview,
+}
+
+priv struct PreparedRow {
+    raw: CalendarRawRow,
+    valid: bool,
+    resolved_time: Option<ResolvedTime> = .None,
+    campaign: str = "",
+    targets: Vec<PreparedTarget> = [],
+    errors: Vec<CalendarFieldError> = [],
+    collisions: Vec<CalendarCollision> = [],
+    warnings: Vec<str> = [],
+}
+
+priv struct CalendarPlan {
+    preview: CalendarImportPreview,
+    rows: Vec<PreparedRow>,
+}
+
+priv struct CalendarDedupeSpec {
+    project: str,
+    batch_key: str,
+    row_id: str,
+    target: str,
+    due_ms: i64,
+    campaign: str,
+    text: str,
+    media: Attachments,
+}
+
+priv fn calendar_dedupe_key(spec: CalendarDedupeSpec) -> str {
+    let payload = if !spec.row_id.is_empty() {
+        launch_tuple(["cal-v1-id", spec.project.clone(), spec.batch_key.clone(), spec.row_id.clone(), spec.target.clone()])
+    } else {
+        launch_tuple(["cal-v1-content", spec.project.clone(), spec.batch_key.clone(), spec.target.clone(), "${spec.due_ms}", spec.campaign.clone(), spec.text.clone(), launch_media_key(spec.media)])
+    }
+    let digest = content_digest(payload)
+    "cal-v1:${digest[0..48]}"
+}
+
+priv fn calendar_asset_fingerprints(tx: sql.Tx, project: str, media: Attachments) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    let refs: Vec<str> = []
+    for u in media.urls { if u.starts_with("asset:") { refs.push(u.clone()) } }
+    if media.thumbnail.starts_with("asset:") { refs.push(media.thumbnail.clone()) }
+    for ref in refs {
+        let saved = tx.query_opt<Asset>(sql"""
+            SELECT * FROM assets WHERE reference=$ref AND project=$project AND retired=0
+            """)?
+        if saved is .Some(a) {
+            out.push("${a.id}|${a.mime}|${a.stored_bytes}|${a.total_bytes}")
+        } else {
+            out.push("missing:$ref")
+        }
+    }
+    out
+}
+
+priv fn read_calendar_import_input(v: std.json.Value, apply: bool) -> CalendarImportInput fails { Invalid } {
+    let content = get(v, "content")
+    let format = first(get(v, "format").trim(), "auto")
+    let timezone = get(v, "timezone").trim()
+    let campaign = get(v, "campaign").trim()
+    let idempotency_key = get(v, "idempotency_key").trim()
+    let review_token = get(v, "review_token").trim()
+    let confirm = field(v, "confirm").as_bool() ?? false
+    let skip_invalid = field(v, "skip_invalid").as_bool() ?? false
+
+    if !campaign.is_empty() && (campaign.len() > 128 || !no_lines(campaign)) {
+        fail Invalid { reason: "Use a single-line campaign label up to 128 bytes." }
+    }
+    if !idempotency_key.is_empty() && (idempotency_key.len() > 128 || !no_lines(idempotency_key)) {
+        fail Invalid { reason: "Use a single-line idempotency_key up to 128 bytes." }
+    }
+    if apply {
+        if !confirm {
+            fail Invalid { reason: "Review the calendar preview and set confirm=true with the returned review_token to create private drafts." }
+        }
+        if review_token.is_empty() {
+            fail Invalid { reason: "Supply the exact review_token returned by ekg_calendar_import_preview." }
+        }
+    }
+    CalendarImportInput { content, format, timezone, campaign, idempotency_key, review_token, confirm, skip_invalid }
+}
+
+priv fn classify_draft_error(reason: str) -> (str, str) {
+    if reason.starts_with("Write a message or attach media") { return ("text", "missing_text") }
+    if reason.contains("description") || reason.contains("alt text") { return ("alt_texts", "invalid_media") }
+    if reason.contains("Invalid link") || reason.contains("Invalid destination link") { return ("link", "invalid_post") }
+    if reason.contains("title") || reason.contains("Title") { return ("title", "invalid_post") }
+    if reason.contains("visibility") || reason.contains("privacy") { return ("visibility", "invalid_post") }
+    if reason.contains("reply") || reason.contains("parent post") { return ("reply_to", "invalid_post") }
+    if reason.contains("First comment") || reason.contains("first comment") { return ("first_comment", "invalid_post") }
+    if reason.contains("media") || reason.contains("Media") ||
+       reason.contains("HTTPS") || reason.contains("asset") ||
+       reason.contains("thumbnail") || reason.contains("PDF") ||
+       reason.contains("video") || reason.contains("image") ||
+       reason.contains("attachment") {
+        return ("media", "invalid_media")
+    }
+    ("text", "invalid_post")
+}
+
+priv struct CalendarPlanScope {
+    project: str,
+    format: str,
+    default_tz: str,
+    default_campaign: str,
+    idempotency_key: str,
+}
+
+priv fn calendar_review_token(scope: CalendarPlanScope, rows: Vec<PreparedRow>) -> str {
+    let parts: Vec<str> = [
+        "calendar-import-v1",
+        scope.project.clone(),
+        scope.format.clone(),
+        scope.default_tz.clone(),
+        scope.default_campaign.clone(),
+        scope.idempotency_key.clone(),
+    ]
+    for r in rows {
+        if r.valid {
+            let time_key = if r.resolved_time is .Some(rt) {
+                "${rt.due_ms}|${rt.timezone}|${rt.utc_offset}"
+            } else { "" }
+            parts.push("valid|${r.raw.row}|${r.raw.line}|${r.raw.row_id}|$time_key|${r.campaign}")
+            for t in r.targets {
+                parts.push(launch_tuple([
+                    t.target.clone(),
+                    t.account_binding.clone(),
+                    t.dedupe_key.clone(),
+                    t.draft.text.clone(),
+                    launch_media_key(t.draft.media),
+                    std.text.join(t.asset_fingerprints, ","),
+                ]))
+            }
+        } else {
+            let err_sig: Vec<str> = []
+            for e in r.errors { err_sig.push("${e.field}:${e.target}:${e.code}:${e.message}") }
+            parts.push("invalid|${r.raw.row}|${r.raw.line}|${r.raw.row_id}|${std.text.join(err_sig, ";")}")
+        }
+    }
+    content_digest(launch_tuple(parts))
+}
+
+priv fn calendar_next_step(project: str, tool: str, args: std.json.Value, reason: str) -> AuditStep {
+    let obj = std.json.object()
+    obj.push("project", quoted(project))
+    if args is .Object { keys, values } {
+        for i in 0..keys.len() { obj.push(keys[i], values[i].clone()) }
+    }
+    AuditStep { tool: tool.clone(), arguments: obj.finish(), reason: reason.clone() }
+}
+
+priv fn prepare_calendar_target(
+    tx: sql.Tx,
+    cfg: Settings,
+    project: str,
+    raw: CalendarRawRow,
+    campaign: str,
+    base_media: Attachments,
+    batch_key: str,
+    due_ms: i64,
+    has_valid_time: bool,
+    target: str,
+    mut row: PreparedRow,
+) needs { sql.Db } fails { sql.Error } {
+    let .Some(a) = account(cfg, project, target) else {
+        row.errors.push(CalendarFieldError {
+            field: "targets", target: target.clone(), code: "invalid_destination",
+            message: "Destination '$target' is not connected in project '$project'.",
+        })
+        return
+    }
+    if !draft_capable(a) {
+        row.errors.push(CalendarFieldError {
+            field: "targets", target: target.clone(), code: "invalid_destination",
+            message: "Destination '$target' (${a.network}) only supplies metrics and cannot hold drafts.",
+        })
+        return
+    }
+    if raw.text.trim().is_empty() && raw.media.is_empty() { return }
+
+    let dedupe_key = if has_valid_time {
+        calendar_dedupe_key(CalendarDedupeSpec {
+            project: project.clone(), batch_key: batch_key.clone(),
+            row_id: raw.row_id.clone(), target: target.clone(), due_ms,
+            campaign: campaign.clone(), text: raw.text.clone(), media: base_media.clone(),
+        })
+    } else { "" }
+
+    let copy = Draft {
+        text: raw.text.clone(),
+        targets: [target.clone()],
+        campaign: campaign.clone(),
+        media: base_media.clone(),
+        due_ms,
+        draft: true,
+        dedupe: dedupe_key.clone(),
+    }
+
+    let draft_ok = true
+    validate_draft(cfg, project, copy, true) catch {
+        Invalid { reason } => {
+            draft_ok = false
+            let (err_field, err_code) = classify_draft_error(reason)
+            row.errors.push(CalendarFieldError {
+                field: err_field, target: target.clone(), code: err_code,
+                message: "$target · $reason",
+            })
+        }
+    }
+    if !draft_ok { return }
+
+    let media_ok = true
+    let checks = inspect_attachments(tx, cfg, project, copy, false) catch {
+        Invalid { reason } => {
+            media_ok = false
+            row.errors.push(CalendarFieldError {
+                field: "media", target: target.clone(), code: "invalid_media",
+                message: "$target · $reason",
+            })
+            []
+        }
+        e => fail e
+    }
+    if !media_ok { return }
+
+    let warnings: Vec<str> = []
+    let media_ready = true
+    for check in checks {
+        if !check.compatible { media_ready = false }
+        for issue in check.issues { warnings.push("Media check · $issue") }
+        for note in check.warnings {
+            if !warnings.contains(note) { warnings.push(note.clone()) }
+        }
+    }
+    if !publish_capable(a) { warnings.push(publishing_hint(a)) }
+    let platform = post_platform(a)
+    let (rendered_text, count_links) = scheduled_edit_rendered_text(a, copy)
+    let characters = publish_count(platform, rendered_text)
+    let suggested_limit = scheduled_edit_suggested_limit(platform, !copy.media.urls.is_empty())
+    if suggested_limit > 0 && characters > suggested_limit {
+        warnings.push("Over the typical $suggested_limit character limit ($characters chars).")
+    }
+    if count_links > 0 { warnings.push("HTTPS media references appear as links on ${a.network}.") }
+    let local_clip = a.network == "tiktok" && checks.len() == 1 && checks[0].mime.starts_with("video/")
+    let direct_meta = meta_direct_post(a, copy.media, checks)
+    for ref in copy.media.urls {
+        if ref.starts_with("asset:") && !direct_files(a.network) && !local_clip && !direct_meta && cfg.origin.is_empty() {
+            media_ready = false
+            warnings.push("Set EKG_ORIGIN before publishing; ${a.network} requires temporary HTTPS access to local assets.")
+            break
+        }
+    }
+    if direct_tiktok(a) { warnings.push(TIKTOK_REVIEW.clone()) }
+    if queue_pause_in(tx, project, target)?.is_some() {
+        warnings.push("Queue is currently paused for $target; imported drafts remain unscheduled.")
+    }
+
+    let action = "create"
+    let existing_post_id: i64 = 0
+    let existing_state = ""
+    if has_valid_time && !dedupe_key.is_empty() {
+        let existing = tx.query_opt<Post>(sql"""
+            SELECT * FROM posts WHERE project=$project AND target=$target AND dedupe=$dedupe_key
+            """)?
+        if existing is .Some(p) {
+            let existing_media = match try post_copy(p) {
+                .Ok(prev) => std.json.encode(prev.media)
+                .Err(_) => p.media.clone()
+            }
+            if p.body != copy.text || p.campaign != copy.campaign || existing_media != std.json.encode(copy.media) || p.due_ms != due_ms {
+                row.errors.push(CalendarFieldError {
+                    field: if raw.row_id.is_empty() { "row" } else { "row_id" },
+                    target: target.clone(),
+                    code: "dedupe_conflict",
+                    message: "Conflicts with existing ${p.state} post #${p.id} for $target using the same dedupe key with different copy, media, campaign or time.",
+                })
+                return
+            }
+            action = "already_imported"
+            existing_post_id = p.id
+            existing_state = p.state.clone()
+            if p.state != "draft" {
+                warnings.push("Already imported as post #${p.id} (currently in state '${p.state}'); replay will leave it unchanged.")
+            }
+        }
+    }
+
+    let asset_fps = calendar_asset_fingerprints(tx, project, copy.media)?
+    row.targets.push(PreparedTarget {
+        target: target.clone(),
+        network: platform.clone(),
+        account_binding: launch_binding(a),
+        draft: copy,
+        dedupe_key: dedupe_key.clone(),
+        action: action.clone(),
+        existing_post_id,
+        existing_state: existing_state.clone(),
+        asset_fingerprints: asset_fps,
+        preview: CalendarDraftPreview {
+            target: target.clone(),
+            network: platform,
+            action,
+            dedupe_key,
+            existing_post_id,
+            existing_state,
+            characters,
+            suggested_limit,
+            media_ready,
+            warnings,
+        },
+    })
+}
+
+priv fn prepare_calendar_row(
+    tx: sql.Tx,
+    cfg: Settings,
+    project: str,
+    raw: CalendarRawRow,
+    default_tz: str,
+    default_campaign: str,
+    batch_key: str,
+    row_id_counts: std.Map<str, u64>,
+    t: i64,
+) -> PreparedRow needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let row = PreparedRow { raw: raw.clone(), valid: true }
+    for err in raw.parse_errors { row.errors.push(err.clone()) }
+
+    if !raw.row_id.is_empty() {
+        if raw.row_id.len() > 64 || !no_lines(raw.row_id) {
+            row.errors.push(CalendarFieldError {
+                field: "row_id", code: "invalid_row_id",
+                message: "row_id must be a single line up to 64 bytes.",
+            })
+        } else if (row_id_counts.lookup(raw.row_id) ?? 0) > 1 {
+            row.errors.push(CalendarFieldError {
+                field: "row_id", code: "duplicate_row_id",
+                message: "Duplicate row_id '${raw.row_id}' appears in multiple rows of this calendar.",
+            })
+        }
+    }
+
+    let campaign = first(raw.campaign, default_campaign)
+    row.campaign = campaign.clone()
+    if campaign.len() > 128 || !no_lines(campaign) {
+        row.errors.push(CalendarFieldError {
+            field: "campaign", code: "invalid_campaign",
+            message: "Campaign must be a single line up to 128 bytes.",
+        })
+    }
+
+    if raw.text.trim().is_empty() && raw.media.is_empty() {
+        row.errors.push(CalendarFieldError {
+            field: "text", code: "missing_text",
+            message: "Write a message or attach media.",
+        })
+    }
+
+    match resolve_calendar_time(raw, default_tz) {
+        .Ok(rt) => {
+            if rt.due_ms <= t {
+                row.warnings.push("Planned time ${rt.local_time} ${rt.timezone} (${rt.scheduled_at}) is in the past; update it before scheduling.")
+            }
+            row.resolved_time = .Some(rt)
+        }
+        .Err(err) => row.errors.push(err)
+    }
+
+    if raw.targets.is_empty() {
+        row.errors.push(CalendarFieldError {
+            field: "targets", code: "missing_destination",
+            message: "Provide at least one connected destination account.",
+        })
+    } else if raw.targets.len() > 24 {
+        row.errors.push(CalendarFieldError {
+            field: "targets", code: "too_many_destinations",
+            message: "Select at most 24 destinations per row.",
+        })
+    }
+
+    let base_media = Attachments {
+        title: raw.title.clone(),
+        urls: raw.media.clone(),
+        alt: raw.alt.clone(),
+        alt_texts: raw.alt_texts.clone(),
+        reply_to: raw.reply_to.clone(),
+        link: raw.link.clone(),
+        visibility: raw.visibility.clone(),
+        media_type: raw.media_type.clone(),
+        thumbnail: raw.thumbnail.clone(),
+        first_comment: raw.first_comment.clone(),
+    }
+
+    let seen_targets: Vec<str> = []
+    let due_ms: i64 = if row.resolved_time is .Some(rt) { rt.due_ms } else { 0 }
+    let has_valid_time = row.resolved_time.is_some()
+    for target in raw.targets {
+        if seen_targets.contains(target) {
+            row.errors.push(CalendarFieldError {
+                field: "targets", target: target.clone(), code: "duplicate_destination",
+                message: "Destination '$target' appears more than once in row ${raw.row}.",
+            })
+            continue
+        }
+        seen_targets.push(target.clone())
+        prepare_calendar_target(tx, cfg, project, raw, campaign, base_media, batch_key, due_ms, has_valid_time, target, mut row)?
+    }
+
+    if !row.errors.is_empty() { row.valid = false }
+    row
+}
+
+priv fn detect_calendar_collisions(tx: sql.Tx, project: str, mut prepared: Vec<PreparedRow>)
+    needs { sql.Db } fails { sql.Error } {
+    // Only Pass-1-valid rows participate in collision checks so invalid rows cannot poison valid ones under skip_invalid.
+    let slot_rows = std.Map.new<str, Vec<i64>>()
+    for r in prepared {
+        if !r.valid { continue }
+        let .Some(rt) = r.resolved_time else { continue }
+        let minute = rt.due_ms / MINUTE
+        for tgt in r.targets {
+            let slot_key = "${tgt.target}|$minute"
+            let list = slot_rows.lookup(slot_key) ?? []
+            if !list.contains(r.raw.row) { list.push(r.raw.row) }
+            slot_rows.insert(slot_key, list)
+        }
+    }
+
+    for i in 0..prepared.len() {
+        if !prepared[i].valid { continue }
+        let .Some(rt) = prepared[i].resolved_time else { continue }
+        let minute = rt.due_ms / MINUTE
+        let min_ms = minute * MINUTE
+        let max_ms = min_ms + MINUTE - 1
+        let row_num = prepared[i].raw.row
+        let targets_copy = prepared[i].targets.clone()
+
+        for tgt in targets_copy {
+            let peers = slot_rows.lookup("${tgt.target}|$minute") ?? []
+            if peers.len() > 1 {
+                for other_row in peers {
+                    if other_row == row_num { continue }
+                    let detail = "Collides with row $other_row on ${tgt.target} at ${rt.scheduled_at} (${rt.local_time} ${rt.timezone})."
+                    prepared[i].collisions.push(CalendarCollision {
+                        kind: "file_collision", target: tgt.target.clone(), due_ms: rt.due_ms,
+                        scheduled_at: rt.scheduled_at.clone(), other_row, detail: detail.clone(),
+                    })
+                    prepared[i].errors.push(CalendarFieldError {
+                        field: "local_time", target: tgt.target.clone(), code: "file_collision", message: detail,
+                    })
+                    prepared[i].valid = false
+                }
+            }
+
+            let existing_at_minute = tx.query_as<ExistingSlotPost>(sql"""
+                SELECT id, state, due_ms, coalesce(dedupe, '') AS dedupe FROM posts
+                WHERE project=$project AND target=${tgt.target} AND state<>'cancelled'
+                  AND due_ms BETWEEN $min_ms AND $max_ms
+                ORDER BY id LIMIT 10
+                """)?
+            for other in existing_at_minute {
+                if tgt.existing_post_id > 0 && other.id == tgt.existing_post_id { continue }
+                if !tgt.dedupe_key.is_empty() && other.dedupe == tgt.dedupe_key { continue }
+                let detail = "Collides with existing ${other.state} post #${other.id} on ${tgt.target} at ${rt.scheduled_at} (${rt.local_time} ${rt.timezone})."
+                prepared[i].collisions.push(CalendarCollision {
+                    kind: "existing_post_collision", target: tgt.target.clone(), due_ms: rt.due_ms,
+                    scheduled_at: rt.scheduled_at.clone(), existing_post_id: other.id,
+                    existing_state: other.state.clone(), detail: detail.clone(),
+                })
+                prepared[i].errors.push(CalendarFieldError {
+                    field: "local_time", target: tgt.target.clone(), code: "existing_post_collision", message: detail,
+                })
+                prepared[i].valid = false
+            }
+        }
+    }
+}
+
+priv fn plan_calendar_import(
+    tx: sql.Tx,
+    cfg: Settings,
+    project: str,
+    input: CalendarImportInput,
+    t: i64,
+) -> CalendarPlan needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    if !input.timezone.is_empty() { let _ = load_zone(input.timezone)? }
+    let parsed = parse_calendar_document(input.content, input.format)?
+    if !parsed.default_timezone.is_empty() { let _ = load_zone(parsed.default_timezone)? }
+    let default_tz = first(parsed.default_timezone, input.timezone)
+    let default_campaign = first(parsed.default_campaign, input.campaign)
+    if default_campaign.len() > 128 || !no_lines(default_campaign) {
+        fail Invalid { reason: "Default campaign must be a single line up to 128 bytes." }
+    }
+
+    let total_expanded: u64 = 0
+    let row_id_counts = std.Map.new<str, u64>()
+    for raw in parsed.rows {
+        total_expanded += raw.targets.len()
+        if total_expanded > CALENDAR_MAX_DRAFTS {
+            fail Invalid { reason: "Calendar expands to more than $CALENDAR_MAX_DRAFTS destination drafts." }
+        }
+        if !raw.row_id.is_empty() {
+            row_id_counts.insert(raw.row_id.clone(), (row_id_counts.lookup(raw.row_id) ?? 0) + 1)
+        }
+    }
+
+    let prepared: Vec<PreparedRow> = []
+    for raw in parsed.rows {
+        prepared.push(prepare_calendar_row(tx, cfg, project, raw, default_tz, default_campaign, input.idempotency_key, row_id_counts, t)?)
+    }
+    detect_calendar_collisions(tx, project, mut prepared)?
+
+    let valid_rows: u64 = 0
+    let invalid_rows: u64 = 0
+    let already_imported_rows: u64 = 0
+    let collision_count: u64 = 0
+    let drafts_to_create: u64 = 0
+    let drafts_already_imported: u64 = 0
+    let has_dest_error = false
+    let has_media_error = false
+    let row_previews: Vec<CalendarRowPreview> = []
+
+    for r in prepared {
+        collision_count += r.collisions.len()
+        for err in r.errors {
+            if err.code == "invalid_destination" || err.code == "missing_destination" { has_dest_error = true }
+            if err.code == "invalid_media" { has_media_error = true }
+        }
+        let row_all_imported = r.valid && !r.targets.is_empty()
+        let draft_views: Vec<CalendarDraftPreview> = []
+        for tgt in r.targets {
+            draft_views.push(tgt.preview.clone())
+            if r.valid {
+                if tgt.action == "already_imported" { drafts_already_imported += 1 }
+                else { drafts_to_create += 1; row_all_imported = false }
+            }
+        }
+        if r.valid {
+            valid_rows += 1
+            if row_all_imported { already_imported_rows += 1 }
+        } else {
+            invalid_rows += 1
+        }
+        let status = if !r.valid { "invalid" } else if row_all_imported { "already_imported" } else { "valid" }
+        let (local_time, timezone, utc_offset, due_ms, scheduled_at) = if r.resolved_time is .Some(rt) {
+            (rt.local_time.clone(), rt.timezone.clone(), rt.utc_offset.clone(), rt.due_ms, rt.scheduled_at.clone())
+        } else {
+            let shown_time = first(r.raw.local_time, if !r.raw.date.is_empty() || !r.raw.time.is_empty() { "${r.raw.date} ${r.raw.time}".trim() } else { "" })
+            let shown_tz = if !r.raw.timezone.is_empty() { r.raw.timezone.clone() }
+                           else if looks_like_offset_timestamp(shown_time) { "" }
+                           else { default_tz.clone() }
+            (shown_time, shown_tz, "", 0i64, "")
+        }
+        row_previews.push(CalendarRowPreview {
+            row: r.raw.row, line: r.raw.line, row_id: r.raw.row_id.clone(), status,
+            targets: r.raw.targets.clone(), local_time, timezone, utc_offset, due_ms, scheduled_at,
+            campaign: r.campaign.clone(), text: short(r.raw.text, 500), media: r.raw.media.clone(),
+            drafts: draft_views, errors: r.errors.clone(), collisions: r.collisions.clone(), warnings: r.warnings.clone(),
+        })
+    }
+
+    let can_import = invalid_rows == 0 && valid_rows > 0
+    let can_import_valid_only = valid_rows > 0
+    let token = if can_import_valid_only {
+        calendar_review_token(CalendarPlanScope {
+            project: project.clone(),
+            format: parsed.format.clone(),
+            default_tz: default_tz.clone(),
+            default_campaign: default_campaign.clone(),
+            idempotency_key: input.idempotency_key.clone(),
+        }, prepared)
+    } else { "" }
+
+    let guidance = if invalid_rows > 0 && valid_rows == 0 {
+        "All $invalid_rows row(s) have validation errors. Fix the reported rows and run ekg_calendar_import_preview again. Nothing was saved."
+    } else if invalid_rows > 0 {
+        "$valid_rows valid row(s) and $invalid_rows invalid row(s) found. Fix the reported row errors and preview again, or pass skip_invalid=true with this review_token and confirm=true to ekg_calendar_import to save only the $valid_rows valid row(s) as private drafts."
+    } else if drafts_to_create > 0 {
+        "All $valid_rows row(s) are valid ($drafts_to_create draft(s) to create, $drafts_already_imported already imported). Repeat these exact inputs with review_token and confirm=true in ekg_calendar_import to save private drafts. Nothing enters the delivery queue."
+    } else {
+        "All $valid_rows row(s) are already imported ($drafts_already_imported existing draft(s)). Repeating ekg_calendar_import is an idempotent no-op. Review drafts with ekg_posts_list (state=draft) and schedule approved drafts individually with ekg_post_reschedule."
+    }
+
+    let next: Vec<AuditStep> = []
+    if has_dest_error {
+        next.push(calendar_next_step(project, "ekg_accounts_list", .Null, "Check connected destination account IDs and draft capability in this project."))
+    }
+    if has_media_error {
+        next.push(calendar_next_step(project, "ekg_media_list", .Null, "List existing project asset: references before retrying."))
+    }
+    next.push(calendar_next_step(project, "ekg_posts_list", std.json.Value.parse(r#"{"state":"draft"}"#) ?? .Null, "Inspect existing private drafts in this project."))
+    next.push(calendar_next_step(project, "ekg_posts_list", std.json.Value.parse(r#"{"state":"queued"}"#) ?? .Null, "Confirm the delivery queue contains only explicitly scheduled posts."))
+
+    CalendarPlan {
+        preview: CalendarImportPreview {
+            project: project.clone(),
+            format: parsed.format.clone(),
+            default_timezone: default_tz,
+            default_campaign,
+            idempotency_key: input.idempotency_key.clone(),
+            total_rows: prepared.len(),
+            valid_rows,
+            invalid_rows,
+            already_imported_rows,
+            collision_count,
+            drafts_to_create,
+            drafts_already_imported,
+            can_import,
+            can_import_valid_only,
+            review_token: token,
+            rows: row_previews,
+            guidance,
+            next,
+        },
+        rows: prepared,
+    }
+}
