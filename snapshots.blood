@@ -1,0 +1,73 @@
+namespace ekg
+
+// sql.sqlite.Open uses its writer connection for every explicit transaction,
+// even ReadOnly. Keep a second pool for multi-query reports for the lifetime of
+// the collector. It sees the same WAL, but cannot reserve the ingest connection.
+priv service Snapshots {
+    fn begin() -> u64 fails {sql.Error}
+    fn read(id:u64,statement:str,params:[sql.Val],key:u64) -> sql.BatchOut fails {sql.Error}
+    fn commit(id:u64) fails {sql.Error}
+    fn rollback(id:u64) fails {sql.Error}
+}
+
+priv layer SnapshotPool:Snapshots needs {sql.Db} {
+    fn begin() -> u64 fails {sql.Error} {sql.Db.begin(.ReadOnly)?}
+    fn read(id:u64,statement:str,params:[sql.Val],key:u64) -> sql.BatchOut fails {sql.Error} {
+        sql.Db.run(.In(id),.Query,statement,params,key)?
+    }
+    fn commit(id:u64) fails {sql.Error} {sql.Db.commit(id)?}
+    fn rollback(id:u64) fails {sql.Error} {sql.Db.rollback(id)?}
+}
+
+// Transaction handles are local to a pool. Reserve the high bit for snapshots.
+priv const SNAPSHOT_ID:u64 = 0x8000000000000000
+
+priv layer SeparateReports:sql.Db needs {sql.Db,Snapshots} {
+    fn dialect() -> sql.Dialect {sql.Db.dialect()}
+    fn exec_script(script:str) fails {sql.Error} {sql.Db.exec_script(script)?}
+    fn begin(mode:sql.TxMode) -> u64 fails {sql.Error} {
+        if mode is .ReadOnly {
+            let id=Snapshots.begin()?
+            if id>=SNAPSHOT_ID {Snapshots.rollback(id)?;fail sql.Error.Transaction}
+            return SNAPSHOT_ID+id
+        }
+        let id=sql.Db.begin(mode)?
+        if id>=SNAPSHOT_ID {sql.Db.rollback(id)?;fail sql.Error.Transaction}
+        id
+    }
+    fn run(tx:sql.TxScope,kind:sql.BatchKind,statement:str,params:[sql.Val],key:u64) -> sql.BatchOut fails {sql.Error} {
+        if tx is .In(id) && id>=SNAPSHOT_ID {
+            if !(kind is .Query) {fail sql.Error.Usage}
+            return Snapshots.read(id-SNAPSHOT_ID,statement,params,key)?
+        }
+        sql.Db.run(tx,kind,statement,params,key)?
+    }
+    fn commit(id:u64) fails {sql.Error} {
+        if id>=SNAPSHOT_ID {Snapshots.commit(id-SNAPSHOT_ID)?} else {sql.Db.commit(id)?}
+    }
+    fn rollback(id:u64) fails {sql.Error} {
+        if id>=SNAPSHOT_ID {Snapshots.rollback(id-SNAPSHOT_ID)?} else {sql.Db.rollback(id)?}
+    }
+}
+
+test "snapshot reports use an independent read connection and cannot mutate either database" {
+    provide {std.sys.Host,sql.sqlite.Memory} {
+        sql.exec_script("CREATE TABLE marker(n INTEGER); INSERT INTO marker VALUES(5);")?
+        provide {sql.ReadOnly,SnapshotPool} {
+            provide {sql.sqlite.Memory,SeparateReports} {
+                sql.exec_script("CREATE TABLE marker(n INTEGER); INSERT INTO marker VALUES(7);")?
+                let total=sql.tx_with(.ReadOnly,{mut tx =>
+                    let before=tx.scalar<i64>(sql"SELECT n FROM marker")?
+                    let _=sql"UPDATE marker SET n=9".exec()?
+                    let rejected=try tx.exec(sql"UPDATE marker SET n=99")
+                    assert rejected.is_err()
+                    before+tx.scalar<i64>(sql"SELECT n FROM marker")?
+                })?
+                assert total==10 && sql"SELECT n FROM marker".scalar<i64>()? == 9
+                let _=sql.tx_write({mut tx => tx.exec(sql"UPDATE marker SET n=12")?})?
+                assert sql"SELECT n FROM marker".scalar<i64>()? == 12
+            }
+        }
+        assert sql"SELECT n FROM marker".scalar<i64>()? == 5
+    }
+}

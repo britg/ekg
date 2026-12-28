@@ -1,0 +1,74 @@
+namespace ekg
+
+priv layer Exchange: http.Exchange needs {http.App} {
+    fn routes(mut b:http.RouterBuilder) fails {http.RouteConflict} {http.App.routes(mut b)?}
+    fn handle(_meta:http.RequestMeta,mut req:http.Request,_body:http.CompletedBody) -> http.Outcome {
+        .Reply(http.App.handle(mut req))
+    }
+}
+
+// The HTTP worker ABI is shareable. http.App and sql.Db are scoped services.
+// A bounded channel keeps request execution in collector-owned tasks, allowing
+// them to share the same database and cancellation scope as the job workers.
+priv linear struct WebJob {
+    req:http.Request,
+    reply:std.sync.Sink<http.Response>,
+}
+
+priv fn discard_request(move job:WebJob) {
+    let WebJob {req:_,reply}=move job
+    reply.release()
+}
+
+priv layer Requests(queue:std.sync.Channel<WebJob>):http.WorkerHandler {
+    fn handle(_meta:http.RequestMeta,mut req:http.Request,_body:http.CompletedBody) -> http.Outcome {
+        let output=std.sync.Channel.new<http.Response>(1)
+        defer output.release()
+        let job=WebJob {req:req.clone(),reply:output.sink()}
+        match move queue.send(move job) {
+            .Ok(_) => .Reply(output.recv() ?? http.Response.status(503))
+            .Err(.Full {item}) => {discard_request(move item);.Reply(http.Response.status(503))}
+            .Err(.Closed {item}) => {discard_request(move item);.Reply(http.Response.status(503))}
+        }
+    }
+}
+
+priv fn request_loop(queue:std.sync.Channel<WebJob>) needs {http.App} {
+    while true {
+        let WebJob {req,reply}=move (queue.recv() ?? return)
+        let _=reply.send(http.App.handle(mut req))
+        reply.release()
+    }
+}
+
+priv layer StopTick(cfg:Settings):http.Ticker needs {sql.Db} {
+    fn on_tick(_ms:u64) -> http.TickAction {serve_tick(cfg)}
+}
+
+priv fn serve_requests(cfg:Settings,signals:std.sys.SignalWatcher,move server:http.BoundServer)
+    needs {http.App,sql.Db,std.tasks.Tasks,std.sys.Net,std.sys.Clock,std.sys.Signals,std.sys.Poll}
+    fails {std.sys.IoError,http.RouteConflict} {
+    let pool=http.WorkerPool.new(http.WorkerConfig {offload:http.OffloadOptions {max_in_flight:24}}) catch {
+        _ => {server.close();fail std.sys.IoError {kind:.Other {code:0},path:"HTTP worker pool"}}
+    }
+    defer pool.release()
+    let queue=std.sync.Channel.new<WebJob>(4)
+    defer queue.close_drain({move item => discard_request(move item)})
+    provide {http.SseHub.None,http.PipeLane.None,Exchange,Requests(queue),StopTick(cfg),http.WorkerLane.FromPool(pool)} {
+        scope {
+            let a=fork {request_loop(queue)}
+            defer std.tasks.Task.join_ok(move a)
+            let b=fork {request_loop(queue)}
+            defer std.tasks.Task.join_ok(move b)
+            let c=fork {request_loop(queue)}
+            defer std.tasks.Task.join_ok(move c)
+            let d=fork {request_loop(queue)}
+            defer std.tasks.Task.join_ok(move d)
+            defer queue.close()
+            let work=fork {pool.run()}
+            defer std.tasks.Task.join_ok(move work)
+            defer pool.close()
+            server.run_on_signals(signals)?
+        }
+    }
+}
