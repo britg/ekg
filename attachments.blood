@@ -1,0 +1,118 @@
+namespace ekg
+
+priv struct MediaBatch {
+    media: Attachments,
+    files: Vec<Asset> = [],
+}
+
+priv fn direct_files(network: str) -> bool {
+    names("bluesky mastodon youtube discord telegram slack linkedin x").contains(network)
+}
+
+priv fn file_preflight(tx: sql.Tx, cfg: Settings, project: str, d: Draft, publishing: bool)
+    needs { sql.Db } fails { sql.Error, Invalid } {
+    let target = d.targets[0]
+    let a = account(cfg,project,target) ?? fail Invalid { reason: "Unknown destination" }
+    let attachments = d.media
+    let n = attachments.urls.len()
+    let total: i64 = 0
+    let count: u64 = 0
+    let videos: u64 = 0
+    for ref in attachments.urls {
+        if !ref.starts_with("asset:") { continue }
+        let file = tx.query_opt<Asset>(sql"""
+            SELECT * FROM assets WHERE reference=$ref AND project=$project AND retired=0
+            """)? ?? fail Invalid { reason: "That media reference does not belong to this project" }
+        if file.stored_bytes != file.total_bytes { fail Invalid { reason: "Finish uploading media before attaching it" } }
+        let video = file.mime.starts_with("video/")
+        let kind = attachments.media_type
+        if (kind == "image" && video) || ((kind == "reel" || kind == "video") && !video) {
+            fail Invalid { reason: "The selected media type does not match the file" }
+        }
+        if a.network == "bluesky" && (file.total_bytes > 2_000_000 || video || file.mime == "image/gif") {
+            fail Invalid { reason: "Use still images up to 2 MB each for Bluesky" }
+        }
+        if a.network == "youtube" && !video { fail Invalid { reason: "Attach a video for YouTube" } }
+        if a.network == "linkedin" && !names("image/png image/jpeg image/gif").contains(file.mime) {
+            fail Invalid { reason: "LinkedIn attachments must be a JPEG, PNG or GIF" }
+        }
+        if a.network == "x" && (video && file.mime != "video/mp4" || file.mime == "image/gif" && n > 1) {
+            fail Invalid { reason: "Use one MP4 video, one GIF or up to four still images for X" }
+        }
+        if a.network == "x" && !video && file.total_bytes > 5_000_000 { fail Invalid { reason: "Use an image up to 5 MB for X" } }
+        if video { videos += 1 }
+        count += 1
+        total += file.total_bytes
+    }
+    if a.network == "youtube" && count != 1 { fail Invalid { reason: "Import one local video with ekg media add FILE" } }
+    if count == 0 { return }
+    if publishing && !direct_files(a.network) && cfg.origin.is_empty() {
+        fail Invalid { reason: "Set EKG_ORIGIN to a public HTTPS origin for ${a.network} downloads, or supply an HTTPS media URL" }
+    }
+    if names("bluesky mastodon x").contains(a.network) && count > 4 { fail Invalid { reason: "Attach at most four files to $target" } }
+    if names("mastodon x").contains(a.network) && videos > 0 && count > 1 { fail Invalid { reason: "Attach a single video for $target" } }
+    if a.network == "linkedin" && count > 1 { fail Invalid { reason: "Attach one local image for LinkedIn" } }
+    if names("slack discord telegram").contains(a.network) && count > 10 { fail Invalid { reason: "Choose at most ten files" } }
+    if a.network == "slack" && !attachments.first_comment.is_empty() { fail Invalid { reason: "Slack file receipts lack a thread timestamp. Omit the first comment." } }
+    if a.network == "telegram" && count < n { fail Invalid { reason: "Use either local uploads or HTTPS URLs in a Telegram album" } }
+    if names("discord telegram mastodon").contains(a.network) && total > 67_108_864 {
+        fail Invalid { reason: "This destination accepts up to 64 MiB of local media per request. Check your account limits." }
+    }
+}
+
+priv fn attachments_for(cfg: Settings, a: Account, p: Post, media: Attachments, t: i64) -> MediaBatch
+    needs { sql.Db, std.sys.Random } fails { sql.Error, Invalid } {
+    let batch = MediaBatch { media: media.clone() }
+    batch.media.urls = []
+    for ref in media.urls {
+        if !ref.starts_with("asset:") { batch.media.urls.push(ref.clone()); continue }
+        let file = asset_named(p.project,ref)?
+        if file.stored_bytes != file.total_bytes { fail Invalid { reason: "Upload incomplete" } }
+        if direct_files(a.network) {
+            batch.files.push(file)
+        } else if p.remote_id.is_empty() {
+            batch.media.urls.push(media_grant(cfg,file,p.id,t)?)
+        }
+    }
+    batch
+}
+
+priv struct UploadForm {
+    body: std.bytes.Bytes,
+    boundary: str,
+}
+
+priv fn upload_form() -> UploadForm needs { std.sys.Random } fails { Invalid } {
+    let random = token() ?? fail Invalid { reason: "No randomness available" }
+    UploadForm { body: std.bytes.Bytes.new(), boundary: "ekg-${short(random,40)}" }
+}
+
+priv fn add_part(mut form: UploadForm, key: str, value: str) {
+    form.body.push_str("--${form.boundary}\r\nContent-Disposition: form-data; name=\"$key\"\r\n\r\n$value\r\n")
+}
+
+priv fn add_part_file(mut form: UploadForm, key: str, a: Asset, bytes: [u8]) {
+    form.body.push_str("--${form.boundary}\r\nContent-Disposition: form-data; name=\"$key\"; filename=\"media.${media_suffix(a.mime)}\"\r\nContent-Type: ${a.mime}\r\n\r\n")
+    form.body.push_bytes(bytes)
+    form.body.push_str("\r\n")
+}
+
+priv fn multipart_post(move form: UploadForm, address: str, headers: Vec<str>) -> Outgoing {
+    let all = headers.clone()
+    all.push("Content-Type: multipart/form-data; boundary=${form.boundary}")
+    form.body.push_str("--${form.boundary}--\r\n")
+    let bytes = form.body
+    Outgoing { method: "POST",address: address.clone(),headers: all,payload: std.bytes.Bytes.into_vec(move bytes),timeout_ms: 90000 }
+}
+
+priv fn file_payload(cfg: Settings, a: Asset) -> Vec<u8> needs { std.sys.Fs } fails { Invalid } {
+    read_asset(cfg,a,0,a.total_bytes.to_u64())?
+}
+
+priv fn file_failure() -> Delivery {
+    failed("Cannot read the selected media. Check the asset and the collector host.")
+}
+
+priv fn upload_url(value: str, host: str) -> bool {
+    allowed_address(value) && value.starts_with("https://$host/")
+}

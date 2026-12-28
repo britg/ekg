@@ -1,0 +1,152 @@
+namespace ekg
+
+priv struct MediaForm { name: str = "", start: u64 = 0, end: u64 = 0, csrf: str = "" }
+
+priv fn multipart_field(header: str, key: str) -> str {
+    let prefix = "$key=\""
+    for item in header.split(";") {
+        let part = item.trim()
+        if part.starts_with(prefix) && part.ends_with("\"") && part.len() > prefix.len() {
+            return part[prefix.len()..part.len()-1].clone()
+        }
+    }
+    ""
+}
+
+priv fn read_media_form(mime: str, body: [u8]) -> MediaForm fails { Invalid } {
+    let bad = Invalid { reason: "Choose one media file under 4 MiB or use ekg media add FILE" }
+    if !mime.starts_with("multipart/form-data;") { fail bad }
+    let boundary = ""
+    for part in mime.split(";") {
+        let part = part.trim()
+        if part.starts_with("boundary=") { boundary = part[9..part.len()].clone().replace("\"","") }
+    }
+    if !no_lines(boundary) || boundary.is_empty() || boundary.len() > 70 { fail bad }
+    let intro = std.bytes.of_str("--$boundary\r\n")
+    let marker = std.bytes.of_str("\r\n--$boundary")
+    if !std.bytes.starts_with(body,intro.view_of()) { fail bad }
+    let start = intro.len()
+    let form = MediaForm {}
+    for _ in 0..2 {
+        if start >= body.len() { fail bad }
+        let sep = std.bytes.find(body,start,body.len(),b"\r\n\r\n")
+        if sep-start > 4096 || sep + 4 >= body.len() { fail bad }
+        let header = std.text.from_utf8_slice(body[start..sep]) ?? fail bad
+        let disposition = header.split("\r\n")[0].clone()
+        if !lower(disposition).starts_with("content-disposition: form-data;") { fail bad }
+        let field = multipart_field(disposition,"name")
+        let first = sep + 4
+        let last = std.bytes.find(body,first,body.len(),marker.view_of())
+        let next = last + marker.len()
+        if next + 2 > body.len() { fail bad }
+        if field == "csrf" {
+            if last - first > 64 || !form.csrf.is_empty() { fail bad }
+            form.csrf = std.text.from_utf8_slice(body[first..last]) ?? fail bad
+        } else if field == "file" {
+            if last == first || form.end != 0 { fail bad }
+            form.start = first
+            form.end = last
+            form.name = multipart_field(disposition,"filename")
+        } else { fail bad }
+        if std.bytes.starts_with(body[next..body.len()],b"--") {
+            if form.end == 0 { fail bad }
+            return form
+        }
+        if !std.bytes.starts_with(body[next..body.len()],b"\r\n") { fail bad }
+        start = next + 2
+    }
+    fail bad
+}
+
+@derive(Copy)
+priv struct ByteRange { start: u64, end: u64 }
+
+priv fn byte_range(text: str, total: u64) -> Option<ByteRange> {
+    if total == 0 { return .None }
+    if text.is_empty() { return .Some(ByteRange { start: 0, end: total }) }
+    if !text.starts_with("bytes=") || text.contains(",") { return .None }
+    let parts = text[6..text.len()].clone().split("-")
+    if parts.len() != 2 { return .None }
+    if parts[0].is_empty() {
+        let n = std.num.parse_u64(parts[1]) ?? return .None
+        if n == 0 { return .None }
+        return .Some(ByteRange { start: total - std.num.min<u64>(n,total), end: total })
+    }
+    let start = std.num.parse_u64(parts[0]) ?? return .None
+    let last = if parts[1].is_empty() { total - 1 } else { std.num.parse_u64(parts[1]) ?? return .None }
+    if start >= total || last < start { return .None }
+    .Some(ByteRange { start,end: std.num.min<u64>(last,total - 1) + 1 })
+}
+
+priv fn send_media(cfg: Settings, req: http.Request, asset: Asset) -> http.Response needs { std.sys.Fs } {
+    if asset.total_bytes != asset.stored_bytes || asset.total_bytes <= 0 { return http.Response.status(404) }
+    let requested = req.header("range") ?? ""
+    let total = asset.total_bytes.to_u64()
+    let portion = byte_range(requested,total) ?? return http.Response.empty(416).with_header("Content-Range","bytes */$total")
+    let status: u16 = if requested.is_empty() { 200 } else { 206 }
+    let length = portion.end - portion.start
+    let response = if req.method() is .Head {
+        let _ = read_asset(cfg,asset,0,0) ?? return http.Response.status(404)
+        http.Response { body: .SizedEmpty(length), ..http.Response.empty(status) }
+    } else {
+        let bytes = read_asset(cfg,asset,portion.start,length) ?? return http.Response.status(404)
+        http.Response.bytes(status,move bytes)
+    }
+    let res = response.with_content_type(asset.mime)
+        .with_header("Accept-Ranges","bytes").with_header("Content-Disposition","inline; filename=\"ekg.${media_suffix(asset.mime)}\"")
+    if status == 206 { return res.with_header("Content-Range","bytes ${portion.start}-${portion.end-1}/$total") }
+    res
+}
+
+priv fn media_grant(cfg: Settings, a: Asset, post: i64, t: i64) -> str
+    needs { sql.Db, std.sys.Random } fails { sql.Error, Invalid } {
+    if cfg.demo || cfg.origin.is_empty() || a.stored_bytes != a.total_bytes {
+        fail Invalid { reason: "This provider needs EKG_ORIGIN on a public HTTPS host to fetch local media" }
+    }
+    let id = token() ?? fail Invalid { reason: "Cannot generate a provider download link" }
+    let slug = "$id.${media_suffix(a.mime)}"
+    let _ = sql"INSERT INTO media_grants(token,asset_id,post_id,expires_ms) VALUES($slug,${a.id},$post,${t+2*HOUR})".exec()?
+    "${cfg.origin}/m/$slug"
+}
+
+priv fn share_media(cfg: Settings, req: http.Request, t: i64) -> http.Response
+    needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let key = req.param(0) ?? ""
+    let asset = sql"""
+        SELECT a.* FROM assets a JOIN media_grants g ON a.id=g.asset_id
+        WHERE g.token=$key AND g.expires_ms>$t AND a.retired=0
+        """.query_opt<Asset>()? ?? return http.Response.status(404)
+    send_media(cfg,req,asset)
+}
+
+priv fn media_api(cfg: Settings, req: http.Request, project: str, t: i64)
+    -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, Invalid } {
+    if cfg.demo { return bad("Start a persistent collector to use the media library") }
+    let body = req.body_bytes()
+    if req.route_id == 50 {
+        let length = req.header("x-ekg-size") ?? "${body.len()}"
+        let total = std.num.parse_i64(length) ?? fail Invalid { reason: "X-Ekg-Size must be the total byte count" }
+        let name = req.header("x-ekg-file") ?? "media"
+        return http.Response.json(201,create_asset(cfg,project,name,body,total,t)?)
+    }
+    if req.route_id == 51 {
+        let offset = std.num.parse_i64(req.header("x-ekg-offset") ?? "") ?? fail Invalid { reason: "Set the X-Ekg-Offset header to the next byte" }
+        return http.Response.json(200,extend_asset(cfg,project,req.param(0) ?? "",body,offset)?)
+    }
+    if req.route_id == 52 {
+        let a = sql"SELECT * FROM assets WHERE project=$project AND id=${req.param(0) ?? ""} AND retired=0".query_opt<Asset>()?
+        return send_media(cfg,req,a ?? return http.Response.status(404))
+    }
+    http.Response.json(200,list_assets(project,200)?)
+}
+
+test "single byte ranges, suffix reads and multipart boundaries" {
+    let .Some(suffix) = byte_range("bytes=-12",35) else { assert false; return }
+    assert suffix.start == 23 && suffix.end == 35
+    assert byte_range("bytes=4-55",10) is .Some(ByteRange { start: 4, end: 10 })
+    assert byte_range("bytes=2-",10) is .Some(ByteRange { start: 2, end: 10 })
+    assert byte_range("bytes=3-1",12).is_none() && byte_range("bytes=0-4,6-8",10).is_none()
+    let sample = b"--part\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\nsecret\r\n--part\r\nContent-Disposition: form-data; name=\"file\"; filename=\"p.png\"\r\nContent-Type: image/png\r\n\r\n01234\r\n--part--\r\n"
+    let got = read_media_form("multipart/form-data; boundary=part",sample)?
+    assert got.end - got.start == 5 && got.csrf == "secret" && got.name == "p.png"
+}

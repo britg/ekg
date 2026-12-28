@@ -1,0 +1,138 @@
+namespace ekg
+
+priv fn upload_chat(cfg: Settings, a: Account, p: Post, batch: MediaBatch)
+    -> Delivery needs { std.sys.Random, std.sys.Fs, Transport } {
+    if batch.files.is_empty() { return publish_chat(a,p,batch.media) }
+    match a.network {
+        "slack" => slack_files(cfg,a,p,batch)
+        "discord" => discord_files(cfg,a,p,batch)
+        "telegram" => telegram_files(cfg,a,p,batch)
+        _ => failed("Unexpected chat destination")
+    }
+}
+
+priv fn slack_files(cfg: Settings, a: Account, p: Post, batch: MediaBatch) -> Delivery needs { std.sys.Fs, Transport } {
+    let files: Vec<std.json.Value> = []
+    for file in batch.files {
+        let basename = "media.${media_suffix(file.mime)}"
+        let fields: Vec<(str,str)> = [("filename",basename.clone()),("length","${file.total_bytes}")]
+        if !batch.media.alt.is_empty() { fields.push(("alt_txt",batch.media.alt.clone())) }
+        let ticket = Transport.send(form_post("https://slack.com/api/files.getUploadURLExternal",bearer(a.secret),fields))
+        if !accepted(ticket) { return rejection(ticket,true) }
+        let obj = response_data(ticket)
+        let address = get(obj,"upload_url")
+        let id = get(obj,"file_id")
+        if !upload_url(address,"files.slack.com") || !slug(id) { return failed("Slack upload unavailable. Verify files:write.") }
+        let payload = file_payload(cfg,file) ?? return file_failure()
+        let send = Transport.send(Outgoing { method: "POST", address, headers: ["Content-Type: application/octet-stream"],
+            payload, timeout_ms: 120000 })
+        if !accepted(send) { return rejection(send,true) }
+        let item = std.json.object()
+        item.push("id",quoted(id))
+        item.push("title",quoted(first(batch.media.title,basename)))
+        files.push(item.finish())
+    }
+    let body = std.json.object()
+    body.push("channel_id",quoted(a.channel))
+    body.push("initial_comment",quoted(append_links(p,batch.media)))
+    body.push("files",.List(files.items))
+    if !batch.media.reply_to.is_empty() { body.push("thread_ts",quoted(batch.media.reply_to)) }
+    let res = Transport.send(json_post("https://slack.com/api/files.completeUploadExternal",bearer(a.secret),body.finish().encode()))
+    if !accepted(res) { return rejection(res,false) }
+    let root = response_data(res)
+    if !(field(root,"ok").as_bool() is .Some(true)) { return failed("Slack could not share the uploaded files") }
+    let posted = items(field(root,"files")).get(0) ?? std.json.Value.Null
+    let id = get(posted,"id")
+    if id.is_empty() { return uncertain("Slack did not return a file receipt") }
+    sent(id,get(posted,"permalink"))
+}
+
+priv fn discord_endpoint(a: Account) -> str {
+    if a.base.is_empty() { "https://discord.com/api/v10/channels/${url(a.channel)}/messages" }
+    else if a.base.contains("?") { "${a.base}&wait=true" } else { "${a.base}?wait=true" }
+}
+
+priv fn discord_headers(a: Account) -> Vec<str> {
+    if a.base.is_empty() { ["Authorization: Bot ${a.secret}"] } else { [] }
+}
+
+priv fn discord_receipt(a: Account, res: Reply) -> Delivery {
+    if !accepted(res) { return rejection(res,false) }
+    let value = response_data(res)
+    let id = get(value,"id")
+    let channel = get(value,"channel_id")
+    if id.is_empty() { return uncertain("Discord returned no message id") }
+    let link = if a.actor.is_empty() || channel.is_empty() { "" } else { "https://discord.com/channels/${url(a.actor)}/${url(channel)}/${url(id)}" }
+    sent(id,link)
+}
+
+priv fn discord_files(cfg: Settings, a: Account, p: Post, batch: MediaBatch)
+    -> Delivery needs { std.sys.Fs, std.sys.Random, Transport } {
+    let form = upload_form() ?? return file_failure()
+    let attachments: Vec<std.json.Value> = []
+    for i in 0..batch.files.len() {
+        let file = batch.files[i]
+        let item = std.json.object()
+        item.push("id",std.json.Value.from_u64(i))
+        item.push("filename",quoted("media.${media_suffix(file.mime)}"))
+        if !batch.media.alt.is_empty() { item.push("description",quoted(batch.media.alt)) }
+        attachments.push(item.finish())
+        let bytes = file_payload(cfg,file) ?? return file_failure()
+        add_part_file(mut form,"files[$i]",file,bytes.view_of())
+    }
+    let payload = """
+        {"content":${j(append_links(p,batch.media))},"allowed_mentions":{"parse":[]},"attachments":${std.json.encode(attachments)}}
+        """
+    add_part(mut form,"payload_json",payload)
+    discord_receipt(a,Transport.send(multipart_post(move form,discord_endpoint(a),discord_headers(a))))
+}
+
+priv fn telegram_files(cfg: Settings, a: Account, p: Post, batch: MediaBatch)
+    -> Delivery needs { std.sys.Fs, std.sys.Random, Transport } {
+    let form = upload_form() ?? return file_failure()
+    add_part(mut form,"chat_id",a.channel)
+    let caption = post_caption(p,batch.media)
+    if !batch.media.reply_to.is_empty() {
+        let parent = std.num.parse_i64(batch.media.reply_to) ?? return failed("Invalid Telegram parent id")
+        add_part(mut form,"reply_parameters","{\"message_id\":$parent}")
+    }
+    let action = "sendMediaGroup"
+    let items: Vec<std.json.Value> = []
+    for i in 0..batch.files.len() {
+        let file = batch.files[i]
+        let bytes = file_payload(cfg,file) ?? return file_failure()
+        let video = file.mime.starts_with("video/")
+        let kind = if video { "video" } else { "photo" }
+        if batch.files.len() == 1 {
+            let gif = file.mime == "image/gif"
+            action = if gif { "sendAnimation" } else if video { "sendVideo" } else { "sendPhoto" }
+            add_part_file(mut form,if gif { "animation" } else { kind },file,bytes.view_of())
+            add_part(mut form,"caption",caption)
+        } else {
+            let item = std.json.object()
+            item.push("type",quoted(kind))
+            item.push("media",quoted("attach://file$i"))
+            if i == 0 { item.push("caption",quoted(caption)) }
+            items.push(item.finish())
+            add_part_file(mut form,"file$i",file,bytes.view_of())
+        }
+    }
+    if !items.is_empty() { add_part(mut form,"media",std.json.encode(items)) }
+    telegram_receipt(a,Transport.send(multipart_post(move form,"https://api.telegram.org/bot${a.secret}/$action",[])))
+}
+
+priv fn telegram_receipt(a: Account, res: Reply) -> Delivery {
+    let data = response_data(res)
+    if res.status == 429 {
+        let delay = integer(field(data,"parameters"),"retry_after",res.retry_after)
+        return Delivery { state:"retry",note:"Rate limited",backoff_s:std.num.clamp<i64>(delay,1,86400) }
+    }
+    if !accepted(res) { return rejection(res,false) }
+    if !(field(data,"ok").as_bool() is .Some(true)) { return failed("Telegram rejected the message") }
+    let result = field(data,"result")
+    let message = if result.is_array() { items(result).get(0) ?? .Null } else { result }
+    let id = get(message,"message_id")
+    if id.is_empty() { return uncertain("No Telegram message id returned") }
+    let link = if a.channel.starts_with("@") { "https://t.me/${url(a.channel[1..a.channel.len()])}/${url(id)}" } else { "" }
+    sent(id,link)
+}

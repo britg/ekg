@@ -1,0 +1,99 @@
+namespace ekg
+
+priv fn x_media_state(data: std.json.Value, id: str) -> Delivery {
+    if !slug(id) { return failed("X did not return a media id") }
+    let progress = field(data,"processing_info")
+    let state = get(progress,"state")
+    if state == "failed" { return failed("X could not process the media") }
+    let delay = std.num.clamp<i64>(integer(progress,"check_after_secs",10),5,300)
+    if !state.is_empty() && state != "succeeded" { return processing(id,"X is processing media",delay) }
+    Delivery { state: "uploaded",remote_id: id.clone() }
+}
+
+priv fn x_upload_file(cfg: Settings, a: Account, file: Asset) -> Delivery
+    needs { std.sys.Fs, std.sys.Random, Transport } {
+    let endpoint = "https://api.x.com/2/media/upload"
+    let headers = bearer(a.secret)
+    if !file.mime.starts_with("video/") {
+        let form = upload_form() ?? return file_failure()
+        let bytes = file_payload(cfg,file) ?? return file_failure()
+        let category = if file.mime == "image/gif" { "tweet_gif" } else { "tweet_image" }
+        add_part(mut form,"media_category",category)
+        add_part(mut form,"media_type",file.mime)
+        add_part_file(mut form,"media",file,bytes.view_of())
+        let res = Transport.send(multipart_post(move form,endpoint,headers))
+        if !accepted(res) { return rejection(res,true) }
+        let data = field(response_data(res),"data")
+        return x_media_state(data,get(data,"id"))
+    }
+    let body = """
+        {"media_category":"tweet_video","media_type":${j(file.mime)},"total_bytes":${file.total_bytes}}
+        """
+    let init = Transport.send(json_post("$endpoint/initialize",headers,body))
+    if !accepted(init) { return rejection(init,true) }
+    let id = get(field(response_data(init),"data"),"id")
+    if !slug(id) { return failed("X did not return an upload id") }
+    let start: u64 = 0
+    let index: u64 = 0
+    while start < file.total_bytes.to_u64() {
+        let length = std.num.min<u64>(MAX_BODY,file.total_bytes.to_u64()-start)
+        let bytes = read_asset(cfg,file,start,length) ?? return file_failure()
+        let part = upload_form() ?? return file_failure()
+        add_part(mut part,"segment_index","$index")
+        add_part_file(mut part,"media",file,bytes.view_of())
+        let res = Transport.send(multipart_post(move part,"$endpoint/$id/append",headers))
+        if !accepted(res) { return rejection(res,true) }
+        start += length
+        index += 1
+    }
+    let done = Transport.send(json_post("$endpoint/$id/finalize",headers,"{}"))
+    if !accepted(done) { return rejection(done,true) }
+    x_media_state(field(response_data(done),"data"),id)
+}
+
+priv fn publish_x(cfg: Settings, a: Account, p: Post, batch: MediaBatch)
+    -> Delivery needs { std.sys.Fs, std.sys.Random, Transport } {
+    let ids: Vec<str> = []
+    let pending: i64 = 0
+    if p.remote_id.starts_with("xmedia:") {
+        let keys = p.remote_id[7..p.remote_id.len()].clone()
+        for id in keys.split(",") {
+            let res = Transport.send(Outgoing { address:"https://api.x.com/2/media/upload?media_id=${url(id)}",headers:bearer(a.secret) })
+            if !accepted(res) { return poll_problem(res,p) }
+            let data = field(response_data(res),"data")
+            if get(data,"id").is_empty() && field(data,"processing_info").is_null() { return failed("Could not verify X media status") }
+            let ready = x_media_state(data,id)
+            if ready.state == "failed" { return ready }
+            pending = std.num.max<i64>(pending,ready.backoff_s)
+            ids.push(id.clone())
+        }
+    } else {
+        for file in batch.files {
+            let uploaded = x_upload_file(cfg,a,file)
+            if uploaded.state != "uploaded" && uploaded.state != "processing" { return uploaded }
+            ids.push(uploaded.remote_id.clone())
+            pending = std.num.max<i64>(pending,uploaded.backoff_s)
+        }
+    }
+    if pending > 0 { return processing("xmedia:${std.text.join(ids,",")}","X is processing media",pending) }
+    let payload = std.json.object()
+    let text = append_links(p,batch.media)
+    if !text.is_empty() { payload.push("text",quoted(text)) }
+    if !ids.is_empty() {
+        let media = std.json.object()
+        let values: Vec<std.json.Value> = []
+        for id in ids { values.push(quoted(id)) }
+        media.push("media_ids",.List(values.items))
+        payload.push("media",media.finish())
+    }
+    if !batch.media.reply_to.is_empty() {
+        let reply = std.json.object()
+        reply.push("in_reply_to_tweet_id",quoted(batch.media.reply_to))
+        payload.push("reply",reply.finish())
+    }
+    let res = Transport.send(json_post("https://api.x.com/2/tweets",bearer(a.secret),payload.finish().encode()))
+    if !accepted(res) { return rejection(res,false) }
+    let id = get(field(response_data(res),"data"),"id")
+    if id.is_empty() { return uncertain("Missing post id") }
+    sent(id,"https://x.com/i/status/${url(id)}")
+}

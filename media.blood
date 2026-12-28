@@ -1,0 +1,169 @@
+namespace ekg
+
+priv const MEDIA_MAX: i64 = 268435456
+
+@derive(std.Json, sql.Row)
+priv struct Asset {
+    id: str, reference: str, project: str, name: str, mime: str,
+    total_bytes: i64, stored_bytes: i64, created_ms: i64,
+}
+
+priv fn media_format(data: [u8]) -> str fails { Invalid } {
+    if std.bytes.starts_with(data,[0x89,80,78,71,13,10,26,10]) { return "image/png" }
+    if std.bytes.starts_with(data,[0xff,0xd8,0xff]) { return "image/jpeg" }
+    if std.bytes.starts_with(data,b"GIF87a") || std.bytes.starts_with(data,b"GIF89a") { return "image/gif" }
+    if std.bytes.starts_with(data,[0x1a,0x45,0xdf,0xa3]) { return "video/webm" }
+    if data.len() >= 12 {
+        if std.bytes.starts_with(data,b"RIFF") && std.bytes.starts_with(data[8..12],b"WEBP") { return "image/webp" }
+        if std.bytes.starts_with(data[4..8],b"ftyp") {
+            let brand = std.text.from_utf8_slice(data[8..12]) ?? ""
+            if brand == "qt  " { return "video/quicktime" }
+            if names("isom iso2 iso3 iso4 iso5 iso6 iso7 iso8 iso9 mp41 mp42 avc1 dash MSNV M4V M4VH M4VP").contains(brand.trim()) {
+                return "video/mp4"
+            }
+        }
+    }
+    fail Invalid { reason: "Upload a PNG, JPEG, GIF, WebP, MP4, MOV or WebM file with a valid header" }
+}
+
+priv fn media_suffix(mime: str) -> str {
+    match mime {
+        "image/png" => "png"
+        "image/jpeg" => "jpg"
+        "image/gif" => "gif"
+        "image/webp" => "webp"
+        "video/mp4" => "mp4"
+        "video/quicktime" => "mov"
+        "video/webm" => "webm"
+        _ => "bin"
+    }
+}
+
+priv fn media_dir(cfg: Settings) -> str { std.path.join(cfg.home,"media") }
+
+priv fn asset_path(cfg: Settings, id: str) -> str fails { Invalid } {
+    if cfg.demo || cfg.home.is_empty() || !slug(id) || id.len() != 64 { fail Invalid { reason: "Media storage unavailable" } }
+    std.path.join(media_dir(cfg),id)
+}
+
+priv fn ensure_media(cfg: Settings) needs { std.sys.Fs } fails { Invalid } {
+    if cfg.demo || cfg.home.is_empty() { fail Invalid { reason: "Use a persistent ekg instance to store media" } }
+    let dir = media_dir(cfg)
+    std.sys.Fs.make_dir_all(dir) ?? fail Invalid { reason: "Cannot create media storage" }
+    let meta = std.sys.Fs.lstat(dir) ?? fail Invalid { reason: "Cannot inspect media storage" }
+    if meta.kind != .Dir || meta.mode & 18 != 0 { fail Invalid { reason: "Media directory must be writable only by its owner" } }
+}
+
+priv fn asset_named(project: str, reference: str) -> Asset needs { sql.Db } fails { sql.Error, Invalid } {
+    sql"SELECT * FROM assets WHERE project=$project AND (reference=$reference OR id=$reference) AND retired=0".query_opt<Asset>()? ??
+        fail Invalid { reason: "Media not found in this project" }
+}
+
+priv fn list_assets(project: str, limit: i64) -> Vec<Asset> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM assets WHERE project=$project AND retired=0 ORDER BY created_ms DESC,id LIMIT $limit".query_as<Asset>()?
+}
+
+priv fn create_asset(cfg: Settings, project: str, name: str, data: [u8], total: i64, t: i64) -> Asset
+    needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, Invalid } {
+    if total < 1 || total > MEDIA_MAX || data.is_empty() || data.len() > total.to_u64() {
+        fail Invalid { reason: "Media must be between 1 byte and 256 MiB" }
+    }
+    let mime = media_format(data)?
+    if !no_lines(name) || name.len() > 255 { fail Invalid { reason: "Supply a short filename" } }
+    let base = std.path.file_name(name.replace("\\","/")) ?? "media.${media_suffix(mime)}"
+    let id = token() ?? fail Invalid { reason: "Unable to generate asset id" }
+    let path = asset_path(cfg,id)?
+    ensure_media(cfg)?
+    let fd = std.sys.Fs.open(path,.CreateNew) ?? fail Invalid { reason: "Unable to create an asset in EKG_HOME" }
+    let saved = false
+    defer {
+        std.sys.Fs.close(move fd) ?? ()
+        if !saved { std.sys.Fs.remove(path) ?? () }
+    }
+    std.sys.Fs.write_all(fd,data) ?? fail Invalid { reason: "Cannot write media. Check free space." }
+    std.sys.Fs.sync(fd,.Ordered) ?? fail Invalid { reason: "Unable to sync media" }
+    let reference = "asset:$id"
+    let a = sql"""
+        INSERT INTO assets(id,reference,project,name,mime,total_bytes,stored_bytes,created_ms)
+        VALUES($id,$reference,$project,$base,$mime,$total,${data.len().to_i64()},$t) RETURNING *
+        """.returning_one<Asset>()?
+    saved = true
+    a
+}
+
+priv fn extend_asset(cfg: Settings, project: str, id: str, part: [u8], offset: i64) -> Asset
+    needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    if offset < 1 || part.is_empty() || part.len() > MAX_BODY { fail Invalid { reason: "Supply a nonempty chunk and a positive offset" } }
+    let path = asset_path(cfg,id)?
+    sql.tx_write({ mut tx =>
+        let a = tx.query_opt<Asset>(sql"SELECT * FROM assets WHERE project=$project AND id=$id AND retired=0")? ??
+            fail Invalid { reason: "Unknown upload" }
+        if offset != a.stored_bytes || part.len().to_i64() > a.total_bytes - a.stored_bytes {
+            fail Invalid { reason: "Upload offset or length mismatch. Check stored_bytes and resume." }
+        }
+        let fd = std.sys.Fs.open(path,.ReadWriteNoFollow) ?? fail Invalid { reason: "Unable to resume this upload" }
+        defer { std.sys.Fs.close(move fd) ?? () }
+        let stat = std.sys.Fs.stat_fd(fd) ?? fail Invalid { reason: "Cannot inspect upload" }
+        if stat.kind != .File || stat.len < offset.to_u64() { fail Invalid { reason: "The upload was truncated" } }
+        let n = std.sys.Fs.write_at(fd,offset.to_u64(),part) ?? fail Invalid { reason: "Cannot write the next chunk" }
+        std.sys.Fs.truncate(fd,offset.to_u64()+n) ?? fail Invalid { reason: "Cannot finish the next chunk" }
+        std.sys.Fs.sync(fd,.Ordered) ?? fail Invalid { reason: "Cannot sync media" }
+        tx.returning_one<Asset>(sql"UPDATE assets SET stored_bytes=${offset+n.to_i64()} WHERE id=$id RETURNING *")?
+    })?
+}
+
+priv fn import_file(cfg: Settings, path: str, t: i64) -> Asset
+    needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, Invalid } {
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? fail Invalid { reason: "Choose a local file, not a symbolic link" }
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let stat = std.sys.Fs.stat_fd(fd) ?? fail Invalid { reason: "Cannot inspect the file" }
+    if stat.kind != .File || stat.len == 0 || stat.len > MEDIA_MAX.to_u64() { fail Invalid { reason: "Choose a regular file up to 256 MiB" } }
+    let bytes = std.sys.Fs.read_exact_at(fd,0,std.num.min<u64>(stat.len,MAX_BODY)) ?? fail Invalid { reason: "Cannot read the file" }
+    let name = std.path.file_name(path) ?? "media"
+    let a = create_asset(cfg,cfg.project,name,bytes.view_of(),stat.len.to_i64(),t)?
+    while a.stored_bytes < a.total_bytes {
+        let size = std.num.min<u64>(MAX_BODY,(a.total_bytes-a.stored_bytes).to_u64())
+        let chunk = std.sys.Fs.read_exact_at(fd,a.stored_bytes.to_u64(),size) ?? fail Invalid { reason: "The source changed during import" }
+        a = extend_asset(cfg,cfg.project,a.id,chunk.view_of(),a.stored_bytes)?
+    }
+    a
+}
+
+priv fn read_asset(cfg: Settings, a: Asset, start: u64, count: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { Invalid } {
+    if a.stored_bytes != a.total_bytes || a.total_bytes <= 0 || a.total_bytes > MEDIA_MAX || start > a.total_bytes.to_u64() ||
+       count > a.total_bytes.to_u64() - start { fail Invalid { reason: "Incomplete media or invalid range" } }
+    let path = asset_path(cfg,a.id)?
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? fail Invalid { reason: "Media file is missing" }
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let stat = std.sys.Fs.stat_fd(fd) ?? fail Invalid { reason: "Cannot inspect media" }
+    if stat.kind != .File || stat.len != a.total_bytes.to_u64() { fail Invalid { reason: "Media file size changed" } }
+    std.sys.Fs.read_exact_at(fd,start,count) ?? fail Invalid { reason: "Cannot read media" }
+}
+
+priv fn purge_assets(cfg: Settings, t: i64) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if cfg.demo { return }
+    let _ = sql"DELETE FROM media_grants WHERE expires_ms<=$t".exec()?
+    let _ = sql"UPDATE assets SET retired=1 WHERE stored_bytes<total_bytes AND created_ms<${t-DAY}".exec()?
+    let retired = sql"SELECT * FROM assets WHERE retired=1 LIMIT 10".query_as<Asset>()?
+    for a in retired {
+        let path = asset_path(cfg,a.id) ?? continue
+        if std.sys.Fs.exists(path) ?? true { std.sys.Fs.remove(path) ?? continue }
+        let _ = sql"DELETE FROM assets WHERE id=${a.id} AND retired=1".exec()?
+    }
+}
+
+priv fn remove_asset(cfg: Settings, project: str, reference: str, t: i64)
+    needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    let asset = asset_named(project,reference)?
+    sql.tx_write({ mut tx =>
+        let uses = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM posts WHERE project=$project AND state IN ('draft','queued','retry','sending','processing','uncertain')
+            AND instr(media,${asset.reference})>0
+            """)?
+        if uses != 0 { fail Invalid { reason: "This media is still in a draft, queue or unconfirmed delivery" } }
+        let _ = tx.exec(sql"DELETE FROM media_grants WHERE asset_id=${asset.id}")?
+        let _ = tx.exec(sql"UPDATE assets SET retired=1 WHERE id=${asset.id}")?
+    })?
+    purge_assets(cfg,t)?
+}
