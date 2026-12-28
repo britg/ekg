@@ -1,0 +1,215 @@
+namespace ekg
+
+priv fn trim_trailing_slash(path: str) -> str {
+    let out = path.clone()
+    while out.len() > 1 && out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+priv fn normalize_abs(raw: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    if raw.is_empty() || raw.contains("\u{0}") { fail Invalid { reason: "Path must be nonempty and contain no NUL bytes." } }
+    // An OS lookup of link/. follows the link even with lstat. Peel only
+    // trailing self-references so parent traversal keeps filesystem semantics.
+    let path = trim_trailing_slash(absolute_data_path(raw)?)
+    while path.ends_with("/.") { path = trim_trailing_slash(path[0..path.len() - 1].clone()) }
+    path
+}
+
+priv fn path_within(child: str, parent: str) -> bool {
+    let c = trim_trailing_slash(child)
+    let p = trim_trailing_slash(parent)
+    if p == "/" { c.starts_with("/") } else { c == p || c.starts_with("$p/") }
+}
+
+priv fn paths_overlap(a: str, b: str) -> bool { path_within(a, b) || path_within(b, a) }
+
+priv fn safe_rel_path(rel: str) -> bool {
+    if rel.is_empty() || rel.starts_with("/") || rel.ends_with("/") || rel.contains("\\") || rel.contains("\u{0}") {
+        return false
+    }
+    for part in rel.split("/") { if part.is_empty() || part == "." || part == ".." { return false } }
+    true
+}
+
+priv fn canonical_target_path(raw: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    let abs = normalize_abs(raw)?
+    if abs == "/" { fail Invalid { reason: "Target path cannot be '/'." } }
+    // Trailing slash is already stripped so lstat detects a symlink at the final component.
+    if (try std.sys.Fs.lstat(abs)) is .Ok(stat) {
+        if stat.kind == .Symlink { fail Invalid { reason: "Target path must be a real directory or file, not a symbolic link." } }
+        return trim_trailing_slash(std.sys.Fs.resolve(abs) ?? fail Invalid { reason: "Cannot resolve target path." })
+    }
+    let clean = trim_trailing_slash(std.path.normalize(abs))
+    if clean == "/" { fail Invalid { reason: "Target path cannot be '/'." } }
+    let parent = trim_trailing_slash(std.path.parent(clean) ?? fail Invalid { reason: "Target path must have a valid parent directory." })
+    let leaf = std.path.file_name(clean) ?? fail Invalid { reason: "Target path must have a valid name." }
+    if leaf.is_empty() || leaf == "." || leaf == ".." { fail Invalid { reason: "Target path must end in a concrete directory or file name." } }
+    let resolved_parent = trim_trailing_slash(std.sys.Fs.resolve(parent) ?? fail Invalid { reason: "Target parent directory does not exist." })
+    let pstat = std.sys.Fs.stat(resolved_parent) ?? fail Invalid { reason: "Target parent directory is unavailable." }
+    if pstat.kind != .Dir { fail Invalid { reason: "Target parent path is not a directory." } }
+    std.path.join(resolved_parent, leaf)
+}
+
+priv fn resolve_known_path(raw: str) -> str needs { std.sys.Fs } {
+    let norm = normalize_abs(raw) catch { Invalid { .. } => return trim_trailing_slash(std.path.normalize(raw)) }
+    if (try std.sys.Fs.resolve(norm)) is .Ok(r) { return trim_trailing_slash(r) }
+    canonical_target_path(norm) catch { Invalid { .. } => trim_trailing_slash(std.path.normalize(norm)) }
+}
+
+priv fn guard_target_location(target_canon: str, extra_forbidden: Vec<str>, label: str) needs { std.sys.Env, std.sys.Fs } fails { Invalid } {
+    let t = trim_trailing_slash(target_canon)
+    if t == "/" { fail Invalid { reason: "$label cannot be '/'." } }
+    let user_home_env = env("HOME")
+    if !user_home_env.is_empty() {
+        let user_home = resolve_known_path(user_home_env)
+        if t == user_home || path_within(user_home, t) {
+            fail Invalid { reason: "Refusing to use HOME or an ancestor of HOME for $label. Choose a dedicated fresh directory." }
+        }
+        if paths_overlap(t, std.path.join(user_home, ".ekg")) {
+            fail Invalid { reason: "Refusing to target or nest inside the default user home (~/.ekg) for $label." }
+        }
+    }
+    let active_home = env("EKG_HOME")
+    if !active_home.is_empty() && paths_overlap(t, resolve_known_path(active_home)) {
+        fail Invalid { reason: "$label must not overlap or nest inside the active EKG_HOME." }
+    }
+    let active_db = env("EKG_DB")
+    if !active_db.is_empty() && active_db != ":memory:" && paths_overlap(t, resolve_known_path(active_db)) {
+        fail Invalid { reason: "$label must not match or overlap the active EKG_DB." }
+    }
+    for forbidden in extra_forbidden {
+        if !forbidden.is_empty() && paths_overlap(t, forbidden) {
+            fail Invalid { reason: "$label must be separate from the source or backup directory." }
+        }
+    }
+}
+
+priv fn check_target_dir_new_or_empty(target_canon: str, label: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    let parent = trim_trailing_slash(std.path.parent(target_canon) ?? fail Invalid { reason: "$label needs an existing parent directory." })
+    let pstat = std.sys.Fs.stat(parent) ?? fail Invalid { reason: "Parent directory for $label does not exist." }
+    if pstat.kind != .Dir { fail Invalid { reason: "Parent path for $label is not a directory." } }
+    if (try std.sys.Fs.lstat(target_canon)) is .Ok(stat) {
+        if stat.kind == .Symlink { fail Invalid { reason: "$label must not be a symbolic link." } }
+        if stat.kind != .Dir { fail Invalid { reason: "$label already exists and is not a directory. Refusing to overwrite." } }
+        if stat.mode & 63 != 0 { fail Invalid { reason: "$label must be owner-only (0700)." } }
+        let entries = std.sys.Fs.list(target_canon) ?? fail Invalid { reason: "Cannot inspect $label." }
+        if !entries.is_empty() { fail Invalid { reason: "$label is not empty. Choose a fresh directory; refusing to overwrite existing files." } }
+        if stat.dev != pstat.dev { fail Invalid { reason: "$label is a mount point; choose a fresh subdirectory inside it for atomic staging." } }
+    }
+    parent
+}
+
+priv fn make_private_temp_dir(parent: str, prefix: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Invalid } {
+    let tok = token() ?? fail Invalid { reason: "OS randomness unavailable." }
+    let dir = std.path.join(parent, ".${prefix}-${short(tok, 16)}")
+    std.sys.Fs.create_dir_mode(dir, 448u32) ?? fail Invalid { reason: "Cannot create private staging directory." }
+    dir
+}
+
+priv fn ensure_private_subdir(root: str, sub: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    let path = std.path.join(root, sub)
+    if (try std.sys.Fs.lstat(path)) is .Ok(stat) {
+        if stat.kind != .Dir || stat.mode & 63 != 0 { fail Invalid { reason: "Subdirectory $sub must be a private 0700 directory." } }
+        return path
+    }
+    std.sys.Fs.create_dir_mode(path, 448u32) ?? fail Invalid { reason: "Cannot create private subdirectory $sub." }
+    path
+}
+
+priv fn publish_staged_dir(stage_dir: str, target_canon: str, label: str) needs { std.sys.Fs } fails { Invalid } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(stage_dir)) ?? ()
+    let _ = check_target_dir_new_or_empty(target_canon, label)?
+    std.sys.Fs.rename(stage_dir, target_canon) ??
+        fail Invalid { reason: "Cannot atomically publish $label without overwriting existing files." }
+    let parent = trim_trailing_slash(std.path.parent(target_canon) ?? "")
+    if !parent.is_empty() { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent)) ?? () }
+}
+
+priv fn write_new_private(path: str, content: str) needs { std.sys.Fs } fails { Invalid } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384u32) ??
+        fail Invalid { reason: "Cannot create private file without overwriting." }
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let bytes = std.bytes.of_str(content)
+    std.sys.Fs.write_all(fd, bytes.view_of()) ?? fail Invalid { reason: "Cannot write private file." }
+    std.sys.Fs.sync(fd, .Ordered) ?? fail Invalid { reason: "Cannot sync private file." }
+}
+
+priv fn stream_copy_new(src_path: str, dst_path: str) -> (u64, str) needs { std.sys.Fs } fails { Invalid } {
+    let sstat = std.sys.Fs.lstat(src_path) ?? fail Invalid { reason: "Source file is unavailable." }
+    if sstat.kind != .File { fail Invalid { reason: "Refusing non-regular file or symbolic link during copy." } }
+    let src = std.sys.Fs.open(src_path, .ReadNonBlockNoFollow) ?? fail Invalid { reason: "Refusing symbolic link or unreadable source file." }
+    defer { std.sys.Fs.close(move src) ?? () }
+    let fstat = std.sys.Fs.stat_fd(src) ?? fail Invalid { reason: "Cannot inspect source file." }
+    if fstat.kind != .File { fail Invalid { reason: "Source path is not a regular file." } }
+    let dst = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dst_path), .CreateNew, 384u32) ??
+        fail Invalid { reason: "Cannot create destination file without overwriting." }
+    defer { std.sys.Fs.close(move dst) ?? () }
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let hasher = std.crypto.Sha256.new()
+    let total: u64 = 0
+    while true {
+        buf.clear()
+        let n = std.sys.Fs.read_some(src, mut buf) ?? fail Invalid { reason: "Failed while reading source file." }
+        if n == 0 { break }
+        let view = buf.view_of()
+        hasher.update(view)
+        std.sys.Fs.write_all(dst, view) ?? fail Invalid { reason: "Failed while writing destination file." }
+        total += n
+    }
+    std.sys.Fs.sync(dst, .Ordered) ?? fail Invalid { reason: "Failed while syncing destination file." }
+    (total, std.enc.hex_32(hasher.finish()))
+}
+
+priv fn stream_hash_nofollow(path: str, require_private: bool = true) -> (u64, str) needs { std.sys.Fs } fails { Invalid } {
+    let src = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail Invalid { reason: "Cannot open file without following symbolic links." }
+    defer { std.sys.Fs.close(move src) ?? () }
+    let stat = std.sys.Fs.stat_fd(src) ?? fail Invalid { reason: "Cannot inspect file." }
+    if stat.kind != .File { fail Invalid { reason: "Expected a regular file." } }
+    if require_private && stat.mode & 63 != 0 { fail Invalid { reason: "Expected an owner-only 0600 file." } }
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let hasher = std.crypto.Sha256.new()
+    let total: u64 = 0
+    while true {
+        buf.clear()
+        let n = std.sys.Fs.read_some(src, mut buf) ?? fail Invalid { reason: "Failed while reading file." }
+        if n == 0 { break }
+        hasher.update(buf.view_of())
+        total += n
+    }
+    (total, std.enc.hex_32(hasher.finish()))
+}
+
+priv fn open_scratch_copy(src_db: str, preferred_parent: str) -> (str, str, u64)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Invalid } {
+    let candidates: Vec<str> = []
+    if !preferred_parent.is_empty() && preferred_parent != "/" { candidates.push(preferred_parent.clone()) }
+    let tmp_env = trim_trailing_slash(env("TMPDIR"))
+    if !tmp_env.is_empty() && tmp_env != "/" && !candidates.contains(tmp_env) { candidates.push(tmp_env) }
+    if !candidates.contains("/tmp") { candidates.push("/tmp") }
+    let last_err = "Cannot create a private scratch copy of the database."
+    for base in candidates {
+        let dir = make_private_temp_dir(base, "ekg-scratch") catch { Invalid { reason } => { last_err = reason; continue } }
+        let dst = std.path.join(dir, "ekg.sqlite")
+        match try stream_copy_new(src_db, dst) {
+            .Ok((len, _)) => return (dir, dst, len)
+            .Err(Invalid { reason }) => { std.sys.Fs.remove_tree(dir) ?? (); last_err = reason }
+        }
+    }
+    fail Invalid { reason: last_err }
+}
+
+priv fn push_unique(mut list: Vec<str>, item: str) {
+    if !item.is_empty() && !list.contains(item) { list.push(item.clone()) }
+}
+
+priv fn hb_prefix_for_db(db_path: str) -> str { "heartbeat-${short(content_digest(db_path), 12)}" }
+
+priv fn stage_entry(src: str, dst: str, mut files: Vec<BackupFileEntry>, mut total_bytes: u64, mut comp: ComponentCheck, rel: str, component: str)
+    -> (u64, str) needs { std.sys.Fs } fails { Invalid } {
+    let (bytes, sha) = stream_copy_new(src, dst)?
+    files.push(BackupFileEntry { path: rel.clone(), component: component.clone(), bytes, sha256: sha.clone() })
+    total_bytes += bytes
+    comp.files += 1
+    comp.bytes += bytes.to_i64()
+    (bytes, sha)
+}

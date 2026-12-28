@@ -1,0 +1,292 @@
+namespace ekg
+
+priv fn validate_restore_paths(from_canon: str, to_raw: str, db_raw: str) -> (str, str, str, str, str)
+    needs { std.sys.Env, std.sys.Fs } fails { Invalid } {
+    let target_home_display = trim_trailing_slash(std.path.normalize(normalize_abs(to_raw)?))
+    let target_home_canon = canonical_target_path(to_raw)?
+    guard_target_location(target_home_canon, [from_canon.clone()], "Restore destination")?
+    let target_home_parent = check_target_dir_new_or_empty(target_home_canon, "Restore destination")?
+    if db_raw.is_empty() {
+        return (target_home_display.clone(), target_home_canon.clone(), std.path.join(target_home_display, "ekg.sqlite"), std.path.join(target_home_canon, "ekg.sqlite"), target_home_parent)
+    }
+    if db_raw == ":memory:" { fail Invalid { reason: "Restore database path cannot be :memory:." } }
+    let db_display = trim_trailing_slash(std.path.normalize(normalize_abs(db_raw)?))
+    let db_canon = if path_within(db_display, target_home_display) && db_display != target_home_display {
+        let rel = db_display[target_home_display.len() + 1..db_display.len()].clone()
+        if !safe_rel_path(rel) || rel.contains("/") { fail Invalid { reason: "Restore database inside --to must be a direct filename in the restored home." } }
+        std.path.join(target_home_canon, rel)
+    } else { canonical_target_path(db_raw)? }
+    if db_canon == target_home_canon { fail Invalid { reason: "Restore database path must be a file path, not the restore home directory." } }
+    guard_target_location(db_canon, [from_canon.clone()], "Restore database path")?
+    for suffix in ["", "-wal", "-shm", "-journal", ".server", ".control"] {
+        if (try std.sys.Fs.lstat("${db_canon}$suffix")).is_ok() { fail Invalid { reason: "Restore database path or sidecar already exists. Refusing to overwrite." } }
+    }
+    (target_home_display, target_home_canon, db_display, db_canon, target_home_parent)
+}
+
+priv fn rehearsal_commands(binary: str, home: str, db: str, port: u16, project: str, accounts_file: str) -> RestoreCommands {
+    let acc_env = if accounts_file.is_empty() { "" } else { "EKG_ACCOUNTS_FILE=${shell_quote(accounts_file)} " }
+    let base_paused = "env EKG_HOME=${shell_quote(home)} EKG_DB=${shell_quote(db)} EKG_PORT=$port EKG_PROJECT=${shell_quote(project)} ${acc_env}EKG_PAUSE_JOBS=1 ${shell_quote(binary)}"
+    let base_live = "env EKG_HOME=${shell_quote(home)} EKG_DB=${shell_quote(db)} EKG_PORT=$port EKG_PROJECT=${shell_quote(project)} ${acc_env}EKG_PAUSE_JOBS=0 ${shell_quote(binary)}"
+    RestoreCommands {
+        start_paused_command: "$base_paused up --json", doctor_command: "$base_paused doctor --json",
+        posts_command: "$base_paused posts", receipts_command: "$base_paused post receipts",
+        storage_command: "$base_paused storage stats", accounts_command: "$base_paused accounts",
+        stop_command: "$base_paused down --json", cutover_preview_command: "$base_paused backup cutover --json",
+        cutover_command: "$base_paused backup cutover --confirm --json", start_live_command: "$base_live up --json",
+    }
+}
+
+priv fn prepare_staged_db(staged_db: str, scratch_dir: str, summary: BackupSummary, source_version: str, project: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Invalid } {
+    verify_sqlite_header(staged_db)?
+    provide { sql.sqlite.Open(staged_db, busy_ms: 0, scratch: .Some(scratch_dir.clone())) } {
+        check_sqlite_integrity()?
+        verify_core_ekg_schema()?
+        migrate()?
+        sql.tx_write({ mut tx =>
+            let _ = tx.exec(sql"DELETE FROM collector_runs")?
+            let _ = tx.exec(sql"DELETE FROM collector_grpc")?
+            let _ = tx.exec(sql"""
+                INSERT OR REPLACE INTO restore_holds(slot,restored_ms,source_version,project,pending_posts,overdue_posts)
+                VALUES(1,${now()},$source_version,$project,${summary.pending_posts},${summary.overdue_posts})
+                """)?
+        })?
+        check_sqlite_integrity()?
+        check_wal_checkpoint()?
+    }
+    remove_empty_sidecars(staged_db)?
+    let fd = std.sys.Fs.open(staged_db, .ReadWriteNoFollow) ?? fail Invalid { reason: "Cannot sync staged database." }
+    defer { std.sys.Fs.close(move fd) ?? () }
+    std.sys.Fs.sync(fd, .Ordered) ?? fail Invalid { reason: "Cannot sync staged database." }
+}
+
+priv fn backup_restore_inner(args: Vec<str>, binary: str) -> Answer
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Invalid } {
+    let opts = parse_backup_args(args, "from to db port project", "json")?
+    let from_raw = opts.lookup("from") ?? ""
+    let to_raw = opts.lookup("to") ?? ""
+    if from_raw.is_empty() || to_raw.is_empty() { fail Invalid { reason: "Specify both --from BACKUP_DIR and --to FRESH_HOME." } }
+    let db_raw = opts.lookup("db") ?? ""
+    let port_raw = opts.lookup("port") ?? ""
+
+    // Validate both destinations before choosing where to create a scratch database.
+    let source = resolve_known_path(from_raw)
+    let (target_home_display, target_home, target_db_display, target_db, target_home_parent) =
+        validate_restore_paths(source, to_raw, db_raw)?
+    let (preflight, manifest_opt, inv_opt, from_canon) = run_preflight(from_raw, target_home_parent)
+    if !preflight.ready { return Answer { ok: false, json: std.json.encode(preflight) } }
+    if from_canon != source { fail Invalid { reason: "Backup directory changed during preflight." } }
+    let .Some(inv) = inv_opt else { fail Invalid { reason: "Backup database could not be inspected." } }
+
+    let port_u64 = if port_raw.is_empty() { preflight.config.port.to_u64() } else { std.num.parse_u64(port_raw) ?? 0 }
+    if port_u64 == 0 || port_u64 > 65535 { fail Invalid { reason: "Port must be 1–65535." } }
+    let project = opts.lookup("project") ?? preflight.config.project.clone()
+    if !slug(project) { fail Invalid { reason: "Project must be a valid slug." } }
+
+    let src_db = std.path.join(from_canon, "ekg.sqlite")
+    let _ = check_no_uncheckpointed_sidecars(src_db, preflight.layout != "managed")?
+
+    // Stage privately so nothing usable exists at target_home or target_db until DB hold + integrity + checkpoint succeed.
+    let stage_home = make_private_temp_dir(target_home_parent, "ekg-restore-stage")?
+    let db_outside_home = !path_within(target_db, target_home)
+    let stage_db_dir = ""
+    let db_published = false
+    let committed = false
+    defer {
+        if !committed {
+            std.sys.Fs.remove_tree(stage_home) ?? ()
+            if db_published { std.sys.Fs.remove(target_db) ?? () }
+        }
+        if !stage_db_dir.is_empty() { std.sys.Fs.remove_tree(stage_db_dir) ?? () }
+    }
+
+    let (staged_db, staged_db_scratch) = if db_outside_home {
+        let db_parent = trim_trailing_slash(std.path.parent(target_db) ?? fail Invalid { reason: "Restore database needs a valid parent directory." })
+        let sdir = make_private_temp_dir(db_parent, "ekg-restore-db")?
+        stage_db_dir = sdir.clone()
+        (std.path.join(sdir, "ekg.sqlite"), sdir)
+    } else {
+        (std.path.join(stage_home, std.path.file_name(target_db) ?? "ekg.sqlite"), stage_home.clone())
+    }
+
+    let home_prefix = if preflight.layout == "docker_data" { ".ekg" } else { "" }
+    let home_src = if home_prefix.is_empty() { from_canon.clone() } else { std.path.join(from_canon, home_prefix) }
+    let files_restored: i64 = 0
+
+    // 1. Stage, migrate, persist DB restore hold, integrity-check and checkpoint the database first.
+    let _ = stream_copy_new(src_db, staged_db)?
+    let src_ver = if manifest_opt is .Some(m) { m.version.clone() } else { "" }
+    prepare_staged_db(staged_db, staged_db_scratch, inv.summary, src_ver, project) catch {
+        Invalid { reason } => fail Invalid { reason }
+        err => fail Invalid { reason: "Staged database preparation failed ($err)." }
+    }
+    files_restored += 1
+
+    // 2. Stage instance keys, secrets, media, re-keyed heartbeat headers and config files
+    for kname in ["owner.key", "ingest.key", "reader.key"] {
+        let src_key = std.path.join(home_src, kname)
+        if (try std.sys.Fs.lstat(src_key)).is_ok() { let _ = stream_copy_new(src_key, std.path.join(stage_home, kname))?; files_restored += 1 }
+    }
+    let src_secrets = std.path.join(home_src, "secrets")
+    if (try std.sys.Fs.lstat(src_secrets)).is_ok() {
+        let entries = std.sys.Fs.list(src_secrets) ?? fail Invalid { reason: "Cannot list secrets directory in backup." }
+        entries.sort_by { a, b => a.name.cmp(b.name) }
+        for entry in entries {
+            if entry.name.starts_with("pending-") || entry.name.ends_with(".lock") { continue }
+            let dst_secrets = ensure_private_subdir(stage_home, "secrets")?
+            let _ = stream_copy_new(std.path.join(src_secrets, entry.name), std.path.join(dst_secrets, entry.name))?
+            files_restored += 1
+        }
+    }
+    if !inv.assets.is_empty() {
+        let src_media = std.path.join(home_src, "media")
+        let dst_media = ensure_private_subdir(stage_home, "media")?
+        for asset in inv.assets {
+            let _ = stream_copy_new(std.path.join(src_media, asset.id), std.path.join(dst_media, asset.id))?
+            files_restored += 1
+        }
+    }
+    if !inv.heartbeats.is_empty() {
+        let target_prefix = hb_prefix_for_db(target_db_display)
+        let scanned = ScannedTree { files: [], has_unsafe: false, issues: [] }
+        if preflight.layout != "managed" { scan_tree_rec(from_canon, from_canon, "", 0, mut scanned) }
+        for hb in inv.heartbeats {
+            let src_hb = if preflight.layout == "managed" {
+                std.path.join(from_canon, "heartbeats/heartbeat-${hb.id}-v${hb.token_version}.header")
+            } else {
+                let rel = find_raw_heartbeat_header(home_src, scanned.files, home_prefix, hb) ?? fail Invalid { reason: "Missing heartbeat header for '${hb.name}'." }
+                std.path.join(from_canon, rel)
+            }
+            let _ = stream_copy_new(src_hb, std.path.join(stage_home, hb_file(target_prefix, hb.id, hb.token_version)))?
+            files_restored += 1
+        }
+    }
+    let restored_config_files: Vec<str> = []
+    let restored_accounts_path = ""
+    for cfg_name in ["service.env", "accounts.json"] {
+        let src_cfg = std.path.join(from_canon, "config/$cfg_name")
+        if (try std.sys.Fs.lstat(src_cfg)).is_ok() {
+            let dst_cfg = std.path.join(ensure_private_subdir(stage_home, "restored-config")?, cfg_name)
+            let _ = stream_copy_new(src_cfg, dst_cfg)?
+            files_restored += 1
+            restored_config_files.push("restored-config/$cfg_name")
+            if cfg_name == "accounts.json" { restored_accounts_path = std.path.join(std.path.join(target_home_display, "restored-config"), cfg_name) }
+        }
+    }
+
+    // 3. Publish atomically without overwriting: no-overwrite link for separate --db, atomic rename for target_home
+    if db_outside_home {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(staged_db), std.path.OsPath.from_str(target_db)) ??
+            fail Invalid { reason: "Cannot publish restored database without overwriting an existing file." }
+        db_published = true
+        let db_parent = trim_trailing_slash(std.path.parent(target_db) ?? "")
+        if !db_parent.is_empty() { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(db_parent)) ?? () }
+    }
+    publish_staged_dir(stage_home, target_home, "Restore destination")?
+    committed = true
+
+    let evidence = inv.summary.clone()
+    evidence.stale_collector_run = false
+    let commands = rehearsal_commands(binary, target_home_display, target_db_display, port_u64.to_u16(), project, restored_accounts_path)
+    let report = BackupRestoreReport {
+        home: target_home_display, database: target_db_display, project, port: port_u64.to_u16(),
+        files_restored, restored_config_files, evidence, warnings: preflight.warnings, rehearsal: commands,
+        rollback_note: "Original deployment is untouched. Keep it stopped before cutover. To roll back during rehearsal, run stop_command, keep or delete this rehearsal directory, and restart the original collector.",
+    }
+    Answer { ok: true, json: std.json.encode(report) }
+}
+
+priv fn backup_restore(args: Vec<str>, binary: str) -> Answer
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    backup_restore_inner(args, binary) catch {
+        Invalid { reason } => command_error("backup_restore", reason, "Run ekg backup preflight --from DIR and choose a fresh, empty 0700 directory outside HOME and EKG_HOME.")
+    }
+}
+
+priv fn backup_cutover(args: Vec<str>) -> Answer
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let opts = parse_backup_args(args, "project", "confirm json") catch {
+        Invalid { reason } => return command_error("invalid_arguments", reason, "Use ekg backup cutover [--confirm] [--json]")
+    }
+    let confirm = opts.lookup("confirm").is_some()
+    let home = normalize_abs(home_dir() catch {
+        Invalid { reason } => return command_error("invalid_environment", reason, "Set EKG_HOME to the restored home directory.")
+    }) catch {
+        Invalid { reason } => return command_error("invalid_environment", reason, "Check EKG_HOME.")
+    }
+    let db = normalize_abs(first(env("EKG_DB"), std.path.join(home, "ekg.sqlite"))) catch {
+        Invalid { reason } => return command_error("invalid_environment", reason, "Check EKG_DB.")
+    }
+    let db_stat = std.sys.Fs.lstat(db) catch {
+        std.sys.IoError { .. } => return command_error("missing_database", "Database file not found at EKG_DB.", "Check EKG_HOME and EKG_DB.")
+    }
+    if db_stat.kind != .File { return command_error("unsafe_database", "Database path must be a regular file.", "Check EKG_DB.") }
+
+    let ctrl_lock = std.sys.Fs.try_lock_path("${db}.control") catch {
+        std.sys.IoError { .. } => return command_error("collector_lock", "Cannot inspect collector control lock.", "Check permissions beside EKG_DB.")
+    }
+    let ctrl_busy = ctrl_lock.is_none()
+    defer { if move ctrl_lock is .Some(lease) { lease.release() } }
+    if confirm && ctrl_busy {
+        return command_error("collector_running", "A collector start or stop is in progress for this database.", "Wait for it to finish and retry.")
+    }
+    let srv_lock = std.sys.Fs.try_lock_path("${db}.server") catch {
+        std.sys.IoError { .. } => return command_error("collector_lock", "Cannot inspect collector lock.", "Check permissions beside EKG_DB.")
+    }
+    let running = srv_lock.is_none()
+    defer { if move srv_lock is .Some(lease) { lease.release() } }
+    if confirm && running {
+        return command_error("collector_running", "Stop the paused rehearsal collector before releasing the restore hold.", "Run ekg down --json, then re-run ekg backup cutover --confirm.")
+    }
+
+    let t = now()
+    let busy: u64 = if confirm { 0 } else { 2000 }
+    let (pending, overdue, monitors, heartbeats, digests) = try {
+        provide { sql.sqlite.Open(db, busy_ms: busy) } {
+            if !db_restore_hold_active()? {
+                return command_error("no_restore_hold", "No restore pause hold is active on this database.", "Use the database from a paused restore rehearsal.")
+            }
+            let p = sql"SELECT count(*) FROM posts WHERE state IN ('queued','retry','sending','processing','waiting_parent','awaiting_creator','uncertain')".scalar<i64>()?
+            let o = sql"SELECT count(*) FROM posts WHERE state IN ('queued','retry') AND due_ms<=$t".scalar<i64>()?
+            let m = sql"SELECT count(*) FROM monitors WHERE active=1".scalar<i64>()?
+            let h = sql"SELECT count(*) FROM heartbeats WHERE active=1".scalar<i64>()?
+            let d = sql"SELECT count(*) FROM digest_schedules WHERE state='active'".scalar<i64>()?
+            if confirm {
+                // No fallible maintenance after the cutover commit.
+                check_wal_checkpoint()?
+                sql.tx_write({ mut tx => let _ = tx.exec(sql"DELETE FROM restore_holds WHERE slot=1")? })?
+            }
+            (p, o, m, h, d)
+        }
+    } catch {
+        Invalid { reason } => return command_error("checkpoint_blocked", reason, "Close active readers and writers, then retry the cutover.")
+        err => return command_error("database", "Unable to inspect or update restored database ($err).", "Verify the database is stopped and healthy.")
+    }
+
+    let checklist: Vec<str> = [
+        "Confirm the original collector is stopped so two schedulers never deliver against the same accounts.",
+        "Inspect queued posts (ekg posts) and delivery receipts (ekg post receipts) and cancel any stale duplicates.",
+        "Recheck rotating OAuth grants and host-configured account credentials before resuming automatic work.",
+    ]
+    let next_steps: Vec<str> = if confirm {
+        [
+            "Keep the original deployment stopped.",
+            "Start this collector with EKG_PAUSE_JOBS=0 to resume automatic delivery, sync, monitoring and cleanup.",
+        ]
+    } else {
+        [
+            if running { "Stop the paused rehearsal collector with ekg down --json." } else { "The rehearsal collector is stopped." },
+            "Run ekg backup cutover --confirm when ready to release the restore pause hold.",
+            "Start the collector with EKG_PAUSE_JOBS=0 after cutover. Due posts become eligible immediately.",
+        ]
+    }
+    let report = BackupCutoverReport {
+        hold_active: !confirm, confirmed: confirm, cutover_ready: confirm,
+        collector_running: if confirm { false } else { running },
+        home, database: db, pending_posts: pending, overdue_posts: overdue,
+        active_monitors: monitors, active_heartbeats: heartbeats, active_digests: digests,
+        checklist, next_steps,
+    }
+    Answer { ok: true, json: std.json.encode(report) }
+}
