@@ -3,6 +3,17 @@ namespace ekg
 @derive(sql.Row,std.Json,Copy)
 priv struct RetentionCounts { to_prune:i64, to_keep:i64 }
 
+@derive(sql.Row,Copy)
+priv struct ScopedRetentionCounts { in_project:i64, to_prune:i64, to_keep:i64 }
+
+@derive(sql.Row,Copy)
+priv struct ScopedErrorNoticeRetention {
+    in_project:i64,
+    to_prune:i64,
+    to_keep:i64,
+    expired_uncertain:i64,
+}
+
 @derive(std.Json)
 priv struct RetentionCategory {
     category:str,
@@ -36,6 +47,8 @@ priv struct RetentionPreserved {
     owner_credentials_preserved:bool,
     scheduled_media_pruned:i64,
     queued_work_pruned:i64,
+    project_queued_work_pruned:i64,
+    expired_uncertain_error_notices_pruned:i64,
     project:PreservedScope,
     instance:PreservedScope,
     notes:Vec<str>,
@@ -66,22 +79,18 @@ priv struct RetentionPreview {
     categories:Vec<RetentionCategory>,
     preserved:RetentionPreserved,
     slos_exceeding_retention:i64,
+    project_slos_exceeding_retention:i64,
     warnings:Vec<str>,
     apply_hint:str,
 }
 
 @derive(sql.Row,Copy)
-priv struct SignalRetentionRow {
-    to_prune:i64,
-    to_keep:i64,
-    pruned_bytes:i64,
-    oldest_kept_ms:Option<i64>,
-}
+priv struct ScopedMediaExpireRow { in_project:i64, files:i64, bytes:i64 }
 
-@derive(sql.Row,Copy)
-priv struct MediaExpireRow { files:i64, bytes:i64 }
+@derive(sql.Row)
+priv struct ScopedConnectionIdRow { id:str, project:str }
 
-@derive(sql.Row,Copy)
+@derive(Copy)
 priv struct ConfigPreservedRow {
     accounts:i64,
     monitors:i64,
@@ -90,129 +99,170 @@ priv struct ConfigPreservedRow {
     dashboards:i64,
 }
 
-priv fn signal_retention_impact(tx:sql.Tx,project:str,cutoff:i64,yt_cutoff:i64,preview_days:i64) -> SignalRetentionRow
-    needs { sql.Db } fails { sql.Error } {
-    tx.query_one<SignalRetentionRow>(sql"""
-        WITH scoped AS (
-            SELECT at_ms,
-                (length(CAST(name AS BLOB)) + length(CAST(source AS BLOB)) + length(CAST(attrs AS BLOB)) +
-                 length(CAST(kind AS BLOB)) + length(CAST(level AS BLOB)) + length(CAST(unit AS BLOB)) +
-                 length(CAST(trace_id AS BLOB)) + length(CAST(span_id AS BLOB)) + length(CAST(parent_id AS BLOB)) +
-                 length(CAST(session_id AS BLOB)) + length(CAST(campaign AS BLOB)) + 64) AS payload_bytes,
-                CASE WHEN at_ms<$cutoff OR (
-                    $preview_days>30 AND kind IN ('social','conversation') AND at_ms<$yt_cutoff
-                    AND json_valid(attrs) AND (
-                        json_extract(attrs,'$$.network')='youtube' OR
-                        (kind='conversation' AND json_extract(attrs,'$$.platform')='youtube')
-                    )
-                ) THEN 1 ELSE 0 END AS expired
-            FROM signals
-            WHERE $project='' OR project=$project
-        )
-        SELECT
-            count(*) FILTER (WHERE expired=1) AS to_prune,
-            count(*) FILTER (WHERE expired=0) AS to_keep,
-            coalesce(sum(payload_bytes) FILTER (WHERE expired=1),0) AS pruned_bytes,
-            min(at_ms) FILTER (WHERE expired=0) AS oldest_kept_ms
-        FROM scoped
-        """)?
+priv fn fold_retention_pair(rows:Vec<ScopedRetentionCounts>) -> (RetentionCounts,RetentionCounts) {
+    let proj=RetentionCounts { to_prune:0, to_keep:0 }
+    let inst=RetentionCounts { to_prune:0, to_keep:0 }
+    for r in rows {
+        inst.to_prune+=r.to_prune; inst.to_keep+=r.to_keep
+        if r.in_project==1 { proj.to_prune+=r.to_prune; proj.to_keep+=r.to_keep }
+    }
+    (proj,inst)
 }
 
-priv fn count_table_retention(tx:sql.Tx,project:str,kind:str,cutoff:i64,yt_cutoff:i64,preview_days:i64,eval_ms:i64,cutoff_day:i64) -> RetentionCounts
-    needs { sql.Db } fails { sql.Error } {
-    match kind {
-        "issue_history" => tx.query_one<RetentionCounts>(sql"""
-            SELECT count(*) FILTER (WHERE at_ms<$cutoff) AS to_prune,
+priv fn count_table_retention_pair(
+    tx:sql.Tx,
+    project:str,
+    kind:str,
+    cutoff:i64,
+    yt_cutoff:i64,
+    preview_days:i64,
+    eval_ms:i64,
+) -> (RetentionCounts,RetentionCounts) needs { sql.Db } fails { sql.Error } {
+    let rows=match kind {
+        "issue_history" => tx.query_as<ScopedRetentionCounts>(sql"""
+            SELECT CASE WHEN project=$project THEN 1 ELSE 0 END AS in_project,
+                   count(*) FILTER (WHERE at_ms<$cutoff) AS to_prune,
                    count(*) FILTER (WHERE at_ms>=$cutoff) AS to_keep
-            FROM issue_history WHERE $project='' OR project=$project
+            FROM issue_history GROUP BY 1
             """)?
-        "issue_actions" => tx.query_one<RetentionCounts>(sql"""
-            SELECT count(*) FILTER (WHERE at_ms<$cutoff) AS to_prune,
+        "issue_actions" => tx.query_as<ScopedRetentionCounts>(sql"""
+            SELECT CASE WHEN project=$project THEN 1 ELSE 0 END AS in_project,
+                   count(*) FILTER (WHERE at_ms<$cutoff) AS to_prune,
                    count(*) FILTER (WHERE at_ms>=$cutoff) AS to_keep
-            FROM issue_actions WHERE $project='' OR project=$project
+            FROM issue_actions GROUP BY 1
             """)?
-        "search_days" => tx.query_one<RetentionCounts>(sql"""
-            SELECT count(*) FILTER (WHERE start_ms<$cutoff) AS to_prune,
+        "search_days" => tx.query_as<ScopedRetentionCounts>(sql"""
+            SELECT CASE WHEN project=$project THEN 1 ELSE 0 END AS in_project,
+                   count(*) FILTER (WHERE start_ms<$cutoff) AS to_prune,
                    count(*) FILTER (WHERE start_ms>=$cutoff) AS to_keep
-            FROM search_days WHERE $project='' OR project=$project
+            FROM search_days GROUP BY 1
             """)?
-        "inbox_items" => tx.query_one<RetentionCounts>(sql"""
-            SELECT count(*) FILTER (WHERE state<>'expired' AND (imported_ms<$cutoff OR (network='youtube' AND imported_ms<$yt_cutoff))) AS to_prune,
+        "inbox_items" => tx.query_as<ScopedRetentionCounts>(sql"""
+            SELECT CASE WHEN project=$project THEN 1 ELSE 0 END AS in_project,
+                   count(*) FILTER (WHERE state<>'expired' AND (imported_ms<$cutoff OR (network='youtube' AND imported_ms<$yt_cutoff))) AS to_prune,
                    count(*) FILTER (WHERE state<>'expired' AND NOT (imported_ms<$cutoff OR (network='youtube' AND imported_ms<$yt_cutoff))) AS to_keep
-            FROM inbox_items WHERE $project='' OR project=$project
+            FROM inbox_items GROUP BY 1
             """)?
-        "post_metrics" => tx.query_one<RetentionCounts>(sql"""
-            SELECT count(*) FILTER (WHERE m.at_ms<$cutoff OR ($preview_days>30 AND p.network='youtube' AND m.at_ms<$yt_cutoff)) AS to_prune,
+        "post_metrics" => tx.query_as<ScopedRetentionCounts>(sql"""
+            SELECT CASE WHEN p.project=$project THEN 1 ELSE 0 END AS in_project,
+                   count(*) FILTER (WHERE m.at_ms<$cutoff OR ($preview_days>30 AND p.network='youtube' AND m.at_ms<$yt_cutoff)) AS to_prune,
                    count(*) FILTER (WHERE NOT (m.at_ms<$cutoff OR ($preview_days>30 AND p.network='youtube' AND m.at_ms<$yt_cutoff))) AS to_keep
             FROM post_metrics m JOIN tracked_posts p ON p.id=m.track_id
-            WHERE $project='' OR p.project=$project
+            GROUP BY 1
             """)?
-        "ingest_activity" => tx.query_one<RetentionCounts>(sql"""
-            SELECT count(*) FILTER (WHERE max(event_ms,received_ms)<$cutoff) AS to_prune,
+        "ingest_activity" => tx.query_as<ScopedRetentionCounts>(sql"""
+            SELECT CASE WHEN project=$project THEN 1 ELSE 0 END AS in_project,
+                   count(*) FILTER (WHERE max(event_ms,received_ms)<$cutoff) AS to_prune,
                    count(*) FILTER (WHERE max(event_ms,received_ms)>=$cutoff) AS to_keep
-            FROM ingest_activity WHERE $project='' OR project=$project
+            FROM ingest_activity GROUP BY 1
             """)?
-        "instagram_insights" => tx.query_one<RetentionCounts>(sql"""
-            SELECT count(*) FILTER (WHERE i.checked_ms<$cutoff) AS to_prune,
+        "instagram_insights" => tx.query_as<ScopedRetentionCounts>(sql"""
+            SELECT CASE WHEN p.project=$project THEN 1 ELSE 0 END AS in_project,
+                   count(*) FILTER (WHERE i.checked_ms<$cutoff) AS to_prune,
                    count(*) FILTER (WHERE i.checked_ms>=$cutoff) AS to_keep
             FROM instagram_insights i JOIN tracked_posts p ON p.id=i.track_id
-            WHERE $project='' OR p.project=$project
+            GROUP BY 1
             """)?
-        "rule_checks" => tx.query_one<RetentionCounts>(sql"""
-            SELECT count(*) FILTER (WHERE c.at_ms<$cutoff) AS to_prune,
+        "rule_checks" => tx.query_as<ScopedRetentionCounts>(sql"""
+            SELECT CASE WHEN r.project=$project THEN 1 ELSE 0 END AS in_project,
+                   count(*) FILTER (WHERE c.at_ms<$cutoff) AS to_prune,
                    count(*) FILTER (WHERE c.at_ms>=$cutoff) AS to_keep
             FROM rule_checks c JOIN rules r ON r.id=c.rule_id
-            WHERE $project='' OR r.project=$project
+            GROUP BY 1
             """)?
-        "youtube_reports" => tx.query_one<RetentionCounts>(sql"""
-            SELECT count(*) FILTER (WHERE expires_ms<=$eval_ms OR checked_ms<=$cutoff) AS to_prune,
+        "youtube_reports" => tx.query_as<ScopedRetentionCounts>(sql"""
+            SELECT CASE WHEN project=$project THEN 1 ELSE 0 END AS in_project,
+                   count(*) FILTER (WHERE expires_ms<=$eval_ms OR checked_ms<=$cutoff) AS to_prune,
                    count(*) FILTER (WHERE NOT (expires_ms<=$eval_ms OR checked_ms<=$cutoff)) AS to_keep
-            FROM youtube_reports WHERE $project='' OR project=$project
+            FROM youtube_reports GROUP BY 1
             """)?
-        "error_notices" => {
-            let groups=tx.query_one<RetentionCounts>(sql"""
-                SELECT count(*) FILTER (WHERE last_seen_ms<$cutoff) AS to_prune,
-                       count(*) FILTER (WHERE last_seen_ms>=$cutoff) AS to_keep
-                FROM error_notice_groups WHERE $project='' OR project=$project
-                """)?
-            let days=tx.query_one<RetentionCounts>(sql"""
-                SELECT count(*) FILTER (WHERE utc_day<$cutoff_day) AS to_prune,
-                       count(*) FILTER (WHERE utc_day>=$cutoff_day) AS to_keep
-                FROM error_notice_days WHERE $project='' OR project=$project
-                """)?
-            let notices=tx.query_one<RetentionCounts>(sql"""
-                SELECT count(*) FILTER (WHERE state IN ('sent','failed','cancelled','uncertain') AND created_ms<$cutoff) AS to_prune,
-                       count(*) FILTER (WHERE NOT (state IN ('sent','failed','cancelled','uncertain') AND created_ms<$cutoff)) AS to_keep
-                FROM error_notices WHERE $project='' OR project=$project
-                """)?
-            RetentionCounts {
-                to_prune:groups.to_prune+days.to_prune+notices.to_prune,
-                to_keep:groups.to_keep+days.to_keep+notices.to_keep,
-            }
-        }
-        _ => RetentionCounts { to_prune:0, to_keep:0 }
+        _ => []
     }
+    fold_retention_pair(rows)
 }
 
-priv fn config_preserved(tx:sql.Tx,cfg:Settings,project:str) -> ConfigPreservedRow needs { sql.Db } fails { sql.Error } {
-    let managed_rows=tx.query_as<BackupStringRow>(sql"SELECT id AS value FROM connections WHERE enabled=1 AND ($project='' OR project=$project)")?
-    let ids:Vec<str> = []
-    for r in managed_rows { ids.push(r.value.clone()) }
-    let accounts=ids.len().to_i64()
+// Match recover_error_notices() exactly: stale sending notices (>1h) become uncertain
+// and any sent/failed/cancelled/uncertain error notice older than cutoff is deleted.
+priv fn error_notice_retention_pair(
+    tx:sql.Tx,
+    project:str,
+    cutoff:i64,
+    cutoff_day:i64,
+    eval_ms:i64,
+) -> (RetentionCounts,RetentionCounts,i64,i64) needs { sql.Db } fails { sql.Error } {
+    let stale_sending=eval_ms-HOUR
+    let (p_grp,i_grp)=fold_retention_pair(tx.query_as<ScopedRetentionCounts>(sql"""
+        SELECT CASE WHEN project=$project THEN 1 ELSE 0 END AS in_project,
+               count(*) FILTER (WHERE last_seen_ms<$cutoff) AS to_prune,
+               count(*) FILTER (WHERE last_seen_ms>=$cutoff) AS to_keep
+        FROM error_notice_groups GROUP BY 1
+        """)?)
+    let (p_day,i_day)=fold_retention_pair(tx.query_as<ScopedRetentionCounts>(sql"""
+        SELECT CASE WHEN project=$project THEN 1 ELSE 0 END AS in_project,
+               count(*) FILTER (WHERE utc_day<$cutoff_day) AS to_prune,
+               count(*) FILTER (WHERE utc_day>=$cutoff_day) AS to_keep
+        FROM error_notice_days GROUP BY 1
+        """)?)
+    let notice_rows=tx.query_as<ScopedErrorNoticeRetention>(sql"""
+        SELECT CASE WHEN project=$project THEN 1 ELSE 0 END AS in_project,
+               count(*) FILTER (WHERE created_ms<$cutoff AND (state IN ('sent','failed','cancelled','uncertain') OR (state='sending' AND next_ms<$stale_sending))) AS to_prune,
+               count(*) FILTER (WHERE NOT (created_ms<$cutoff AND (state IN ('sent','failed','cancelled','uncertain') OR (state='sending' AND next_ms<$stale_sending)))) AS to_keep,
+               count(*) FILTER (WHERE created_ms<$cutoff AND (state='uncertain' OR (state='sending' AND next_ms<$stale_sending))) AS expired_uncertain
+        FROM error_notices GROUP BY 1
+        """)?
+    let p_not=RetentionCounts { to_prune:0, to_keep:0 }
+    let i_not=RetentionCounts { to_prune:0, to_keep:0 }
+    let p_exp_unc:i64=0
+    let i_exp_unc:i64=0
+    for r in notice_rows {
+        i_not.to_prune+=r.to_prune; i_not.to_keep+=r.to_keep; i_exp_unc+=r.expired_uncertain
+        if r.in_project==1 {
+            p_not.to_prune+=r.to_prune; p_not.to_keep+=r.to_keep; p_exp_unc+=r.expired_uncertain
+        }
+    }
+    (
+        RetentionCounts { to_prune:p_grp.to_prune+p_day.to_prune+p_not.to_prune, to_keep:p_grp.to_keep+p_day.to_keep+p_not.to_keep },
+        RetentionCounts { to_prune:i_grp.to_prune+i_day.to_prune+i_not.to_prune, to_keep:i_grp.to_keep+i_day.to_keep+i_not.to_keep },
+        p_exp_unc,
+        i_exp_unc,
+    )
+}
+
+priv fn config_preserved_pair(tx:sql.Tx,cfg:Settings,project:str) -> (ConfigPreservedRow,ConfigPreservedRow) needs { sql.Db } fails { sql.Error } {
+    let managed_rows=tx.query_as<ScopedConnectionIdRow>(sql"SELECT id,project FROM connections WHERE enabled=1")?
+    let inst_ids:Vec<str> = []
+    let proj_ids:Vec<str> = []
+    for r in managed_rows {
+        if !inst_ids.contains(r.id) { inst_ids.push(r.id.clone()) }
+        if r.project==project && !proj_ids.contains(r.id) { proj_ids.push(r.id.clone()) }
+    }
     for a in cfg.accounts {
-        if (project.is_empty() || a.project.is_empty() || a.project==project) && !ids.contains(a.id) {
-            ids.push(a.id.clone())
-            accounts+=1
-        }
+        if !inst_ids.contains(a.id) { inst_ids.push(a.id.clone()) }
+        if (a.project.is_empty() || a.project==project) && !proj_ids.contains(a.id) { proj_ids.push(a.id.clone()) }
     }
-    let monitors=tx.scalar<i64>(sql"SELECT count(*) FROM monitors WHERE active=1 AND ($project='' OR project=$project)")?
-    let rules=tx.scalar<i64>(sql"SELECT count(*) FROM rules WHERE active=1 AND ($project='' OR project=$project)")?
-    let objectives=tx.scalar<i64>(sql"SELECT count(*) FROM objectives WHERE active=1 AND ($project='' OR project=$project)")?
-    let dashboards=tx.scalar<i64>(sql"SELECT count(*) FROM dashboards WHERE $project='' OR project=$project")?
-    ConfigPreservedRow { accounts, monitors, rules, objectives, dashboards }
+    let (p_mon,i_mon)=fold_scoped_counts(tx.query_as<ScopedCountRow>(sql"""
+        SELECT CASE WHEN project=$project THEN 1 ELSE 0 END AS in_project, count(*) AS total
+        FROM monitors WHERE active=1 GROUP BY 1
+        """)?)
+    let (p_rul,i_rul)=fold_scoped_counts(tx.query_as<ScopedCountRow>(sql"""
+        SELECT CASE WHEN project=$project THEN 1 ELSE 0 END AS in_project, count(*) AS total
+        FROM rules WHERE active=1 GROUP BY 1
+        """)?)
+    let (p_obj,i_obj)=fold_scoped_counts(tx.query_as<ScopedCountRow>(sql"""
+        SELECT CASE WHEN project=$project THEN 1 ELSE 0 END AS in_project, count(*) AS total
+        FROM objectives WHERE active=1 GROUP BY 1
+        """)?)
+    let (p_dsh,i_dsh)=fold_scoped_counts(tx.query_as<ScopedCountRow>(sql"""
+        SELECT CASE WHEN project=$project THEN 1 ELSE 0 END AS in_project, count(*) AS total
+        FROM dashboards GROUP BY 1
+        """)?)
+    (
+        ConfigPreservedRow { accounts:proj_ids.len().to_i64(), monitors:p_mon, rules:p_rul, objectives:p_obj, dashboards:p_dsh },
+        ConfigPreservedRow { accounts:inst_ids.len().to_i64(), monitors:i_mon, rules:i_rul, objectives:i_obj, dashboards:i_dsh },
+    )
 }
 
-priv fn preserved_scope(m:MediaBreakdown,q:StorageQueueCounts,c:ConfigPreservedRow) -> PreservedScope {
+priv fn preserved_scope(m:MediaBreakdown,q:StorageQueueCounts,c:ConfigPreservedRow,expired_uncertain_errors:i64) -> PreservedScope {
     PreservedScope {
         scheduled_media_files:m.referenced_files,
         scheduled_media_bytes:m.referenced_bytes,
@@ -222,7 +272,7 @@ priv fn preserved_scope(m:MediaBreakdown,q:StorageQueueCounts,c:ConfigPreservedR
         queued_posts:q.queued_posts,
         failed_posts:q.failed_posts,
         pending_live_changes:q.pending_live_changes,
-        pending_notices:q.pending_notices,
+        pending_notices:std.num.max<i64>(0,q.pending_notices-expired_uncertain_errors),
         pending_youtube_deliveries:q.pending_youtube_deliveries,
         connected_accounts:c.accounts,
         active_monitors:c.monitors,
@@ -235,6 +285,7 @@ priv fn preserved_scope(m:MediaBreakdown,q:StorageQueueCounts,c:ConfigPreservedR
 priv fn storage_retention_preview(
     tx:sql.Tx,
     cfg:Settings,
+    sig:SignalSnapshot,
     project:str,
     preview_days:i64,
     eval_ms:i64,
@@ -248,14 +299,11 @@ priv fn storage_retention_preview(
     let cutoff_day=error_policy_day(cutoff)
     let direction=if preview_days<cfg.retention { "shorten" } else if preview_days>cfg.retention { "extend" } else { "current" }
 
-    let proj_sig=signal_retention_impact(tx,project,cutoff,yt_cutoff,preview_days)?
-    let inst_sig=signal_retention_impact(tx,"",cutoff,yt_cutoff,preview_days)?
-
     let categories:Vec<RetentionCategory> = [
         RetentionCategory {
             category:"signals", label:"Signals (traces, logs, metrics, events)", effect:"delete",
-            project:RetentionCounts { to_prune:proj_sig.to_prune, to_keep:proj_sig.to_keep },
-            instance:RetentionCounts { to_prune:inst_sig.to_prune, to_keep:inst_sig.to_keep },
+            project:RetentionCounts { to_prune:sig.proj_prune_rows, to_keep:sig.proj_keep_rows },
+            instance:RetentionCounts { to_prune:sig.inst_prune_rows, to_keep:sig.inst_keep_rows },
         },
     ]
     let specs:[ (str,str,str) ] = [
@@ -268,27 +316,35 @@ priv fn storage_retention_preview(
         ("instagram_insights","Instagram insights cache","delete"),
         ("rule_checks","Alert rule check samples","delete"),
         ("youtube_reports","YouTube Analytics cache","delete"),
-        ("error_notices","Historical error notice state","delete"),
     ]
     for (key,label,effect) in specs {
-        let p=count_table_retention(tx,project,key,cutoff,yt_cutoff,preview_days,eval_ms,cutoff_day)?
-        let i=count_table_retention(tx,"",key,cutoff,yt_cutoff,preview_days,eval_ms,cutoff_day)?
+        let (p,i)=count_table_retention_pair(tx,project,key,cutoff,yt_cutoff,preview_days,eval_ms)?
         categories.push(RetentionCategory { category:key.clone(), label:label.clone(), effect:effect.clone(), project:p, instance:i })
     }
+    let (p_err,i_err,proj_exp_uncertain,inst_exp_uncertain)=error_notice_retention_pair(tx,project,cutoff,cutoff_day,eval_ms)?
+    categories.push(RetentionCategory {
+        category:"error_notices", label:"Historical & expired uncertain error notices", effect:"delete",
+        project:p_err, instance:i_err,
+    })
 
     let incomplete_cutoff=std.num.max<i64>(0,eval_ms-DAY)
-    let proj_inc=tx.query_one<MediaExpireRow>(sql"""
-        SELECT count(*) AS files,coalesce(sum(stored_bytes),0) AS bytes
-        FROM assets WHERE project=$project AND retired=0 AND stored_bytes<total_bytes AND created_ms<$incomplete_cutoff
-        """)?
-    let inst_inc=tx.query_one<MediaExpireRow>(sql"""
-        SELECT count(*) AS files,coalesce(sum(stored_bytes),0) AS bytes
+    let inc_rows=tx.query_as<ScopedMediaExpireRow>(sql"""
+        SELECT CASE WHEN project=$project THEN 1 ELSE 0 END AS in_project,
+               count(*) AS files,coalesce(sum(stored_bytes),0) AS bytes
         FROM assets WHERE retired=0 AND stored_bytes<total_bytes AND created_ms<$incomplete_cutoff
+        GROUP BY 1
         """)?
+    let proj_inc_files:i64=0
+    let inst_inc_files:i64=0
+    let inst_inc_bytes:i64=0
+    for r in inc_rows {
+        inst_inc_files+=r.files; inst_inc_bytes+=r.bytes
+        if r.in_project==1 { proj_inc_files+=r.files }
+    }
     categories.push(RetentionCategory {
         category:"incomplete_media", label:"Abandoned incomplete uploads (>24h)", effect:"purge_file",
-        project:RetentionCounts { to_prune:proj_inc.files, to_keep:std.num.max<i64>(0,media.project.incomplete_files-proj_inc.files) },
-        instance:RetentionCounts { to_prune:inst_inc.files, to_keep:std.num.max<i64>(0,media.instance.incomplete_files-inst_inc.files) },
+        project:RetentionCounts { to_prune:proj_inc_files, to_keep:std.num.max<i64>(0,media.project.incomplete_files-proj_inc_files) },
+        instance:RetentionCounts { to_prune:inst_inc_files, to_keep:std.num.max<i64>(0,media.instance.incomplete_files-inst_inc_files) },
     })
     categories.push(RetentionCategory {
         category:"retired_media", label:"Manually retired media awaiting purge", effect:"purge_file",
@@ -296,42 +352,59 @@ priv fn storage_retention_preview(
         instance:RetentionCounts { to_prune:media.instance.retired_files, to_keep:0 },
     })
 
-    let proj_cfg=config_preserved(tx,cfg,project)?
-    let inst_cfg=config_preserved(tx,cfg,"")?
+    let (proj_cfg,inst_cfg)=config_preserved_pair(tx,cfg,project)?
     let preserved_notes:Vec<str> = [
         "Scheduled, draft and completed library media are never deleted by retention changes; only abandoned incomplete uploads older than 24 hours and manually retired files are purged.",
         "Owner, reader and ingest keys and connected account credentials are never modified or removed by retention.",
-        "Drafts, queued and scheduled posts, failed posts, pending live edits, pending notifications and delivery receipts are preserved.",
+        "Drafts, queued and scheduled posts, failed posts, pending live edits, pending/sending notifications, unexpired uncertain notices and delivery receipts are preserved; expired uncertain error notices older than the retention window are pruned by maintenance.",
     ]
     let preserved=RetentionPreserved {
         owner_credentials_preserved:true,
         scheduled_media_pruned:0,
-        queued_work_pruned:0,
-        project:preserved_scope(media.project,queue.project,proj_cfg),
-        instance:preserved_scope(media.instance,queue.instance,inst_cfg),
+        queued_work_pruned:inst_exp_uncertain,
+        project_queued_work_pruned:proj_exp_uncertain,
+        expired_uncertain_error_notices_pruned:inst_exp_uncertain,
+        project:preserved_scope(media.project,queue.project,proj_cfg,proj_exp_uncertain),
+        instance:preserved_scope(media.instance,queue.instance,inst_cfg,inst_exp_uncertain),
         notes:preserved_notes,
     }
 
-    let slos_exceeding=tx.scalar<i64>(sql"SELECT count(*) FROM objectives WHERE active=1 AND days>$preview_days")?
+    let (proj_slos_exceeding,slos_exceeding)=fold_scoped_counts(tx.query_as<ScopedCountRow>(sql"""
+        SELECT CASE WHEN project=$project THEN 1 ELSE 0 END AS in_project, count(*) AS total
+        FROM objectives WHERE active=1 AND days>$preview_days GROUP BY 1
+        """)?)
     let warnings:Vec<str> = []
     if slos_exceeding>0 {
-        warnings.push("${counted(slos_exceeding,"active SLO objective")} uses a window longer than $preview_days days and will have incomplete history after shortening retention.")
+        let slo_msg=match direction {
+            "shorten" => "${counted(slos_exceeding,"active SLO objective")} uses a window longer than $preview_days days and will have incomplete history if retention is shortened to $preview_days days."
+            "extend" => "${counted(slos_exceeding,"active SLO objective")} uses a window longer than the previewed $preview_days-day retention and will still have incomplete history until retention covers at least the longest SLO window."
+            _ => "${counted(slos_exceeding,"active SLO objective")} uses a window longer than the current $preview_days-day retention and has incomplete history until retention is extended."
+        }
+        warnings.push(slo_msg)
+    }
+    if inst_exp_uncertain>0 {
+        warnings.push("${counted(inst_exp_uncertain,"expired uncertain error notice")} older than $preview_days days will be pruned by error-notice maintenance and is excluded from preserved pending notices.")
     }
     if preview_days>30 {
         warnings.push("YouTube imported comments, post metrics and social signals remain capped at 30 days regardless of EKG_RETENTION_DAYS.")
     }
-    if queue.jobs_paused {
-        warnings.push("Background jobs are paused (EKG_PAUSE_JOBS=1 or restore hold). Retention cleanup will not execute until jobs resume.")
+    if queue.jobs_setting_mismatch && !queue.jobs_status_note.is_empty() {
+        warnings.push(queue.jobs_status_note.clone())
+    } else if !queue.collector_running && !queue.jobs_status_note.is_empty() {
+        warnings.push(queue.jobs_status_note.clone())
     }
-    if inst_sig.to_prune>0 {
+    if queue.jobs_paused {
+        warnings.push("Background jobs are paused on the collector (EKG_PAUSE_JOBS=1 or restore hold). Retention cleanup will not execute until jobs resume.")
+    }
+    if sig.inst_prune_rows>0 {
         warnings.push("Deleting old signals frees SQLite pages for reuse (freelist) rather than shrinking the database file on disk automatically.")
     }
     if media.instance.unreferenced_files>0 && media.instance.unreferenced_bytes>0 {
         warnings.push("${counted(media.instance.unreferenced_files,"completed unreferenced media file")} stays on disk across retention changes; remove unused assets explicitly with ekg media remove.")
     }
 
-    let est_reusable=byte_estimate(clamp_bytes_f64(inst_sig.pruned_bytes.to_f64()*overhead),uncertainty_pct)
-    let cleanup_passes=if inst_sig.to_prune<=0 { 0 } else { (inst_sig.to_prune+4999)/5000 }
+    let est_reusable=byte_estimate(clamp_bytes_f64(sig.inst_prune_bytes.to_f64()*overhead),uncertainty_pct)
+    let cleanup_passes=if sig.inst_prune_rows<=0 { 0 } else { (sig.inst_prune_rows+4999)/5000 }
     let apply_hint=if direction=="current" {
         "Read-only preview of current EKG_RETENTION_DAYS=${cfg.retention}. Pass retention_days (1–3650) to preview a different window."
     } else {
@@ -346,22 +419,23 @@ priv fn storage_retention_preview(
         evaluated_at_ms:eval_ms,
         cutoff_ms:cutoff,
         cutoff_utc:stamp(cutoff),
-        project_signals_to_prune:proj_sig.to_prune,
-        project_signals_kept:proj_sig.to_keep,
-        instance_signals_to_prune:inst_sig.to_prune,
-        instance_signals_kept:inst_sig.to_keep,
-        oldest_kept_signal_ms:proj_sig.oldest_kept_ms,
-        project_pruned_payload_bytes:proj_sig.pruned_bytes,
-        instance_pruned_payload_bytes:inst_sig.pruned_bytes,
+        project_signals_to_prune:sig.proj_prune_rows,
+        project_signals_kept:sig.proj_keep_rows,
+        instance_signals_to_prune:sig.inst_prune_rows,
+        instance_signals_kept:sig.inst_keep_rows,
+        oldest_kept_signal_ms:sig.proj_oldest_kept_ms,
+        project_pruned_payload_bytes:sig.proj_prune_bytes,
+        instance_pruned_payload_bytes:sig.inst_prune_bytes,
         estimated_reusable_bytes:est_reusable,
-        incomplete_media_expiring_files:inst_inc.files,
-        incomplete_media_expiring_bytes:inst_inc.bytes,
+        incomplete_media_expiring_files:inst_inc_files,
+        incomplete_media_expiring_bytes:inst_inc_bytes,
         retired_media_pending_files:media.instance.retired_files,
         retired_media_pending_bytes:media.instance.retired_bytes,
         estimated_cleanup_passes:cleanup_passes,
         categories,
         preserved,
         slos_exceeding_retention:slos_exceeding,
+        project_slos_exceeding_retention:proj_slos_exceeding,
         warnings,
         apply_hint,
     }

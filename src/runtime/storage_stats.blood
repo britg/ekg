@@ -46,6 +46,27 @@ priv struct MediaBreakdown {
     retired_bytes:i64,
 }
 
+@derive(sql.Row)
+priv struct ScopedMediaBreakdown {
+    in_project:i64,
+    files:i64,
+    bytes:i64,
+    video_files:i64,
+    video_bytes:i64,
+    image_files:i64,
+    image_bytes:i64,
+    other_files:i64,
+    other_bytes:i64,
+    referenced_files:i64,
+    referenced_bytes:i64,
+    unreferenced_files:i64,
+    unreferenced_bytes:i64,
+    incomplete_files:i64,
+    incomplete_bytes:i64,
+    retired_files:i64,
+    retired_bytes:i64,
+}
+
 @derive(std.Json)
 priv struct MediaUsage {
     instance:MediaBreakdown,
@@ -74,6 +95,12 @@ priv struct QueueUsage {
     instance:StorageQueueCounts,
     jobs_paused:bool,
     restore_hold:bool,
+    collector_running:bool,
+    collector_state:str,
+    collector_jobs_paused:Option<bool>,
+    caller_jobs_paused:bool,
+    jobs_setting_mismatch:bool,
+    jobs_status_note:str,
 }
 
 @derive(std.Json)
@@ -89,10 +116,11 @@ priv struct StorageStats {
 }
 
 @derive(sql.Row,Copy)
-priv struct SignalTotals { rows:i64, bytes:i64 }
+priv struct ScopedCountRow { in_project:i64, total:i64 }
 
 @derive(sql.Row,Copy)
-priv struct PostQueueRow {
+priv struct ScopedPostQueueRow {
+    in_project:i64,
     drafts:i64,
     queued:i64,
     failed:i64,
@@ -100,8 +128,81 @@ priv struct PostQueueRow {
     payload_bytes:i64,
 }
 
+@derive(sql.Row)
+priv struct SignalBucketScanRow {
+    bucket:i64,
+    inst_rows:i64,
+    inst_bytes:i64,
+    inst_oldest_ms:Option<i64>,
+    inst_newest_ms:Option<i64>,
+    proj_rows:i64,
+    proj_bytes:i64,
+    proj_oldest_ms:Option<i64>,
+    inst_prune_rows:i64,
+    inst_keep_rows:i64,
+    inst_prune_bytes:i64,
+    proj_prune_rows:i64,
+    proj_keep_rows:i64,
+    proj_prune_bytes:i64,
+    proj_oldest_kept_ms:Option<i64>,
+    inst_surviving_30d_bytes:i64,
+}
+
+priv struct SignalSnapshot {
+    inst_rows:i64,
+    inst_payload_bytes:i64,
+    inst_oldest_ms:Option<i64>,
+    proj_rows:i64,
+    proj_payload_bytes:i64,
+    proj_oldest_ms:Option<i64>,
+    inst_win_rows:i64,
+    inst_win_bytes:i64,
+    inst_win_first_ms:Option<i64>,
+    inst_win_last_ms:Option<i64>,
+    proj_win_rows:i64,
+    proj_win_bytes:i64,
+    inst_prune_rows:i64,
+    inst_keep_rows:i64,
+    inst_prune_bytes:i64,
+    proj_prune_rows:i64,
+    proj_keep_rows:i64,
+    proj_prune_bytes:i64,
+    proj_oldest_kept_ms:Option<i64>,
+    inst_surviving_30d_bytes:i64,
+    req_buckets:i64,
+    win_buckets:Vec<GrowthBucket>,
+}
+
+priv struct ResolvedJobStatus {
+    jobs_paused:bool,
+    collector_running:bool,
+    collector_state:str,
+    collector_jobs_paused:Option<bool>,
+    caller_jobs_paused:bool,
+    jobs_setting_mismatch:bool,
+    jobs_status_note:str,
+}
+
 priv fn storage_ephemeral(cfg:Settings) -> bool {
     cfg.demo || cfg.db.is_empty() || cfg.db==":memory:"
+}
+
+priv fn opt_min_i64(a:Option<i64>,b:Option<i64>) -> Option<i64> {
+    match (a,b) {
+        (.Some(x),.Some(y)) => .Some(std.num.min<i64>(x,y))
+        (.Some(x),.None) => .Some(x)
+        (.None,.Some(y)) => .Some(y)
+        (.None,.None) => .None
+    }
+}
+
+priv fn opt_max_i64(a:Option<i64>,b:Option<i64>) -> Option<i64> {
+    match (a,b) {
+        (.Some(x),.Some(y)) => .Some(std.num.max<i64>(x,y))
+        (.Some(x),.None) => .Some(x)
+        (.None,.Some(y)) => .Some(y)
+        (.None,.None) => .None
+    }
 }
 
 priv fn storage_file(path:str) -> Option<i64> needs { std.sys.Fs } {
@@ -129,20 +230,193 @@ priv fn media_disk_bytes(cfg:Settings) -> Option<i64> needs { std.sys.Fs } {
     .Some(total)
 }
 
-priv fn signal_totals(tx:sql.Tx,project:str) -> SignalTotals needs { sql.Db } fails { sql.Error } {
-    tx.query_one<SignalTotals>(sql"""
-        SELECT count(*) AS rows,
-            coalesce(sum(
-                length(CAST(name AS BLOB)) + length(CAST(source AS BLOB)) + length(CAST(attrs AS BLOB)) +
-                length(CAST(kind AS BLOB)) + length(CAST(level AS BLOB)) + length(CAST(unit AS BLOB)) +
-                length(CAST(trace_id AS BLOB)) + length(CAST(span_id AS BLOB)) + length(CAST(parent_id AS BLOB)) +
-                length(CAST(session_id AS BLOB)) + length(CAST(campaign AS BLOB)) + 64
-            ),0) AS bytes
-        FROM signals WHERE $project='' OR project=$project
-        """)?
+// Distinguish a CLI caller's pause/hold settings from a live collector's runtime state
+// before opening the read-only storage snapshot.
+priv fn resolve_job_status(cfg:Settings) -> ResolvedJobStatus
+    needs { sql.Db,std.sys.Fs,Transport,std.sys.Random } fails { sql.Error,Invalid } {
+    if cfg.demo {
+        return ResolvedJobStatus {
+            jobs_paused:cfg.jobs_paused,
+            collector_running:true,
+            collector_state:"demo",
+            collector_jobs_paused:.Some(cfg.jobs_paused),
+            caller_jobs_paused:cfg.jobs_paused,
+            jobs_setting_mismatch:false,
+            jobs_status_note:"",
+        }
+    }
+    if !cfg.instance.is_empty() {
+        let st=collector_status(cfg)?
+        let note=if cfg.restore_hold {
+            "Collector is held in paused mode after restore until explicit cutover."
+        } else if cfg.jobs_paused {
+            "Running collector has background jobs paused (EKG_PAUSE_JOBS=1)."
+        } else { "" }
+        return ResolvedJobStatus {
+            jobs_paused:cfg.jobs_paused,
+            collector_running:true,
+            collector_state:st.state,
+            collector_jobs_paused:.Some(cfg.jobs_paused),
+            caller_jobs_paused:cfg.jobs_paused,
+            jobs_setting_mismatch:false,
+            jobs_status_note:note,
+        }
+    }
+    let st=collector_status(cfg)?
+    if st.running && st.same_database {
+        let mismatch=cfg.jobs_paused!=st.jobs_paused
+        let note=if mismatch {
+            if st.jobs_paused {
+                "Running collector has background jobs paused, while this CLI caller does not pause jobs. Forecast and retention status reflect the running collector; restart the collector to apply caller settings."
+            } else {
+                "Running collector has background jobs active, while this CLI caller sets EKG_PAUSE_JOBS=1. Forecast and retention status reflect the running collector; restart the collector to apply caller settings."
+            }
+        } else if cfg.restore_hold && !st.jobs_paused {
+            "Database has a restore hold while the running collector reports active jobs; restart the collector to reconcile."
+        } else if st.jobs_paused {
+            "Running collector has background jobs paused."
+        } else { "" }
+        return ResolvedJobStatus {
+            jobs_paused:st.jobs_paused,
+            collector_running:true,
+            collector_state:st.state,
+            collector_jobs_paused:.Some(st.jobs_paused),
+            caller_jobs_paused:cfg.jobs_paused,
+            jobs_setting_mismatch:mismatch,
+            jobs_status_note:note,
+        }
+    }
+    if st.state=="different_port" {
+        if collector_run()? is .Some(r) {
+            let run_paused=r.paused==1
+            let mismatch=cfg.jobs_paused!=run_paused
+            let note=if mismatch {
+                if run_paused {
+                    "A collector for this database is running on another port with background jobs paused, while this CLI caller does not pause jobs. Forecast and retention status reflect the running collector."
+                } else {
+                    "A collector for this database is running on another port with background jobs active, while this CLI caller sets EKG_PAUSE_JOBS=1. Forecast and retention status reflect the running collector."
+                }
+            } else if run_paused {
+                "A collector for this database is running on another port with background jobs paused."
+            } else {
+                "A collector for this database is running on another port with background jobs active."
+            }
+            return ResolvedJobStatus {
+                jobs_paused:run_paused,
+                collector_running:true,
+                collector_state:"different_port",
+                collector_jobs_paused:.Some(run_paused),
+                caller_jobs_paused:cfg.jobs_paused,
+                jobs_setting_mismatch:mismatch,
+                jobs_status_note:note,
+            }
+        }
+    }
+    let note=if st.state=="unresponsive" {
+        "A process holds this database lock without answering health checks on the configured port; showing CLI caller job settings."
+    } else if cfg.restore_hold {
+        "No collector is currently running for this database, and a restore hold keeps jobs paused until cutover."
+    } else if cfg.jobs_paused {
+        "No collector is currently running for this database, and CLI caller settings pause background jobs (EKG_PAUSE_JOBS=1)."
+    } else {
+        "No collector is currently running for this database; background maintenance and retention cleanup only execute while a collector runs with jobs active."
+    }
+    ResolvedJobStatus {
+        jobs_paused:cfg.jobs_paused,
+        collector_running:false,
+        collector_state:st.state,
+        collector_jobs_paused:.None,
+        caller_jobs_paused:cfg.jobs_paused,
+        jobs_setting_mismatch:false,
+        jobs_status_note:note,
+    }
 }
 
-priv fn database_usage(tx:sql.Tx,cfg:Settings,project:str) -> DatabaseUsage needs { sql.Db,std.sys.Fs } fails { sql.Error } {
+// Single-pass conditional aggregate over signals for database totals, requested window
+// buckets, retention impact and 30-day surviving telemetry.
+priv fn scan_signals_snapshot(tx:sql.Tx,project:str,w:Window,preview_days:i64,eval_ms:i64) -> SignalSnapshot
+    needs { sql.Db } fails { sql.Error } {
+    let cutoff=std.num.max<i64>(0,eval_ms-DAY*preview_days)
+    let yt_cutoff=std.num.max<i64>(0,eval_ms-30*DAY)
+    let cutoff_30d=std.num.max<i64>(0,eval_ms+30*DAY-DAY*preview_days)
+    let req_span=std.num.max<i64>(MINUTE,w.end-w.start)
+    let req_buckets=bucket_count_for_span(req_span)
+    let rows=tx.query_as<SignalBucketScanRow>(sql"""
+        WITH scoped AS (
+            SELECT project, at_ms,
+                (length(CAST(name AS BLOB)) + length(CAST(source AS BLOB)) + length(CAST(attrs AS BLOB)) +
+                 length(CAST(kind AS BLOB)) + length(CAST(level AS BLOB)) + length(CAST(unit AS BLOB)) +
+                 length(CAST(trace_id AS BLOB)) + length(CAST(span_id AS BLOB)) + length(CAST(parent_id AS BLOB)) +
+                 length(CAST(session_id AS BLOB)) + length(CAST(campaign AS BLOB)) + 64) AS payload_bytes,
+                CASE WHEN $preview_days>30 AND kind IN ('social','conversation')
+                    AND json_valid(attrs) AND (
+                        json_extract(attrs,'$$.network')='youtube' OR
+                        (kind='conversation' AND json_extract(attrs,'$$.platform')='youtube')
+                    ) THEN 1 ELSE 0 END AS yt_capped
+            FROM signals
+        )
+        SELECT
+            CASE WHEN at_ms>=${w.start} AND at_ms<${w.end}
+                THEN CAST(((at_ms-${w.start})*$req_buckets)/$req_span AS INTEGER)
+                ELSE -1 END AS bucket,
+            count(*) AS inst_rows,
+            coalesce(sum(payload_bytes),0) AS inst_bytes,
+            min(at_ms) AS inst_oldest_ms,
+            max(at_ms) AS inst_newest_ms,
+            count(*) FILTER (WHERE project=$project) AS proj_rows,
+            coalesce(sum(payload_bytes) FILTER (WHERE project=$project),0) AS proj_bytes,
+            min(at_ms) FILTER (WHERE project=$project) AS proj_oldest_ms,
+            count(*) FILTER (WHERE at_ms<$cutoff OR (yt_capped=1 AND at_ms<$yt_cutoff)) AS inst_prune_rows,
+            count(*) FILTER (WHERE NOT (at_ms<$cutoff OR (yt_capped=1 AND at_ms<$yt_cutoff))) AS inst_keep_rows,
+            coalesce(sum(payload_bytes) FILTER (WHERE at_ms<$cutoff OR (yt_capped=1 AND at_ms<$yt_cutoff)),0) AS inst_prune_bytes,
+            count(*) FILTER (WHERE project=$project AND (at_ms<$cutoff OR (yt_capped=1 AND at_ms<$yt_cutoff))) AS proj_prune_rows,
+            count(*) FILTER (WHERE project=$project AND NOT (at_ms<$cutoff OR (yt_capped=1 AND at_ms<$yt_cutoff))) AS proj_keep_rows,
+            coalesce(sum(payload_bytes) FILTER (WHERE project=$project AND (at_ms<$cutoff OR (yt_capped=1 AND at_ms<$yt_cutoff))),0) AS proj_prune_bytes,
+            min(at_ms) FILTER (WHERE project=$project AND NOT (at_ms<$cutoff OR (yt_capped=1 AND at_ms<$yt_cutoff))) AS proj_oldest_kept_ms,
+            coalesce(sum(payload_bytes) FILTER (WHERE NOT (at_ms<$cutoff_30d OR (yt_capped=1 AND at_ms<$eval_ms))),0) AS inst_surviving_30d_bytes
+        FROM scoped
+        GROUP BY 1
+        ORDER BY 1
+        """)?
+    let snap=SignalSnapshot {
+        inst_rows:0, inst_payload_bytes:0, inst_oldest_ms:.None,
+        proj_rows:0, proj_payload_bytes:0, proj_oldest_ms:.None,
+        inst_win_rows:0, inst_win_bytes:0, inst_win_first_ms:.None, inst_win_last_ms:.None,
+        proj_win_rows:0, proj_win_bytes:0,
+        inst_prune_rows:0, inst_keep_rows:0, inst_prune_bytes:0,
+        proj_prune_rows:0, proj_keep_rows:0, proj_prune_bytes:0,
+        proj_oldest_kept_ms:.None, inst_surviving_30d_bytes:0,
+        req_buckets, win_buckets:[],
+    }
+    for r in rows {
+        snap.inst_rows+=r.inst_rows
+        snap.inst_payload_bytes+=r.inst_bytes
+        snap.inst_oldest_ms=opt_min_i64(snap.inst_oldest_ms,r.inst_oldest_ms)
+        snap.proj_rows+=r.proj_rows
+        snap.proj_payload_bytes+=r.proj_bytes
+        snap.proj_oldest_ms=opt_min_i64(snap.proj_oldest_ms,r.proj_oldest_ms)
+        snap.inst_prune_rows+=r.inst_prune_rows
+        snap.inst_keep_rows+=r.inst_keep_rows
+        snap.inst_prune_bytes+=r.inst_prune_bytes
+        snap.proj_prune_rows+=r.proj_prune_rows
+        snap.proj_keep_rows+=r.proj_keep_rows
+        snap.proj_prune_bytes+=r.proj_prune_bytes
+        snap.proj_oldest_kept_ms=opt_min_i64(snap.proj_oldest_kept_ms,r.proj_oldest_kept_ms)
+        snap.inst_surviving_30d_bytes+=r.inst_surviving_30d_bytes
+        if r.bucket>=0 {
+            snap.inst_win_rows+=r.inst_rows
+            snap.inst_win_bytes+=r.inst_bytes
+            snap.inst_win_first_ms=opt_min_i64(snap.inst_win_first_ms,r.inst_oldest_ms)
+            snap.inst_win_last_ms=opt_max_i64(snap.inst_win_last_ms,r.inst_newest_ms)
+            snap.proj_win_rows+=r.proj_rows
+            snap.proj_win_bytes+=r.proj_bytes
+            snap.win_buckets.push(GrowthBucket { bucket:r.bucket, rows:r.inst_rows, bytes:r.inst_bytes })
+        }
+    }
+    snap
+}
+
+priv fn database_usage(tx:sql.Tx,cfg:Settings,sig:SignalSnapshot) -> DatabaseUsage needs { sql.Db,std.sys.Fs } {
     let ephemeral=storage_ephemeral(cfg)
     let main_bytes:Option<i64> = if ephemeral { .None } else { storage_file(cfg.db) }
     let wal_bytes:i64=if main_bytes.is_some() { storage_file("${cfg.db}-wal") ?? 0 } else { 0 }
@@ -158,20 +432,41 @@ priv fn database_usage(tx:sql.Tx,cfg:Settings,project:str) -> DatabaseUsage need
     let active_pages=std.num.max<i64>(0,page_count-freelist_pages)
     let reusable_bytes=freelist_pages*page_size
     let active_bytes=active_pages*page_size
-    let inst=signal_totals(tx,"")?
-    let proj=signal_totals(tx,project)?
     DatabaseUsage {
         ephemeral, main_bytes, journal_bytes, wal_bytes, shm_bytes, rollback_journal_bytes,
         total_bytes, page_size, page_count, freelist_pages, reusable_bytes, active_bytes,
-        journal_mode, instance_signals:inst.rows, instance_signal_payload_bytes:inst.bytes,
-        project_signal_payload_bytes:proj.bytes,
+        journal_mode, instance_signals:sig.inst_rows, instance_signal_payload_bytes:sig.inst_payload_bytes,
+        project_signal_payload_bytes:sig.proj_payload_bytes,
     }
 }
 
-priv fn media_breakdown(tx:sql.Tx,project:str) -> MediaBreakdown needs { sql.Db } fails { sql.Error } {
-    tx.query_one<MediaBreakdown>(sql"""
+priv fn empty_media_breakdown() -> MediaBreakdown {
+    MediaBreakdown {
+        files:0, bytes:0, video_files:0, video_bytes:0, image_files:0, image_bytes:0,
+        other_files:0, other_bytes:0, referenced_files:0, referenced_bytes:0,
+        unreferenced_files:0, unreferenced_bytes:0, incomplete_files:0, incomplete_bytes:0,
+        retired_files:0, retired_bytes:0,
+    }
+}
+
+priv fn add_media_breakdown(a:MediaBreakdown,r:ScopedMediaBreakdown) -> MediaBreakdown {
+    MediaBreakdown {
+        files:a.files+r.files, bytes:a.bytes+r.bytes,
+        video_files:a.video_files+r.video_files, video_bytes:a.video_bytes+r.video_bytes,
+        image_files:a.image_files+r.image_files, image_bytes:a.image_bytes+r.image_bytes,
+        other_files:a.other_files+r.other_files, other_bytes:a.other_bytes+r.other_bytes,
+        referenced_files:a.referenced_files+r.referenced_files, referenced_bytes:a.referenced_bytes+r.referenced_bytes,
+        unreferenced_files:a.unreferenced_files+r.unreferenced_files, unreferenced_bytes:a.unreferenced_bytes+r.unreferenced_bytes,
+        incomplete_files:a.incomplete_files+r.incomplete_files, incomplete_bytes:a.incomplete_bytes+r.incomplete_bytes,
+        retired_files:a.retired_files+r.retired_files, retired_bytes:a.retired_bytes+r.retired_bytes,
+    }
+}
+
+priv fn media_breakdown_pair(tx:sql.Tx,project:str) -> (MediaBreakdown,MediaBreakdown) needs { sql.Db } fails { sql.Error } {
+    let rows=tx.query_as<ScopedMediaBreakdown>(sql"""
         WITH scoped AS (
-            SELECT a.id,a.reference,a.project,a.mime,a.total_bytes,a.stored_bytes,a.retired,
+            SELECT CASE WHEN a.project=$project THEN 1 ELSE 0 END AS in_project,
+                a.mime,a.total_bytes,a.stored_bytes,a.retired,
                 CASE WHEN EXISTS (
                     SELECT 1 FROM posts p
                     WHERE p.project=a.project
@@ -188,9 +483,9 @@ priv fn media_breakdown(tx:sql.Tx,project:str) -> MediaBreakdown needs { sql.Db 
                         AND (y.asset=a.reference OR y.asset=a.id)
                 ) THEN 1 ELSE 0 END AS is_referenced
             FROM assets a
-            WHERE $project='' OR a.project=$project
         )
         SELECT
+            in_project,
             count(*) FILTER (WHERE retired=0) AS files,
             coalesce(sum(stored_bytes) FILTER (WHERE retired=0),0) AS bytes,
             count(*) FILTER (WHERE retired=0 AND mime LIKE 'video/%') AS video_files,
@@ -208,103 +503,153 @@ priv fn media_breakdown(tx:sql.Tx,project:str) -> MediaBreakdown needs { sql.Db 
             count(*) FILTER (WHERE retired=1) AS retired_files,
             coalesce(sum(stored_bytes) FILTER (WHERE retired=1),0) AS retired_bytes
         FROM scoped
+        GROUP BY in_project
         """)?
+    let inst=empty_media_breakdown()
+    let proj=empty_media_breakdown()
+    for r in rows {
+        inst=add_media_breakdown(inst,r)
+        if r.in_project==1 { proj=add_media_breakdown(proj,r) }
+    }
+    (inst,proj)
 }
 
 priv fn stored_assets_from(m:MediaBreakdown) -> StoredAssets {
     StoredAssets { files:m.files+m.retired_files, bytes:m.bytes+m.retired_bytes, incomplete:m.incomplete_files }
 }
 
-priv fn queue_counts(tx:sql.Tx,project:str) -> StorageQueueCounts needs { sql.Db } fails { sql.Error } {
-    let posts=tx.query_one<PostQueueRow>(sql"""
+priv fn fold_scoped_counts(rows:Vec<ScopedCountRow>) -> (i64,i64) {
+    let proj:i64=0
+    let inst:i64=0
+    for r in rows {
+        inst+=r.total
+        if r.in_project==1 { proj+=r.total }
+    }
+    (proj,inst)
+}
+
+priv fn queue_counts_pair(tx:sql.Tx,project:str) -> (StorageQueueCounts,StorageQueueCounts) needs { sql.Db } fails { sql.Error } {
+    let post_rows=tx.query_as<ScopedPostQueueRow>(sql"""
         SELECT
+            CASE WHEN project=$project THEN 1 ELSE 0 END AS in_project,
             count(*) FILTER (WHERE state='draft') AS drafts,
             count(*) FILTER (WHERE state IN ('queued','retry','waiting_parent','sending','processing','awaiting_creator','uncertain')) AS queued,
             count(*) FILTER (WHERE state='failed') AS failed,
             count(*) FILTER (WHERE state IN ('sent','simulated','cancelled','unpublished')) AS completed,
             coalesce(sum(length(CAST(body AS BLOB))+length(CAST(media AS BLOB))+length(CAST(note AS BLOB))+length(CAST(target AS BLOB))+64),0) AS payload_bytes
-        FROM posts WHERE $project='' OR project=$project
+        FROM posts GROUP BY 1
         """)?
-    let pending_live_changes=tx.scalar<i64>(sql"""
-        SELECT count(*) FROM live_changes
-        WHERE ($project='' OR project=$project) AND state IN ('pending','sending','uncertain')
-        """)?
-    let pending_incident_notices=tx.scalar<i64>(sql"""
-        SELECT count(*) FROM notices n JOIN incidents i ON i.id=n.incident_id
-        WHERE ($project='' OR i.project=$project) AND n.state IN ('pending','sending','uncertain')
-        """)?
-    let pending_routed=tx.scalar<i64>(sql"""
-        SELECT count(*) FROM routed_notices
-        WHERE ($project='' OR project=$project) AND state IN ('pending','sending','uncertain')
-        """)?
-    let pending_social=tx.scalar<i64>(sql"""
-        SELECT count(*) FROM social_notices
-        WHERE ($project='' OR project=$project) AND state IN ('pending','sending','uncertain')
-        """)?
-    let pending_digests=tx.scalar<i64>(sql"""
-        SELECT count(*) FROM digest_notices
-        WHERE ($project='' OR project=$project) AND state IN ('pending','sending','uncertain')
-        """)?
-    let pending_errors=tx.scalar<i64>(sql"""
-        SELECT count(*) FROM error_notices
-        WHERE ($project='' OR project=$project) AND state IN ('pending','sending','uncertain')
-        """)?
-    let pending_notices=pending_incident_notices+pending_routed+pending_social+pending_digests+pending_errors
-    let pending_youtube_deliveries=tx.scalar<i64>(sql"""
-        SELECT count(*) FROM youtube_deliveries
-        WHERE ($project='' OR project=$project) AND state IN ('pending','sending','uncertain')
-        """)?
-    let active_threads=tx.scalar<i64>(sql"""
-        SELECT count(*) FROM post_threads
-        WHERE ($project='' OR project=$project) AND state IN ('draft','queued','sending','paused')
-        """)?
-    let delivery_receipts=tx.scalar<i64>(sql"""
-        SELECT count(*) FROM delivery_receipts
-        WHERE $project='' OR project=$project
-        """)?
-    let total_queued_work=posts.queued+pending_live_changes+pending_notices+pending_youtube_deliveries
-    StorageQueueCounts {
-        draft_posts:posts.drafts, queued_posts:posts.queued, failed_posts:posts.failed,
-        completed_posts:posts.completed, pending_live_changes, pending_notices,
-        pending_youtube_deliveries, active_threads, delivery_receipts, total_queued_work,
-        posts_payload_bytes:posts.payload_bytes,
+    let proj=StorageQueueCounts {
+        draft_posts:0, queued_posts:0, failed_posts:0, completed_posts:0,
+        pending_live_changes:0, pending_notices:0, pending_youtube_deliveries:0,
+        active_threads:0, delivery_receipts:0, total_queued_work:0, posts_payload_bytes:0,
     }
+    let inst=StorageQueueCounts {
+        draft_posts:0, queued_posts:0, failed_posts:0, completed_posts:0,
+        pending_live_changes:0, pending_notices:0, pending_youtube_deliveries:0,
+        active_threads:0, delivery_receipts:0, total_queued_work:0, posts_payload_bytes:0,
+    }
+    for r in post_rows {
+        inst.draft_posts+=r.drafts; inst.queued_posts+=r.queued; inst.failed_posts+=r.failed
+        inst.completed_posts+=r.completed; inst.posts_payload_bytes+=r.payload_bytes
+        if r.in_project==1 {
+            proj.draft_posts+=r.drafts; proj.queued_posts+=r.queued; proj.failed_posts+=r.failed
+            proj.completed_posts+=r.completed; proj.posts_payload_bytes+=r.payload_bytes
+        }
+    }
+    let (p_live,i_live)=fold_scoped_counts(tx.query_as<ScopedCountRow>(sql"""
+        SELECT CASE WHEN project=$project THEN 1 ELSE 0 END AS in_project, count(*) AS total
+        FROM live_changes WHERE state IN ('pending','sending','uncertain') GROUP BY 1
+        """)?)
+    let (p_inc,i_inc)=fold_scoped_counts(tx.query_as<ScopedCountRow>(sql"""
+        SELECT CASE WHEN i.project=$project THEN 1 ELSE 0 END AS in_project, count(*) AS total
+        FROM notices n JOIN incidents i ON i.id=n.incident_id
+        WHERE n.state IN ('pending','sending','uncertain') GROUP BY 1
+        """)?)
+    let (p_rt,i_rt)=fold_scoped_counts(tx.query_as<ScopedCountRow>(sql"""
+        SELECT CASE WHEN project=$project THEN 1 ELSE 0 END AS in_project, count(*) AS total
+        FROM routed_notices WHERE state IN ('pending','sending','uncertain') GROUP BY 1
+        """)?)
+    let (p_soc,i_soc)=fold_scoped_counts(tx.query_as<ScopedCountRow>(sql"""
+        SELECT CASE WHEN project=$project THEN 1 ELSE 0 END AS in_project, count(*) AS total
+        FROM social_notices WHERE state IN ('pending','sending','uncertain') GROUP BY 1
+        """)?)
+    let (p_dig,i_dig)=fold_scoped_counts(tx.query_as<ScopedCountRow>(sql"""
+        SELECT CASE WHEN project=$project THEN 1 ELSE 0 END AS in_project, count(*) AS total
+        FROM digest_notices WHERE state IN ('pending','sending','uncertain') GROUP BY 1
+        """)?)
+    let (p_err,i_err)=fold_scoped_counts(tx.query_as<ScopedCountRow>(sql"""
+        SELECT CASE WHEN project=$project THEN 1 ELSE 0 END AS in_project, count(*) AS total
+        FROM error_notices WHERE state IN ('pending','sending','uncertain') GROUP BY 1
+        """)?)
+    let (p_yt,i_yt)=fold_scoped_counts(tx.query_as<ScopedCountRow>(sql"""
+        SELECT CASE WHEN project=$project THEN 1 ELSE 0 END AS in_project, count(*) AS total
+        FROM youtube_deliveries WHERE state IN ('pending','sending','uncertain') GROUP BY 1
+        """)?)
+    let (p_thr,i_thr)=fold_scoped_counts(tx.query_as<ScopedCountRow>(sql"""
+        SELECT CASE WHEN project=$project THEN 1 ELSE 0 END AS in_project, count(*) AS total
+        FROM post_threads WHERE state IN ('draft','queued','sending','paused') GROUP BY 1
+        """)?)
+    let (p_rec,i_rec)=fold_scoped_counts(tx.query_as<ScopedCountRow>(sql"""
+        SELECT CASE WHEN project=$project THEN 1 ELSE 0 END AS in_project, count(*) AS total
+        FROM delivery_receipts GROUP BY 1
+        """)?)
+    proj.pending_live_changes=p_live
+    proj.pending_notices=p_inc+p_rt+p_soc+p_dig+p_err
+    proj.pending_youtube_deliveries=p_yt
+    proj.active_threads=p_thr
+    proj.delivery_receipts=p_rec
+    proj.total_queued_work=proj.queued_posts+proj.pending_live_changes+proj.pending_notices+proj.pending_youtube_deliveries
+    inst.pending_live_changes=i_live
+    inst.pending_notices=i_inc+i_rt+i_soc+i_dig+i_err
+    inst.pending_youtube_deliveries=i_yt
+    inst.active_threads=i_thr
+    inst.delivery_receipts=i_rec
+    inst.total_queued_work=inst.queued_posts+inst.pending_live_changes+inst.pending_notices+inst.pending_youtube_deliveries
+    (proj,inst)
 }
 
 priv fn storage_stats(cfg:Settings,project:str,w:Window,limit:i64,preview_days:i64=0,at_ms:i64=0) -> StorageStats
-    needs { sql.Db,std.sys.Fs } fails { sql.Error } {
+    needs { sql.Db,std.sys.Fs,Transport,std.sys.Random } fails { sql.Error,Invalid } {
     let target_days=if preview_days>0 { preview_days } else { cfg.retention }
     let eval_ms=if at_ms>0 { at_ms } else { std.num.max<i64>(0,w.end-1) }
+    let jobs=resolve_job_status(cfg)?
     let disk_media=media_disk_bytes(cfg)
     sql.tx_with(.ReadOnly,{ mut tx =>
-        let database=database_usage(tx,cfg,project)?
-        let inst_media=media_breakdown(tx,"")?
-        let proj_media=media_breakdown(tx,project)?
+        let sig=scan_signals_snapshot(tx,project,w,target_days,eval_ms)?
+        let database=database_usage(tx,cfg,sig)
+        let (inst_media,proj_media)=media_breakdown_pair(tx,project)?
         let instance_media=stored_assets_from(inst_media)
         let project_media=stored_assets_from(proj_media)
         let media=MediaUsage { instance:inst_media, project:proj_media, instance_disk_bytes:disk_media }
+        let (proj_q,inst_q)=queue_counts_pair(tx,project)?
         let queue=QueueUsage {
-            project:queue_counts(tx,project)?,
-            instance:queue_counts(tx,"")?,
-            jobs_paused:cfg.jobs_paused,
+            project:proj_q,
+            instance:inst_q,
+            jobs_paused:jobs.jobs_paused,
             restore_hold:cfg.restore_hold,
+            collector_running:jobs.collector_running,
+            collector_state:jobs.collector_state.clone(),
+            collector_jobs_paused:jobs.collector_jobs_paused,
+            caller_jobs_paused:jobs.caller_jobs_paused,
+            jobs_setting_mismatch:jobs.jobs_setting_mismatch,
+            jobs_status_note:jobs.jobs_status_note.clone(),
         }
-        let retained=tx.scalar<i64>(sql"SELECT count(*) FROM signals WHERE project=$project")?
-        let oldest=tx.scalar_opt<i64>(sql"SELECT min(at_ms) FROM signals WHERE project=$project")?
-        let period=sql"project=$project AND at_ms>=${w.start} AND at_ms<${w.end}"
-        let in_window=tx.scalar<i64>(sql"SELECT count(*) FROM signals WHERE $period")?
-        let rows=tx.query_as<SignalUsage>(sql"""
-            SELECT kind,source,count(*) AS rows,min(at_ms) AS first_ms,max(at_ms) AS last_ms
-            FROM signals WHERE $period GROUP BY kind,source ORDER BY 3 DESC,source,kind LIMIT ${limit+1}
-            """)?
-        let forecast=storage_forecast(tx,database,media,queue,project,w,target_days)?
-        let retention_preview=storage_retention_preview(tx,cfg,project,target_days,eval_ms,media,queue,forecast.observed_window.db_overhead_multiplier,forecast.uncertainty_pct)?
+        let rows:Vec<SignalUsage> = if sig.proj_win_rows==0 { [] } else {
+            tx.query_as<SignalUsage>(sql"""
+                SELECT kind,source,count(*) AS rows,min(at_ms) AS first_ms,max(at_ms) AS last_ms
+                FROM signals WHERE project=$project AND at_ms>=${w.start} AND at_ms<${w.end}
+                GROUP BY kind,source ORDER BY 3 DESC,source,kind LIMIT ${limit+1}
+                """)?
+        }
+        let forecast=storage_forecast(tx,sig,database,media,queue,w,target_days)?
+        let retention_preview=storage_retention_preview(tx,cfg,sig,project,target_days,eval_ms,media,queue,forecast.observed_window.db_overhead_multiplier,forecast.uncertainty_pct)?
         let max=limit.to_u64()
         StorageStats {
             project:project.clone(), window:w, retention_days:cfg.retention,
             database_bytes:database.main_bytes, sidecar_bytes:database.journal_bytes,
             instance_media, project_media,
-            retained_signals:retained, oldest_ms:oldest, signals_in_window:in_window,
+            retained_signals:sig.proj_rows, oldest_ms:sig.proj_oldest_ms, signals_in_window:sig.proj_win_rows,
             busiest:rows.slice(0,std.num.min<u64>(rows.len(),max)), truncated:rows.len()>max,
             database, media, queue, forecast, retention_preview,
         }
