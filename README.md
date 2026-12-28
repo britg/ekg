@@ -104,6 +104,25 @@ Run `ekg audit --project shop --range 24h`, ask for `ekg_audit_setup` or open **
 - Review common identity keys on up to 2,000 recent records with attributes up to 8 KiB. This limited check cannot establish that telemetry is free of personal information.
 - Investigate campaigns with clicks and no tagged page view. Bots, consent, missing campaign tags and disabled scripts can all contribute.
 
+### Filter incoming data
+
+Open **Reliability → Ingest rules** or preview a change with your agent. Dropping a noisy endpoint can alter request counts, SLOs and alerts. Always review the scope, affected count, protected failures and sample limit before enabling a rule.
+
+```sh
+ekg ingest preview --project shop --action drop --kind span --source api --signal-name 'GET /healthz'
+ekg ingest preview --project shop --action redact --attr-key user.email
+ekg ingest preview --project shop --action redact --kind log --source payments --redact-field name
+ekg ingest rules --project shop
+```
+
+After approval, use `ekg ingest add` with the same filters and `--confirm`. Leave off the preview range. Use `ekg ingest change --id ID --action pause|resume|delete --confirm` with the correct project and one action. Re-adding a paused rule leaves it paused. A project can store 32 rules. Each rule keeps its own match counters, so overlapping scopes can count the same record.
+
+- Rules affect future OTLP signals, website capture, `/api/events` and `ekg_record_signal`. The preview inspects up to 10,000 recent stored candidates. Previously dropped data is unavailable. Internal measurements such as link counters can appear in history but are outside the incoming filter.
+- Drop uses an exact kind and signal name, optionally scoped to one source. Failures marked by severity, OTLP error status or an HTTP response status of at least 400 are kept.
+- Redaction masks literal attribute keys, ignoring case, including nested objects, OTLP key and value pairs, and complete JSON log bodies. To scrub unstructured log text, choose `--kind log --redact-field name`. Use `--redact-field session_id` or `--redact-field campaign` for those indexed fields. Filters and counters are visible to readers. Keep secrets and personal values out of the rule definition itself.
+- `/api/events` returns counts for stored (`accepted`), `dropped`, `redacted` and `protected` rows. OTLP keeps its normal success response. Browser rate limits still cover discarded events.
+- Pausing or deleting a rule can admit previously masked data. A new rule leaves history unchanged. Remove sensitive data before export wherever possible.
+
 ## Connect a website
 
 In **Web analytics**, register an exact origin you control, or use the setup MCP profile. For a deployed site, point `EKG_ORIGIN` at the collector’s public HTTPS origin. Use a distinct public code for each site. Choose storage after reviewing the site’s privacy requirements.

@@ -1,0 +1,104 @@
+namespace ekg
+
+@derive(sql.Row,std.Json)
+priv struct IngestRule {
+    id:i64=0,project:str,action:str,kind:str,source:str,signal_name:str,attr_key:str,redact_field:str,
+    active:i64=1,created_ms:i64=0,matched:i64=0,affected:i64=0,protected:i64=0,last_match_ms:i64=0,
+}
+
+@derive(std.Json)
+priv struct IngestPreview {
+    rule:IngestRule,window:Window,sampled:i64=0,truncated:bool=false,matched:i64=0,affected:i64=0,
+    errors_matched:i64=0,protected:i64=0,
+    note:str="Examines up to 10000 recent stored candidates. Existing rules or retention can hide past matches. A rule affects future imports only. Errors and HTTP failures are protected from drops.",
+}
+
+priv fn define_ingest_rule(project:str,v:std.json.Value) -> IngestRule fails { Invalid } {
+    let r=IngestRule {project:project.clone(),action:get(v,"action"),kind:get(v,"kind"),source:get(v,"source"),
+        signal_name:get(v,"signal_name"),attr_key:lower(get(v,"attr_key").trim()),redact_field:get(v,"redact_field")}
+    if !r.kind.is_empty() && !names("span log metric event pageview click deploy heartbeat social").contains(r.kind) {
+        fail Invalid {reason:"Choose a supported incoming signal kind"}
+    }
+    if !no_lines(r.signal_name) || !no_lines(r.source) || r.signal_name.len()>256 || r.source.len()>256 ||
+        r.signal_name.trim()!=r.signal_name || r.source.trim()!=r.source {
+        fail Invalid {reason:"Use exact, single-line source and signal name filters up to 256 bytes"}
+    }
+    if r.action=="drop" {
+        if !names("span log metric event pageview click").contains(r.kind) || r.signal_name.is_empty() ||
+            !r.attr_key.is_empty() || !r.redact_field.is_empty() {
+            fail Invalid {reason:"Drop requires kind and an exact signal_name. Optionally limit the source. Omit redaction fields."}
+        }
+    } else if r.action=="redact" {
+        if r.attr_key.is_empty()==r.redact_field.is_empty() || !r.attr_key.is_empty() && !allowed_key(r.attr_key) {
+            fail Invalid {reason:"Choose one exact attribute key or one signal field to redact"}
+        }
+        if !r.redact_field.is_empty() && !names("name session_id campaign").contains(r.redact_field) {
+            fail Invalid {reason:"Use name, session_id or campaign as the signal field"}
+        }
+        if r.redact_field=="name" && r.kind.is_empty() { fail Invalid {reason:"Limit signal name redaction to a kind such as log"} }
+    } else { fail Invalid {reason:"Choose drop or redact"} }
+    r
+}
+
+priv fn ingest_rules(project:str) -> Vec<IngestRule> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM ingest_rules WHERE project=$project ORDER BY id".query_as<IngestRule>()?
+}
+
+priv fn add_ingest_rule(r:IngestRule,t:i64) -> IngestRule needs { sql.Db } fails { sql.Error,Invalid } {
+    sql.tx_write({ mut tx =>
+        let match_rule=sql"""
+            project=${r.project} AND action=${r.action} AND kind=${r.kind} AND source=${r.source}
+              AND signal_name=${r.signal_name} AND attr_key=${r.attr_key} AND redact_field=${r.redact_field}
+            """
+        let existing=tx.query_opt<IngestRule>(sql"SELECT * FROM ingest_rules WHERE $match_rule")?
+        if existing is .Some(saved) { return saved }
+        if tx.scalar<i64>(sql"SELECT count(*) FROM ingest_rules WHERE project=${r.project}")?>=32 {
+            fail Invalid {reason:"At most 32 ingest rules per project. Remove unused rules first."}
+        }
+        tx.returning_one<IngestRule>(sql"""
+            INSERT INTO ingest_rules(project,action,kind,source,signal_name,attr_key,redact_field,created_ms)
+            VALUES(${r.project},${r.action},${r.kind},${r.source},${r.signal_name},${r.attr_key},${r.redact_field},$t)
+            RETURNING *
+            """)?
+    })?
+}
+
+priv fn change_ingest_rule(project:str,id:i64,action:str) -> str needs { sql.Db } fails { sql.Error,Invalid } {
+    if !names("pause resume delete").contains(action) { fail Invalid {reason:"Use pause, resume or delete"} }
+    let active:i64=if action=="resume" { 1 } else { 0 }
+    let n=if action=="delete" { sql"DELETE FROM ingest_rules WHERE project=$project AND id=$id".exec()? }
+        else { sql"UPDATE ingest_rules SET active=$active WHERE project=$project AND id=$id".exec()? }
+    if n!=1 { fail Invalid {reason:"No such ingest rule in this project"} }
+    r#"{"ok":true}"#
+}
+
+priv fn ingest_preview(r:IngestRule,w:Window) -> IngestPreview needs { sql.Db } fails { sql.Error } {
+    let report=IngestPreview {rule:r.clone(),window:w}
+    let filter=Filter {project:r.project.clone(),kind:r.kind.clone(),source:r.source.clone(),name:r.signal_name.clone(),
+        start:w.start,end:w.end-1}
+    let condition=signal_where(filter)
+    let before:i64=9223372036854775807
+    sql.tx({ mut tx =>
+        while true {
+            let rows=tx.query_as<Signal>(sql"""
+                SELECT * FROM signals WHERE $condition AND id<$before
+                  AND kind IN ('span','log','metric','event','pageview','click','deploy','heartbeat','social')
+                ORDER BY id DESC LIMIT 128
+                """)?
+            for row in rows {
+                if report.sampled>=10000 { report.truncated=true; return }
+                report.sampled+=1
+                let error=preserve_signal(row)
+                let copy=row.clone()
+                if r.action=="redact" && !redact_signal(mut copy,r) { continue }
+                report.matched+=1
+                if error { report.errors_matched+=1 }
+                if error && r.action=="drop" { report.protected+=1 }
+                else { report.affected+=1 }
+            }
+            if rows.len()<128 { break }
+            before=rows[rows.len()-1].id
+        }
+    })?
+    report
+}

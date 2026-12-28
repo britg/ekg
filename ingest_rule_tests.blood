@@ -1,0 +1,86 @@
+namespace ekg
+
+test "ingest preview counts candidates across pages, protects failures and only affects future rows of the selected project" {
+    let cfg=Settings {project:"shop"}
+    provide {std.sys.Host,sql.sqlite.Memory,FakePublisher} {
+        migrate()?
+        let t=now()
+        let d=std.json.Value.parse(r#"{"action":"drop","kind":"span","source":"api","signal_name":"GET /healthz"}"#)?
+        let rule=define_ingest_rule("shop",d)?
+        assert !run_command(cfg,"ingest_rule_add",d,false).ok
+        let confirmed=std.json.Value.parse(r#"{"action":"drop","kind":"span","source":"api","signal_name":"GET /healthz","confirm":true}"#)?
+        assert !run_command(cfg,"ingest_rule_add",confirmed,true).ok
+        let normal=Signal {project:"shop",kind:"span",source:"api",at_ms:t,name:"GET /healthz"}
+        let batch:Vec<Signal> = []
+        for _ in 0..131 { batch.push(normal.clone()) }
+        batch.push(Signal {level:"error",..normal.clone()})
+        batch.push(Signal {attrs:r#"{"http.response.status_code":404}"#,..normal.clone()})
+        batch.push(Signal {source:"other-api",..normal.clone()})
+        record(batch,t)?
+        let preview=ingest_preview(rule,window("24h",t+1))?
+        assert preview.affected==131 && preview.matched==133 && preview.protected==2 && preview.errors_matched==2
+        assert ingest_rules("shop")?.is_empty()
+        assert run_command(cfg,"ingest_rule_add",confirmed,false).ok
+        let saved=add_ingest_rule(rule,t)?
+        assert ingest_rules("shop")?.len()==1
+        let result=receive_signals("shop",batch,t+1)?
+        assert result.accepted==3 && result.dropped==131 && result.protected==2
+        assert sql"SELECT count(*) FROM signals WHERE project='shop'".scalar<i64>()?==137
+        let current=ingest_rules("shop")?[0]
+        assert current.affected==131 && current.matched==133 && current.protected==2 && current.last_match_ms==t+1
+        let other=Signal {project:"other",..normal.clone()}
+        assert receive_signals("other",[other],t)?.accepted==1
+        let foreign:Option<str> = try change_ingest_rule("other",current.id,"pause")
+        assert foreign.is_none()
+        let _=change_ingest_rule("shop",saved.id,"pause")?
+        assert add_ingest_rule(rule,t)?.active==0
+        assert receive_signals("shop",[normal.clone()],t)?.accepted==1
+        let _=change_ingest_rule("shop",saved.id,"resume")?
+        assert receive_signals("shop",[normal.clone()],t)?.dropped==1
+        let _=change_ingest_rule("shop",saved.id,"delete")?
+        assert receive_signals("shop",[normal.clone()],t)?.accepted==1
+    }
+}
+
+test "custom redaction handles nested objects, OTLP key-value lists, structured logs, derived columns and browser events" {
+    let cfg=Settings {project:"shop",owner_key:"owner",ingest_key:"writer"}
+    provide {std.sys.Host,sql.sqlite.Memory,FakePublisher,App(cfg)} {
+        migrate()?
+        let t=now()
+        for key in ["user.email","session.id","page.path","service.name"] {
+            let input=std.json.Value.parse("{\"action\":\"redact\",\"attr_key\":${j(key)}}")?
+            let _=add_ingest_rule(define_ingest_rule("shop",input)?,t)?
+        }
+        let mask=std.json.Value.parse(r#"{"action":"redact","redact_field":"campaign","kind":"pageview"}"#)?
+        let _=add_ingest_rule(define_ingest_rule("shop",mask)?,t)?
+        let headers="Authorization: Bearer writer"
+        let payload=r#"[{"kind":"log","name":"{\"user.email\":\"private-log\",\"ok\":true}","attrs":{"nested":[{"User.Email":"private-email"}],"area":"safe","token":"private-key"}},{"kind":"log","name":"test","attrs":{"user.email":"private-param"}}]"#
+        let received=http.call(.Post,"/api/events",headers,payload)
+        assert received.status==202 && response_text(received).contains("\"redacted\":2")
+        let otlp=r#"{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"private-source"}}]},"scopeSpans":[{"spans":[{"traceId":"ffa49233556677889900112233445566","spanId":"aabbccdd11223344","name":"GET /","startTimeUnixNano":"1800000000000000000","endTimeUnixNano":"1800000000025000000","attributes":[{"key":"session.id","value":{"stringValue":"private-sid"}}],"events":[{"attributes":[{"key":"USER.EMAIL","value":{"stringValue":"private-nested"}}]}]}]}]}]}"#
+        assert http.call(.Post,"/v1/traces",headers,otlp).status==200
+        let site=std.json.Value.parse(r#"{"origin":"https://www.example","code":"web"}"#)?
+        let _=browser_add(cfg,"shop",site,t)?
+        let page=r#"{"kind":"pageview","path":"/private-path","campaign":"private-source","session":"0123456789abcdef0123456789abcdef"}"#
+        assert http.call(.Post,"/b/web/events","Origin: https://www.example\r\nContent-Type: text/plain","{\"events\":[$page]}").status==204
+        let agent=std.json.Value.parse(r#"{"kind":"event","name":"test","attrs":{"user.email":"private-agent"}}"#)?
+        assert run_command(cfg,"record_signal",agent,false).ok
+        let rows=search(Filter {project:"shop"})?
+        assert rows.len()==5
+        let all=std.json.encode(rows)
+        assert !all.contains("private-") && all.contains("safe") && all.contains("[redacted]")
+        assert sql"SELECT count(*) FROM ingest_activity WHERE source='private-source'".scalar<i64>()?==0
+        assert sql"SELECT count(*) FROM signal_groups WHERE label LIKE '%private-%'".scalar<i64>()?==0
+        assert sql"SELECT count(*) FROM signals WHERE kind='span' AND source='[redacted]' AND session_id=''".scalar<i64>()?==1
+    }
+}
+
+test "ambiguous or overly broad ingest rules fail before saving" {
+    for raw in [r#"{"action":"drop"}"#,r#"{"action":"drop","kind":"span"}"#,
+        r#"{"action":"drop","kind":"heartbeat","signal_name":"hourly"}"#,
+        r#"{"action":"redact","redact_field":"name"}"#,
+        r#"{"action":"redact","attr_key":"area","redact_field":"campaign"}"#,
+        r#"{"action":"unknown","kind":"span","signal_name":"GET /"}"#] {
+        assert (try define_ingest_rule("shop",std.json.Value.parse(raw)?)).is_err()
+    }
+}
