@@ -1,0 +1,88 @@
+"""Send a real trace, ask a reader agent about it, then deliver a reviewed post locally."""
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.request import ProxyHandler, Request, build_opener
+
+
+class Destination(BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.server.received.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b'{"id":"receipt-1"}')
+
+
+def interrupted(signum, frame):
+    raise SystemExit(128 + signum)
+
+
+signal.signal(signal.SIGTERM, interrupted)
+signal.signal(signal.SIGHUP, interrupted)
+binary = shutil.which(os.getenv("EKG_TEST_BINARY", "./ekg"))
+if not binary:
+    raise SystemExit("Build ekg or set EKG_TEST_BINARY first.")
+with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destination) as site:
+    site.received = []
+    site.timeout = 15
+    destination = {"id": "news", "network": "webhook", "base": f"http://127.0.0.1:{site.server_port}"}
+    env = dict(PATH=os.environ["PATH"], HOME=home, EKG_HOME=home, EKG_PROJECT="shop",
+               EKG_LISTEN="127.0.0.1", EKG_PORT=os.getenv("EKG_TEST_PORT", "19675"),
+               EKG_ACCOUNTS=json.dumps([destination]))
+
+    def run(*args, stdin=None):
+        return subprocess.check_output([binary, *args], env=env, input=stdin, text=True, timeout=20).strip()
+
+    try:
+        run("up", "--json")
+        now = time.time_ns()
+        span = {"traceId": "abc12345" * 4, "spanId": "def67890" * 2, "kind": 2, "name": "GET /shop",
+                "startTimeUnixNano": str(now - 10_000_000), "endTimeUnixNano": str(now)}
+        payload = {"resourceSpans": [{"scopeSpans": [{"spans": [span]}]}]}
+        headers = {"Authorization": "Bearer " + run("key", "ingest"), "Content-Type": "application/json"}
+        request = Request(f"http://127.0.0.1:{env['EKG_PORT']}/v1/traces", json.dumps(payload).encode(), headers)
+        with build_opener(ProxyHandler({})).open(request, timeout=5) as response:
+            assert response.status == 200
+
+        messages = [
+            {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18",
+             "capabilities": {}, "clientInfo": {"name": "shop", "version": "1"}}},
+            {"method": "notifications/initialized"},
+            {"id": 2, "method": "tools/call", "params": {"name": "ekg_diagnose", "arguments": {"project": "shop"}}},
+            {"id": 3, "method": "tools/list"},
+        ]
+        stdin = "".join(json.dumps({"jsonrpc": "2.0", **msg}) + "\n" for msg in messages)
+        replies = run("mcp", "--profile", "pulse", "--read-only", stdin=stdin)
+        results = {r["id"]: r["result"] for r in map(json.loads, replies.splitlines()) if "id" in r}
+        assert json.loads(results[2]["content"][0]["text"])["requests"] == 1
+        assert "ekg_post_enqueue" not in {tool["name"] for tool in results[3]["tools"]}
+
+        due = str(int(time.time() * 1000) + 2500)
+        post = ["--targets", "news", "--text", "The shop is open", "--due-ms", due]
+        review = json.loads(run("post", "preview", *post))["items"][0]
+        assert not json.loads(run("posts"))["items"]
+        send = ["post", "enqueue", *post, "--review-token", review["review_token"],
+                "--idempotency-key", "shop-opening", "--confirm"]
+        first = json.loads(run(*send))["items"][0]
+        assert json.loads(run(*send))["items"][0]["id"] == first["id"]
+        site.handle_request()
+        assert [item["text"] for item in site.received] == ["The shop is open"]
+        deadline = time.monotonic() + 5
+        while True:
+            receipt, = json.loads(run("posts"))["items"]
+            if receipt["state"] == "sent" or time.monotonic() >= deadline:
+                break
+            time.sleep(0.1)
+        assert receipt["remote_id"] == "receipt-1" and receipt["attempts"] == 1
+        assert receipt["sent_ms"] >= int(due)
+        print("OTLP trace, read-only MCP diagnosis and scheduled delivery verified")
+    finally:
+        subprocess.run([binary, "down", "--json"], env=env, timeout=20,
+                       stdout=subprocess.DEVNULL, check=sys.exc_info()[0] is None)

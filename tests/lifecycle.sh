@@ -49,7 +49,7 @@ EKG_HOME="$tmp/other" "$binary" down --json | grep -q 'already_stopped'
 
 "$binary" start >"$tmp/log" 2>&1 &
 fg=$!
-curl -fsS --retry 8 --retry-connrefused --retry-delay 1 "http://127.0.0.1:$EKG_PORT/healthz" | grep -q ok
+curl -fs --retry 8 --retry-connrefused --retry-delay 1 "http://127.0.0.1:$EKG_PORT/healthz" | grep -q ok
 if "$binary" down --json >"$tmp/refusal"; then exit 1; fi
 "$binary" doctor --json | grep -q '"mode":"foreground"'
 echo "Collector lifecycle verified"
