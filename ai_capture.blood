@@ -2,6 +2,10 @@ namespace ekg
 
 // These exact numeric counters are not credentials. All other token keys stay masked.
 priv fn usage_counter(key:str) -> bool {
+    if !key.starts_with("gen_ai.") {
+        if key.starts_with("llm.") || key.starts_with("decision.") || key.starts_with("ai.") {return adapter_counter(lower(key))}
+        return false
+    }
     match key {
         "gen_ai.usage.input_tokens" | "gen_ai.usage.output_tokens" | "gen_ai.usage.prompt_tokens" |
         "gen_ai.usage.completion_tokens" | "gen_ai.usage.cache_read.input_tokens" |
@@ -17,6 +21,7 @@ priv fn token_count(value:std.json.Value) -> i64 {
 }
 
 priv fn ai_content(k:str) -> bool {
+    if adapter_content(k) {return true}
     if !k.starts_with("gen_ai.") {return false}
     k.starts_with("gen_ai.prompt.") || k.starts_with("gen_ai.completion.") || k.starts_with("gen_ai.tool.call.arguments.") ||
         k.starts_with("gen_ai.tool.call.result.") || k.starts_with("gen_ai.input.messages.") ||
@@ -35,15 +40,25 @@ priv fn ai_tag(data:std.json.Value,key:str) -> str {
     value.trim().clone()
 }
 
+priv fn ai_adapter_span(s:Signal) -> bool {
+    s.name.starts_with("ai.") || s.attrs.contains("\"ai.") || s.attrs.contains("\"openinference.") ||
+        s.attrs.contains("\"llm.") || s.attrs.contains("\"decision.") || s.attrs.contains("\"embedding.model_name\"") ||
+        s.attrs.contains("\"reranker.model_name\"")
+}
+
 priv fn save_ai(tx:sql.Tx,id:i64,s:Signal) needs {sql.Db} fails {sql.Error} {
     let v=std.json.Value.parse(s.attrs) ?? return
+    if ai_adapter_span(s) {v=ai_normalized(v,s.name)}
     let op=ai_tag(v,"gen_ai.operation.name")
+    // A tools/call RPC often accompanies an execute_tool span. Count the
+    // explicit operation here and the RPC separately in the MCP server view.
+    if op.is_empty() && !ai_tag(v,"mcp.method.name").is_empty() {return}
     let provider=first(ai_tag(v,"gen_ai.provider.name"),ai_tag(v,"gen_ai.system"))
     let model=first(ai_tag(v,"gen_ai.response.model"),ai_tag(v,"gen_ai.request.model"))
     let tool=ai_tag(v,"gen_ai.tool.name")
     let agent=ai_tag(v,"gen_ai.agent.name")
-    let raw=ai_tag(v,"gen_ai.conversation.id")
-    let conversation=if opaque_id(raw) {raw} else {""}
+    let raw=first(ai_tag(v,"gen_ai.conversation.id"),ai_tag(v,"session.id"))
+    let conversation=if opaque_id(raw) && !issue_is_secret_token(raw) && !raw.contains("://") {raw} else {""}
     let role=if op=="execute_tool" || !tool.is_empty() {"tool"}
         else if names("invoke_agent create_agent invoke_workflow plan").contains(op) {"agent"}
         else if !model.is_empty() || names("chat embeddings text_completion generate_content completion responses").contains(op) ||
@@ -67,12 +82,84 @@ priv fn save_ai(tx:sql.Tx,id:i64,s:Signal) needs {sql.Db} fails {sql.Error} {
         cost=decimal(v,"ekg.cost_usd",decimal(v,"gen_ai.usage.cost_usd",-1.0))
         if !std.f64.is_finite(cost) || cost<0.0 || cost>1.0e9 {cost= -1.0}
     }
-    let _=tx.exec(sql"""
+    let added=tx.exec(sql"""
         INSERT OR IGNORE INTO genai_spans(signal_id,project,at_ms,source,trace_id,span_id,role,operation,provider,model,tool,agent,conversation,
             inputs,outputs,cached,cache_write,reasoning,reported_usd)
         VALUES($id,${s.project},${s.at_ms},${s.source},${s.trace_id},${s.span_id},$role,$op,$provider,$model,$tool,$agent,$conversation,
             nullif($inputs,-1),nullif($outputs,-1),nullif($cached,-1),nullif($cache_write,-1),nullif($reasoning,-1),nullif($cost,-1.0))
         """)?
+    if added>0 && role=="model" && op=="embeddings" && !model.is_empty() && s.name=="embeddings $model" &&
+        !s.trace_id.is_empty() && !s.span_id.is_empty() && s.parent_id!=s.span_id {
+        detect_embedding_wrapper(tx,id,s,provider,model,inputs<0 && outputs<0 && cost<0.0)?
+    }
+    if added>0 && role=="model" && op=="chat" && provider=="openai" && !model.is_empty() &&
+        inputs>=0 && outputs>=0 && !s.trace_id.is_empty() && !s.span_id.is_empty() &&
+        s.parent_id!=s.span_id && ai_tag(v,"openinference.span.kind")=="LLM" {
+        detect_openinference_pair(tx,id,s,ai_tag(v,"otel.scope.name"),model,inputs,outputs)?
+    }
+}
+
+// Two instrumentors may observe the same request. Require the specific
+// SDK pair, a direct parent link and equal model and usage. Similar calls
+// in the same trace and retries with a new span ID still count separately.
+priv fn detect_openinference_pair(tx:sql.Tx,id:i64,s:Signal,scope:str,model:str,inputs:i64,outputs:i64)
+    needs {sql.Db} fails {sql.Error} {
+    let lc="openinference.instrumentation.langchain"
+    let sdk="openinference.instrumentation.openai"
+    let outer=scope==lc
+    if !outer && (scope!=sdk || s.parent_id.is_empty()) {return}
+    let relation=if outer {sql"x.parent_id=${s.span_id}"} else {sql"a.span_id=${s.parent_id}"}
+    let peer=if outer {sdk} else {lc}
+    let matched=tx.query_opt<Id>(sql"""
+        SELECT a.signal_id AS id FROM genai_spans a CROSS JOIN signals x ON x.id=a.signal_id
+        WHERE a.project=${s.project} AND a.source=${s.source} AND a.trace_id=${s.trace_id}
+          AND a.trace_id<>'' AND a.span_id<>'' AND $relation AND a.signal_id<>$id
+          AND a.model=$model AND a.provider='openai' AND a.operation='chat'
+          AND a.inputs=$inputs AND a.outputs=$outputs
+          AND json_extract(x.attrs,'$$."openinference.span.kind"')='LLM'
+          AND json_extract(x.attrs,'$$."otel.scope.name"')=$peer
+        ORDER BY a.signal_id LIMIT 1
+        """)? ?? return
+    let parent=if outer {id} else {matched.id}
+    let child=if outer {matched.id} else {id}
+    let _=tx.exec(sql"""
+        UPDATE genai_spans SET reported_usd=coalesce(reported_usd,
+            (SELECT reported_usd FROM genai_spans WHERE signal_id=$parent))
+        WHERE signal_id=$child AND reported_usd IS NULL
+        """)?
+    let _=tx.exec(sql"""
+        UPDATE genai_spans SET role='agent',operation='invoke_workflow',inputs=NULL,outputs=NULL,cached=NULL,
+            cache_write=NULL,reasoning=NULL,reported_usd=NULL WHERE signal_id=$parent
+        """)?
+}
+
+// Modern AI SDK emits identically named CLIENT spans for an embedding
+// operation and its provider calls. Keep standalone calls, even those
+// without usage. Fold only an unmetered parent with a matching child.
+// Either half of the pair can be exported first or in a later batch.
+priv fn detect_embedding_wrapper(tx:sql.Tx,id:i64,s:Signal,provider:str,model:str,unmetered:bool)
+    needs {sql.Db} fails {sql.Error} {
+    let pair=sql"""
+        FROM genai_spans a CROSS JOIN signals x ON x.id=a.signal_id
+        WHERE a.project=${s.project} AND a.source=${s.source} AND a.trace_id=${s.trace_id}
+          AND a.trace_id<>'' AND a.span_id<>'' AND a.provider=$provider AND a.model=$model
+          AND a.operation='embeddings' AND x.name=${s.name} AND a.signal_id<>$id
+        """
+    if !s.parent_id.is_empty() {
+        let parent=tx.query_opt<Id>(sql"""
+            SELECT a.signal_id AS id $pair AND a.span_id=${s.parent_id}
+            AND a.inputs IS NULL AND a.outputs IS NULL AND a.reported_usd IS NULL LIMIT 1
+            """)?
+        if parent is .Some(p) {
+            let _=tx.exec(sql"UPDATE genai_spans SET role='agent',operation='invoke_workflow' WHERE signal_id=${p.id}")?
+        }
+    }
+    if unmetered {
+        let child=tx.query_opt<Id>(sql"SELECT a.signal_id AS id $pair AND x.parent_id=${s.span_id} LIMIT 1")?
+        if child.is_some() {
+            let _=tx.exec(sql"UPDATE genai_spans SET role='agent',operation='invoke_workflow' WHERE signal_id=$id")?
+        }
+    }
 }
 
 priv fn backfill_ai(tx:sql.Tx) needs {sql.Db} fails {sql.Error} {
@@ -80,7 +167,10 @@ priv fn backfill_ai(tx:sql.Tx) needs {sql.Db} fails {sql.Error} {
     while true {
         let rows=tx.query_as<Signal>(sql"""
             SELECT * FROM signals
-            WHERE id>$after AND kind='span' AND instr(attrs,'"gen_ai.')>0 ORDER BY id LIMIT 256
+            WHERE id>$after AND kind='span' AND (instr(attrs,'"gen_ai.')>0 OR instr(attrs,'"ai.')>0
+                OR instr(attrs,'"openinference.')>0 OR instr(attrs,'"llm.')>0 OR instr(attrs,'"decision.')>0
+                OR instr(attrs,'"embedding.model_name"')>0 OR instr(attrs,'"reranker.model_name"')>0
+                OR instr(name,'ai.')=1) ORDER BY id LIMIT 256
             """)?
         for row in rows {
             after=row.id
@@ -88,4 +178,30 @@ priv fn backfill_ai(tx:sql.Tx) needs {sql.Db} fails {sql.Error} {
         }
         if rows.len()<256 {return}
     }
+}
+
+// OpenInference metadata can be a string containing a second JSON object.
+// On AI and tool calls, exception descriptions can echo the entire input.
+// Use contextual masking so normal service exceptions keep their stack.
+priv fn private_agent_context(keys:buf<str>) -> bool {
+    for i in 0..keys.len() {
+        let k=keys[i]
+        if k.starts_with("gen_ai.") || k.starts_with("openinference.") || k.starts_with("llm.") ||
+            k.starts_with("ai.") || k.starts_with("mcp.") || k=="embedding.model_name" || k=="reranker.model_name" ||
+            k.starts_with("decision.") {return true}
+    }
+    false
+}
+
+priv fn agent_payload(key:str) -> bool {
+    let k=lower(key)
+    if k.starts_with("ai.telemetry.metadata.") {
+        return k!="ai.telemetry.metadata.conversationid" && k!="ai.telemetry.metadata.sessionid" &&
+            k!="ai.telemetry.metadata.session_id" && k!="ai.telemetry.metadata.conversation_id"
+    }
+    k=="metadata" || k.starts_with("metadata.") || k=="tag.tags" || k.starts_with("tag.tags.") ||
+        k=="ai.telemetry.metadata" || k=="gen_ai.prompt.name" || k=="message" ||
+        k=="exception.message" || k=="exception.stacktrace" || k=="error.message" ||
+        k=="error.stack" || k=="error.stacktrace" || k=="otel.status.message" ||
+        k=="rpc.error.message" || k=="status.message" || k=="stacktrace" || k=="stack_trace"
 }

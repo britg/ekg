@@ -1,0 +1,416 @@
+namespace ekg
+
+priv fn has_session_flag(flags: Vec<AiSessionFlag>, code: str) -> bool {
+    for f in flags {
+        if f.code == code { return true }
+    }
+    false
+}
+
+priv fn find_session_flag(flags: Vec<AiSessionFlag>, code: str) -> Option<AiSessionFlag> {
+    for f in flags {
+        if f.code == code { return .Some(f.clone()) }
+    }
+    .None
+}
+
+priv fn session_model_span(
+    project: str,
+    conv: str,
+    at_ms: i64,
+    dur_ms: f64,
+    trace_id: str,
+    span_id: str,
+    attrs: str,
+    level: str = "info",
+    unit: str = "ms",
+) -> Signal {
+    Signal {
+        project: project.clone(), at_ms, kind: "span", source: "assistant", name: "chat", level: level.clone(),
+        value: dur_ms, unit: unit.clone(), trace_id: trace_id.clone(), span_id: span_id.clone(),
+        session_id: "sess-$conv", attrs: attrs.clone(),
+    }
+}
+
+test "ai session builds chronological model and tool timeline with pricing, cache hit rate, trace drilldown and flags" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        let rate_in = std.json.Value.parse(
+            r#"{"provider":"studio","model":"scribe-pro","input_usd":2.0,"output_usd":8.0,"cached_usd":0.5}"#
+        )?
+        let _ = change_ai_rate("app", rate_in, 900, false)?
+
+        let w = Window { start: 1000, end: 10000 }
+        let conv = "conv-alpha"
+        let batch: Vec<Signal> = [
+            // Turn 1 wrapper agent span [1000, 1700]
+            Signal {
+                project: "app", at_ms: 1000, kind: "span", source: "assistant", name: "agent turn 1",
+                value: 700.0, unit: "ms", trace_id: "tr-1", span_id: "sp-ag-1",
+                attrs: r#"{"gen_ai.operation.name":"invoke_agent","gen_ai.agent.name":"planner","gen_ai.conversation.id":"conv-alpha"}"#,
+            },
+            // Turn 1 model call [1020, 1220] -> estimated via ai_rates:
+            // ((1000 - 0)*2 + 0*0.5 + 100*8) / 1e6 = 0.002800
+            session_model_span("app", conv, 1020, 0.2, "tr-1", "sp-m-1",
+                r#"{"gen_ai.operation.name":"chat","gen_ai.provider.name":"studio","gen_ai.response.model":"scribe-pro","gen_ai.conversation.id":"conv-alpha","gen_ai.usage.input_tokens":1000,"gen_ai.usage.output_tokens":100,"gen_ai.usage.cache_read.input_tokens":0}"#,
+                "info", "s"),
+            // Turn 1 failing tool call [1250, 1400] (150ms, 30ms gap after model)
+            Signal {
+                project: "app", at_ms: 1250, kind: "span", source: "assistant", name: "search",
+                level: "error", value: 150000.0, unit: "us", trace_id: "tr-1", span_id: "sp-t-1",
+                attrs: r#"{"gen_ai.operation.name":"execute_tool","gen_ai.tool.name":"search_docs","gen_ai.conversation.id":"conv-alpha"}"#,
+            },
+            // Turn 2 model call [2400, 2700] -> reported USD wins over rate, low cache hit (100 / 2400)
+            session_model_span("app", conv, 2400, 300.0, "tr-2", "sp-m-2",
+                r#"{"gen_ai.operation.name":"chat","gen_ai.provider.name":"studio","gen_ai.response.model":"scribe-pro","gen_ai.conversation.id":"conv-alpha","gen_ai.usage.input_tokens":2400,"gen_ai.usage.output_tokens":200,"gen_ai.usage.cache_read.input_tokens":100,"gen_ai.usage.reasoning.output_tokens":40,"ekg.cost_usd":0.015}"#),
+            // Turn 2 failing tool call again [2750, 2900] -> 2 consecutive failures on search_docs
+            Signal {
+                project: "app", at_ms: 2750, kind: "span", source: "assistant", name: "search retry",
+                level: "error", value: 150.0, unit: "ms", trace_id: "tr-2", span_id: "sp-t-2",
+                attrs: r#"{"gen_ai.operation.name":"execute_tool","gen_ai.tool.name":"search_docs","gen_ai.conversation.id":"conv-alpha"}"#,
+            },
+            // Turn 3 model call [3500, 3900] -> unpriced (unregistered model), failed model call, high input tokens (5000)
+            session_model_span("app", conv, 3500, 400.0, "tr-3", "sp-m-3",
+                r#"{"gen_ai.operation.name":"chat","gen_ai.provider.name":"studio","gen_ai.response.model":"scribe-exp","gen_ai.conversation.id":"conv-alpha","gen_ai.usage.input_tokens":5000,"gen_ai.usage.output_tokens":50,"gen_ai.usage.cache_read.input_tokens":0}"#,
+                "error", "ms"),
+            // Turn 3 succeeding lookup tool [3900, 3950] (0ms gap, touching boundary)
+            Signal {
+                project: "app", at_ms: 3900, kind: "span", source: "assistant", name: "lookup",
+                level: "info", value: 50.0, unit: "ms", trace_id: "tr-3", span_id: "sp-t-3",
+                attrs: r#"{"gen_ai.operation.name":"execute_tool","gen_ai.tool.name":"lookup_card","gen_ai.conversation.id":"conv-alpha"}"#,
+            },
+        ]
+        record(batch)?
+
+        let s = ai_session("app", w, conv)?
+        assert !s.truncated && s.refine_window.is_none()
+        assert s.summary.calls == 7 && s.summary.agent_calls == 1
+        assert s.summary.model_calls == 3 && s.summary.model_errors == 1
+        assert s.summary.tool_calls == 3 && s.summary.tool_errors == 2
+        assert s.summary.errors == 3
+        assert s.timeline_count == 6 && s.timeline.len() == 6
+
+        // Chronological order & unit conversion (0.2s = 200ms, 150000us = 150ms)
+        assert s.timeline[0].role == "model" && s.timeline[0].duration_ms == 200.0 && s.timeline[0].offset_ms == 20.0
+        assert s.timeline[0].cost_source == "estimated"
+        assert s.timeline[1].role == "tool" && s.timeline[1].tool == "search_docs" && s.timeline[1].duration_ms == 150.0
+        assert s.timeline[1].gap_before_ms == 30.0 && s.timeline[1].overlap_ms == 0.0
+        assert s.timeline[2].role == "model" && s.timeline[2].cost_source == "reported" && s.timeline[2].gap_before_ms == 1000.0
+        assert s.timeline[4].role == "model" && s.timeline[4].cost_source == "unpriced" && s.timeline[4].failed
+        assert s.timeline[5].role == "tool" && s.timeline[5].gap_before_ms == 0.0 && s.timeline[5].overlap_ms == 0.0
+
+        // Tokens, cache hit rate, pricing coverage
+        assert s.summary.input_tokens is .Some(8400) && s.summary.output_tokens is .Some(350)
+        assert s.summary.total_tokens is .Some(8750) && s.summary.cache_read_tokens is .Some(100)
+        assert s.summary.reasoning_tokens is .Some(40)
+        assert s.summary.complete_usage_calls == 3 && s.summary.missing_usage_calls == 0
+        assert s.summary.cache_measured_calls == 3
+        assert fmt(s.summary.cache_hit_pct ?? -1.0, 2) == "1.19"
+        assert s.summary.reported_calls == 1 && s.summary.estimated_calls == 1 && s.summary.unpriced_calls == 1
+        assert fmt(s.summary.reported_usd ?? 0.0, 6) == "0.015000"
+        assert fmt(s.summary.estimated_usd ?? 0.0, 6) == "0.002800"
+        assert fmt(s.summary.cost_usd ?? 0.0, 6) == "0.017800"
+
+        // Timing: wall = 3950 - 1000 = 2950, active = 200+150+300+150+400+50 = 1250, gap = 1700, overlap = 0
+        assert s.timing.first_ms is .Some(1000) && (s.timing.last_end_ms ?? -1.0) == 3950.0
+        assert (s.timing.estimated_wall_ms ?? -1.0) == 2950.0
+        assert s.timing.active_ms == 1250.0 && (s.timing.gap_ms ?? -1.0) == 1700.0
+        assert s.timing.overlap_ms == 0.0 && s.timing.max_concurrency == 1
+
+        // Trace drilldown
+        assert s.trace_count == 3 && s.trace_ids.len() == 3
+        assert s.trace_ids[0] == "tr-1" && s.trace_ids[1] == "tr-2" && s.trace_ids[2] == "tr-3"
+        assert s.error_trace_ids.len() == 3
+
+        // Tool breakdown sorted by errors desc
+        assert s.tools.len() == 2 && s.tools[0].tool == "search_docs"
+        assert s.tools[0].errors == 2 && s.tools[0].max_consecutive_errors == 2
+
+        // Evidence-backed flags
+        assert has_session_flag(s.flags, "repeated_failing_tool")
+        assert has_session_flag(s.flags, "model_errors")
+        assert has_session_flag(s.flags, "context_growth")
+        assert has_session_flag(s.flags, "cache_misses")
+        assert has_session_flag(s.flags, "cost_gap")
+        let cg = find_session_flag(s.flags, "cost_gap") ?? fail Invalid { reason: "missing cost_gap" }
+        assert cg.evidence.contains("missing_rate=1") && cg.trace_id == "tr-3"
+        let ctx = find_session_flag(s.flags, "context_growth") ?? fail Invalid { reason: "missing context_growth" }
+        assert ctx.trace_id == "tr-3" && ctx.evidence.contains("peak_input_tokens=5000")
+
+        // Valid JSON output
+        let encoded = std.json.encode(s)
+        assert encoded.contains("\"conversation_id\":\"conv-alpha\"") && encoded.contains("\"repeated_failing_tool\"")
+    }
+}
+
+test "ai session measures overlapping model and tool intervals without double-counting wall time" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        let w = Window { start: 900, end: 3000 }
+        let conv = "conv-overlap"
+        let batch: Vec<Signal> = [
+            // Agent wrapper [990, 1300]
+            Signal {
+                project: "app", at_ms: 990, kind: "span", source: "assistant", name: "agent",
+                value: 310.0, unit: "ms", trace_id: "tr-ov", span_id: "ag-1",
+                attrs: r#"{"gen_ai.operation.name":"invoke_agent","gen_ai.conversation.id":"conv-overlap"}"#,
+            },
+            // Tool A [1000, 1100] (100ms)
+            Signal {
+                project: "app", at_ms: 1000, kind: "span", source: "assistant", name: "tool A",
+                value: 100.0, unit: "ms", trace_id: "tr-ov", span_id: "t-a",
+                attrs: r#"{"gen_ai.operation.name":"execute_tool","gen_ai.tool.name":"fetch_a","gen_ai.conversation.id":"conv-overlap"}"#,
+            },
+            // Tool B [1020, 1120] (100ms; overlaps Tool A by 80ms)
+            Signal {
+                project: "app", at_ms: 1020, kind: "span", source: "assistant", name: "tool B",
+                value: 100.0, unit: "ms", trace_id: "tr-ov", span_id: "t-b",
+                attrs: r#"{"gen_ai.operation.name":"execute_tool","gen_ai.tool.name":"fetch_b","gen_ai.conversation.id":"conv-overlap"}"#,
+            },
+            // Model 1 [1080, 1250] (170ms; overlaps Tool A/B union [1000, 1120] by 40ms; concurrency hits 3 on [1080, 1100])
+            session_model_span("app", conv, 1080, 170.0, "tr-ov", "m-1",
+                r#"{"gen_ai.operation.name":"chat","gen_ai.provider.name":"studio","gen_ai.response.model":"m","gen_ai.conversation.id":"conv-overlap","ekg.cost_usd":0.01}"#),
+            // Nested Tool C [1100, 1140] (40ms; fully inside Model 1, touches Tool A end at 1100, overlaps Tool B on [1100, 1120])
+            Signal {
+                project: "app", at_ms: 1100, kind: "span", source: "assistant", name: "tool C",
+                value: 40.0, unit: "ms", trace_id: "tr-ov", span_id: "t-c",
+                attrs: r#"{"gen_ai.operation.name":"execute_tool","gen_ai.tool.name":"fetch_c","gen_ai.conversation.id":"conv-overlap"}"#,
+            },
+            // Later Model 2 [1500, 1600] (100ms; 250ms gap after Model 1 end 1250)
+            session_model_span("app", conv, 1500, 100.0, "tr-ov2", "m-2",
+                r#"{"gen_ai.operation.name":"chat","gen_ai.provider.name":"studio","gen_ai.response.model":"m","gen_ai.conversation.id":"conv-overlap","ekg.cost_usd":0.01}"#),
+        ]
+        record(batch)?
+
+        let s = ai_session("app", w, conv)?
+        // Envelope: [990, 1600] -> wall = 610ms
+        assert (s.timing.estimated_wall_ms ?? -1.0) == 610.0
+        // Active union: [1000, 1250] (250ms) + [1500, 1600] (100ms) = 350ms
+        assert s.timing.active_ms == 350.0
+        // Gap time = 610 - 350 = 260ms (10ms leading wrapper + 250ms between turns)
+        assert (s.timing.gap_ms ?? -1.0) == 260.0
+        // Model total = 170 + 100 = 270; Model union = 270
+        assert s.timing.model_total_ms == 270.0 && s.timing.model_active_ms == 270.0
+        // Tool total = 100 + 100 + 40 = 240; Tool union = [1000, 1140] = 140
+        assert s.timing.tool_total_ms == 240.0 && s.timing.tool_active_ms == 140.0
+        // Total overlap = (270 + 240) - 350 = 160ms
+        assert s.timing.overlap_ms == 160.0
+        // Model-tool overlap = 270 + 140 - 350 = 60ms ([1080, 1140])
+        assert s.timing.model_tool_overlap_ms == 60.0
+        // Peak concurrency = 3 (on [1080, 1100] and [1100, 1120])
+        assert s.timing.max_concurrency == 3
+        // Step overlap sum matches aggregate overlap_ms
+        let step_ov = 0.0
+        for step in s.timeline { step_ov += step.overlap_ms }
+        assert step_ov == 160.0
+        assert s.timeline[4].gap_before_ms == 250.0
+
+        // Touching boundary [2000, 2100] and [2100, 2200] is sequential (concurrency 1, overlap 0)
+        // Also verify same-ms deterministic tie-breaking by signal_id
+        record([
+            session_model_span("app", "touch", 2000, 100.0, "tr-seq-1", "sp-seq-1",
+                r#"{"gen_ai.operation.name":"chat","gen_ai.response.model":"m","gen_ai.conversation.id":"touch","ekg.cost_usd":0.01}"#),
+            Signal {
+                project: "app", at_ms: 2100, kind: "span", source: "assistant", name: "t1",
+                value: 100.0, unit: "ms", trace_id: "tr-seq-1", span_id: "sp-seq-2",
+                attrs: r#"{"gen_ai.operation.name":"execute_tool","gen_ai.tool.name":"first_tool","gen_ai.conversation.id":"touch"}"#,
+            },
+            Signal {
+                project: "app", at_ms: 2100, kind: "span", source: "assistant", name: "t2",
+                value: 0.0, unit: "ms", trace_id: "tr-seq-1", span_id: "sp-seq-3",
+                attrs: r#"{"gen_ai.operation.name":"execute_tool","gen_ai.tool.name":"second_tool","gen_ai.conversation.id":"touch"}"#,
+            },
+        ])?
+        let seq = ai_session("app", w, "touch")?
+        assert seq.timing.overlap_ms == 0.0 && seq.timing.max_concurrency == 1
+        assert seq.timeline.len() == 3
+        assert seq.timeline[1].tool == "first_tool" && seq.timeline[2].tool == "second_tool"
+        assert seq.timeline[1].signal_id < seq.timeline[2].signal_id
+    }
+}
+
+test "ai session respects incomplete data and avoids unsupported claims" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        let w = Window { start: 1000, end: 5000 }
+
+        // 1. Empty conversation returns null metrics and no flags
+        let empty = ai_session("app", w, "missing-conv")?
+        assert empty.summary.calls == 0 && empty.summary.error_pct.is_none()
+        assert empty.summary.cost_usd.is_none() && empty.summary.cache_hit_pct.is_none()
+        assert empty.timing.estimated_wall_ms.is_none() && empty.timing.gap_ms.is_none()
+        assert empty.flags.is_empty() && empty.timeline.is_empty()
+
+        // 2. Missing usage, missing cache telemetry, zero/negative duration, single tool error -> only honest cost_gap
+        record([
+            session_model_span("app", "partial", 1100, 0.0, "tr-p1", "sp-p1",
+                r#"{"gen_ai.operation.name":"chat","gen_ai.provider.name":"studio","gen_ai.response.model":"m","gen_ai.conversation.id":"partial"}"#),
+            session_model_span("app", "partial", 1200, -5.0, "tr-p2", "sp-p2",
+                r#"{"gen_ai.operation.name":"chat","gen_ai.provider.name":"studio","gen_ai.response.model":"m","gen_ai.conversation.id":"partial"}"#),
+            Signal {
+                project: "app", at_ms: 1250, kind: "span", source: "assistant", name: "tool once",
+                level: "error", value: 25.0, unit: "ms", trace_id: "tr-p2", span_id: "sp-pt1",
+                attrs: r#"{"gen_ai.operation.name":"execute_tool","gen_ai.tool.name":"flaky","gen_ai.conversation.id":"partial"}"#,
+            },
+        ])?
+        let partial = ai_session("app", w, "partial")?
+        assert partial.summary.calls == 3 && partial.summary.missing_usage_calls == 2
+        assert partial.summary.input_tokens.is_none() && partial.summary.total_tokens.is_none()
+        assert partial.summary.cache_measured_calls == 0 && partial.summary.cache_hit_pct.is_none()
+        assert partial.timing.missing_duration_calls == 2 && partial.timeline[1].duration_ms == 0.0
+        assert !has_session_flag(partial.flags, "cache_misses")
+        assert !has_session_flag(partial.flags, "context_growth")
+        assert !has_session_flag(partial.flags, "repeated_failing_tool")
+        let gap = find_session_flag(partial.flags, "cost_gap") ?? fail Invalid { reason: "expected cost_gap" }
+        assert gap.evidence.contains("missing_usage=2") && gap.evidence.contains("missing_rate=0")
+
+        // 3. Cold first turn followed by warm cached turn + flat/shrinking context -> no false cache_misses or context_growth
+        record([
+            session_model_span("app", "healthy", 2000, 100.0, "tr-h1", "sp-h1",
+                r#"{"gen_ai.operation.name":"chat","gen_ai.provider.name":"studio","gen_ai.response.model":"m","gen_ai.conversation.id":"healthy","gen_ai.usage.input_tokens":4000,"gen_ai.usage.output_tokens":50,"gen_ai.usage.cache_read.input_tokens":0,"ekg.cost_usd":0.01}"#),
+            session_model_span("app", "healthy", 2200, 100.0, "tr-h2", "sp-h2",
+                r#"{"gen_ai.operation.name":"chat","gen_ai.provider.name":"studio","gen_ai.response.model":"m","gen_ai.conversation.id":"healthy","gen_ai.usage.input_tokens":1000,"gen_ai.usage.output_tokens":50,"gen_ai.usage.cache_read.input_tokens":800,"ekg.cost_usd":0.01}"#),
+            session_model_span("app", "healthy", 2400, 100.0, "tr-h3", "sp-h3",
+                r#"{"gen_ai.operation.name":"chat","gen_ai.provider.name":"studio","gen_ai.response.model":"m","gen_ai.conversation.id":"healthy","gen_ai.usage.input_tokens":1000,"gen_ai.usage.output_tokens":50,"gen_ai.usage.cache_read.input_tokens":900,"ekg.cost_usd":0.01}"#),
+        ])?
+        let healthy = ai_session("app", w, "healthy")?
+        assert healthy.flags.is_empty()
+        assert healthy.summary.cache_measured_calls == 3 && healthy.summary.cache_hit_pct is .Some(_)
+
+        // 4. Partial usage (input only) and invalid cached > input do not fabricate cache hit % or estimate
+        let rate_in = std.json.Value.parse(
+            r#"{"provider":"studio","model":"m","input_usd":2.0,"output_usd":8.0,"cached_usd":0.5}"#
+        )?
+        let _ = change_ai_rate("app", rate_in, 900, false)?
+        record([
+            session_model_span("app", "edge-usage", 3000, 50.0, "tr-e1", "sp-e1",
+                r#"{"gen_ai.operation.name":"chat","gen_ai.provider.name":"studio","gen_ai.response.model":"m","gen_ai.conversation.id":"edge-usage","gen_ai.usage.input_tokens":500}"#),
+            session_model_span("app", "edge-usage", 3100, 50.0, "tr-e2", "sp-e2",
+                r#"{"gen_ai.operation.name":"chat","gen_ai.provider.name":"studio","gen_ai.response.model":"m","gen_ai.conversation.id":"edge-usage","gen_ai.usage.input_tokens":100,"gen_ai.usage.output_tokens":20,"gen_ai.usage.cache_read.input_tokens":250}"#),
+        ])?
+        let edge = ai_session("app", w, "edge-usage")?
+        assert edge.summary.partial_usage_calls == 1 && edge.summary.complete_usage_calls == 1
+        assert edge.summary.cache_measured_calls == 0 && edge.summary.cache_hit_pct.is_none()
+        assert edge.summary.unpriced_calls == 2 && edge.summary.cost_usd.is_none()
+        let edge_gap = find_session_flag(edge.flags, "cost_gap") ?? fail Invalid { reason: "expected edge cost_gap" }
+        assert edge_gap.evidence.contains("missing_usage=1") && edge_gap.evidence.contains("invalid_cache=1")
+
+        // 5. Agent-only conversation reports wall time and zero model/tool activity without spurious flags
+        record([
+            Signal {
+                project: "app", at_ms: 4000, kind: "span", source: "assistant", name: "agent only",
+                value: 250.0, unit: "ms", trace_id: "tr-ag", span_id: "sp-ag",
+                attrs: r#"{"gen_ai.operation.name":"invoke_agent","gen_ai.conversation.id":"agent-only"}"#,
+            },
+        ])?
+        let ag = ai_session("app", w, "agent-only")?
+        assert ag.summary.calls == 1 && ag.summary.agent_calls == 1 && ag.timeline.is_empty()
+        assert (ag.timing.estimated_wall_ms ?? -1.0) == 250.0 && ag.timing.active_ms == 0.0
+        assert (ag.timing.gap_ms ?? -1.0) == 250.0 && ag.flags.is_empty()
+    }
+}
+
+test "ai session enforces strict project, window, exact conversation scoping and rejects invalid inputs" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        let w = Window { start: 1000, end: 2000 }
+        record([
+            // Included boundaries: at_ms == 1000 and at_ms == 1999
+            session_model_span("app", "conv-1", 1000, 10.0, "tr-in-1", "sp-1",
+                r#"{"gen_ai.operation.name":"chat","gen_ai.response.model":"m","gen_ai.conversation.id":"conv-1","ekg.cost_usd":0.01}"#),
+            session_model_span("app", "conv-1", 1999, 10.0, "tr-in-2", "sp-2",
+                r#"{"gen_ai.operation.name":"chat","gen_ai.response.model":"m","gen_ai.conversation.id":"conv-1","ekg.cost_usd":0.01}"#),
+            // Excluded: before start and at end (half-open [start, end))
+            session_model_span("app", "conv-1", 999, 10.0, "tr-before", "sp-3",
+                r#"{"gen_ai.operation.name":"chat","gen_ai.response.model":"m","gen_ai.conversation.id":"conv-1","ekg.cost_usd":0.01}"#),
+            session_model_span("app", "conv-1", 2000, 10.0, "tr-end", "sp-4",
+                r#"{"gen_ai.operation.name":"chat","gen_ai.response.model":"m","gen_ai.conversation.id":"conv-1","ekg.cost_usd":0.01}"#),
+            // Excluded: other project
+            session_model_span("other", "conv-1", 1500, 10.0, "tr-other", "sp-5",
+                r#"{"gen_ai.operation.name":"chat","gen_ai.response.model":"m","gen_ai.conversation.id":"conv-1","ekg.cost_usd":0.01}"#),
+            // Excluded: prefix-matching conversation ID
+            session_model_span("app", "conv-10", 1500, 10.0, "tr-prefix", "sp-6",
+                r#"{"gen_ai.operation.name":"chat","gen_ai.response.model":"m","gen_ai.conversation.id":"conv-10","ekg.cost_usd":0.01}"#),
+        ])?
+
+        let s = ai_session("app", w, "conv-1")?
+        assert s.summary.calls == 2 && s.trace_ids.len() == 2
+        assert s.trace_ids[0] == "tr-in-1" && s.trace_ids[1] == "tr-in-2"
+
+        let rejected: i64 = 0
+        for bad_conv in ["", "  ", "has space", "user@example.com", "[redacted]", "{\"a\":1}", "line1\nline2"] {
+            let err = try { let _ = ai_session("app", w, bad_conv)?; false } catch { Invalid { .. } => true, _ => ? }
+            if err { rejected += 1 }
+        }
+        assert rejected == 7
+
+        let bad_proj = try { let _ = ai_session("", w, "conv-1")?; false } catch { Invalid { .. } => true, _ => ? }
+        let bad_win1 = try { let _ = ai_session("app", Window { start: 2000, end: 2000 }, "conv-1")?; false } catch { Invalid { .. } => true, _ => ? }
+        let bad_win2 = try { let _ = ai_session("app", Window { start: -1, end: 100 }, "conv-1")?; false } catch { Invalid { .. } => true, _ => ? }
+        assert bad_proj && bad_win1 && bad_win2
+    }
+}
+
+test "ai session omits prompts, completions, tool payloads, raw attrs and signal names" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        // Insert a historical unredacted signal directly into signals + genai_spans to verify query-layer privacy too.
+        let _ = sql"""
+            INSERT INTO signals(id,project,at_ms,kind,source,name,level,value,unit,trace_id,span_id,parent_id,session_id,campaign,attrs)
+            VALUES(9001,'app',1500,'span','assistant','SENSITIVE_SPAN_NAME','info',42.0,'ms','tr-priv','sp-priv','','sess-priv','',
+            '{"gen_ai.prompt":"SECRET_PROMPT","gen_ai.completion":"SECRET_COMPLETION","gen_ai.tool.call.arguments":"SECRET_TOOL_ARGS","gen_ai.tool.call.result":"SECRET_TOOL_OUT","custom.secret":"RAW_ATTR_SECRET"}')
+            """.exec()?
+        let _ = sql"""
+            INSERT INTO genai_spans(signal_id,project,at_ms,role,operation,source,trace_id,span_id,provider,model,tool,agent,conversation,
+                inputs,outputs,cached,cache_write,reasoning,reported_usd)
+            VALUES(9001,'app',1500,'model','chat','assistant','tr-priv','sp-priv','studio','scribe-pro','','','conv-priv',
+                120,30,10,NULL,NULL,0.001)
+            """.exec()?
+
+        let s = ai_session("app", Window { start: 1000, end: 2000 }, "conv-priv")?
+        assert s.summary.calls == 1 && s.timeline_count == 1
+        let json = std.json.encode(s)
+        for secret in ["SENSITIVE_SPAN_NAME", "SECRET_PROMPT", "SECRET_COMPLETION", "SECRET_TOOL_ARGS", "SECRET_TOOL_OUT", "RAW_ATTR_SECRET", "custom.secret"] {
+            assert !json.contains(secret)
+        }
+    }
+}
+
+test "ai session bounds queries to 1000 calls per window with explicit truncation and refine window" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        let batch: Vec<Signal> = []
+        for i in 0..1005 {
+            let n = i.to_i64()
+            batch.push(session_model_span("app", "busy", 1000 + n, 5.0, "tr-$n", "sp-$n",
+                r#"{"gen_ai.operation.name":"chat","gen_ai.provider.name":"studio","gen_ai.response.model":"m","gen_ai.conversation.id":"busy","ekg.cost_usd":0.001}"#))
+        }
+        record(batch)?
+
+        let first_slice = ai_session("app", Window { start: 1000, end: 5000 }, "busy")?
+        assert first_slice.truncated
+        assert first_slice.max_calls == 1000
+        assert first_slice.summary.calls == 1000 && first_slice.timeline_count == 1000
+        assert first_slice.next_window_start_ms is .Some(2000)
+        assert has_session_flag(first_slice.flags, "truncated_window")
+        let .Some(next_w) = first_slice.refine_window else { fail Invalid { reason: "expected refine_window" } }
+        assert next_w.start == 2000 && next_w.end == 5000
+
+        let rest = ai_session("app", next_w, "busy")?
+        assert !rest.truncated && rest.refine_window.is_none()
+        assert rest.summary.calls == 5 && rest.timeline_count == 5
+        assert !has_session_flag(rest.flags, "truncated_window")
+
+        // Same-millisecond overflow: truncated is true, next_window_start_ms is w.start, refine_window stays None
+        let burst: Vec<Signal> = []
+        for i in 0..1001 {
+            let n = i.to_i64()
+            burst.push(session_model_span("app", "burst", 6000, 1.0, "tb-$n", "sb-$n",
+                r#"{"gen_ai.operation.name":"chat","gen_ai.provider.name":"studio","gen_ai.response.model":"m","gen_ai.conversation.id":"burst","ekg.cost_usd":0.001}"#))
+        }
+        record(burst)?
+        let burst_res = ai_session("app", Window { start: 6000, end: 7000 }, "burst")?
+        assert burst_res.truncated && burst_res.summary.calls == 1000
+        assert burst_res.next_window_start_ms is .Some(6000) && burst_res.refine_window.is_none()
+    }
+}

@@ -1,0 +1,597 @@
+namespace ekg
+
+// Compatibility adapters for OpenInference and Vercel AI SDK OpenTelemetry spans.
+//
+// Official references:
+// - OpenInference Semantic Conventions (Arize-ai/openinference):
+//   python/openinference-semantic-conventions/src/openinference/semconv/trace/__init__.py
+//   (openinference.span.kind, llm.*, embedding.*, reranker.*, decision.*, tool.*,
+//   agent.name, graph.node.*, retrieval.documents, input.*, output.*, session.id).
+// - Vercel AI SDK Telemetry (vercel/ai):
+//   content/docs/03-ai-sdk-core/60-telemetry.mdx and packages/otel/src/
+//   (open-telemetry.ts, legacy-open-telemetry.ts, gen-ai-format-messages.ts,
+//   supplemental-attributes.ts, assemble-operation-name.ts).
+// - OpenTelemetry GenAI Semantic Conventions (gen_ai.*), as consumed by save_ai.
+//
+// Deterministic scope and safety invariants:
+// 1. Native gen_ai.* attributes always take precedence over adapter-derived fields,
+//    and existing metadata (including ekg.cost_usd) is preserved.
+// 2. Explicit outer Vercel AI SDK wrapper spans (ai.generateText, ai.streamText,
+//    ai.generateObject, ai.streamObject, ai.embed, ai.embedMany, ai.rerank,
+//    ai.decide, ai.extract, ai.workflowAgent.stream, ai.harness) wrap inner provider
+//    call spans (.doGenerate, .doStream, .doEmbed, .doRerank, .doDecide, .doExtract).
+//    To prevent duplicate usage when an outer Vercel span carries rolled-up ai.usage.*
+//    or gen_ai.usage.* token counts, ai_normalized maps it to a wrapper operation
+//    (invoke_agent or invoke_workflow), strips rolled-up gen_ai.usage.* counters, and
+//    does not map adapter token counts onto it. Single-span Vercel operations
+//    (ai.generateSpeech, ai.transcribe, ai.streamTranscribe) and inner .do* spans
+//    remain model calls with full usage extraction.
+// 3. OpenInference parent/non-model spans (AGENT, CHAIN, TOOL, RETRIEVER, GUARDRAIL,
+//    EVALUATOR, PROMPT) never map token counts or costs onto gen_ai.usage.*.
+// 4. Never invent usage splits (e.g., never derive prompt/completion counts from
+//    llm.token_count.total or ai.usage.totalTokens on chat/LLM spans; only embedding
+//    spans map ai.usage.tokens or fallback llm.token_count.total to input_tokens) and
+//    never invent IDs or copy prompts/payloads into labels.
+
+// Recognizes lowercased sensitive prompt, chat, system, tool argument/result,
+// document/retrieval, and private runtime context keys for OpenInference and
+// Vercel AI SDK so ingest redacts payloads while minimizing false positives on
+// operational metadata, model/provider tags, and numeric counters.
+priv fn adapter_content(k: str) -> bool {
+    // OpenInference span-level I/O and multimodal payloads (leaves input/output.mime_type intact).
+    if k == "input.value" || k == "output.value" ||
+        k == "input.images" || k.starts_with("input.images.") ||
+        k == "output.images" || k.starts_with("output.images.") ||
+        k == "input.documents" || k.starts_with("input.documents.") ||
+        k == "output.documents" || k.starts_with("output.documents.") {
+        return true
+    }
+
+    // OpenInference LLM chat messages, prompts, completions, templates, tools, and kwargs.
+    if k == "llm.input_messages" || k.starts_with("llm.input_messages.") ||
+        k == "llm.output_messages" || k.starts_with("llm.output_messages.") ||
+        k == "llm.prompts" || k.starts_with("llm.prompts.") ||
+        k == "llm.choices" || k.starts_with("llm.choices.") ||
+        k == "llm.prompt_template.template" ||
+        k == "llm.prompt_template.variables" || k.starts_with("llm.prompt_template.variables.") ||
+        k == "llm.tools" || k.starts_with("llm.tools.") ||
+        k == "llm.function_call" || k.starts_with("llm.function_call.") ||
+        k == "llm.invocation_parameters" || k.starts_with("llm.invocation_parameters.") {
+        return true
+    }
+
+    // OpenInference tool schemas/arguments, retrieval/reranker/embedding payloads, and nested message/doc keys.
+    if k == "tool.parameters" || k.starts_with("tool.parameters.") ||
+        k == "tool.description" || k == "tool.json_schema" ||
+        k == "tool_call.function.arguments" || k.starts_with("tool_call.function.arguments.") ||
+        k == "retrieval.documents" || k.starts_with("retrieval.documents.") ||
+        k == "reranker.query" ||
+        k == "reranker.input_documents" || k.starts_with("reranker.input_documents.") ||
+        k == "reranker.output_documents" || k.starts_with("reranker.output_documents.") ||
+        k == "embedding.embeddings" || k.starts_with("embedding.embeddings.") ||
+        k == "embedding.invocation_parameters" || k == "embedding.text" ||
+        k == "message.content" || k == "message.contents" || k.starts_with("message.contents.") ||
+        k == "message.function_call_arguments_json" ||
+        k == "message_content.text" || k == "message_content.data" || k == "message_content.encrypted_content" ||
+        k == "message_content.image" || k.starts_with("message_content.image.") ||
+        k == "message_content.audio" || k.starts_with("message_content.audio.") ||
+        k == "message_content.document" || k.starts_with("message_content.document.") ||
+        k == "message_content.video" || k.starts_with("message_content.video.") ||
+        k == "document.content" || k == "document.metadata" || k.starts_with("document.metadata.") ||
+        k == "prompt.text" || k == "completion.text" || k == "audio.transcript" {
+        return true
+    }
+
+    // GenAI flattened extensions used alongside Vercel @ai-sdk/otel.
+    if k.starts_with("gen_ai.system_instructions.") || k.starts_with("gen_ai.tool.definitions.") {
+        return true
+    }
+
+    // Vercel AI SDK prompts, messages, tools, headers, responses, tool payloads,
+    // embeddings, rankings, schemas, private runtime/tool contexts, and decision/extraction data.
+    if !k.starts_with("ai.") { return false }
+    k == "ai.prompt" || k.starts_with("ai.prompt.") ||
+        k == "ai.request.text" ||
+        k == "ai.request.headers" || k.starts_with("ai.request.headers.") ||
+        k == "ai.response.text" || k == "ai.response.object" ||
+        k == "ai.response.toolcalls" || k == "ai.response.reasoning" ||
+        k == "ai.response.files" ||
+        k == "ai.response.providermetadata" || k.starts_with("ai.response.providermetadata.") ||
+        k == "ai.toolcall.args" || k.starts_with("ai.toolcall.args.") ||
+        k == "ai.toolcall.arguments" || k.starts_with("ai.toolcall.arguments.") ||
+        k == "ai.toolcall.result" || k.starts_with("ai.toolcall.result.") ||
+        k == "ai.toolcall.context" || k.starts_with("ai.toolcall.context.") ||
+        k == "ai.value" || k == "ai.values" ||
+        k == "ai.embedding" || k == "ai.embeddings" ||
+        k == "ai.documents" || k.starts_with("ai.documents.") ||
+        k == "ai.ranking" ||
+        k == "ai.schema" || k == "ai.schema.description" ||
+        k == "ai.settings.context" || k.starts_with("ai.settings.context.") ||
+        k == "ai.settings.runtimecontext" || k.starts_with("ai.settings.runtimecontext.") ||
+        k == "ai.settings.toolscontext" || k.starts_with("ai.settings.toolscontext.") ||
+        k == "ai.settings.toolcontext" || k.starts_with("ai.settings.toolcontext.") ||
+        k == "ai.settings.system" ||
+        k == "ai.decision.state" || k.starts_with("ai.decision.state.") ||
+        k == "ai.decision.questions" || k.starts_with("ai.decision.questions.") ||
+        k == "ai.decision.answers" || k.starts_with("ai.decision.answers.") ||
+        k == "ai.extraction.state" || k.starts_with("ai.extraction.state.") ||
+        k == "ai.extraction.fields" || k.starts_with("ai.extraction.fields.") ||
+        k == "ai.extraction.answers" || k.starts_with("ai.extraction.answers.")
+}
+
+// Permits only exact lowercased known OpenInference and Vercel AI SDK token-count
+// fields to pass through token_count before sensitive("token") redaction.
+priv fn adapter_counter(k: str) -> bool {
+    match k {
+        // OpenInference LLM & decision token counters.
+        "llm.token_count.prompt" | "llm.token_count.completion" | "llm.token_count.total" |
+        "llm.token_count.prompt_details.cache_read" | "llm.token_count.prompt_details.cache_write" |
+        "llm.token_count.prompt_details.cache_input" | "llm.token_count.prompt_details.audio" |
+        "llm.token_count.completion_details.reasoning" | "llm.token_count.completion_details.audio" |
+        "decision.token_count.input" | "decision.token_count.output" |
+        // Vercel AI SDK v4/v5/v6/v7 usage counters (lowercased from camelCase).
+        "ai.usage.prompttokens" | "ai.usage.completiontokens" |
+        "ai.usage.inputtokens" | "ai.usage.outputtokens" |
+        "ai.usage.totaltokens" | "ai.usage.tokens" |
+        "ai.usage.cachedinputtokens" | "ai.usage.reasoningtokens" |
+        "ai.usage.inputtokendetails.cachereadtokens" | "ai.usage.inputtokendetails.cachewritetokens" |
+        "ai.usage.inputtokendetails.nocachetokens" |
+        "ai.usage.outputtokendetails.reasoningtokens" | "ai.usage.outputtokendetails.texttokens" => true
+        _ => false
+    }
+}
+
+priv fn safe_ai_label(data: std.json.Value, key: str) -> str {
+    let v = ai_tag(data, key)
+    if v.is_empty() || v.starts_with("{") || v.starts_with("[") { return "" }
+    v
+}
+
+priv fn first_word(raw: str) -> str {
+    if !no_lines(raw) { return "" }
+    let s = raw.trim()
+    if s.is_empty() { return "" }
+    let end = std.num.min<u64>(s.find(" ") ?? s.len(), s.find("\t") ?? s.len())
+    short(s, end)
+}
+
+priv fn is_known_vercel_op(op: str) -> bool {
+    match op {
+        "ai.generateText" | "ai.generateText.doGenerate" |
+        "ai.streamText" | "ai.streamText.doStream" |
+        "ai.generateObject" | "ai.generateObject.doGenerate" |
+        "ai.streamObject" | "ai.streamObject.doStream" |
+        "ai.embed" | "ai.embed.doEmbed" |
+        "ai.embedMany" | "ai.embedMany.doEmbed" |
+        "ai.rerank" | "ai.rerank.doRerank" |
+        "ai.decide" | "ai.decide.doDecide" |
+        "ai.extract" | "ai.extract.doExtract" |
+        "ai.generateSpeech" | "ai.transcribe" | "ai.streamTranscribe" |
+        "ai.toolCall" | "ai.workflowAgent.stream" | "ai.harness" => true
+        _ => false
+    }
+}
+
+// Explicit outer Vercel AI SDK operations that always wrap inner provider-call spans
+// (.doGenerate, .doStream, .doEmbed, .doRerank, .doDecide, .doExtract, or step/chat).
+priv fn is_vercel_outer_op(op: str) -> bool {
+    match op {
+        "ai.generateText" | "ai.streamText" | "ai.generateObject" | "ai.streamObject" |
+        "ai.embed" | "ai.embedMany" | "ai.rerank" | "ai.decide" | "ai.extract" |
+        "ai.workflowAgent.stream" | "ai.harness" => true
+        _ => false
+    }
+}
+
+priv fn vercel_op_id(attrs: std.json.Value, span_name: str) -> str {
+    let explicit = ai_tag(attrs, "ai.operationId")
+    if is_known_vercel_op(explicit) { return explicit }
+    let from_op = first_word(ai_tag(attrs, "operation.name"))
+    if is_known_vercel_op(from_op) { return from_op }
+    let from_span = first_word(span_name)
+    if is_known_vercel_op(from_span) { return from_span }
+    ""
+}
+
+priv fn is_genai_usage_key(k: str) -> bool {
+    match k {
+        "gen_ai.usage.input_tokens" | "gen_ai.usage.output_tokens" |
+        "gen_ai.usage.prompt_tokens" | "gen_ai.usage.completion_tokens" |
+        "gen_ai.usage.cache_read.input_tokens" | "gen_ai.usage.cache_write.input_tokens" |
+        "gen_ai.usage.cache_creation.input_tokens" | "gen_ai.usage.reasoning.output_tokens" |
+        "gen_ai.usage.cost_usd" => true
+        _ => false
+    }
+}
+
+priv fn is_agent_wrapper_op(op: str) -> bool {
+    names("invoke_agent create_agent invoke_workflow plan").contains(op)
+}
+
+priv fn has_openinference_marker(attrs: std.json.Value) -> bool {
+    for k in [
+        "openinference.span.kind",
+        "llm.model_name", "llm.request.model_name", "llm.response.model_name",
+        "llm.provider", "llm.system",
+        "llm.token_count.prompt", "llm.token_count.completion", "llm.token_count.total",
+        "llm.token_count.prompt_details.cache_read", "llm.token_count.prompt_details.cache_write",
+        "llm.token_count.prompt_details.cache_input", "llm.token_count.completion_details.reasoning",
+        "llm.cost.total",
+        "embedding.model_name", "reranker.model_name",
+        "decision.model_name", "decision.request.model_name", "decision.response.model_name",
+        "decision.provider", "decision.system",
+        "decision.token_count.input", "decision.token_count.output",
+    ] {
+        if attrs.get_view(k).is_some() { return true }
+    }
+    false
+}
+
+priv fn has_vercel_marker(attrs: std.json.Value, vop: str) -> bool {
+    if !vop.is_empty() { return true }
+    for k in [
+        "ai.operationId", "ai.model.id", "ai.model.provider", "ai.response.model",
+        "ai.toolCall.name", "ai.telemetry.functionId",
+        "ai.telemetry.metadata.conversationId", "ai.telemetry.metadata.conversation_id",
+        "ai.telemetry.metadata.sessionId", "ai.telemetry.metadata.session_id",
+        "ai.usage.inputTokens", "ai.usage.outputTokens",
+        "ai.usage.promptTokens", "ai.usage.completionTokens",
+        "ai.usage.tokens", "ai.usage.totalTokens",
+        "ai.usage.cachedInputTokens", "ai.usage.reasoningTokens",
+        "ai.usage.inputTokenDetails.cacheReadTokens", "ai.usage.inputTokenDetails.cacheWriteTokens",
+        "ai.usage.outputTokenDetails.reasoningTokens",
+    ] {
+        if attrs.get_view(k).is_some() { return true }
+    }
+    false
+}
+
+priv fn first_token(attrs: std.json.Value, a: str, b: str = "", c: str = "") -> i64 {
+    if !a.is_empty() {
+        let n = token_count(field(attrs, a))
+        if n >= 0 { return n }
+    }
+    if !b.is_empty() {
+        let n = token_count(field(attrs, b))
+        if n >= 0 { return n }
+    }
+    if !c.is_empty() {
+        let n = token_count(field(attrs, c))
+        if n >= 0 { return n }
+    }
+    -1
+}
+
+priv fn valid_cost_value(attrs: std.json.Value, key: str) -> bool {
+    let c = decimal(attrs, key, -1.0)
+    std.f64.is_finite(c) && c >= 0.0 && c <= 1.0e9
+}
+
+priv fn adapter_session_id(attrs: std.json.Value, is_vercel: bool, is_oi: bool) -> str {
+    if is_vercel {
+        for k in [
+            "ai.telemetry.metadata.conversationId",
+            "ai.telemetry.metadata.conversation_id",
+            "ai.telemetry.metadata.sessionId",
+            "ai.telemetry.metadata.session_id",
+        ] {
+            let cand = ai_tag(attrs, k)
+            if opaque_id(cand) { return cand }
+        }
+    }
+    if is_oi || is_vercel {
+        let sid = ai_tag(attrs, "session.id")
+        if opaque_id(sid) { return sid }
+    }
+    ""
+}
+
+// Returns attrs normalized with canonical gen_ai.* fields for internal save_ai extraction.
+// Never returned publicly; preserves existing metadata (including ekg.cost_usd).
+priv fn ai_normalized(attrs: std.json.Value, span_name: str) -> std.json.Value {
+    if !attrs.is_object() { return attrs.clone() }
+
+    let vop = vercel_op_id(attrs, span_name)
+    let is_oi = has_openinference_marker(attrs)
+    let is_vercel = has_vercel_marker(attrs, vop)
+    if !is_oi && !is_vercel { return attrs.clone() }
+
+    let native_op = ai_tag(attrs, "gen_ai.operation.name")
+    let native_provider = first(ai_tag(attrs, "gen_ai.provider.name"), ai_tag(attrs, "gen_ai.system"))
+    let native_resp_model = ai_tag(attrs, "gen_ai.response.model")
+    let native_req_model = ai_tag(attrs, "gen_ai.request.model")
+    let has_native_model = !native_resp_model.is_empty() || !native_req_model.is_empty()
+    let native_tool = ai_tag(attrs, "gen_ai.tool.name")
+    let native_agent = ai_tag(attrs, "gen_ai.agent.name")
+    let native_conv = ai_tag(attrs, "gen_ai.conversation.id")
+
+    let oi_kind = lower(ai_tag(attrs, "openinference.span.kind"))
+    let vercel_outer = is_vercel_outer_op(vop)
+
+    let strip_usage = vercel_outer
+    let set_op = ""
+    let set_provider = ""
+    let set_resp_model = ""
+    let set_req_model = ""
+    let set_tool = ""
+    let set_agent = ""
+    let set_conv = ""
+    let set_in: i64 = -1
+    let set_out: i64 = -1
+    let set_cache_read: i64 = -1
+    let set_cache_write: i64 = -1
+    let set_reasoning: i64 = -1
+    let set_cost_from_oi = false
+
+    // 1. Canonical operation name.
+    if vercel_outer {
+        // Explicit outer Vercel wrapper: enforce wrapper role so rolled-up parent spans
+        // are never misclassified as model spans, while keeping native agent/workflow ops.
+        if !is_agent_wrapper_op(native_op) {
+            set_op = match vop {
+                "ai.generateText" | "ai.streamText" | "ai.generateObject" |
+                "ai.streamObject" | "ai.workflowAgent.stream" | "ai.harness" => "invoke_agent"
+                _ => "invoke_workflow"
+            }
+        }
+    } else if native_op.is_empty() {
+        if !oi_kind.is_empty() {
+            set_op = match oi_kind {
+                "llm" => "chat"
+                "embedding" => "embeddings"
+                "decision" => "decide"
+                "tool" => "execute_tool"
+                "agent" => "invoke_agent"
+                "chain" => "invoke_workflow"
+                "retriever" => "retrieval"
+                "reranker" => "rerank"
+                "guardrail" => "guardrail"
+                "evaluator" => "evaluator"
+                "prompt" => "prompt"
+                _ => ""
+            }
+        }
+        if set_op.is_empty() && !vop.is_empty() {
+            set_op = match vop {
+                "ai.generateText.doGenerate" | "ai.streamText.doStream" |
+                "ai.generateObject.doGenerate" | "ai.streamObject.doStream" => "chat"
+                "ai.embed.doEmbed" | "ai.embedMany.doEmbed" => "embeddings"
+                "ai.rerank.doRerank" => "rerank"
+                "ai.decide.doDecide" => "decide"
+                "ai.extract.doExtract" => "extract"
+                "ai.generateSpeech" => "ai.generateSpeech"
+                "ai.transcribe" => "ai.transcribe"
+                "ai.streamTranscribe" => "ai.streamTranscribe"
+                "ai.toolCall" => "execute_tool"
+                _ => ""
+            }
+        }
+        if set_op.is_empty() && is_oi {
+            if !safe_ai_label(attrs, "embedding.model_name").is_empty() {
+                set_op = "embeddings"
+            } else if !safe_ai_label(attrs, "reranker.model_name").is_empty() {
+                set_op = "rerank"
+            } else if !safe_ai_label(attrs, "decision.model_name").is_empty() ||
+                !safe_ai_label(attrs, "decision.request.model_name").is_empty() ||
+                !safe_ai_label(attrs, "decision.response.model_name").is_empty() ||
+                first_token(attrs, "decision.token_count.input", "decision.token_count.output") >= 0 {
+                set_op = "decide"
+            } else if !safe_ai_label(attrs, "llm.model_name").is_empty() ||
+                !safe_ai_label(attrs, "llm.request.model_name").is_empty() ||
+                !safe_ai_label(attrs, "llm.response.model_name").is_empty() ||
+                first_token(attrs, "llm.token_count.prompt", "llm.token_count.completion") >= 0 {
+                set_op = "chat"
+            }
+        }
+        if set_op.is_empty() && is_vercel {
+            if !safe_ai_label(attrs, "ai.toolCall.name").is_empty() {
+                set_op = "execute_tool"
+            } else if first_token(attrs, "ai.usage.tokens") >= 0 &&
+                first_token(attrs, "ai.usage.inputTokens", "ai.usage.promptTokens") < 0 &&
+                first_token(attrs, "ai.usage.outputTokens", "ai.usage.completionTokens") < 0 {
+                set_op = "embeddings"
+            } else if !safe_ai_label(attrs, "ai.model.id").is_empty() ||
+                !safe_ai_label(attrs, "ai.response.model").is_empty() ||
+                first_token(attrs, "ai.usage.inputTokens", "ai.usage.promptTokens") >= 0 ||
+                first_token(attrs, "ai.usage.outputTokens", "ai.usage.completionTokens") >= 0 {
+                set_op = "chat"
+            }
+        }
+    }
+
+    let eff_op = first(set_op, native_op)
+
+    // 2. Tool and agent names (non-payload labels only; native gen_ai.* wins).
+    if native_tool.is_empty() {
+        if oi_kind == "tool" {
+            set_tool = safe_ai_label(attrs, "tool.name")
+        }
+        if set_tool.is_empty() && is_vercel {
+            set_tool = safe_ai_label(attrs, "ai.toolCall.name")
+        }
+    }
+    if native_agent.is_empty() {
+        if is_oi {
+            set_agent = safe_ai_label(attrs, "agent.name")
+            if set_agent.is_empty() && (oi_kind == "agent" || oi_kind == "chain") {
+                set_agent = safe_ai_label(attrs, "graph.node.name")
+            }
+        }
+        if set_agent.is_empty() && is_vercel {
+            set_agent = safe_ai_label(attrs, "ai.telemetry.functionId")
+        }
+    }
+
+    // Determine whether this span represents a countable model call (never parent/wrapper/tool/step).
+    let non_model_oi = oi_kind == "agent" || oi_kind == "chain" || oi_kind == "tool" ||
+        oi_kind == "retriever" || oi_kind == "guardrail" || oi_kind == "evaluator" || oi_kind == "prompt"
+    let non_model_op = is_agent_wrapper_op(eff_op) || eff_op == "execute_tool" || eff_op == "agent_step" ||
+        eff_op == "retrieval" || eff_op == "guardrail" || eff_op == "evaluator" || eff_op == "prompt"
+    let eff_tool = first(native_tool, set_tool)
+    let countable_model = !vercel_outer && !non_model_oi && !non_model_op && eff_tool.is_empty()
+
+    // 3. Provider and model (native gen_ai.* always wins; never leak model onto non-model OI spans).
+    if native_provider.is_empty() && !non_model_oi {
+        if is_oi {
+            if oi_kind == "decision" || eff_op == "decide" {
+                set_provider = first(safe_ai_label(attrs, "decision.provider"), safe_ai_label(attrs, "decision.system"))
+            }
+            if set_provider.is_empty() {
+                set_provider = first(safe_ai_label(attrs, "llm.provider"), safe_ai_label(attrs, "llm.system"))
+            }
+        }
+        if set_provider.is_empty() && is_vercel {
+            set_provider = safe_ai_label(attrs, "ai.model.provider")
+        }
+    }
+    if !has_native_model && !non_model_oi {
+        if is_oi {
+            if oi_kind == "embedding" || eff_op == "embeddings" {
+                set_req_model = first(safe_ai_label(attrs, "embedding.model_name"), safe_ai_label(attrs, "llm.model_name"))
+            } else if oi_kind == "reranker" || eff_op == "rerank" {
+                set_req_model = first(safe_ai_label(attrs, "reranker.model_name"), safe_ai_label(attrs, "llm.model_name"))
+            } else if oi_kind == "decision" || eff_op == "decide" {
+                set_resp_model = safe_ai_label(attrs, "decision.response.model_name")
+                set_req_model = first(safe_ai_label(attrs, "decision.request.model_name"), safe_ai_label(attrs, "decision.model_name"))
+            } else {
+                set_resp_model = safe_ai_label(attrs, "llm.response.model_name")
+                set_req_model = first(safe_ai_label(attrs, "llm.request.model_name"), safe_ai_label(attrs, "llm.model_name"))
+            }
+        }
+        if set_resp_model.is_empty() && set_req_model.is_empty() && is_vercel {
+            set_resp_model = safe_ai_label(attrs, "ai.response.model")
+            set_req_model = safe_ai_label(attrs, "ai.model.id")
+        }
+    }
+
+    // 4. Opaque session / conversation identifier (never non-opaque values or payloads).
+    if native_conv.is_empty() {
+        set_conv = adapter_session_id(attrs, is_vercel, is_oi)
+    }
+
+    // 5. Usage counters and reported cost (countable model spans only; native gen_ai.* and ekg.cost_usd win).
+    if countable_model {
+        let is_embedding = oi_kind == "embedding" || eff_op == "embeddings"
+        let is_decision = oi_kind == "decision" || eff_op == "decide"
+
+        if first_token(attrs, "gen_ai.usage.input_tokens", "gen_ai.usage.prompt_tokens") < 0 {
+            if is_oi {
+                if is_decision {
+                    set_in = first_token(attrs, "decision.token_count.input", "llm.token_count.prompt")
+                } else {
+                    set_in = first_token(attrs, "llm.token_count.prompt")
+                }
+                // Embeddings have input tokens only; never fabricate chat input from total.
+                if set_in < 0 && is_embedding && first_token(attrs, "llm.token_count.completion") < 0 {
+                    set_in = first_token(attrs, "llm.token_count.total")
+                }
+            }
+            if set_in < 0 && is_vercel {
+                set_in = first_token(attrs, "ai.usage.inputTokens", "ai.usage.promptTokens")
+                if set_in < 0 && is_embedding {
+                    set_in = first_token(attrs, "ai.usage.tokens")
+                }
+            }
+        }
+
+        if first_token(attrs, "gen_ai.usage.output_tokens", "gen_ai.usage.completion_tokens") < 0 {
+            if is_oi {
+                if is_decision {
+                    set_out = first_token(attrs, "decision.token_count.output", "llm.token_count.completion")
+                } else {
+                    set_out = first_token(attrs, "llm.token_count.completion")
+                }
+            }
+            if set_out < 0 && is_vercel {
+                set_out = first_token(attrs, "ai.usage.outputTokens", "ai.usage.completionTokens")
+            }
+        }
+
+        if first_token(attrs, "gen_ai.usage.cache_read.input_tokens") < 0 {
+            if is_oi {
+                set_cache_read = first_token(attrs, "llm.token_count.prompt_details.cache_read", "llm.token_count.prompt_details.cache_input")
+            }
+            if set_cache_read < 0 && is_vercel {
+                set_cache_read = first_token(attrs, "ai.usage.inputTokenDetails.cacheReadTokens", "ai.usage.cachedInputTokens")
+            }
+        }
+
+        if first_token(attrs, "gen_ai.usage.cache_write.input_tokens", "gen_ai.usage.cache_creation.input_tokens") < 0 {
+            if is_oi {
+                set_cache_write = first_token(attrs, "llm.token_count.prompt_details.cache_write")
+            }
+            if set_cache_write < 0 && is_vercel {
+                set_cache_write = first_token(attrs, "ai.usage.inputTokenDetails.cacheWriteTokens")
+            }
+        }
+
+        if first_token(attrs, "gen_ai.usage.reasoning.output_tokens") < 0 {
+            if is_oi {
+                set_reasoning = first_token(attrs, "llm.token_count.completion_details.reasoning")
+            }
+            if set_reasoning < 0 && is_vercel {
+                set_reasoning = first_token(attrs, "ai.usage.outputTokenDetails.reasoningTokens", "ai.usage.reasoningTokens")
+            }
+        }
+
+        if is_oi && !valid_cost_value(attrs, "ekg.cost_usd") && !valid_cost_value(attrs, "gen_ai.usage.cost_usd") &&
+            valid_cost_value(attrs, "llm.cost.total") {
+            set_cost_from_oi = true
+        }
+    }
+
+    let any_strip = false
+    if strip_usage {
+        if attrs is .Object { keys, .. } {
+            for i in 0..keys.len() {
+                if is_genai_usage_key(keys[i]) { any_strip = true; break }
+            }
+        }
+    }
+
+    if !any_strip && set_op.is_empty() && set_provider.is_empty() &&
+        set_resp_model.is_empty() && set_req_model.is_empty() &&
+        set_tool.is_empty() && set_agent.is_empty() && set_conv.is_empty() &&
+        set_in < 0 && set_out < 0 && set_cache_read < 0 &&
+        set_cache_write < 0 && set_reasoning < 0 && !set_cost_from_oi {
+        return attrs.clone()
+    }
+
+    let obj = std.json.object()
+    if attrs is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if (strip_usage && is_genai_usage_key(k)) ||
+                (k == "gen_ai.operation.name" && !set_op.is_empty()) ||
+                (k == "gen_ai.provider.name" && !set_provider.is_empty()) ||
+                (k == "gen_ai.response.model" && !set_resp_model.is_empty()) ||
+                (k == "gen_ai.request.model" && !set_req_model.is_empty()) ||
+                (k == "gen_ai.tool.name" && !set_tool.is_empty()) ||
+                (k == "gen_ai.agent.name" && !set_agent.is_empty()) ||
+                (k == "gen_ai.conversation.id" && !set_conv.is_empty()) ||
+                (k == "gen_ai.usage.input_tokens" && set_in >= 0) ||
+                (k == "gen_ai.usage.output_tokens" && set_out >= 0) ||
+                (k == "gen_ai.usage.cache_read.input_tokens" && set_cache_read >= 0) ||
+                (k == "gen_ai.usage.cache_write.input_tokens" && set_cache_write >= 0) ||
+                (k == "gen_ai.usage.reasoning.output_tokens" && set_reasoning >= 0) ||
+                (k == "gen_ai.usage.cost_usd" && set_cost_from_oi) {
+                continue
+            }
+            obj.push(k, values[i].clone())
+        }
+    }
+    if !set_op.is_empty() { obj.push("gen_ai.operation.name", quoted(set_op)) }
+    if !set_provider.is_empty() { obj.push("gen_ai.provider.name", quoted(set_provider)) }
+    if !set_resp_model.is_empty() { obj.push("gen_ai.response.model", quoted(set_resp_model)) }
+    if !set_req_model.is_empty() { obj.push("gen_ai.request.model", quoted(set_req_model)) }
+    if !set_tool.is_empty() { obj.push("gen_ai.tool.name", quoted(set_tool)) }
+    if !set_agent.is_empty() { obj.push("gen_ai.agent.name", quoted(set_agent)) }
+    if !set_conv.is_empty() { obj.push("gen_ai.conversation.id", quoted(set_conv)) }
+    if set_in >= 0 { obj.push("gen_ai.usage.input_tokens", std.json.Value.from_i64(set_in)) }
+    if set_out >= 0 { obj.push("gen_ai.usage.output_tokens", std.json.Value.from_i64(set_out)) }
+    if set_cache_read >= 0 { obj.push("gen_ai.usage.cache_read.input_tokens", std.json.Value.from_i64(set_cache_read)) }
+    if set_cache_write >= 0 { obj.push("gen_ai.usage.cache_write.input_tokens", std.json.Value.from_i64(set_cache_write)) }
+    if set_reasoning >= 0 { obj.push("gen_ai.usage.reasoning.output_tokens", std.json.Value.from_i64(set_reasoning)) }
+    if set_cost_from_oi { obj.push("gen_ai.usage.cost_usd", field(attrs, "llm.cost.total")) }
+    obj.finish()
+}

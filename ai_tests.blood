@@ -74,7 +74,7 @@ test "model and tool reports separate wrappers and duplicate exports, rank failu
         let prev=ai_usage("app",Window {start:2010,end:3010},AiQuery {})?
         assert prev.summary.calls==0 && prev.summary.previous_calls==25 && prev.count==0
         let _=sql"DELETE FROM genai_spans".exec()?
-        let _=sql"DELETE FROM data_migrations WHERE name='genai-v1'".exec()?
+        let _=sql"DELETE FROM data_migrations WHERE name='genai-v2'".exec()?
         migrate()?
         assert ai_usage("app",w,AiQuery {})?.summary.calls==24
         let _=sql"DELETE FROM signals WHERE project='app'".exec()?
@@ -112,5 +112,81 @@ test "audit warns about historical AI content without echoing values" {
         assert audit.findings.len()==1 && audit.findings[0].code=="ai_payload"
         assert !std.json.encode(audit).contains("legacy-private")
         assert define_ingest_rule("app",audit.findings[0].next.arguments)?.attr_key=="gen_ai.prompt"
+    }
+}
+
+test "modern SDK embeddings keep one model call in either export order and use input pricing" {
+    provide {std.sys.Host,sql.sqlite.Memory} {
+        migrate()?
+        let w=Window {start:100,end:500}
+        let rate=std.json.Value.parse(r#"{"project":"app","provider":"example","model":"vectors","input_usd":2,"output_usd":4,"confirm":true}"#)?
+        let _=change_ai_rate("app",rate,100,false)?
+        let root=Signal {project:"app",at_ms:120,kind:"span",source:"sdk",name:"embeddings vectors",trace_id:"t1",span_id:"r",
+            attrs:r#"{"gen_ai.provider.name":"example","gen_ai.operation.name":"embeddings","gen_ai.request.model":"vectors","session.id":"chat-11"}"#}
+        let child=Signal {span_id:"c",parent_id:"r",at_ms:150,
+            attrs:r#"{"gen_ai.provider.name":"example","gen_ai.operation.name":"embeddings","gen_ai.request.model":"vectors","session.id":"chat-11","gen_ai.usage.input_tokens":300}"#,..root.clone()}
+        record([root.clone(),Signal {trace_id:"t2",..child.clone()},Signal {trace_id:"t3",..root.clone()}])?
+        assert ai_usage("app",w,AiQuery {})?.summary.model_calls==3
+        record([Signal {trace_id:"t2",..root.clone()},child.clone(),child.clone()])?
+        let total=ai_usage("app",w,AiQuery {})?.summary
+        assert total.model_calls==3 && total.agent_calls==2 && total.calls==5
+        assert total.complete_usage_calls==2 && total.unpriced_calls==1 && total.output_tokens.is_none()
+        assert fmt(total.estimated_usd ?? 0.0,6)=="0.001200"
+        let session=ai_session("app",w,"chat-11")?
+        assert session.summary.model_calls==3 && session.summary.complete_usage_calls==2
+        assert session.summary.missing_usage_calls==1 && session.summary.estimated_calls==2
+        // A matching child in another source or project cannot promote the third parent.
+        record([Signal {source:"another",trace_id:"t3",..child.clone()},Signal {project:"other",trace_id:"t3",..child.clone()}])?
+        assert ai_usage("app",w,AiQuery {})?.summary.agent_calls==2
+        // Metered parents represent real calls even with a nested call to the same model.
+        record([Signal {trace_id:"t4",span_id:"r",parent_id:"",..child.clone()},Signal {trace_id:"t4",..child}])?
+        assert ai_usage("app",w,AiQuery {})?.summary.agent_calls==2
+    }
+}
+
+test "dual OpenInference SDK instrumentation counts one priced call but preserves a second independent invocation" {
+    provide {std.sys.Host,sql.sqlite.Memory} {
+        migrate()?
+        let w=Window {start:100,end:500}
+        let parent=Signal {project:"app",source:"lc",kind:"span",name:"ChatOpenAI",at_ms:110,trace_id:"t",span_id:"outer",
+            attrs:r#"{"otel.scope.name":"openinference.instrumentation.langchain","openinference.span.kind":"LLM","llm.system":"openai","llm.model_name":"model","llm.token_count.prompt":50,"llm.token_count.completion":12,"llm.cost.total":0.015}"#}
+        let child=Signal {span_id:"sdk",parent_id:"outer",name:"ChatCompletion",
+            attrs:r#"{"otel.scope.name":"openinference.instrumentation.openai","openinference.span.kind":"LLM","llm.system":"openai","llm.model_name":"model","llm.token_count.prompt":50,"llm.token_count.completion":12}"#,..parent.clone()}
+        record([parent.clone(),Signal {trace_id:"reverse",..child.clone()}])?
+        record([child.clone(),Signal {trace_id:"reverse",..parent.clone()}])?
+        let result=ai_usage("app",w,AiQuery {})?
+        assert result.summary.calls==4 && result.summary.model_calls==2 && result.summary.total_tokens==.Some(124)
+        assert result.summary.reported_calls==2 && fmt(result.summary.cost_usd ?? 0.0,4)=="0.0300"
+        record([Signal {span_id:"another",..child.clone()},Signal {parent_id:"",span_id:"unrelated",..child.clone()}])?
+        assert ai_usage("app",w,AiQuery {})?.summary.model_calls==4
+        // Different counters are evidence of a distinct call.
+        record([Signal {trace_id:"distinct",..parent},Signal {attrs:child.attrs.replace(":50",":51"),trace_id:"distinct",..child}])?
+        assert ai_usage("app",w,AiQuery {})?.summary.model_calls==6
+    }
+}
+
+test "agent metadata and exceptions lose payloads without hiding application stacks" {
+    let attrs=std.json.Value.parse(r#"{
+        "metadata":"{\"account\":\"private-note\"}",
+        "tag.tags":["private-tag"],
+        "otel.status":{"code":2,"message":"private-status"},
+        "exception.stacktrace":"private-stack",
+        "otel.events":[{"name":"exception","attributes":[
+            {"key":"exception.type","value":{"stringValue":"ValueError"}},
+            {"key":"exception.message","value":{"stringValue":"private-input"}},
+            {"key":"exception.stacktrace","value":{"stringValue":"private-trace"}}
+        ]}]
+    }"#)?
+    let ordinary=clean_value("",attrs,0).encode()
+    assert ordinary.contains("private-stack") && ordinary.contains("private-trace") && ordinary.contains("private-note")
+    for key in ["openinference.span.kind","gen_ai.operation.name","ai.operationId","mcp.method.name"] {
+        let data=std.json.object()
+        data.push(key,quoted("test"))
+        data.push("ai.telemetry.metadata.sessionId",quoted("session-7"))
+        data.push("ai.telemetry.metadata.custom",quoted("private-extra"))
+        data.push("nested",attrs)
+        let agent=clean_value("",data.finish(),0).encode()
+        assert !agent.contains("private-")
+        assert agent.contains("ValueError") && agent.contains("session-7") && agent.contains("\"code\":2")
     }
 }

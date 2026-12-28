@@ -1,0 +1,295 @@
+namespace ekg
+
+// Read-only analytics over retained OTLP MCP SERVER spans in `signals`.
+// Follows OpenTelemetry GenAI / MCP semantic conventions:
+// - open-telemetry/semantic-conventions-genai: docs/gen-ai/mcp.md & docs/registry/attributes/mcp.md
+//   (mcp.method.name, gen_ai.tool.name, error.type="tool_error", rpc.response.status_code,
+//    SpanKind.SERVER / SpanKind.CLIENT).
+
+priv const MCP_DEFAULT_LIMIT: i64 = 25
+priv const MCP_MAX_LIMIT: i64 = 100
+priv const MCP_MAX_FAILURES: i64 = 20
+
+@derive(std.Json)
+priv struct McpSummary {
+    calls: i64 = 0,
+    distinct_tools: i64 = 0,
+    errors: i64 = 0,
+    error_pct: Option<f64> = .None,
+    tool_errors: i64 = 0,
+    tool_error_pct: Option<f64> = .None,
+    protocol_errors: i64 = 0,
+    protocol_error_pct: Option<f64> = .None,
+    p50_ms: Option<f64> = .None,
+    p95_ms: Option<f64> = .None,
+    max_ms: Option<f64> = .None,
+    example_trace_id: str = "",
+    error_trace_id: str = "",
+}
+
+@derive(std.Json)
+priv struct McpOperationGroup {
+    method: str,
+    tool: str = "",
+    calls: i64 = 0,
+    errors: i64 = 0,
+    error_pct: Option<f64> = .None,
+    tool_errors: i64 = 0,
+    protocol_errors: i64 = 0,
+    p50_ms: Option<f64> = .None,
+    p95_ms: Option<f64> = .None,
+    max_ms: Option<f64> = .None,
+    example_trace_id: str = "",
+    error_trace_id: str = "",
+}
+
+@derive(std.Json)
+priv struct McpClientGroup {
+    client: str,
+    calls: i64 = 0,
+    distinct_tools: i64 = 0,
+    errors: i64 = 0,
+    error_pct: Option<f64> = .None,
+    tool_errors: i64 = 0,
+    protocol_errors: i64 = 0,
+    p50_ms: Option<f64> = .None,
+    p95_ms: Option<f64> = .None,
+    max_ms: Option<f64> = .None,
+    example_trace_id: str = "",
+    error_trace_id: str = "",
+}
+
+@derive(std.Json)
+priv struct McpFailure {
+    at_ms: i64,
+    source: str,
+    method: str,
+    tool: str = "",
+    client: str = "unknown",
+    failure_kind: str,
+    error_type: str,
+    duration_ms: f64,
+    trace_id: str = "",
+}
+
+@derive(std.Json)
+priv struct McpUsage {
+    project: str,
+    window: Window,
+    source: str = "",
+    tool: str = "",
+    limit: i64,
+    summary: McpSummary = McpSummary {},
+    operations_count: u64 = 0,
+    operations: Vec<McpOperationGroup> = [],
+    operations_truncated: bool = false,
+    clients_count: u64 = 0,
+    clients: Vec<McpClientGroup> = [],
+    clients_truncated: bool = false,
+    failures_count: u64 = 0,
+    latest_failures: Vec<McpFailure> = [],
+    failures_truncated: bool = false,
+    method: str = "Counts deduplicated OTLP SERVER spans with mcp.method.name in [start,end) for the project and optional source/tool filters. Client, internal, producer and consumer spans are excluded to avoid double-counting. The first retained export for each (source, trace_id, span_id) counts once. Spans without trace_id or span_id remain separate. Failures split into mutually exclusive tool_error (error.type=tool_error or isError flags) and protocol_error (JSON-RPC or HTTP >= 400 error codes, other error.type, or ERROR span status). Client families use a closed low-cardinality allowlist with unmatched hints mapped to other and missing hints to unknown. Raw user-agents, session IDs, resource URIs, prompts, arguments, results and status messages are omitted.",
+}
+
+priv fn mcp_is_ident_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+    (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '/' || c == ':'
+}
+
+priv fn mcp_safe_ident(raw: str, max_len: u64) -> str {
+    let s = raw.trim()
+    if s.is_empty() || s.len() > max_len || !no_lines(s) { return "" }
+    if lower(s) == "[redacted]" || s.contains("://") { return "" }
+    for i in 0..s.len() {
+        if !mcp_is_ident_char(s.byte(i)) { return "" }
+    }
+    if issue_is_secret_token(s) || s.starts_with("eyJ") || s.starts_with("AKIA") || browser_network_is_uuid(s) { return "" }
+    s.clone()
+}
+
+priv fn mcp_safe_method(raw: str) -> str {
+    if raw == "(invalid)" { return "(invalid)" }
+    let clean = mcp_safe_ident(raw, 96)
+    if clean.is_empty() { "(invalid)" } else { clean }
+}
+
+priv fn mcp_safe_tool(raw: str) -> str {
+    mcp_safe_ident(raw, 128)
+}
+
+priv fn mcp_safe_error_type(raw: str, is_tool_err: bool) -> str {
+    if is_tool_err { return "tool_error" }
+    let clean = mcp_safe_ident(raw, 64)
+    if clean.is_empty() { "error" } else { clean }
+}
+
+priv fn mcp_safe_trace_id(raw: str) -> str {
+    issue_safe_session_id(raw)
+}
+
+priv fn mcp_opt_pct(part: i64, total: i64) -> Option<f64> {
+    if total > 0 { .Some(percentage(part, total)) } else { .None }
+}
+
+@derive(sql.Row)
+priv struct McpMeasure {
+    signal_id:i64,at_ms:i64,source:str,trace_id:str,method:str,tool:str,
+    client:str,failure:str,error_type:str,ms:f64,
+}
+
+priv struct McpAggregate {
+    label:str="",tool:str="",stats:McpSummary=McpSummary {},durations:Vec<f64> = [],
+    example_ms:f64= -1.0,example_failed:bool=false,
+}
+
+// Rows arrive newest first. Keep the latest failing trace and a slower
+// example to investigate, preferring failures over comparable successes.
+priv fn mcp_measure(mut group:McpAggregate,r:McpMeasure) {
+    group.stats.calls+=1
+    group.durations.push(r.ms)
+    let failed= !r.failure.is_empty()
+    if failed {
+        group.stats.errors+=1
+        if r.failure=="tool_error" {group.stats.tool_errors+=1} else {group.stats.protocol_errors+=1}
+    }
+    if r.trace_id.is_empty() {return}
+    if failed && group.stats.error_trace_id.is_empty() {group.stats.error_trace_id=r.trace_id.clone()}
+    if (failed && !group.example_failed) || (failed==group.example_failed && group.example_ms<r.ms) {
+        group.example_failed=failed
+        group.example_ms=r.ms
+        group.stats.example_trace_id=r.trace_id.clone()
+    }
+}
+
+priv fn mcp_finish(mut group:McpAggregate) -> McpSummary {
+    let result=group.stats.clone()
+    let n=group.durations.len()
+    if n==0 {return result}
+    group.durations.sort_by {a,b => descending(b,a)}
+    result.p50_ms=.Some(group.durations[(n*50+99)/100-1])
+    result.p95_ms=.Some(group.durations[(n*95+99)/100-1])
+    result.max_ms=.Some(group.durations[n-1])
+    result.error_pct=mcp_opt_pct(result.errors,result.calls)
+    result.tool_error_pct=mcp_opt_pct(result.tool_errors,result.calls)
+    result.protocol_error_pct=mcp_opt_pct(result.protocol_errors,result.calls)
+    result.example_trace_id=mcp_safe_trace_id(result.example_trace_id)
+    result.error_trace_id=mcp_safe_trace_id(result.error_trace_id)
+    result
+}
+
+priv fn mcp_add_failure(mut report:McpUsage,r:McpMeasure,cap:u64) {
+    if r.failure.is_empty() {return}
+    if report.latest_failures.len()>=cap {report.failures_truncated=true;return}
+    report.latest_failures.push(McpFailure {
+        at_ms:r.at_ms,source:service_diag_safe_service_label(r.source),
+        method:mcp_safe_method(r.method),tool:mcp_safe_tool(r.tool),client:r.client.clone(),
+        failure_kind:r.failure.clone(),error_type:mcp_safe_error_type(r.error_type,r.failure=="tool_error"),
+        duration_ms:r.ms,trace_id:mcp_safe_trace_id(r.trace_id),
+    })
+}
+
+priv fn mcp_finish_groups(mut report:McpUsage,mut ops:Vec<McpAggregate>,mut families:Vec<McpAggregate>,cap:u64) {
+    for group in mut ops {
+        let s=mcp_finish(mut group)
+        report.operations.push(McpOperationGroup {
+            method:group.label.clone(),tool:group.tool.clone(),calls:s.calls,errors:s.errors,error_pct:s.error_pct,
+            tool_errors:s.tool_errors,protocol_errors:s.protocol_errors,p50_ms:s.p50_ms,p95_ms:s.p95_ms,max_ms:s.max_ms,
+            example_trace_id:s.example_trace_id,error_trace_id:s.error_trace_id,
+        })
+    }
+    for group in mut families {
+        let s=mcp_finish(mut group)
+        report.clients.push(McpClientGroup {
+            client:group.label.clone(),distinct_tools:s.distinct_tools,calls:s.calls,errors:s.errors,error_pct:s.error_pct,
+            tool_errors:s.tool_errors,protocol_errors:s.protocol_errors,p50_ms:s.p50_ms,p95_ms:s.p95_ms,max_ms:s.max_ms,
+            example_trace_id:s.example_trace_id,error_trace_id:s.error_trace_id,
+        })
+    }
+    report.operations.sort_by {a,b =>
+        if a.calls!=b.calls {b.calls.cmp(a.calls)}
+        else if a.errors!=b.errors {b.errors.cmp(a.errors)}
+        else if a.p95_ms!=b.p95_ms {descending(a.p95_ms ?? 0.0,b.p95_ms ?? 0.0)}
+        else if a.method!=b.method {a.method.cmp(b.method)}
+        else {a.tool.cmp(b.tool)}
+    }
+    report.clients.sort_by {a,b =>
+        if a.calls!=b.calls {b.calls.cmp(a.calls)}
+        else if a.errors!=b.errors {b.errors.cmp(a.errors)}
+        else {a.client.cmp(b.client)}
+    }
+    if report.operations.len()>cap {
+        report.operations_truncated=true
+        report.operations=report.operations.slice(0,cap)
+    }
+    if report.clients.len()>cap {
+        report.clients_truncated=true
+        report.clients=report.clients.slice(0,cap)
+    }
+    report.operations_count=report.operations.len()
+    report.clients_count=report.clients.len()
+    report.failures_count=report.latest_failures.len()
+}
+
+// Read only the compact index in pages. All aggregates, samples and
+// failure drilldowns come from the same read-only transaction.
+priv fn mcp_usage(project:str,w:Window,source:str,tool:str,limit:i64) -> McpUsage needs {sql.Db} fails {sql.Error} {
+    let cap=std.num.clamp<i64>(if limit<=0 {MCP_DEFAULT_LIMIT} else {limit},1,MCP_MAX_LIMIT)
+    let fail_cap=std.num.min<i64>(cap,MCP_MAX_FAILURES).to_u64()
+    let report=McpUsage {project:project.clone(),window:w,source:source.clone(),tool:tool.clone(),limit:cap}
+    if w.end<=w.start {return report}
+    let scope=sql"project=$project AND at_ms>=${w.start} AND at_ms<${w.end}"
+    if !source.is_empty() {scope=sql"$scope AND source=$source"}
+    if !tool.is_empty() {scope=sql"$scope AND tool=$tool"}
+    let totals=McpAggregate {}
+    let op_index=std.Map.new<str,u64>()
+    let family_index=std.Map.new<str,u64>()
+    let tools=std.Set.new<str>()
+    let pairs=std.Set.new<str>()
+    let ops:Vec<McpAggregate> = []
+    let families:Vec<McpAggregate> = []
+    sql.tx_with(.ReadOnly,{mut tx =>
+        let cursor=w.end
+        let before:i64=0
+        while true {
+            let rows=tx.query_as<McpMeasure>(sql"""
+                SELECT signal_id,at_ms,source,trace_id,method,tool,client,failure,error_type,ms
+                FROM mcp_records
+                WHERE $scope AND at_ms<=$cursor AND (at_ms<$cursor OR signal_id<$before)
+                ORDER BY at_ms DESC,signal_id DESC LIMIT 8192
+                """)?
+            for r in rows {
+                before=r.signal_id
+                cursor=r.at_ms
+                let key="${r.method} ${r.tool}"
+                let oi=op_index.get(key) ?? ops.len()
+                if oi==ops.len() {
+                    op_index.insert(key.clone(),oi)
+                    ops.push(McpAggregate {label:r.method.clone(),tool:r.tool.clone()})
+                }
+                let ci=family_index.get(r.client) ?? families.len()
+                if ci==families.len() {
+                    family_index.insert(r.client.clone(),ci)
+                    families.push(McpAggregate {label:r.client.clone()})
+                }
+                if !r.tool.is_empty() {
+                    let pair="${ci} ${r.tool}"
+                    if !pairs.contains(pair) {
+                        pairs.insert(pair)
+                        tools.insert(r.tool.clone())
+                        families[ci].stats.distinct_tools+=1
+                    }
+                }
+                mcp_measure(mut totals,r)
+                mcp_measure(mut ops[oi],r)
+                mcp_measure(mut families[ci],r)
+                mcp_add_failure(mut report,r,fail_cap)
+            }
+            if rows.len()<8192 {break}
+        }
+    })?
+    report.summary=mcp_finish(mut totals)
+    report.summary.distinct_tools=tools.len().to_i64()
+    mcp_finish_groups(mut report,mut ops,mut families,cap.to_u64())
+    report
+}
