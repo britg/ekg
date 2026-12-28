@@ -1,0 +1,655 @@
+namespace ekg
+
+// Pure native Blood fleet distribution capture and merging for OTLP explicit
+// and exponential histograms. Reuses the exact per-series reducer and quantile
+// math from metric_reduce.blood without duplicating algorithms.
+
+@derive(Copy, Eq, Show)
+priv struct MetricExpBucket {
+    idx: i64,
+    count: u64,
+}
+
+@derive(Show)
+priv struct MetricDistribution {
+    name: str = "",
+    unit: str = "",
+    temporality: MetricTemporality = .None,
+    is_exponential: bool = false,
+    count: u64 = 0,
+    sum: Option<f64> = .None,
+    min: Option<f64> = .None,
+    max: Option<f64> = .None,
+    observed_span_ms: i64 = 0,
+    window_start_ms: i64 = 0,
+    window_end_ms: i64 = 0,
+    explicit_bounds: Vec<f64> = [],
+    bucket_counts: Vec<u64> = [],
+    exp_scale: i64 = 0,
+    exp_zero_count: u64 = 0,
+    exp_zero_threshold: f64 = 0.0,
+    exp_pos: Vec<MetricExpBucket> = [],
+    exp_neg: Vec<MetricExpBucket> = [],
+}
+
+priv fn md_norm_zero(x: f64) -> f64 {
+    if x == 0.0 { 0.0 } else { x }
+}
+
+priv fn md_from_sparse_exp(
+    move name: str,
+    move unit: str,
+    temporality: MetricTemporality,
+    count: u64,
+    sum: Option<f64>,
+    min: Option<f64>,
+    max: Option<f64>,
+    observed_span_ms: i64,
+    window_start_ms: i64,
+    window_end_ms: i64,
+    sp: MrSparseExp,
+) -> MetricDistribution {
+    let pos: Vec<MetricExpBucket> = []
+    let pk = sp.pos.keys_view()
+    for i in 0..pk.len() {
+        let idx = pk[i]
+        let c = mr_map_get_u64(sp.pos, idx)
+        if c > 0 { pos.push(MetricExpBucket { idx, count: c }) }
+    }
+    pos.sort_by { (a: MetricExpBucket, b: MetricExpBucket) -> std.Ordering =>
+        if a.idx < b.idx { .Less }
+        else if a.idx > b.idx { .Greater }
+        else { .Equal }
+    }
+
+    let neg: Vec<MetricExpBucket> = []
+    let nk = sp.neg.keys_view()
+    for i in 0..nk.len() {
+        let idx = nk[i]
+        let c = mr_map_get_u64(sp.neg, idx)
+        if c > 0 { neg.push(MetricExpBucket { idx, count: c }) }
+    }
+    neg.sort_by { (a: MetricExpBucket, b: MetricExpBucket) -> std.Ordering =>
+        if a.idx < b.idx { .Less }
+        else if a.idx > b.idx { .Greater }
+        else { .Equal }
+    }
+
+    MetricDistribution {
+        name,
+        unit,
+        temporality,
+        is_exponential: true,
+        count,
+        sum,
+        min,
+        max,
+        observed_span_ms,
+        window_start_ms,
+        window_end_ms,
+        exp_scale: sp.scale,
+        exp_zero_count: sp.zero_count,
+        exp_zero_threshold: md_norm_zero(sp.zero_threshold),
+        exp_pos: move pos,
+        exp_neg: move neg,
+    }
+}
+
+// Reduce one partitioned, chronologically ordered series over Window w using the
+// exact metric_reduce implementation, returning its derived histogram distribution
+// when valid bucket counts were produced.
+priv fn metric_distribution(
+    rows: Vec<Signal>,
+    w: Window,
+    prior: Option<Signal>,
+) -> (MetricReduction, Option<MetricDistribution>) {
+    mr_reduce_with_distribution(rows, w.start, w.end, prior, true)
+}
+
+priv fn md_validate_common_part(
+    p: MetricDistribution,
+    expected_exp: bool,
+    expected_temp: MetricTemporality,
+    mut merged_name: str,
+    mut merged_unit: str,
+) -> Result<(), str> {
+    if p.is_exponential != expected_exp {
+        return .Err("cannot merge explicit and exponential histograms")
+    }
+    if p.temporality != .Delta && p.temporality != .Cumulative {
+        return .Err("histogram temporality must be delta or cumulative")
+    }
+    if p.temporality != expected_temp {
+        return .Err("cannot merge distributions with incompatible aggregation temporality")
+    }
+    if !p.name.is_empty() {
+        if merged_name.is_empty() {
+            merged_name = p.name.clone()
+        } else if p.name != merged_name {
+            return .Err("cannot merge distributions with incompatible metric names")
+        }
+    }
+    if !p.unit.is_empty() {
+        if merged_unit.is_empty() {
+            merged_unit = p.unit.clone()
+        } else if p.unit != merged_unit {
+            return .Err("cannot merge distributions with incompatible units")
+        }
+    }
+    if p.observed_span_ms < 0 {
+        return .Err("distribution observed_span_ms cannot be negative")
+    }
+    if p.window_end_ms < p.window_start_ms {
+        return .Err("distribution window end precedes start")
+    }
+    if p.sum is .Some(sv) {
+        if !mr_is_valid_f64(sv) {
+            return .Err("non-finite or out-of-range histogram sum")
+        }
+        if p.count == 0 && sv != 0.0 {
+            return .Err("zero-count histogram cannot have non-zero sum")
+        }
+    }
+    if p.min is .Some(mn) {
+        if !mr_is_valid_f64(mn) {
+            return .Err("non-finite or out-of-range histogram min")
+        }
+        if p.count == 0 {
+            return .Err("zero-count histogram cannot have min")
+        }
+    }
+    if p.max is .Some(mx) {
+        if !mr_is_valid_f64(mx) {
+            return .Err("non-finite or out-of-range histogram max")
+        }
+        if p.count == 0 {
+            return .Err("zero-count histogram cannot have max")
+        }
+    }
+    if p.min is .Some(lo) {
+        if p.max is .Some(hi) {
+            if lo > hi {
+                return .Err("histogram min exceeds max")
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn md_validate_sparse_exp_bounds(sp: MrSparseExp) -> Result<(), str> {
+    let zt = sp.zero_threshold
+    let pk = sp.pos.keys_view()
+    for i in 0..pk.len() {
+        let idx = pk[i]
+        if mr_map_get_u64(sp.pos, idx) == 0 { continue }
+        let .Some(idx_next) = mr_checked_add_i64(idx, 1) else {
+            return .Err("exponential positive bucket index overflow")
+        }
+        let .Some(lo) = mr_exp_bound(idx, sp.scale) else {
+            return .Err("exponential positive bucket boundary out of finite range")
+        }
+        if mr_exp_bound(idx_next, sp.scale).is_none() {
+            return .Err("exponential positive bucket upper boundary out of finite range")
+        }
+        if zt > 0.0 && lo < zt {
+            return .Err("exponential positive bucket overlaps zeroThreshold")
+        }
+    }
+    let nk = sp.neg.keys_view()
+    for i in 0..nk.len() {
+        let idx = nk[i]
+        if mr_map_get_u64(sp.neg, idx) == 0 { continue }
+        let .Some(idx_next) = mr_checked_add_i64(idx, 1) else {
+            return .Err("exponential negative bucket index overflow")
+        }
+        let .Some(mag_lo) = mr_exp_bound(idx, sp.scale) else {
+            return .Err("exponential negative bucket boundary out of finite range")
+        }
+        if mr_exp_bound(idx_next, sp.scale).is_none() {
+            return .Err("exponential negative bucket upper boundary out of finite range")
+        }
+        if zt > 0.0 && mag_lo < zt {
+            return .Err("exponential negative bucket overlaps zeroThreshold")
+        }
+    }
+    .Ok(())
+}
+
+priv fn md_part_to_sparse_exp(p: MetricDistribution, expected_zt: f64) -> Result<MrSparseExp, str> {
+    if !p.explicit_bounds.is_empty() || !p.bucket_counts.is_empty() {
+        return .Err("exponential distribution must not carry explicit bucket fields")
+    }
+    if p.exp_scale < METRIC_REDUCE_MIN_EXP_SCALE || p.exp_scale > METRIC_REDUCE_MAX_EXP_SCALE {
+        return .Err("exponential histogram scale out of supported range [-10, 20]")
+    }
+    if !mr_is_valid_f64(p.exp_zero_threshold) || p.exp_zero_threshold < 0.0 {
+        return .Err("invalid exponential histogram zeroThreshold")
+    }
+    let zt = md_norm_zero(p.exp_zero_threshold)
+    if zt != expected_zt {
+        return .Err("cannot merge exponential histograms with incompatible zeroThreshold")
+    }
+    if p.exp_pos.len() > METRIC_REDUCE_MAX_BUCKETS || p.exp_neg.len() > METRIC_REDUCE_MAX_BUCKETS {
+        return .Err("exponential histogram exceeds maximum bucket limit")
+    }
+
+    let sp = mr_sparse_exp_empty(p.exp_scale, zt)
+    sp.zero_count = p.exp_zero_count
+    let bucket_sum = p.exp_zero_count
+
+    for e in p.exp_pos {
+        if e.count == 0 { continue }
+        let .Some(next_sum) = mr_checked_add_u64(bucket_sum, e.count) else {
+            return .Err("exponential histogram bucket count overflow")
+        }
+        bucket_sum = next_sum
+        match mr_sparse_exp_add_bucket(mut sp.pos, e.idx, e.count) {
+            .Ok(_) => {}
+            .Err(msg) => { return .Err(msg) }
+        }
+    }
+    for e in p.exp_neg {
+        if e.count == 0 { continue }
+        let .Some(next_sum) = mr_checked_add_u64(bucket_sum, e.count) else {
+            return .Err("exponential histogram bucket count overflow")
+        }
+        bucket_sum = next_sum
+        match mr_sparse_exp_add_bucket(mut sp.neg, e.idx, e.count) {
+            .Ok(_) => {}
+            .Err(msg) => { return .Err(msg) }
+        }
+    }
+    if bucket_sum != p.count {
+        return .Err("exponential histogram count does not match sum of buckets")
+    }
+    match md_validate_sparse_exp_bounds(sp) {
+        .Ok(_) => {}
+        .Err(msg) => { return .Err(msg) }
+    }
+    .Ok(move sp)
+}
+
+priv fn md_merge_explicit(parts: [MetricDistribution], temporality: MetricTemporality) -> Result<MetricHistogramStats, str> {
+    let merged_name = ""
+    let merged_unit = ""
+    let total_count: u64 = 0
+    let sum_complete = true
+    let total_sum = 0.0
+    let min_complete = true
+    let max_complete = true
+    let exact_min: Option<f64> = .None
+    let exact_max: Option<f64> = .None
+    let merged_bounds: Vec<f64> = []
+    let merged_buckets: Vec<u64> = []
+    let span_consistent = true
+    let common_span_ms: i64 = 0
+    let common_win_start: i64 = 0
+    let common_win_end: i64 = 0
+
+    for i in 0..parts.len() {
+        let p = parts[i]
+        match md_validate_common_part(p, false, temporality, mut merged_name, mut merged_unit) {
+            .Ok(_) => {}
+            .Err(msg) => { return .Err(msg) }
+        }
+        if !p.exp_pos.is_empty() || !p.exp_neg.is_empty() || p.exp_zero_count > 0 {
+            return .Err("explicit distribution must not carry exponential bucket fields")
+        }
+        if !mr_is_valid_f64(p.exp_zero_threshold) || p.exp_zero_threshold < 0.0 {
+            return .Err("invalid zeroThreshold field on explicit distribution")
+        }
+        if p.explicit_bounds.len() > METRIC_REDUCE_MAX_BUCKETS || p.bucket_counts.len() > METRIC_REDUCE_MAX_BUCKETS {
+            return .Err("explicit histogram exceeds maximum bucket limit")
+        }
+        if p.bucket_counts.len() != p.explicit_bounds.len() + 1 {
+            return .Err("explicit histogram bucketCounts length must equal explicitBounds length + 1")
+        }
+
+        for bi in 0..p.explicit_bounds.len() {
+            let b = p.explicit_bounds[bi]
+            if !mr_is_valid_f64(b) {
+                return .Err("non-finite or out-of-range explicitBounds value")
+            }
+            if bi > 0 && !(b > p.explicit_bounds[bi - 1]) {
+                return .Err("explicitBounds must be strictly increasing")
+            }
+        }
+
+        let part_sum: u64 = 0
+        for c in p.bucket_counts {
+            let .Some(next) = mr_checked_add_u64(part_sum, c) else {
+                return .Err("explicit histogram bucket count overflow")
+            }
+            part_sum = next
+        }
+        if part_sum != p.count {
+            return .Err("explicit histogram count does not match sum of bucketCounts")
+        }
+
+        let .Some(next_total) = mr_checked_add_u64(total_count, p.count) else {
+            return .Err("merged histogram count overflow")
+        }
+        total_count = next_total
+
+        if i == 0 {
+            merged_bounds = p.explicit_bounds.clone()
+            merged_buckets = p.bucket_counts.clone()
+            common_span_ms = p.observed_span_ms
+            common_win_start = p.window_start_ms
+            common_win_end = p.window_end_ms
+            if common_span_ms <= 0 { span_consistent = false }
+        } else {
+            if !mr_bounds_equal(merged_bounds.view_of(), p.explicit_bounds.view_of()) {
+                return .Err("cannot merge explicit histograms with incompatible bounds")
+            }
+            for bi in 0..merged_buckets.len() {
+                let .Some(bc) = mr_checked_add_u64(merged_buckets[bi], p.bucket_counts[bi]) else {
+                    return .Err("merged explicit histogram bucket count overflow")
+                }
+                merged_buckets[bi] = bc
+            }
+            if p.observed_span_ms <= 0 || p.observed_span_ms != common_span_ms ||
+               p.window_start_ms != common_win_start || p.window_end_ms != common_win_end {
+                span_consistent = false
+            }
+        }
+
+        if p.sum is .Some(sv) {
+            if sum_complete {
+                if !mr_is_valid_f64(total_sum + sv) {
+                    return .Err("merged histogram sum overflow")
+                }
+                total_sum += sv
+            }
+        } else if p.count > 0 {
+            sum_complete = false
+        }
+
+        if p.count > 0 {
+            if p.min is .Some(mn) {
+                if min_complete {
+                    exact_min = match exact_min {
+                        .Some(cur) => .Some(std.f64.min(cur, mn))
+                        .None => .Some(mn)
+                    }
+                }
+            } else {
+                min_complete = false
+                exact_min = .None
+            }
+            if p.max is .Some(mx) {
+                if max_complete {
+                    exact_max = match exact_max {
+                        .Some(cur) => .Some(std.f64.max(cur, mx))
+                        .None => .Some(mx)
+                    }
+                }
+            } else {
+                max_complete = false
+                exact_max = .None
+            }
+        }
+    }
+
+    let sum_opt: Option<f64> = if sum_complete && mr_is_valid_f64(total_sum) { .Some(md_norm_zero(total_sum)) } else { .None }
+    let mean_opt: Option<f64> = if total_count > 0 {
+        match sum_opt {
+            .Some(sv) => {
+                let m = sv / total_count.to_f64()
+                if !mr_is_valid_f64(m) {
+                    return .Err("merged histogram mean non-finite")
+                }
+                .Some(md_norm_zero(m))
+            }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let min_opt: Option<f64> = if total_count > 0 && min_complete { exact_min } else { .None }
+    let max_opt: Option<f64> = if total_count > 0 && max_complete { exact_max } else { .None }
+    let rate_opt: Option<f64> = if span_consistent && common_span_ms > 0 {
+        let r = total_count.to_f64() / (common_span_ms.to_f64() / 1000.0)
+        if mr_is_valid_f64(r) { .Some(r) } else { .None }
+    } else {
+        .None
+    }
+
+    let p50: Option<MetricQuantile> = .None
+    let p90: Option<MetricQuantile> = .None
+    let p95: Option<MetricQuantile> = .None
+    let p99: Option<MetricQuantile> = .None
+    if total_count > 0 {
+        p50 = metric_reduce_quantile_from_explicit(merged_bounds.view_of(), merged_buckets.view_of(), 0.50, min_opt, max_opt)
+        p90 = metric_reduce_quantile_from_explicit(merged_bounds.view_of(), merged_buckets.view_of(), 0.90, min_opt, max_opt)
+        p95 = metric_reduce_quantile_from_explicit(merged_bounds.view_of(), merged_buckets.view_of(), 0.95, min_opt, max_opt)
+        p99 = metric_reduce_quantile_from_explicit(merged_bounds.view_of(), merged_buckets.view_of(), 0.99, min_opt, max_opt)
+        if p50.is_none() || p90.is_none() || p95.is_none() || p99.is_none() {
+            return .Err("failed to derive quantiles from merged explicit histogram")
+        }
+    }
+
+    .Ok(MetricHistogramStats {
+        temporality,
+        is_exponential: false,
+        count: total_count,
+        sum: sum_opt,
+        mean: mean_opt,
+        min: min_opt,
+        max: max_opt,
+        rate_per_sec: rate_opt,
+        bucket_count: merged_buckets.len(),
+        scale: .None,
+        p50,
+        p90,
+        p95,
+        p99,
+    })
+}
+
+priv fn md_merge_exponential(parts: [MetricDistribution], temporality: MetricTemporality) -> Result<MetricHistogramStats, str> {
+    let merged_name = ""
+    let merged_unit = ""
+    let total_count: u64 = 0
+    let sum_complete = true
+    let total_sum = 0.0
+    let min_complete = true
+    let max_complete = true
+    let exact_min: Option<f64> = .None
+    let exact_max: Option<f64> = .None
+    let span_consistent = true
+    let common_span_ms: i64 = 0
+    let common_win_start: i64 = 0
+    let common_win_end: i64 = 0
+
+    let first_zt_raw = parts[0].exp_zero_threshold
+    if !mr_is_valid_f64(first_zt_raw) || first_zt_raw < 0.0 {
+        return .Err("invalid exponential histogram zeroThreshold")
+    }
+    let common_zt = md_norm_zero(first_zt_raw)
+    let target_scale = parts[0].exp_scale
+    let sparse_parts: Vec<MrSparseExp> = Vec.with_capacity(parts.len())
+
+    for i in 0..parts.len() {
+        let p = parts[i]
+        match md_validate_common_part(p, true, temporality, mut merged_name, mut merged_unit) {
+            .Ok(_) => {}
+            .Err(msg) => { return .Err(msg) }
+        }
+        let sp = match md_part_to_sparse_exp(p, common_zt) {
+            .Ok(x) => move x
+            .Err(msg) => { return .Err(msg) }
+        }
+        if sp.scale < target_scale {
+            target_scale = sp.scale
+        }
+        sparse_parts.push(move sp)
+
+        let .Some(next_total) = mr_checked_add_u64(total_count, p.count) else {
+            return .Err("merged histogram count overflow")
+        }
+        total_count = next_total
+
+        if i == 0 {
+            common_span_ms = p.observed_span_ms
+            common_win_start = p.window_start_ms
+            common_win_end = p.window_end_ms
+            if common_span_ms <= 0 { span_consistent = false }
+        } else if p.observed_span_ms <= 0 || p.observed_span_ms != common_span_ms ||
+                  p.window_start_ms != common_win_start || p.window_end_ms != common_win_end {
+            span_consistent = false
+        }
+
+        if p.sum is .Some(sv) {
+            if sum_complete {
+                if !mr_is_valid_f64(total_sum + sv) {
+                    return .Err("merged histogram sum overflow")
+                }
+                total_sum += sv
+            }
+        } else if p.count > 0 {
+            sum_complete = false
+        }
+
+        if p.count > 0 {
+            if p.min is .Some(mn) {
+                if min_complete {
+                    exact_min = match exact_min {
+                        .Some(cur) => .Some(std.f64.min(cur, mn))
+                        .None => .Some(mn)
+                    }
+                }
+            } else {
+                min_complete = false
+                exact_min = .None
+            }
+            if p.max is .Some(mx) {
+                if max_complete {
+                    exact_max = match exact_max {
+                        .Some(cur) => .Some(std.f64.max(cur, mx))
+                        .None => .Some(mx)
+                    }
+                }
+            } else {
+                max_complete = false
+                exact_max = .None
+            }
+        }
+    }
+
+    let acc = mr_sparse_exp_empty(target_scale, common_zt)
+    for i in 0..sparse_parts.len() {
+        let aligned = if sparse_parts[i].scale > target_scale {
+            match mr_sparse_exp_downscale(sparse_parts[i], target_scale) {
+                .Ok(x) => move x
+                .Err(msg) => { return .Err(msg) }
+            }
+        } else {
+            sparse_parts[i].clone()
+        }
+        match md_validate_sparse_exp_bounds(aligned) {
+            .Ok(_) => {}
+            .Err(msg) => { return .Err(msg) }
+        }
+        let .Some(zsum) = mr_checked_add_u64(acc.zero_count, aligned.zero_count) else {
+            return .Err("merged exponential zeroCount overflow")
+        }
+        acc.zero_count = zsum
+        let pk = aligned.pos.keys_view()
+        for pi in 0..pk.len() {
+            let idx = pk[pi]
+            let c = mr_map_get_u64(aligned.pos, idx)
+            match mr_sparse_exp_add_bucket(mut acc.pos, idx, c) {
+                .Ok(_) => {}
+                .Err(msg) => { return .Err(msg) }
+            }
+        }
+        let nk = aligned.neg.keys_view()
+        for ni in 0..nk.len() {
+            let idx = nk[ni]
+            let c = mr_map_get_u64(aligned.neg, idx)
+            match mr_sparse_exp_add_bucket(mut acc.neg, idx, c) {
+                .Ok(_) => {}
+                .Err(msg) => { return .Err(msg) }
+            }
+        }
+    }
+
+    let sum_opt: Option<f64> = if sum_complete && mr_is_valid_f64(total_sum) { .Some(md_norm_zero(total_sum)) } else { .None }
+    let mean_opt: Option<f64> = if total_count > 0 {
+        match sum_opt {
+            .Some(sv) => {
+                let m = sv / total_count.to_f64()
+                if !mr_is_valid_f64(m) {
+                    return .Err("merged histogram mean non-finite")
+                }
+                .Some(md_norm_zero(m))
+            }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let min_opt: Option<f64> = if total_count > 0 && min_complete { exact_min } else { .None }
+    let max_opt: Option<f64> = if total_count > 0 && max_complete { exact_max } else { .None }
+    let rate_opt: Option<f64> = if span_consistent && common_span_ms > 0 {
+        let r = total_count.to_f64() / (common_span_ms.to_f64() / 1000.0)
+        if mr_is_valid_f64(r) { .Some(r) } else { .None }
+    } else {
+        .None
+    }
+
+    let p50: Option<MetricQuantile> = .None
+    let p90: Option<MetricQuantile> = .None
+    let p95: Option<MetricQuantile> = .None
+    let p99: Option<MetricQuantile> = .None
+    let active_buckets: u64 = 0
+    if total_count > 0 {
+        let .Some(ordered) = mr_sparse_exp_ordered_buckets(acc) else {
+            return .Err("merged exponential histogram bucket boundaries out of finite range")
+        }
+        active_buckets = ordered.len()
+        p50 = mr_quantile_from_ranges(ordered.view_of(), total_count, 0.50, min_opt, max_opt)
+        p90 = mr_quantile_from_ranges(ordered.view_of(), total_count, 0.90, min_opt, max_opt)
+        p95 = mr_quantile_from_ranges(ordered.view_of(), total_count, 0.95, min_opt, max_opt)
+        p99 = mr_quantile_from_ranges(ordered.view_of(), total_count, 0.99, min_opt, max_opt)
+        if p50.is_none() || p90.is_none() || p95.is_none() || p99.is_none() {
+            return .Err("failed to derive quantiles from merged exponential histogram")
+        }
+    }
+
+    .Ok(MetricHistogramStats {
+        temporality,
+        is_exponential: true,
+        count: total_count,
+        sum: sum_opt,
+        mean: mean_opt,
+        min: min_opt,
+        max: max_opt,
+        rate_per_sec: rate_opt,
+        bucket_count: active_buckets,
+        scale: .Some(target_scale),
+        p50,
+        p90,
+        p95,
+        p99,
+    })
+}
+
+// Merge per-series histogram distributions into one true fleet MetricHistogramStats.
+// Explicit histograms require identical explicitBounds; exponential histograms require
+// identical zeroThreshold and losslessly downscale to the minimum scale when possible.
+priv fn merge_distributions(parts: Vec<MetricDistribution>) -> Result<MetricHistogramStats, str> {
+    if parts.is_empty() {
+        return .Err("cannot merge empty distribution list")
+    }
+    let first = parts[0]
+    if first.temporality != .Delta && first.temporality != .Cumulative {
+        return .Err("histogram temporality must be delta or cumulative")
+    }
+    if first.is_exponential {
+        md_merge_exponential(parts.view_of(), first.temporality)
+    } else {
+        md_merge_explicit(parts.view_of(), first.temporality)
+    }
+}

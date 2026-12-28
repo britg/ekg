@@ -1,0 +1,157 @@
+namespace ekg
+
+priv struct RankOptions {
+    query:MetricQuery, stat:str, order:str="desc", intervals:bool=true,
+}
+
+@derive(std.Json)
+priv struct MetricRanking {
+    project:str, window:Window, name:str, stat:str, group_by:Vec<str>, order:str,
+    unit:str="", value_unit:str="", buckets:i64, bucket_ms:i64, total_series:u64=0,
+    total_groups:u64=0, truncated:bool=false, items:Vec<RankedMetric> = [],
+}
+
+priv fn rank_stats() -> Vec<str> {
+    names("rate increase avg min max sum_latest p50 p90 p95 p99 count mean")
+}
+
+priv fn rank_options(v:std.json.Value) -> RankOptions {
+    let q=metric_query_args(v)
+    q.limit=integer(v,"limit",10)
+    RankOptions {query:move q, stat:get(v,"stat"), order:first(get(v,"order"),"desc")}
+}
+
+priv fn rank_labels(raw:str) -> Vec<str> fails {Invalid} {
+    if raw.is_empty() {return []}
+    if raw.len()>1030 {fail Invalid {reason:"Group by up to four public labels"}}
+    let keys:Vec<str> = []
+    for part in raw.split(",") {
+        let key=part.trim()
+        if !allowed_key(key) || sensitive(key) || metric_reserved(key) || keys.contains(key) || keys.len()>=4 {
+            fail Invalid {reason:"Group by up to four distinct public labels, @source or @series"}
+        }
+        if key.starts_with("@") && key!="@source" && key!="@series" {
+            fail Invalid {reason:"Only @source and @series are special grouping keys"}
+        }
+        keys.push(key)
+    }
+    keys
+}
+
+priv fn rank_group(s:MetricSeries,keys:Vec<str>) -> str fails {Invalid} {
+    if keys.is_empty() {return "{}"}
+    let attrs=std.json.Value.parse(s.rows[0].attrs) ?? .Null
+    let group=std.json.object()
+    for key in keys {
+        if key=="@source" {group.push(key,quoted(s.rows[0].source));continue}
+        if key=="@series" {group.push(key,quoted(s.series_id));continue}
+        let raw=field(attrs,key)
+        let value=string(raw)
+        if raw.is_null() || value=="[redacted]" {group.push(key,.Null);continue}
+        if value.len()>256 || !no_lines(value) || raw is .Object {keys:_,values:_} || raw is .List(_) {
+            fail Invalid {reason:"Use a scalar label up to 256 bytes or group by @series"}
+        }
+        group.push(key,quoted(value))
+    }
+    group.finish().encode()
+}
+
+priv struct RankOrder {key:str, indexes:Vec<u64>, item:RankedMetric}
+
+priv fn rank_compare(a:RankOrder,b:RankOrder,ascending:bool) -> std.Ordering {
+    if a.item.value is .Some(x) {
+        if b.item.value is .Some(y) {
+            if x!=y {return if ascending {descending(y,x)} else {descending(x,y)}}
+        } else {return .Less}
+    } else if b.item.value.is_some() {return .Greater}
+    a.key.cmp(b.key)
+}
+
+priv fn rank_groups(mut report:MetricRanking,data:Vec<MetricSeries>,o:RankOptions) fails {Invalid} {
+    let groups:Map<str,Vec<u64>> = Map.new()
+    report.total_series=data.len()
+    if data.is_empty() {return}
+    report.unit=data[0].rows[0].unit.clone()
+    report.value_unit=match o.stat {
+        "rate" => mr_rate_unit(report.unit)
+        "count" => "observations"
+        _ => report.unit.clone()
+    }
+    for i in 0..data.len() {
+        if data[i].rows[0].unit!=report.unit {
+            fail Invalid {reason:"Metric units differ. Choose one exact unit or a narrower source."}
+        }
+        let key=rank_group(data[i],report.group_by)?
+        groups.push_entry(key,i)
+    }
+    let ranked:Vec<RankOrder> = []
+    let kind=MetricKind.Unknown
+    for key in groups.keys() {
+        let indexes=groups.take_or(key,[])
+        let pool=RankPool {}
+        let ids:Vec<str> = []
+        for i in indexes {
+            let s=data[i]
+            let (r,d)=metric_distribution(s.rows,report.window,s.prior)
+            check_rank_kind(o.stat,r)?
+            if kind!=.Unknown && kind!=r.kind {
+                fail Invalid {reason:"Metric types differ. Narrow the source or label filter."}
+            }
+            kind=r.kind
+            ids.push(s.series_id.clone())
+            pool_series(mut pool,o.stat,r,move d)
+        }
+        let group=std.json.Value.parse(key) ?? .Null
+        let item=finish_rank(group,move pool,o.stat,indexes.len())
+        item.series_ids=move ids
+        ranked.push(RankOrder {key:key.clone(),indexes:move indexes,item:move item})
+    }
+    let asc=o.order=="asc"
+    ranked.sort_by {a,b=>rank_compare(a,b,asc)}
+    report.total_groups=ranked.len()
+    report.truncated=ranked.len()>o.query.limit.to_u64()
+    for entry in ranked {
+        if report.items.len()>=o.query.limit.to_u64() {break}
+        let item=entry.item.clone()
+        if o.intervals {item.intervals=rank_intervals(data,entry.indexes,report.window,report.bucket_ms,o.stat)}
+        report.items.push(move item)
+    }
+}
+
+priv fn metric_rank(project:str,w:Window,o:RankOptions) -> MetricRanking needs {sql.Db} fails {sql.Error,Invalid} {
+    let q=o.query.clone()
+    let labels=rank_labels(q.group_by)?
+    q.group_by=""
+    validate_metric_query(project,w,q)?
+    if o.order!="asc" && o.order!="desc" {fail Invalid {reason:"Choose asc or desc to sort metric groups"}}
+    if rank_stat_kind(o.stat)==.Unknown {
+        fail Invalid {reason:"Choose rate, increase, avg, min, max, sum_latest, p50, p90, p95, p99, count or mean"}
+    }
+    let report=MetricRanking {project:project.clone(),window:w,name:q.name.clone(),stat:o.stat.clone(),
+        group_by:move labels,order:o.order.clone(),buckets:q.buckets,bucket_ms:(w.end-w.start+q.buckets-1)/q.buckets}
+    // Enforce the bound across the entire selection before reading any
+    // samples. A truncated page in hash order would produce a false top N.
+    let data:Vec<MetricSeries> = []
+    let limited=false
+    q.limit=512
+    sql.tx_with(.ReadOnly,{mut tx =>
+        let parts=metric_partitions(tx,project,w,q)?
+        let samples:i64=0
+        let bytes:i64=0
+        for p in parts {samples+=p.samples;bytes+=p.volume}
+        limited=parts.len()>512 || samples>100_000 || bytes>48_000_000
+        if !limited {
+            for p in parts {
+                data.push(metric_rows(tx,project,w,p,q.campaign,q.group_label)?)
+            }
+        }
+    })?
+    if limited {fail Invalid {reason:"Narrow the time, source or label filter to at most 512 series, 100,000 points and 48 MB"}}
+    rank_groups(mut report,data,o)?
+    report
+}
+
+priv fn rank_report(project:str,w:Window,v:std.json.Value) -> MetricRanking needs {sql.Db} fails {sql.Error,Invalid} {
+    let selected=Window {start:integer(v,"from_ms",w.start),end:integer(v,"to_ms",w.end)}
+    metric_rank(project,selected,rank_options(v))?
+}

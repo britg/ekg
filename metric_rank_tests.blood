@@ -1,0 +1,114 @@
+namespace ekg
+
+test "metric rank groups before the result limit, handles missing labels and weights gauge samples" {
+    provide {std.sys.Host,sql.sqlite.Memory} {
+        migrate()?
+        let rows:Vec<Signal> = []
+        for i in 0..30 {
+            let label=if i<10 {"red"} else {"blue"}
+            rows.push(mr_test_sig(100,"load",i.to_f64(),"%","{\"host\":\"h$i\",\"pool\":\"$label\"}"))
+        }
+        rows.push(mr_test_sig(200,"load",59.0,"%",r#"{"host":"h0","pool":"red"}"#))
+        rows.push(mr_test_sig(300,"load",0.0,"%",r#"{"host":"local"}"#))
+        rows.push(mr_test_sig(400,"load",998.0,"%",r#"{"host":"next"}"#))
+        let other=mr_test_sig(110,"load",1000.0,"%",r#"{"pool":"red"}"#)
+        other.project="other"
+        rows.push(other)
+        record(rows)?
+        let w=Window {start:100,end:400}
+        let q=MetricQuery {name:"load",group_by:"pool",limit:2,buckets:3}
+        let r=metric_rank("test",w,RankOptions {query:q.clone(),stat:"avg"})?
+        assert r.total_series==31 && r.total_groups==3 && r.truncated && r.items.len()==2
+        assert get(r.items[0].group,"pool")=="blue" && r.items[0].series==20 && mr_test_approx(r.items[0].value ?? -1.0,19.5,1.0e-9)
+        let red=r.items[1]
+        assert red.samples==11 && red.contributing==10 && red.series_ids.len()==10
+        assert mr_test_approx(red.value ?? -1.0,104.0/11.0,0.000001)
+        assert red.intervals.len()==2 && mr_test_approx(red.intervals[0].value ?? -1.0,4.5,1.0e-9)
+        assert red.intervals[1].value==.Some(59.0) && red.intervals[1].partial
+        let low=metric_rank("test",w,RankOptions {query:q.clone(),stat:"sum_latest",order:"asc"})?
+        assert field(low.items[0].group,"pool").is_null() && low.items[0].value==.Some(0.0)
+        assert low.items[1].value==.Some(104.0)
+        let by_series=MetricQuery {group_by:"@source,@series",..q.clone()}
+        let high=metric_rank("test",w,RankOptions {query:by_series,stat:"max"})?
+        assert high.total_groups==31 && high.items[0].value==.Some(59.0)
+        assert get(high.items[0].group,"@series")==high.items[0].series_ids[0]
+        assert get(high.items[0].group,"@source")=="svc"
+        let missing=metric_rank("other",w,RankOptions {query:q,stat:"avg"})?
+        assert missing.total_series==1 && missing.items[0].value==.Some(1000.0)
+    }
+}
+
+test "metric rank rates use prior baselines, exclude staleness and retain observed zero" {
+    provide {std.sys.Host,sql.sqlite.Memory} {
+        migrate()?
+        let a=r#"{"otel.type":"sum","aggregationTemporality":2,"isMonotonic":true,"pod":"a"}"#
+        let b=r#"{"otel.type":"sum","aggregationTemporality":2,"isMonotonic":true,"pod":"b"}"#
+        let stale=r#"{"otel.type":"sum","aggregationTemporality":2,"isMonotonic":true,"pod":"c","flags":1}"#
+        record([
+            mr_test_sig(1000,"requests",60.0,"req",a),mr_test_sig(11000,"requests",100.0,"req",a),
+            mr_test_sig(21000,"requests",10.0,"req",a),mr_test_sig(10000,"requests",9.0,"req",b),
+            mr_test_sig(20000,"requests",9.0,"req",b),mr_test_sig(20000,"requests",0.0,"req",stale),
+        ])?
+        let w=Window {start:6000,end:26000}
+        let q=MetricQuery {name:"requests",buckets:2}
+        let r=metric_rank("test",w,RankOptions {query:q.clone(),stat:"increase"})?
+        assert r.total_series==3 && r.total_groups==1 && r.items[0].contributing==2
+        assert r.items[0].partial && r.items[0].resets==1
+        assert r.items[0].value==.Some(30.0) && r.items[0].intervals[0].value==.Some(20.0)
+        let by_pod=MetricQuery {group_by:"pod",..q.clone()}
+        let rates=metric_rank("test",w,RankOptions {query:by_pod,stat:"rate",order:"asc"})?
+        assert rates.value_unit=="req/s" && rates.items.len()==3
+        assert rates.items[0].value==.Some(0.0) && rates.items[1].value==.Some(2.0)
+        assert rates.items[2].value.is_none() && rates.items[2].partial
+        let bad:Option<MetricRanking> = try metric_rank("test",w,RankOptions {query:q,stat:"avg"})
+        assert bad.is_none()
+    }
+}
+
+test "metric rank merges compatible buckets and marks incompatible distributions as missing" {
+    provide {std.sys.Host,sql.sqlite.Memory} {
+        migrate()?
+        record([
+            mr_test_sig(9000,"response",0.0,"ms",r#"{"otel.type":"histogram","aggregationTemporality":1,"startTimeUnixNano":"1000000000","host":"canary","count":10,"sum":750,"min":60,"max":90,"explicitBounds":[10,50,100],"bucketCounts":[0,0,10,0]}"#),
+            mr_test_sig(9000,"response",0.0,"ms",r#"{"otel.type":"histogram","aggregationTemporality":1,"startTimeUnixNano":"1000000000","host":"prod","count":990,"sum":7350,"min":1,"max":95,"explicitBounds":[10,50,100],"bucketCounts":[900,80,10,0]}"#),
+        ])?
+        let w=Window {start:1000,end:10000}
+        let q=MetricQuery {name:"response",buckets:3}
+        let r=metric_rank("test",w,RankOptions {query:q.clone(),stat:"p95"})?
+        assert r.items[0].observations==.Some(1000) && r.items[0].value==.Some(35.0)
+        let mean=metric_rank("test",w,RankOptions {query:q.clone(),stat:"mean"})?
+        assert mr_test_approx(mean.items[0].value ?? 0.0,8.1,0.00001)
+        record([mr_test_sig(9000,"response",0.0,"ms",r#"{"otel.type":"histogram","aggregationTemporality":1,"startTimeUnixNano":"1000000000","host":"other","count":1,"sum":10,"min":10,"max":10,"explicitBounds":[20],"bucketCounts":[1,0]}"#)])?
+        let mismatch=metric_rank("test",w,RankOptions {query:q,stat:"p95"})?
+        assert mismatch.items[0].value.is_none() && mismatch.items[0].partial
+        let found=false
+        for c in mismatch.items[0].caveats {if c.code=="incompatible_histograms" {found=true}}
+        assert found
+    }
+}
+
+test "metric rank rejects private or ambiguous dimensions and limits the whole query before ranking" {
+    provide {std.sys.Host,sql.sqlite.Memory} {
+        migrate()?
+        for raw in ["api_key","pod,flags","@bogus","pod,pod","zone,,pod","a,b,c,d,e","foo\\bar","region,secret"] {
+            assert (try rank_labels(raw)).is_err()
+        }
+        let w=Window {start:1,end:300}
+        let q=MetricQuery {name:"water",limit:1}
+        let o=RankOptions {query:q.clone(),stat:"max"}
+        let batch:Vec<Signal> = []
+        for i in 0..513 {batch.push(mr_test_sig(10,"water",i.to_f64(),"L","{\"tap\":\"$i\"}"))}
+        record(batch)?
+        let too_many:Option<MetricRanking> = try metric_rank("test",w,o)
+        assert too_many.is_none()
+        let one=MetricQuery {attr_key:"tap",attr_val:"500",..q.clone()}
+        let ok=metric_rank("test",w,RankOptions {query:one.clone(),stat:"max"})?
+        assert ok.total_series==1 && ok.items[0].value==.Some(500.0)
+        record([mr_test_sig(11,"water",33.0,"mL",r#"{"tap":"500"}"#)])?
+        let mixed:Option<MetricRanking> = try metric_rank("test",w,RankOptions {query:one.clone(),stat:"max"})
+        assert mixed.is_none()
+        sql.exec_script("UPDATE metric_keys SET bytes=48000001;")?
+        let large:Option<MetricRanking> = try metric_rank("test",w,RankOptions {query:MetricQuery {unit:"L",..one},stat:"max"})
+        assert large.is_none()
+    }
+}
