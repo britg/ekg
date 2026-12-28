@@ -1,0 +1,123 @@
+namespace ekg
+
+// Client credentials and staged access tokens stay in the host-only secret directory.
+// The agent receives a local URL and public setup instructions.
+@derive(std.Json)
+priv struct ClientRegistration {
+    network:str,client_id:str,client_secret:str,redirect:str="",instance:str="",
+}
+
+@derive(std.Json)
+priv struct LoginGuide {
+    project:str,account:str,network:str,connect_url:str,redirect_uri:str,scopes:str,read_scopes:str,
+    client_ready:bool,automatic_registration:bool,local_command:str,requirements:str,configured:bool,
+    instructions:str="Open connect_url in the owner's browser. Authorize on the provider, check the returned identity, then confirm in ekg. Keep client secrets, codes, tokens and authorization URLs out of chat. No post is sent by login.",
+}
+
+priv fn login_network(network:str,channel:str) -> bool {
+    network=="mastodon" || network=="x" || network=="youtube" && channel!="api-key"
+}
+
+priv fn login_scopes(network:str,read_only:bool=false) -> str {
+    if read_only {
+        return match network {
+            "mastodon" => "read:accounts read:statuses read:notifications"
+            "youtube" => "https://www.googleapis.com/auth/youtube.readonly"
+            "x" => "users.read tweet.read offline.access"
+            _ => ""
+        }
+    }
+    match network {
+        "mastodon" => "read:accounts read:statuses read:notifications write:statuses write:media"
+        "youtube" => "https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.force-ssl"
+        "x" => "users.read tweet.read tweet.write media.write offline.access"
+        _ => ""
+    }
+}
+
+priv fn login_account(cfg:Settings,project:str,id:str) -> Connection needs { sql.Db } fails { sql.Error,Invalid } {
+    if cfg.demo || cfg.home.is_empty() || cfg.accounts.any({ x => !x.managed && x.id==id }) {
+        fail Invalid {reason:"Browser sign-in is available only on managed accounts outside the demo"}
+    }
+    let a=sql"SELECT * FROM connections WHERE enabled=1 AND id=$id AND project=$project".query_opt<Connection>()? ??
+        fail Invalid {reason:"Add the managed social profile in this project first"}
+    if !login_network(a.network,a.channel) {
+        fail Invalid {reason:"Browser sign-in supports Mastodon, X and YouTube OAuth. See ekg integrations for other credential types."}
+    }
+    if a.network=="mastodon" && (!site_origin(a.base) || !a.base.starts_with("https://")) {
+        fail Invalid {reason:"Use an exact HTTPS Mastodon instance origin"}
+    }
+    a
+}
+
+priv fn client_path(cfg:Settings,id:str) -> str {
+    std.path.join(std.path.join(cfg.home,"secrets"),"client-${std.enc.hex_str(id)}")
+}
+
+priv fn login_redirect(cfg:Settings,id:str) -> str { "${base_url(cfg)}/oauth/callback/${url(id)}" }
+
+priv fn client_data(a:Connection,v:std.json.Value) -> ClientRegistration fails { Invalid } {
+    let reg=ClientRegistration {network:a.network.clone(),client_id:field(v,"client_id").as_str() ?? "",
+        client_secret:field(v,"client_secret").as_str() ?? "",instance:a.base.clone()}
+    for part in [reg.client_id.clone(),reg.client_secret.clone()] {
+        if !no_lines(part) || part!=part.trim() || part.len()>4096 { fail Invalid {reason:"Invalid OAuth client field"} }
+    }
+    if reg.client_id.is_empty() || reg.client_id.contains(":") || a.network!="x" && reg.client_secret.is_empty() {
+        fail Invalid {reason:"Provide client_id and client_secret. For public X clients omit client_secret."}
+    }
+    reg
+}
+
+priv fn client_record(a:Connection,text:str) -> str fails { Invalid } {
+    if !login_network(a.network,a.channel) { fail Invalid {reason:"This profile does not use browser sign-in"} }
+    let v=std.json.Value.parse(text) ?? fail Invalid {reason:"Pipe a JSON OAuth client descriptor through stdin"}
+    let data=if a.network=="youtube" && field(v,"installed").is_object() { field(v,"installed") }
+             else if a.network=="youtube" && field(v,"web").is_object() { field(v,"web") } else { v.clone() }
+    std.json.encode(client_data(a,data)?)
+}
+
+priv fn saved_client(cfg:Settings,a:Connection) -> ClientRegistration needs { std.sys.Fs } fails { Invalid } {
+    let data=read_secret(client_path(cfg,a.id))?
+    let reg=std.json.decode<ClientRegistration>(data) ?? fail Invalid {reason:"Unreadable OAuth client registration"}
+    if reg.network!=a.network || reg.instance!=a.base || !reg.redirect.is_empty() && reg.redirect!=login_redirect(cfg,a.id) {
+        fail Invalid {reason:"Check the client and callback address for this profile"}
+    }
+    reg
+}
+
+priv fn login_guide(cfg:Settings,a:Connection) -> LoginGuide needs { std.sys.Fs } {
+    let dynamic=a.network=="mastodon"
+    let requirements=match a.network {
+        "mastodon" => "ekg registers an app with this instance after you start. Use a Mastodon instance supporting authorization code with PKCE. No developer portal is required."
+        "youtube" => "Enable YouTube Data API v3. Use a Google Desktop client on loopback or a Web client with the exact public HTTPS callback. Upload visibility and refresh lifetime may be restricted by the project's review and testing status."
+        "x" => "Register this exact callback and enable OAuth 2.0 with the requested permissions in the X developer portal. Use a public native client or a confidential web app. API access and billing depend on your X plan."
+        _ => ""
+    }
+    let ready=(try saved_client(cfg,a)).is_ok()
+    let endpoint="${base_url(cfg)}/connect?project=${url(a.project)}&account=${url(a.id)}"
+    LoginGuide {project:a.project.clone(),account:a.id.clone(),network:a.network.clone(),connect_url:endpoint,
+        redirect_uri:login_redirect(cfg,a.id),scopes:login_scopes(a.network),read_scopes:login_scopes(a.network,true),client_ready:ready,automatic_registration:dynamic,
+        local_command:if dynamic { "" } else { "ekg secret set ${a.id} --kind client --stdin" },requirements,
+        configured:(try read_secret(secret_path(cfg.home,a.id))).is_ok()}
+}
+
+priv fn ensure_secret_dir(home:str) needs { std.sys.Fs } fails { Invalid } {
+    let dir=std.path.join(home,"secrets")
+    std.sys.Fs.make_dir_all(dir) ?? fail Invalid {reason:"Cannot create the secrets directory"}
+    let info=std.sys.Fs.lstat(dir) ?? fail Invalid {reason:"Cannot inspect the secrets directory"}
+    if info.kind!=.Dir || info.mode & 63!=0 { fail Invalid {reason:"Secrets require a private directory"} }
+}
+
+priv fn provision_client(cfg:Settings,a:Connection) -> ClientRegistration needs { std.sys.Fs,Transport } fails { Invalid } {
+    let path=client_path(cfg,a.id)
+    if std.sys.Fs.exists(path) ?? true { return saved_client(cfg,a)? }
+    if a.network!="mastodon" { fail Invalid {reason:"Store the developer app credentials on the collector first"} }
+    let redirect=login_redirect(cfg,a.id)
+    let res=Transport.send(form_post("${a.base}/api/v1/apps",[],[("client_name","ekg"),("redirect_uris",redirect.clone()),
+        ("scopes",login_scopes(a.network)),("website",SITE.clone())]))
+    if !accepted(res) { fail Invalid {reason:"The instance did not register ekg. Check its hostname, app policies and availability."} }
+    let registration=client_data(a,response_data(res))?
+    registration.redirect=redirect
+    replace_credential(path,std.json.encode(registration)) ?? fail Invalid {reason:"Could not save the registered OAuth client"}
+    registration
+}

@@ -1,0 +1,180 @@
+namespace ekg
+
+@derive(sql.Row)
+priv struct LoginFlow {
+    id:str,account:str,project:str,sid:str,redirect:str,challenge:str,
+    read_only:i64,phase:str,expires_ms:i64,
+}
+
+priv struct ConsentStep { url:str,verifier:str,site:str,mode:str }
+
+priv struct AccountReview {
+    flow:LoginFlow,network:str,handle:str,provider_id:str,csrf:str,scheduled:i64,
+}
+
+priv fn flow_id(state:str) -> str {
+    let bytes=std.bytes.of_str(state)
+    std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+}
+
+priv fn stage_path(cfg:Settings,id:str) -> str {
+    std.path.join(std.path.join(cfg.home,"secrets"),"pending-${std.enc.hex_str(id)}")
+}
+
+priv fn discard_login(cfg:Settings,flow:LoginFlow) needs { std.sys.Fs,sql.Db } fails { sql.Error } {
+    let path=stage_path(cfg,flow.id)
+    if std.sys.Fs.exists(path) ?? true {
+        std.sys.Fs.remove(path) catch {
+            _ => {
+                let _=sql"UPDATE login_flows SET phase='discard',expires_ms=0 WHERE id=${flow.id}".exec()?
+                return
+            }
+        }
+    }
+    let _=sql"DELETE FROM login_flows WHERE id=${flow.id}".exec()?
+}
+
+priv fn invalidate_login(cfg:Settings,id:str) needs { std.sys.Fs,sql.Db } fails { sql.Error } {
+    let row=sql"SELECT * FROM login_flows WHERE account=$id".query_opt<LoginFlow>()?
+    if row is .Some(entry) { discard_login(cfg,entry)? }
+}
+
+priv fn expire_logins(cfg:Settings,t:i64) needs { std.sys.Fs,sql.Db } fails { sql.Error } {
+    if cfg.home.is_empty() { return }
+    let pending=sql"""
+        SELECT * FROM login_flows WHERE expires_ms<=$t OR sid NOT IN (SELECT id FROM sessions WHERE expires_ms>$t)
+            OR account NOT IN (SELECT id FROM connections WHERE enabled=1) LIMIT 100
+        """.query_as<LoginFlow>()?
+    for flow in pending {
+        std.sys.Fs.with_lock(credential_lock(cfg.home,flow.account),.Exclusive) {
+            discard_login(cfg,flow)?
+        } catch { std.sys.IoError { .. } => { let _=sql"UPDATE login_flows SET phase='discard',expires_ms=0 WHERE id=${flow.id}".exec()? }, e => fail e }
+    }
+}
+
+priv fn authenticated_session(sid:str,t:i64) -> str needs { sql.Db } fails { sql.Error,Invalid } {
+    sql"SELECT csrf FROM sessions WHERE id=$sid AND expires_ms>$t".scalar_opt<str>()? ??
+        fail Invalid {reason:"Your sign-in session has ended. Sign in and start again."}
+}
+
+priv fn begin_login(cfg:Settings,project:str,account:str,sid:str,t:i64,read_only:bool) -> ConsentStep
+    needs { std.sys.Fs,sql.Db,std.sys.Random,Transport } fails { sql.Error,Invalid } {
+    let _=authenticated_session(sid,t)?
+    let a=login_account(cfg,project,account)?
+    ensure_secret_dir(cfg.home)?
+    let state=token() ?? fail Invalid {reason:"Cannot create a sign-in request"}
+    let verifier=token() ?? fail Invalid {reason:"Cannot create a verifier"}
+    let id=flow_id(state)
+    let challenge=pkce(verifier)
+    let callback=login_redirect(cfg,account)
+    let mode:i64=if read_only { 1 } else { 0 }
+    let link=std.sys.Fs.with_lock(credential_lock(cfg.home,account),.Exclusive) {
+        let client=provision_client(cfg,a)?
+        let consent=consent_url(client,callback,state,challenge,read_only)?
+        invalidate_login(cfg,account)?
+        let _=sql"""
+            INSERT INTO login_flows(id,account,project,sid,redirect,challenge,read_only,phase,expires_ms)
+            VALUES($id,$account,$project,$sid,$callback,$challenge,$mode,'open',${t+10*MINUTE})
+            """.exec()?
+        consent
+    } catch {
+        std.sys.IoError { .. } => fail Invalid {reason:"Cannot lock the sign-in configuration"}
+        e => fail e
+    }
+    ConsentStep {url:link,verifier,site:first(a.base,a.network),mode:if read_only { "Analytics only" } else { "Analytics and publishing" }}
+}
+
+priv fn claim_login(cfg:Settings,account_id:str,state:str,verifier:str,t:i64) -> LoginFlow needs { sql.Db } fails { sql.Error,Invalid } {
+    let invalid=Invalid {reason:"This sign-in link expired, was used, or belongs to another browser. Start again from Accounts."}
+    if state.len()!=64 || verifier.len()!=64 || !slug(state) || !slug(verifier) { fail invalid }
+    let id=flow_id(state)
+    let challenge=pkce(verifier)
+    let redirect=login_redirect(cfg,account_id)
+    let flow=sql.tx_write({ mut tx =>
+        tx.returning_opt<LoginFlow>(sql"""
+            UPDATE login_flows SET phase='exchange'
+            WHERE id=$id AND account=$account_id AND challenge=$challenge AND redirect=$redirect AND phase='open' AND expires_ms>$t
+              AND sid IN (SELECT id FROM sessions WHERE expires_ms>$t)
+              AND account IN (SELECT id FROM connections WHERE enabled=1)
+            RETURNING *
+            """)?
+    })?
+    flow ?? fail invalid
+}
+
+priv fn stage_login(cfg:Settings,flow:LoginFlow,grant:GrantData,t:i64) -> AccountReview
+    needs { std.sys.Fs,sql.Db } fails { sql.Error,Invalid } {
+    let value=encode_grant(grant)?
+    let csrf=authenticated_session(flow.sid,t)?
+    let pending=stage_path(cfg,flow.id)
+    std.sys.Fs.with_lock(credential_lock(cfg.home,flow.account),.Exclusive) {
+        let previous=read_secret(secret_path(cfg.home,flow.account)) ?? ""
+        if decode_grant(previous,grant.network) is .Some(old) {
+            if !old.subject_id.is_empty() && old.subject_id!=grant.subject_id {
+                fail Invalid {reason:"This login belongs to a different provider identity. Add a separate profile to keep deliveries and analytics separate."}
+            }
+        }
+        let _=login_account(cfg,flow.project,flow.account)?
+        let updated=sql"""
+            UPDATE login_flows SET phase='review',expires_ms=${t+10*MINUTE}
+            WHERE id=${flow.id} AND phase='exchange' AND expires_ms>$t
+            """.exec()?
+        if updated!=1 { fail Invalid {reason:"The profile changed or the login expired. Please start over."} }
+        replace_credential(pending,value)?
+    } catch {
+        std.sys.IoError { .. } => fail Invalid {reason:"Cannot stage the new credential"}
+        e => fail e
+    }
+    let scheduled=sql"""
+        SELECT count(*) FROM posts WHERE project=${flow.project} AND target=${flow.account}
+            AND state IN ('queued','sending','retry','processing','waiting_parent')
+        """.scalar<i64>()?
+    AccountReview {flow:flow.clone(),network:grant.network.clone(),handle:grant.subject_handle.clone(),provider_id:grant.subject_id.clone(),csrf,scheduled}
+}
+
+priv fn receive_login(cfg:Settings,account_id:str,pairs:[(str,str)],verifier:str,t:i64) -> AccountReview
+    needs { std.sys.Fs,sql.Db,Transport } fails { sql.Error,Invalid } {
+    let seen=std.Set.new<str>()
+    for (key,_) in pairs {
+        if seen.contains(key) { fail Invalid {reason:"Invalid provider response. Restart sign-in."} }
+        seen.insert(key.clone())
+    }
+    let flow=claim_login(cfg,account_id,param(pairs,"state"),verifier,t)?
+    let code=param(pairs,"code")
+    if code.is_empty() || !no_lines(code) || code.len()>8192 || seen.contains("error") {
+        discard_login(cfg,flow)?
+        fail Invalid {reason:"Authorization was declined or incomplete. Your previous credential was kept."}
+    }
+    let a=login_account(cfg,flow.project,flow.account)?
+    let client=saved_client(cfg,a)?
+    let grant=exchange_authorization(a,client,flow.redirect,code,verifier,flow.read_only==1,t)?
+    stage_login(cfg,flow,grant,t)?
+}
+
+priv fn finish_login(cfg:Settings,project:str,flow_id:str,sid:str,t:i64,save:bool) -> str
+    needs { std.sys.Fs,sql.Db } fails { sql.Error,Invalid } {
+    let _=authenticated_session(sid,t)?
+    let flow=sql"""
+        SELECT * FROM login_flows WHERE project=$project AND id=$flow_id AND sid=$sid AND phase='review' AND expires_ms>$t
+        """.query_opt<LoginFlow>()? ?? fail Invalid {reason:"Review expired or already completed. Start sign-in again."}
+    std.sys.Fs.with_lock(credential_lock(cfg.home,flow.account),.Exclusive) {
+        let changed=sql"""
+            UPDATE login_flows SET phase='applying' WHERE id=$flow_id AND phase='review' AND expires_ms>$t
+              AND sid IN (SELECT id FROM sessions WHERE expires_ms>$t)
+            """.exec()?
+        if changed!=1 { fail Invalid {reason:"This review is no longer active"} }
+        if save {
+            let a=login_account(cfg,project,flow.account)?
+            let stored=read_secret(stage_path(cfg,flow.id))?
+            let value=decode_grant(stored,a.network) ?? fail Invalid {reason:"Authorization is unavailable. Please reconnect."}
+            if value.expires_at_ms>0 && value.expires_at_ms<=t { fail Invalid {reason:"Authorization expired before confirmation. Please reconnect."} }
+            replace_credential(secret_path(cfg.home,a.id),stored)?
+            reset_credential(a.id)?
+        }
+        discard_login(cfg,flow)?
+    } catch {
+        std.sys.IoError { .. } => fail Invalid {reason:"Cannot update local login credentials"}
+        e => fail e
+    }
+    flow.account.clone()
+}

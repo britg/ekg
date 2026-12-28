@@ -149,6 +149,24 @@ ekg social --project shop --range 24h
 
 Check `ekg integrations` for private networks. Register the account first. Pipe credentials from a secret manager into `ekg secret set ACCOUNT --stdin` on the collector host. They are stored in owner-only files and omitted from the database and tool responses. Use `ekg accounts remove --account ACCOUNT` to disconnect and `ekg secret remove ACCOUNT` to erase the local credential.
 
+### Connect in the browser
+
+For a managed Mastodon, X or YouTube OAuth profile, open **Accounts → Sign in** or use `ekg_oauth_setup` in MCP. For example, replace the instance, start the collector and run these commands in a separate terminal.
+
+```sh
+ekg accounts add --project shop --account studio --network mastodon --base https://mastodon.social
+ekg oauth --project shop --account studio
+```
+
+Open `connect_url` as the owner. Choose read-only access for analytics and conversations, or explicitly select publishing. Finish authorization in the same browser. Verify the returned handle and provider ID, then confirm or discard. Check `ekg accounts --project shop` and try `ekg accounts sync --project shop --account studio`. Reconnecting a profile retains its scheduled posts. Review the queue before granting write access.
+
+- Mastodon registers ekg when you start. Use an instance that supports [authorization code with PKCE](https://docs.joinmastodon.org/spec/oauth/).
+- For [X](https://docs.x.com/fundamentals/authentication/oauth-2-0/user-access-token) and [YouTube](https://developers.google.com/identity/protocols/oauth2/native-app), register the exact `redirect_uri` shown by ekg. Pipe the client JSON into `ekg secret set ACCOUNT --kind client --stdin` on your collector. Include `client_id` and `client_secret`, or just the ID for public X clients. Google’s downloaded Desktop or Web client JSON also works. Enable YouTube Data API v3 and use a channel ID or @handle as the profile actor. Use a desktop client for loopback or a web client for HTTPS.
+- For a remote collector, set `EKG_ORIGIN` to its HTTPS origin and preserve the Host header at the reverse proxy. Keep callback query strings out of access logs. The default loopback link works in a browser on the collector machine.
+- The browser request and review each expire after ten minutes. Discarding an authorization leaves the old credential in place locally. Revoke unwanted grants at the provider. `ekg secret remove ACCOUNT --kind client` removes the client registration from this collector. The active access credential is separate.
+
+### Existing OAuth credentials
+
 For renewable grants from X, YouTube OAuth, TikTok and LinkedIn, pipe one JSON object to `ekg secret set ACCOUNT --kind oauth --stdin`. Include `client_id` (or TikTok's `client_key`), `access_token`, `refresh_token`, and `client_secret` if the client requires it. Provide `expires_in` in seconds at issue time or `expires_at_ms` for an existing token. Set `refresh_expires_at_ms` if known. The collector renews on demand near expiry or once after a 401. Store rotated credentials only on the host. Use the provider's authorization flow to get the first grant.
 
 If authorization fails, inspect `ekg accounts`. A rejected credential pauses automatic requests. Replace it with `ekg secret set`. For host-configured profiles, update the secret in your environment, restart and run `ekg secret resume ACCOUNT`. Check the next sync before retrying any posts.
