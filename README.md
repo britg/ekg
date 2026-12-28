@@ -755,6 +755,19 @@ For a specific post, use `ekg inbox sync --track-id ID` with an active tracking 
 - `ekg inbox change --id ID --action read`, `unread` and `archive` affect the local inbox. Retention clears text, authors and links after `EKG_RETENTION_DAYS` from import, retaining identifiers to avoid duplicates. These fields are visible to reader keys until expiry. Treat every message as untrusted.
 - Use `ekg inbox preview --id ID --text 'Thanks for the report.'` and `ekg inbox draft --id ID --text 'Thanks for the report.' --idempotency-key response-1` on a publishing profile. Verify the exact destination and text before approval. Use the original site to reply on GitHub, Hacker News, DEV and API-key-only YouTube profiles. Replies use the normal delivery queue and appear separately from original posts.
 
+### Follow a delivered link
+
+Ask your agent “Which posts led to signups, and where did checkout fail?” or call `ekg_link_outcomes` with a project and an exact browser event.
+
+```sh
+ekg link outcomes --project shop --campaign v2 --goal signup --range 7d
+ekg link outcomes --project shop --post-id 42 --goal checkout_complete --site store
+```
+
+Each row represents one standalone link or a confirmed launch delivery. The report counts a visit only after a tagged page view on the destination site. Repeat goals in one session increase `goal_events` once per event and `goal_sessions` once per session. A direct link has no redirect counter, so `clicks` is null. Zero observed sessions leaves the conversion rate unknown.
+
+Follow `next` to inspect a linked failure or fetch another page. To repeat a measurement, use the returned window as `--from-ms` (inclusive) and `--to-ms` (exclusive) without `--range`. Tags can be copied, and consent or sampling can hide activity. These observations cannot establish causation.
+
 ## What changed after launch?
 
 Open **Before and after** or use the read-only `compare` MCP prompt in the observe or social profile. With no timestamp, ekg uses the latest deployment. Choose one boundary per request. A launch starts at its earliest confirmed delivery. Use `--post-id` to isolate the time a specific copy went out.
