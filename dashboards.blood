@@ -1,0 +1,200 @@
+namespace ekg
+
+@derive(sql.Row)
+priv struct SavedBoard {
+    project: str, slug: str, title: str, default_range: str, spec: str,
+    revision: i64, created_ms: i64, updated_ms: i64,
+}
+
+@derive(std.Json)
+priv struct Board {
+    project: str, slug: str, title: str, default_range: str, path: str,
+    revision: i64, created_ms: i64, updated_ms: i64, widgets: Vec<std.json.Value>,
+}
+
+@derive(std.Json)
+priv struct BoardTemplate { name: str, title: str, widgets: Vec<std.json.Value> }
+
+priv fn board_path(project: str, slug: str) -> str { "/dashboards/${url(slug)}?project=${url(project)}" }
+
+priv fn board_template(name: str) -> BoardTemplate fails { Invalid } {
+    let template = match first(name,"launch") {
+        "launch" => ("Launch day",r#"[
+            {"kind":"pulse_stat","metric":"requests"},{"kind":"pulse_stat","metric":"p95_ms"},
+            {"kind":"pulse_stat","metric":"clicks"},{"kind":"pulse_stat","metric":"events"},
+            {"kind":"operations"},{"kind":"campaigns"},{"kind":"post_stats"},{"kind":"social_series"},{"kind":"issues"}
+        ]"#)
+        "reliability" => ("Service health",r#"[
+            {"kind":"pulse_stat","metric":"error_pct"},{"kind":"pulse_stat","metric":"uptime_pct"},
+            {"kind":"pulse_stat","metric":"p95_ms"},{"kind":"pulse_stat","metric":"errors"},
+            {"kind":"operations","rank_by":"p95_ms"},{"kind":"db_queries"},{"kind":"issues"},{"kind":"log_patterns"},
+            {"kind":"incidents"}
+        ]"#)
+        "audience" => ("Audience response",r#"[
+            {"kind":"pulse_stat","metric":"pageviews"},{"kind":"pulse_stat","metric":"clicks"},
+            {"kind":"pulse_stat","metric":"events"},{"kind":"pulse_stat","metric":"failed_posts"},
+            {"kind":"post_stats"},{"kind":"campaigns"},{"kind":"social_series"}
+        ]"#)
+        "blank" => ("Empty dashboard","[]")
+        _ => fail Invalid { reason: "Choose a launch, reliability, audience or blank template" }
+    }
+    let widgets = std.json.Value.parse(template.1) ?? fail Invalid { reason: "Template not available" }
+    BoardTemplate { name:first(name,"launch"), title:template.0.clone(),widgets:items(widgets) }
+}
+
+priv fn board_templates() -> Vec<BoardTemplate> fails { Invalid } {
+    [board_template("launch")?,board_template("reliability")?,board_template("audience")?,board_template("blank")?]
+}
+
+priv fn read_board(row: SavedBoard) -> Board fails { Invalid } {
+    let widgets = std.json.Value.parse(row.spec) ?? fail Invalid { reason: "Unable to read dashboard widgets" }
+    Board { project:row.project.clone(),slug:row.slug.clone(),title:row.title.clone(),default_range:row.default_range.clone(),
+        path:board_path(row.project,row.slug),created_ms:row.created_ms,updated_ms:row.updated_ms,revision:row.revision,widgets:items(widgets) }
+}
+
+priv fn board_get(project: str, slug: str) -> Board needs { sql.Db } fails { sql.Error,Invalid } {
+    let existing = sql"SELECT * FROM dashboards WHERE project=$project AND slug=$slug".query_opt<SavedBoard>()?
+    read_board(existing ?? fail Invalid { reason:"Unknown dashboard in this project" })?
+}
+
+priv fn board_list(project: str, limit: i64) -> Vec<Board> needs { sql.Db } fails { sql.Error,Invalid } {
+    let result: Vec<Board> = []
+    let list = sql"SELECT * FROM dashboards WHERE project=$project ORDER BY updated_ms DESC,slug LIMIT $limit".query_as<SavedBoard>()?
+    for board in list { result.push(read_board(board)?) }
+    result
+}
+
+priv fn widget_kinds() -> Vec<str> {
+    names("pulse_stat trend operations db_queries campaigns social_series post_stats issues log_patterns incidents")
+}
+
+priv fn widget_options(kind: str) -> str {
+    match kind {
+        "pulse_stat" => "metric source signal_name campaign attr_key attr_val group_label track_id span_scope"
+        "trend" => "source name unit series"
+        "operations" => "source q rank_by span_scope limit"
+        "db_queries" => "source q db_system rank_by span_scope limit"
+        "log_patterns" => "source q level rank_by limit"
+        "campaigns" => "campaign limit"
+        "social_series" => "source name limit"
+        "post_stats" => "account campaign rank_by limit"
+        "issues" => "state source limit"
+        "incidents" => "limit"
+        _ => ""
+    }
+}
+
+priv fn widget_rule(v:std.json.Value,project:str,w:Window) -> Rule fails { Invalid } {
+    let rule = Rule { project:project.clone(), name:"dashboard", id:0,metric:get(v,"metric"), direction:"above", threshold:0.0,
+        minutes:(w.end-w.start)/MINUTE, next_ms:0,active:0 }
+    if !rule_metrics().contains(rule.metric) { fail Invalid { reason: "Use a pulse_stat metric from the alert rule catalog" } }
+    scope_rule(mut rule,v)?
+    rule
+}
+
+priv fn validate_widget(v: std.json.Value) fails { Invalid } {
+    let .Object { keys, values } = v else { fail Invalid { reason: "Each widget must be an object" } }
+    let kind = get(v,"kind")
+    if !widget_kinds().contains(kind) { fail Invalid { reason: "Choose a widget kind from ekg_dashboard_templates" } }
+    let allowed = names("kind title ${widget_options(kind)}")
+    let seen:Vec<str> = []
+    for i in 0..keys.len() {
+        let key=keys[i]
+        let value=values[i]
+        if !allowed.contains(key) || seen.contains(key) { fail Invalid { reason: "Invalid or repeated field on $kind widget" } }
+        if key=="limit" || key=="track_id" {
+            if value.as_i64().is_none() { fail Invalid { reason:"Expected an integer for $key" } }
+        } else {
+            let text = value.as_str() ?? fail Invalid { reason:"Expected text for $key" }
+            if !no_lines(text) || text.len()>512 || key=="title" && text.len()>100 { fail Invalid { reason:"Shorten the widget field $key" } }
+        }
+        seen.push(key.clone())
+    }
+    if integer(v,"limit",5)<1 || integer(v,"limit",5)>12 { fail Invalid { reason:"Use a widget limit from 1 to 12" } }
+    let rank=get(v,"rank_by")
+    if !rank.is_empty() {
+        let options = if kind=="post_stats" { post_metric_names() } else if kind=="log_patterns" { names("delta new recent count") }
+                      else { names("calls errors p95_ms total_ms error_pct delta_p95_pct") }
+        if !options.contains(rank) { fail Invalid { reason:"Unknown ranking for $kind" } }
+    }
+    let scope=get(v,"span_scope")
+    if !scope.is_empty() && !names("root all").contains(scope) { fail Invalid { reason:"Invalid span scope" } }
+    if kind=="issues" { let _ = issue_filter(get(v,"state"))? }
+    if kind=="pulse_stat" { let _ = widget_rule(v,"p",Window { start:0,end:MINUTE })? }
+    if kind=="trend" {
+        if get(v,"source").is_empty() || get(v,"name").is_empty() || !names("metric social").contains(first(get(v,"series"),"metric")) {
+            fail Invalid { reason:"A trend needs source, name and either metric or social as its series" }
+        }
+    }
+}
+
+priv fn board_spec(v: std.json.Value) -> str fails { Invalid } {
+    if !v.is_array() || v.len()>12 { fail Invalid { reason:"Use up to 12 widgets in an array" } }
+    for widget in items(v) { validate_widget(widget)? }
+    let spec=v.encode()
+    if spec.len()>16384 { fail Invalid { reason:"The dashboard definition must fit in 16 KiB" } }
+    spec
+}
+
+priv fn save_board(project: str,v: std.json.Value,t: i64,create: bool) -> Board needs { sql.Db } fails { sql.Error,Invalid } {
+    let key=get(v,"slug")
+    if !slug(key) { fail Invalid { reason:"Choose a dashboard slug using letters, numbers, dashes, dots or underscores" } }
+    let title=get(v,"title").trim()
+    let range=get(v,"default_range")
+    let revision=integer(v,"revision",0)
+    let spec=""
+    if create {
+        if !get(v,"template").is_empty() && v.get_view("widgets").is_some() { fail Invalid { reason:"Use template or widgets" } }
+        range=first(range,"24h")
+        spec=if v.get_view("widgets").is_some() { board_spec(field(v,"widgets"))? }
+             else { std.json.encode(board_template(get(v,"template"))?.widgets) }
+    } else {
+        let old=board_get(project,key)?
+        if old.revision!=revision { fail Invalid { reason:"Dashboard changed. Reload with ekg_dashboard_get before editing." } }
+        title=first(title,old.title)
+        range=first(range,old.default_range)
+        let widgets=old.widgets
+        if v.get_view("widgets").is_some() { spec=board_spec(field(v,"widgets"))? }
+        else {
+            if v.get_view("widget").is_some() { widgets.push(field(v,"widget")) }
+            let change=get(v,"action")
+            if !change.is_empty() { move_widget(mut widgets,integer(v,"position",0),change)? }
+            spec=board_spec(.List(widgets.items))?
+        }
+    }
+    if title.is_empty() || title.len()>100 || !no_lines(title) { fail Invalid { reason:"Enter a dashboard title up to 100 bytes" } }
+    if !names("15m 1h 6h 24h 7d 30d").contains(range) { fail Invalid { reason:"Choose a valid default range" } }
+    let saved = if create {
+        sql"""
+            INSERT OR IGNORE INTO dashboards(project,slug,title,default_range,spec,revision,created_ms,updated_ms)
+            VALUES($project,$key,$title,$range,$spec,1,$t,$t) RETURNING *
+            """.returning_opt<SavedBoard>()?
+    } else {
+        sql"""
+            UPDATE dashboards SET title=$title,default_range=$range,spec=$spec,updated_ms=$t,revision=revision+1
+            WHERE project=$project AND slug=$key AND revision=$revision RETURNING *
+            """.returning_opt<SavedBoard>()?
+    }
+    read_board(saved ?? fail Invalid { reason:"Dashboard already exists or changed. Reload it before editing." })?
+}
+
+priv fn move_widget(mut widgets: Vec<std.json.Value>,position: i64,action: str) fails { Invalid } {
+    if position<1 || position>widgets.len().to_i64() { fail Invalid { reason:"Choose an existing widget position starting at 1" } }
+    let idx=position.to_u64()-1
+    if action=="remove" {
+        let rest:Vec<std.json.Value> = []
+        for i in 0..widgets.len() { if i!=idx { rest.push(widgets[i].clone()) } }
+        widgets=rest
+        return
+    }
+    let next=if action=="up" && idx>0 { idx-1 } else if action=="down" && idx+1<widgets.len() { idx+1 }
+             else { fail Invalid { reason:"Choose up, down or remove and stay within the dashboard" } }
+    let hold=widgets[next].clone()
+    widgets[next]=widgets[idx].clone()
+    widgets[idx]=hold
+}
+
+priv fn delete_board(project:str,v:std.json.Value) needs { sql.Db } fails { sql.Error,Invalid } {
+    let n=sql"DELETE FROM dashboards WHERE project=$project AND slug=${get(v,"slug")} AND revision=${integer(v,"revision",0)}".exec()?
+    if n!=1 { fail Invalid { reason:"No matching dashboard revision" } }
+}
