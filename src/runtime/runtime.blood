@@ -9,6 +9,7 @@ priv struct CollectorRun {
 priv struct CollectorStatus {
     running:bool=false,same_database:bool=false,http_status:i64=0,mode:str="",pid:i64=0,port:i64=0,
     grpc_port:i64=0,grpc_endpoint:str="",version:str="",started_ms:i64=0,stopping:bool=false,action:str="",url:str="",note:str="",jobs_paused:bool=false,
+    state:str="",
 }
 
 priv fn register_collector(cfg:Settings) needs {sql.Db,std.sys.Process,std.sys.Clock} fails {sql.Error} {
@@ -41,19 +42,23 @@ priv fn note_listener(mut setup:Readiness,status:CollectorStatus) {
     setup.listener_mode=status.mode.clone()
     setup.listener_note=status.note.clone()
     setup.collector_version=status.version.clone()
-    if !setup.http_running {setup.next_steps.push("Check ekg doctor --json on the host. For a local collector use ekg up --json. Stdio alone has no OTLP listener or worker.")}
+    if !setup.http_running {
+        setup.next_steps.push(first(status.note,"No collector is running for this database. Start or reuse one local collector with ekg up --json. Stdio alone has no OTLP listener or worker."))
+    }
+}
+
+priv fn setup_readiness_state(cfg:Settings,project:str,t:i64) -> (Readiness,Settings,CollectorStatus)
+    needs {sql.Db,std.sys.Fs,Transport,std.sys.Random} fails {sql.Error,Invalid} {
+    let state=collector_status(cfg)?
+    let active=listener_settings(connected(cfg,project)?,state)
+    let info=readiness(active,project,t)?
+    note_listener(mut info,state)
+    (info,active,state)
 }
 
 priv fn setup_readiness(cfg:Settings,project:str,t:i64) -> Readiness
     needs {sql.Db,std.sys.Fs,Transport,std.sys.Random} fails {sql.Error,Invalid} {
-    let state=if cfg.demo || !cfg.instance.is_empty() {
-        let mode=if cfg.demo {"demo"} else if cfg.background {"background"} else {"foreground"}
-        CollectorStatus {running:true,same_database:true,mode,grpc_port:cfg.grpc_port.to_i64(),grpc_endpoint:grpc_endpoint(cfg),version:VERSION.clone(),url:base_url(cfg),jobs_paused:cfg.jobs_paused}
-    } else if collector_run()?.is_none() {
-        CollectorStatus {note:"No collector has registered for this database."}
-    } else {collector_status(cfg)?}
-    let info=readiness(listener_settings(connected(cfg,project)?,state),project,t)?
-    note_listener(mut info,state)
+    let (info,_,_)=setup_readiness_state(cfg,project,t)?
     info
 }
 
@@ -80,14 +85,48 @@ priv fn collector_run() -> Option<CollectorRun> needs {sql.Db} fails {sql.Error}
         """.query_opt<CollectorRun>()?
 }
 
-priv fn collector_status(cfg:Settings) -> CollectorStatus needs {sql.Db,Transport,std.sys.Random} fails {sql.Error,Invalid} {
+priv fn collector_lock_exists(cfg:Settings) -> bool needs {std.sys.Fs} {
+    let target="${cfg.db}.server"
+    if std.sys.Fs.exists(target) ?? false {return true}
+    let dir=std.path.parent(target) ?? return false
+    let slash=target.rfind("/") ?? return false
+    let name=target[slash+1..target.len()]
+    std.sys.Fs.exists(std.path.join(dir,".$name.lock")) ?? false
+}
+
+priv fn collector_lock_held(cfg:Settings) -> bool needs {std.sys.Fs} {
+    if !collector_lock_exists(cfg) {return false}
+    collector_locked(cfg) ?? false
+}
+
+priv fn collector_status(cfg:Settings) -> CollectorStatus needs {sql.Db,std.sys.Fs,Transport,std.sys.Random} fails {sql.Error,Invalid} {
+    if cfg.demo {
+        return CollectorStatus {
+            mode:"demo",port:cfg.port.to_i64(),version:VERSION.clone(),url:base_url(cfg),jobs_paused:cfg.jobs_paused,
+            state:"demo",note:"Connected to the in-memory demo (ekg demo). Start a private collector outside the demo for real projects.",
+        }
+    }
+    if !cfg.instance.is_empty() {
+        let mode=if cfg.background {"background"} else {"foreground"}
+        let stopping=if cfg.background {
+            let stop=sql"SELECT stop_requested FROM collector_runs WHERE slot=1 AND instance=${cfg.instance}".scalar<i64>() ?? 0
+            stop==1
+        } else {false}
+        return CollectorStatus {
+            running:true,same_database:true,mode,port:cfg.port.to_i64(),grpc_port:cfg.grpc_port.to_i64(),
+            grpc_endpoint:grpc_endpoint(cfg),version:VERSION.clone(),url:base_url(cfg),jobs_paused:cfg.jobs_paused,
+            stopping,state:if stopping {"stopping"} else {"healthy"},note:if stopping {"The collector is draining requests."} else {""},
+        }
+    }
     let row=collector_run()?
+    let locked=collector_lock_held(cfg)
     let secret=token() ?? fail Invalid {reason:"Cannot verify listener identity without system randomness"}
     let nonce=secret[0..32]
     let reply=Transport.send(Outgoing {address:"http://127.0.0.1:${cfg.port}/healthz",timeout_ms:600,headers:["X-Ekg-Check: $nonce"]})
     let status=CollectorStatus {port:cfg.port.to_i64(),http_status:reply.status,url:base_url(cfg)}
+    let body=reply.body.trim()
     if row is .Some(r) {
-        if r.port==status.port && reply.status==200 && reply.body.trim()=="ok ${listener_proof(r.instance,nonce)}" {
+        if r.port==status.port && reply.status==200 && body=="ok ${listener_proof(r.instance,nonce)}" {
             status.running=true
             if r.grpc_port>0 && r.grpc_port<=65535 {
                 status.grpc_port=r.grpc_port
@@ -101,6 +140,7 @@ priv fn collector_status(cfg:Settings) -> CollectorStatus needs {sql.Db,Transpor
             status.jobs_paused=r.paused==1
             status.started_ms=r.started_ms
             status.stopping=r.stop_requested==1
+            status.state=if status.stopping {"stopping"} else {"healthy"}
             if status.stopping {status.note="The collector is draining requests."}
             else if r.version!=VERSION {status.note="The collector and CLI versions differ. Restart the collector after an upgrade."}
             else if status.grpc_port!=cfg.grpc_port.to_i64() || r.grpc_origin!=cfg.grpc_origin {
@@ -112,9 +152,53 @@ priv fn collector_status(cfg:Settings) -> CollectorStatus needs {sql.Db,Transpor
             return status
         }
     }
+    let other_port_note=if locked {
+        if row is .Some(r) && r.port!=status.port {" This database already has a collector running on port ${r.port}."} else {""}
+    } else {""}
+    if reply.status==200 && body=="ok demo ${listener_proof("demo",nonce)}" {
+        status.mode="demo"
+        status.state="demo_collision"
+        status.note="The in-memory demo (ekg demo) is listening on port ${cfg.port}. Stop ekg demo or set another EKG_PORT before starting a private collector. No credentials were sent.$other_port_note"
+        return status
+    }
+    let own_port_locked=locked && (if row is .Some(r) {r.port==status.port} else {false})
     if reply.status>0 {
-        status.note="Another listener answered. Check EKG_HOME, EKG_DB and EKG_PORT. No credentials were sent."
-    } else {status.note="No matching collector answered on loopback."}
+        status.state="port_occupied"
+        status.note="Another listener answered on port ${cfg.port} (HTTP ${reply.status}). Check EKG_HOME, EKG_DB and EKG_PORT. No credentials were sent.$other_port_note"
+        return status
+    }
+    if reply.error!=0 && reply.error!=7 && !own_port_locked {
+        status.state="port_occupied"
+        status.note="Another listener is occupying port ${cfg.port} without a matching HTTP health check (transport ${reply.error}). Check EKG_PORT before starting a collector. No credentials were sent.$other_port_note"
+        return status
+    }
+    if locked {
+        if row is .Some(r) {
+            status.pid=r.pid
+            status.mode=r.mode.clone()
+            status.version=r.version.clone()
+            status.started_ms=r.started_ms
+            if r.port!=status.port {
+                status.state="different_port"
+                status.note="A collector for this database is running on port ${r.port} (pid ${r.pid}), while this command targets port ${cfg.port}. Reuse EKG_PORT=${r.port}."
+                return status
+            }
+        }
+        status.state="unresponsive"
+        status.note="A process holds this database lock but no verified collector answered on port ${cfg.port}. Inspect or stop the running process before restarting."
+        return status
+    }
+    if row is .Some(r) {
+        status.pid=r.pid
+        status.mode=r.mode.clone()
+        status.version=r.version.clone()
+        status.started_ms=r.started_ms
+        status.state="stale"
+        status.note="Stale collector record (pid ${r.pid}) for port ${r.port}; no process holds this database lock. Start a fresh collector with ekg up --json."
+        return status
+    }
+    status.state="absent"
+    status.note="No collector is running for this database."
     status
 }
 
@@ -151,7 +235,7 @@ priv fn collector_action(cfg:Settings,action:str) -> CollectorStatus
             previous.action="already_running"
             return previous
         }
-        if previous.http_status>0 {fail Invalid {reason:previous.note.clone()}}
+        if previous.http_status>0 || previous.state=="port_occupied" || previous.state=="demo_collision" {fail Invalid {reason:previous.note.clone()}}
         if collector_locked(cfg)? {fail Invalid {reason:"A collector is already using this database. Check the listener and port with ekg doctor --json."}}
         start_detached(cfg)?
         for i in 0..100 {

@@ -6,7 +6,7 @@
 
 > Set up ekg for my project using https://ekg-blood.vercel.app/SKILL.md. Inspect the repo, connect OpenTelemetry and verify a real trace. Help me connect social accounts using secure credential input. Keep sample posts as drafts. Show me whether my project has life.
 
-[Website](https://ekg-blood.vercel.app) · [MCP guide](https://ekg-blood.vercel.app/mcp) · [Read the skill](skills/ekg/SKILL.md) · [Source license](LICENSE) · [Builds](https://github.com/britg/ekg/actions/workflows/build.yml)
+[Website](https://ekg-blood.vercel.app) · [MCP guide](https://ekg-blood.vercel.app/mcp) · [Read the skill](skills/ekg/SKILL.md) · [Verify setup](deploy/agent-setup.md) · [Source license](LICENSE) · [Builds](https://github.com/britg/ekg/actions/workflows/build.yml)
 
 ## Install
 
@@ -67,7 +67,7 @@ claude mcp add --transport stdio ekg -- "$(command -v ekg)" mcp --profile setup
 
 For Streamable HTTP, connect to your collector’s `/mcp/setup` using a Bearer token from your client’s secret store. The generated HTTP commands expect `EKG_READ_TOKEN`. For explicitly approved changes use the separate `http_owner_cmd` variant and provide `EKG_TOKEN` privately to the MCP client. Neither key belongs in a prompt or a browser snippet. The collector serves [agent instructions](http://127.0.0.1:7331/llms.txt), a [skill](http://127.0.0.1:7331/SKILL.md) and an [OpenAPI document](http://127.0.0.1:7331/openapi.json). Try the MCP prompts `setup`, `life`, `organic`, `digest`, `compare`, `incident`, `status`, `ai`, `release`, `launch`, `announce`, `thread`, `correct`, `inbox` and `dashboard`. Read `ekg://setup`, `ekg://profiles`, `ekg://integrations` and `ekg://dashboards` for the bundled guides.
 
-For the next step, inspect `next` in `ekg_setup_status` or `ekg_diagnose`. These suggestions are read-only and available on your current connection. Try `ekg_find_tool` with `{"q":"preview a post"}`, then with `{"q":"ekg_post_preview"}` for the exact schema. Use `ekg tools --profiles` to see the available sets. Choose `ekg mcp --profile setup` or connect to `/mcp/setup` for a first install. Each profile filters both discovery and execution on that connection.
+For the next step, inspect `steps` (`collector`, `profile`, `trace`, `website`, `social`), `other_projects`, `next_step` and `next` in `ekg_setup_status` (or `next` in `ekg_diagnose`). `ekg_setup_status` reports each setup step separately, distinguishes `absent`, intentionally `skipped` (via optional `skip: ["website"]` or `["social"]` without writing), `waiting` and `failed` states, and returns one least-privileged `next_step` so a fresh client can resume without duplicating projects, browser sites, credentials or accounts. Suggestions in `next` are read-only and available on your current connection. Try `ekg_find_tool` with `{"q":"preview a post"}`, then with `{"q":"ekg_post_preview"}` for the exact schema. Use `ekg tools --profiles` to see the available sets. Choose `ekg mcp --profile setup` or connect to `/mcp/setup` for a first install. Each profile filters both discovery and execution on that connection.
 
 | Profile | Intended work |
 | --- | --- |
@@ -800,7 +800,11 @@ Each row represents one standalone link or a confirmed launch delivery. The repo
 
 Follow `next` to inspect a linked failure or fetch another page. To repeat a measurement, use the returned window as `--from-ms` (inclusive) and `--to-ms` (exclusive) without `--range`. Tags can be copied, and consent or sampling can hide activity. These observations cannot establish causation.
 
+For a tracked launch delivery, `ekg post stats --goal signup` returns its local post ID and a read-only follow-up for the same observation window. A provider post without a matching local delivery has no launch link. Shared campaign names alone cannot identify a post.
+
 ## What changed after launch?
+
+Choose a launch or a local post ID to see `selected_links` for its after window. For example, `ekg compare --post-id 42 --goal signup --minutes 60` shows tagged visits for that post separately from project-wide before and after totals. A missing rate means there were no qualifying visits. Use the returned `next` call to inspect links and errors.
 
 Open **Before and after** or use the read-only `compare` MCP prompt in the observe or social profile. With no timestamp, ekg uses the latest deployment. Choose one boundary per request. A launch starts at its earliest confirmed delivery. Use `--post-id` to isolate the time a specific copy went out.
 
