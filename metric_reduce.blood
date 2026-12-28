@@ -1,0 +1,3447 @@
+namespace ekg
+
+// Pure native Blood reducer for ONE partitioned, chronologically ordered
+// same-type metric series over a half-open [start_ms, end_ms) window with
+// an optional prior baseline signal.
+//
+// Reads persisted Signal rows produced by ingest.blood (OTLP/JSON, OTLP/Protobuf
+// via protobuf.blood, or hand-built generic_signal metrics). Zero DB/FS/network
+// effects, bounded memory/buckets, checked integer arithmetic, finite-float guards.
+
+priv const METRIC_REDUCE_MAX_POINTS: u64 = 100_000
+priv const METRIC_REDUCE_MAX_BUCKETS: u64 = 16_384
+priv const METRIC_REDUCE_MAX_ATTRS_BYTES: u64 = 65_536
+priv const METRIC_REDUCE_MAX_ABS_VALUE: f64 = 1.0e100
+priv const METRIC_REDUCE_MIN_EXP_SCALE: i64 = -10
+priv const METRIC_REDUCE_MAX_EXP_SCALE: i64 = 20
+priv const METRIC_REDUCE_JSON_DEPTH: u64 = 24
+priv const METRIC_FLAG_NO_RECORDED_VALUE: u64 = 1
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum MetricKind {
+    Unknown,
+    HandBuilt,
+    Gauge,
+    Sum,
+    Histogram,
+    ExponentialHistogram,
+    Summary,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum MetricTemporality {
+    None,
+    Unspecified,
+    Delta,
+    Cumulative,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum MetricReduceStatus {
+    Ok,
+    Partial,
+    InsufficientData,
+    Invalid,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct MetricCaveat {
+    code: str,
+    message: str,
+}
+
+@derive(Show, std.Json)
+priv struct MetricCoverage {
+    window_start_ms: i64,
+    window_end_ms: i64,
+    window_ms: i64,
+    input_points: u64 = 0,
+    in_window_points: u64 = 0,
+    valid_points: u64 = 0,
+    malformed_points: u64 = 0,
+    no_value_points: u64 = 0,
+    out_of_window_points: u64 = 0,
+    prior_used: bool = false,
+    reset_count: u64 = 0,
+    first_at_ms: Option<i64> = .None,
+    last_at_ms: Option<i64> = .None,
+    covered_ms: i64 = 0,
+    observed_span_ms: i64 = 0,
+    coverage_ratio: f64 = 0.0,
+}
+
+@derive(Copy, Show, std.Json)
+priv struct MetricGaugeStats {
+    sample_count: u64,
+    avg: f64,
+    min: f64,
+    max: f64,
+    last: f64,
+    last_at_ms: i64,
+    net_change: Option<f64> = .None,
+}
+
+@derive(Show, std.Json)
+priv struct MetricCounterStats {
+    is_monotonic: bool,
+    temporality: MetricTemporality,
+    total_delta: Option<f64> = .None,
+    observed_delta: Option<f64> = .None,
+    rate_per_sec: Option<f64> = .None,
+    interval_count: u64 = 0,
+    reset_count: u64 = 0,
+    last_value: Option<f64> = .None,
+    last_at_ms: Option<i64> = .None,
+}
+
+@derive(Copy, Show, std.Json)
+priv struct MetricQuantile {
+    quantile: f64,
+    value: Option<f64> = .None,
+    lower_bound: Option<f64> = .None,
+    upper_bound: Option<f64> = .None,
+    lower_unbounded: bool = false,
+    upper_unbounded: bool = false,
+}
+
+@derive(Show, std.Json)
+priv struct MetricHistogramStats {
+    temporality: MetricTemporality,
+    is_exponential: bool,
+    count: u64,
+    sum: Option<f64> = .None,
+    mean: Option<f64> = .None,
+    min: Option<f64> = .None,
+    max: Option<f64> = .None,
+    rate_per_sec: Option<f64> = .None,
+    bucket_count: u64 = 0,
+    scale: Option<i64> = .None,
+    p50: Option<MetricQuantile> = .None,
+    p90: Option<MetricQuantile> = .None,
+    p95: Option<MetricQuantile> = .None,
+    p99: Option<MetricQuantile> = .None,
+}
+
+@derive(Show, std.Json)
+priv struct MetricReduction {
+    status: MetricReduceStatus,
+    name: str = "",
+    unit: str = "",
+    rate_unit: str = "",
+    kind: MetricKind = .Unknown,
+    temporality: MetricTemporality = .None,
+    is_monotonic: Option<bool> = .None,
+    coverage: MetricCoverage,
+    gauge: Option<MetricGaugeStats> = .None,
+    counter: Option<MetricCounterStats> = .None,
+    histogram: Option<MetricHistogramStats> = .None,
+    caveats: Vec<MetricCaveat> = [],
+}
+
+// Internal parsed representations.
+
+priv struct MrExpBuckets {
+    offset: i64 = 0,
+    counts: Vec<u64> = [],
+}
+
+priv struct MrPoint {
+    at_ms: i64,
+    start_ms: Option<i64> = .None,
+    kind: MetricKind = .Unknown,
+    temporality: MetricTemporality = .None,
+    is_monotonic: Option<bool> = .None,
+    no_recorded_value: bool = false,
+    value: f64 = 0.0,
+    name: str = "",
+    unit: str = "",
+    count: u64 = 0,
+    has_count: bool = false,
+    sum: Option<f64> = .None,
+    min: Option<f64> = .None,
+    max: Option<f64> = .None,
+    explicit_bounds: Vec<f64> = [],
+    bucket_counts: Vec<u64> = [],
+    has_buckets: bool = false,
+    exp_scale: i64 = 0,
+    exp_zero_count: u64 = 0,
+    exp_zero_threshold: f64 = 0.0,
+    exp_pos: MrExpBuckets = MrExpBuckets {},
+    exp_neg: MrExpBuckets = MrExpBuckets {},
+}
+
+@derive(Copy)
+priv struct MrSpan {
+    start: i64,
+    end: i64,
+}
+
+@derive(Copy)
+priv struct MrExpEntry {
+    idx: i64,
+    count: u64,
+}
+
+priv struct MrSparseExp {
+    scale: i64 = 0,
+    zero_count: u64 = 0,
+    zero_threshold: f64 = 0.0,
+    pos: Map<i64, u64>,
+    neg: Map<i64, u64>,
+}
+
+priv enum MrParseResult {
+    Ok(MrPoint),
+    Malformed(str),
+}
+
+// Safe numeric helpers (no integer traps, no NaN/Inf propagation).
+
+priv fn mr_is_valid_f64(x: f64) -> bool {
+    std.f64.is_finite(x) && x >= -METRIC_REDUCE_MAX_ABS_VALUE && x <= METRIC_REDUCE_MAX_ABS_VALUE
+}
+
+priv fn mr_checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    if a > std.u64.MAX - b { .None } else { .Some(a + b) }
+}
+
+priv fn mr_checked_add_i64(a: i64, b: i64) -> Option<i64> {
+    if b > 0 && a > std.i64.MAX - b { return .None }
+    if b < 0 && a < std.i64.MIN - b { return .None }
+    .Some(a + b)
+}
+
+priv fn mr_saturating_add_i64(a: i64, b: i64) -> i64 {
+    mr_checked_add_i64(a, b) ?? std.i64.MAX
+}
+
+priv fn mr_floor_div_pow2(idx: i64, shift: i64) -> i64 {
+    if shift <= 0 { return idx }
+    let s = std.num.min<i64>(shift, 30).to_u64()
+    let d: i64 = (1u64 << s).to_i64()
+    let q = idx / d
+    let r = idx % d
+    if r < 0 { q - 1 } else { q }
+}
+
+priv fn mr_exp_bound(idx: i64, scale: i64) -> Option<f64> {
+    if scale < METRIC_REDUCE_MIN_EXP_SCALE || scale > METRIC_REDUCE_MAX_EXP_SCALE {
+        return .None
+    }
+    let step = std.f64.exp2((-scale).to_f64())
+    if !std.f64.is_finite(step) || step <= 0.0 { return .None }
+    let exponent = idx.to_f64() * step
+    if !std.f64.is_finite(exponent) || exponent < -1022.0 || exponent > 1023.0 {
+        return .None
+    }
+    let b = std.f64.exp2(exponent)
+    if !mr_is_valid_f64(b) || b <= 0.0 { return .None }
+    .Some(b)
+}
+
+priv fn mr_add_caveat(mut caveats: Vec<MetricCaveat>, code: str, message: str) {
+    for c in caveats {
+        if c.code == code { return }
+    }
+    caveats.push(MetricCaveat { code: code.clone(), message: message.clone() })
+}
+
+priv fn metric_reduce_has_caveat(r: MetricReduction, code: str) -> bool {
+    for c in r.caveats {
+        if c.code == code { return true }
+    }
+    false
+}
+
+priv fn mr_rate_unit(unit: str) -> str {
+    if unit.is_empty() { "/s" } else { "$unit/s" }
+}
+
+priv fn mr_union_covered_ms(mut spans: Vec<MrSpan>, start_ms: i64, end_ms: i64) -> i64 {
+    if end_ms <= start_ms || spans.is_empty() { return 0 }
+    let clipped: Vec<MrSpan> = []
+    for sp in spans {
+        let a = std.num.max<i64>(sp.start, start_ms)
+        let b = std.num.min<i64>(sp.end, end_ms)
+        if b > a { clipped.push(MrSpan { start: a, end: b }) }
+    }
+    if clipped.is_empty() { return 0 }
+    clipped.sort_by { (a: MrSpan, b: MrSpan) -> std.Ordering =>
+        if a.start < b.start { .Less }
+        else if a.start > b.start { .Greater }
+        else if a.end < b.end { .Less }
+        else if a.end > b.end { .Greater }
+        else { .Equal }
+    }
+    let total: i64 = 0
+    let cur_start = clipped[0].start
+    let cur_end = clipped[0].end
+    for i in 1..clipped.len() {
+        let sp = clipped[i]
+        if sp.start <= cur_end {
+            if sp.end > cur_end { cur_end = sp.end }
+        } else {
+            total += cur_end - cur_start
+            cur_start = sp.start
+            cur_end = sp.end
+        }
+    }
+    total += cur_end - cur_start
+    std.num.clamp<i64>(total, 0, end_ms - start_ms)
+}
+
+priv fn mr_coverage_ratio(covered_ms: i64, window_ms: i64) -> f64 {
+    if window_ms <= 0 || covered_ms <= 0 { return 0.0 }
+    let r = covered_ms.to_f64() / window_ms.to_f64()
+    if !std.f64.is_finite(r) { return 0.0 }
+    std.f64.clamp(r, 0.0, 1.0)
+}
+
+// Strict JSON parsing helpers for Signal.attrs.
+
+priv fn mr_parse_u64_node(n: std.json.DocNode) -> Option<u64> {
+    if n.is_number() {
+        return n.as_u64()
+    }
+    if n.as_str() is .Some(s) {
+        if s.is_empty() { return .None }
+        let v: Option<u64> = try std.num.parse_u64(s)
+        return v
+    }
+    .None
+}
+
+priv fn mr_parse_i64_node(n: std.json.DocNode) -> Option<i64> {
+    if n.is_number() {
+        return n.as_i64()
+    }
+    if n.as_str() is .Some(s) {
+        if s.is_empty() { return .None }
+        let v: Option<i64> = try std.num.parse_i64(s)
+        return v
+    }
+    .None
+}
+
+priv fn mr_parse_f64_node(n: std.json.DocNode) -> Option<f64> {
+    if n.is_number() {
+        let .Some(v) = n.as_f64() else { return .None }
+        return if mr_is_valid_f64(v) { .Some(v) } else { .None }
+    }
+    if n.as_str() is .Some(s) {
+        if s.is_empty() { return .None }
+        if (try std.num.parse_f64(s)) is .Ok(v) {
+            return if mr_is_valid_f64(v) { .Some(v) } else { .None }
+        }
+    }
+    .None
+}
+
+priv fn mr_parse_start_ms(root: std.json.DocNode, at_ms: i64) -> Result<Option<i64>, str> {
+    let .Some(node) = root.get("startTimeUnixNano") else { return .Ok(.None) }
+    if node.is_null() { return .Ok(.None) }
+    let .Some(ns) = mr_parse_u64_node(node) else {
+        return .Err("invalid startTimeUnixNano")
+    }
+    if ns == 0 { return .Ok(.None) }
+    let ms_u64 = ns / 1_000_000
+    if ms_u64 == 0 || ms_u64 > MAX_TIME.to_u64() {
+        return .Err("startTimeUnixNano out of range")
+    }
+    let ms = ms_u64.to_i64()
+    if ms > at_ms {
+        return .Err("startTimeUnixNano exceeds point timestamp")
+    }
+    .Ok(.Some(ms))
+}
+
+priv fn mr_parse_temporality(root: std.json.DocNode) -> Result<MetricTemporality, str> {
+    let .Some(node) = root.get("aggregationTemporality") else {
+        return .Ok(.Unspecified)
+    }
+    if node.is_null() { return .Ok(.Unspecified) }
+    if node.is_number() {
+        let .Some(v) = node.as_i64() else { return .Err("invalid aggregationTemporality") }
+        return match v {
+            0 => .Ok(.Unspecified)
+            1 => .Ok(.Delta)
+            2 => .Ok(.Cumulative)
+            _ => .Err("unknown aggregationTemporality")
+        }
+    }
+    if node.as_str() is .Some(s) {
+        return match s {
+            "" | "0" | "AGGREGATION_TEMPORALITY_UNSPECIFIED" | "UNSPECIFIED" => .Ok(.Unspecified)
+            "1" | "AGGREGATION_TEMPORALITY_DELTA" | "DELTA" => .Ok(.Delta)
+            "2" | "AGGREGATION_TEMPORALITY_CUMULATIVE" | "CUMULATIVE" => .Ok(.Cumulative)
+            _ => .Err("unknown aggregationTemporality")
+        }
+    }
+    .Err("invalid aggregationTemporality type")
+}
+
+priv fn mr_parse_u64_list(node: std.json.DocNode) -> Result<Vec<u64>, str> {
+    if !node.is_array() { return .Err("expected array of unsigned integers") }
+    let n = node.len()
+    if n > METRIC_REDUCE_MAX_BUCKETS { return .Err("bucket count array exceeds limit") }
+    let out: Vec<u64> = Vec.with_capacity(n)
+    let it = node.elems()
+    while it.next(node) is .Some(elem) {
+        let .Some(v) = mr_parse_u64_node(elem) else {
+            return .Err("invalid bucket count")
+        }
+        out.push(v)
+    }
+    .Ok(move out)
+}
+
+priv fn mr_parse_f64_bounds(node: std.json.DocNode) -> Result<Vec<f64>, str> {
+    if !node.is_array() { return .Err("expected array of explicitBounds") }
+    let n = node.len()
+    if n > METRIC_REDUCE_MAX_BUCKETS { return .Err("explicitBounds exceeds limit") }
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let it = node.elems()
+    let has_prev = false
+    let prev = 0.0
+    while it.next(node) is .Some(elem) {
+        let .Some(v) = mr_parse_f64_node(elem) else {
+            return .Err("invalid explicitBounds value")
+        }
+        if has_prev && !(v > prev) {
+            return .Err("explicitBounds must be strictly increasing")
+        }
+        prev = v
+        has_prev = true
+        out.push(v)
+    }
+    .Ok(move out)
+}
+
+priv fn mr_parse_exp_buckets(root: std.json.DocNode, key: str, scale: i64) -> Result<MrExpBuckets, str> {
+    let .Some(node) = root.get(key) else { return .Ok(MrExpBuckets {}) }
+    if node.is_null() { return .Ok(MrExpBuckets {}) }
+    if !node.is_object() { return .Err("exponential buckets must be an object") }
+    let offset: i64 = 0
+    if node.get("offset") is .Some(off_node) {
+        if !off_node.is_null() {
+            let .Some(o) = mr_parse_i64_node(off_node) else {
+                return .Err("invalid exponential bucket offset")
+            }
+            offset = o
+        }
+    }
+    let counts: Vec<u64> = []
+    if node.get("bucketCounts") is .Some(bc_node) {
+        if !bc_node.is_null() {
+            match mr_parse_u64_list(bc_node) {
+                .Ok(xs) => { counts = move xs }
+                .Err(msg) => { return .Err(msg) }
+            }
+        }
+    }
+    // Validate that every non-empty bucket has finite positive boundaries in range.
+    for i in 0..counts.len() {
+        if counts[i] == 0 { continue }
+        let .Some(idx) = mr_checked_add_i64(offset, i.to_i64()) else {
+            return .Err("exponential bucket index overflow")
+        }
+        let .Some(idx_next) = mr_checked_add_i64(idx, 1) else {
+            return .Err("exponential bucket upper index overflow")
+        }
+        if mr_exp_bound(idx, scale).is_none() || mr_exp_bound(idx_next, scale).is_none() {
+            return .Err("exponential bucket boundary out of finite range")
+        }
+    }
+    .Ok(MrExpBuckets { offset, counts })
+}
+
+priv fn mr_parse_point(s: Signal, mut doc: std.json.Doc) -> MrParseResult {
+    if s.kind != "metric" {
+        return .Malformed("signal kind is not metric")
+    }
+    if s.at_ms <= 0 || s.at_ms > MAX_TIME {
+        return .Malformed("signal timestamp out of range")
+    }
+    if s.attrs.len() > METRIC_REDUCE_MAX_ATTRS_BYTES {
+        return .Malformed("signal attrs exceed max byte limit")
+    }
+    let attrs_text = if s.attrs.trim().is_empty() { "{}" } else { s.attrs.clone() }
+    let opts = std.json.ParseOptions { max_depth: METRIC_REDUCE_JSON_DEPTH }
+    if (try doc.parse_into_with(attrs_text, opts)).is_err() {
+        return .Malformed("signal attrs is not valid JSON")
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return .Malformed("signal attrs must be a JSON object")
+    }
+
+    let flags: u64 = 0
+    if root.get("flags") is .Some(fnode) {
+        if !fnode.is_null() {
+            let .Some(fv) = mr_parse_u64_node(fnode) else {
+                return .Malformed("invalid OTLP flags field")
+            }
+            flags = fv
+        }
+    }
+    let no_recorded_value = (flags & METRIC_FLAG_NO_RECORDED_VALUE) != 0
+
+    let start_ms: Option<i64> = match mr_parse_start_ms(root, s.at_ms) {
+        .Ok(v) => v
+        .Err(msg) => { return .Malformed(msg) }
+    }
+
+    let kind = MetricKind.HandBuilt
+    if root.get("otel.type") is .Some(tnode) {
+        if !tnode.is_null() {
+            let .Some(ts) = tnode.as_str() else {
+                return .Malformed("otel.type must be a string")
+            }
+            kind = match ts {
+                "" => MetricKind.HandBuilt
+                "gauge" => MetricKind.Gauge
+                "sum" => MetricKind.Sum
+                "histogram" => MetricKind.Histogram
+                "exponentialHistogram" => MetricKind.ExponentialHistogram
+                "summary" => MetricKind.Summary
+                _ => { return .Malformed("unknown otel.type") }
+            }
+        }
+    }
+
+    let pt = MrPoint {
+        at_ms: s.at_ms,
+        start_ms,
+        kind,
+        no_recorded_value,
+        value: s.value,
+        name: s.name.trim(),
+        unit: s.unit.trim(),
+    }
+
+    match kind {
+        .HandBuilt | .Gauge => {
+            pt.temporality = .None
+            if !no_recorded_value && !mr_is_valid_f64(s.value) {
+                return .Malformed("non-finite or out-of-range metric value")
+            }
+            .Ok(move pt)
+        }
+        .Sum => {
+            match mr_parse_temporality(root) {
+                .Ok(t) => { pt.temporality = t }
+                .Err(msg) => { return .Malformed(msg) }
+            }
+            let mono = false
+            if root.get("isMonotonic") is .Some(mnode) {
+                if !mnode.is_null() {
+                    let .Some(b) = mnode.as_bool() else {
+                        return .Malformed("isMonotonic must be a boolean")
+                    }
+                    mono = b
+                }
+            }
+            pt.is_monotonic = .Some(mono)
+            if !no_recorded_value {
+                if !mr_is_valid_f64(s.value) {
+                    return .Malformed("non-finite or out-of-range counter value")
+                }
+                if mono && s.value < 0.0 {
+                    return .Malformed("monotonic sum cannot have a negative value")
+                }
+            }
+            .Ok(move pt)
+        }
+        .Histogram => {
+            match mr_parse_temporality(root) {
+                .Ok(t) => { pt.temporality = t }
+                .Err(msg) => { return .Malformed(msg) }
+            }
+            if no_recorded_value {
+                return .Ok(move pt)
+            }
+            if root.get("count") is .Some(cnode) {
+                if !cnode.is_null() {
+                    let .Some(c) = mr_parse_u64_node(cnode) else {
+                        return .Malformed("invalid histogram count")
+                    }
+                    pt.count = c
+                    pt.has_count = true
+                }
+            }
+            if root.get("sum") is .Some(snode) {
+                if !snode.is_null() {
+                    let .Some(sv) = mr_parse_f64_node(snode) else {
+                        return .Malformed("invalid histogram sum")
+                    }
+                    pt.sum = .Some(sv)
+                }
+            }
+            if root.get("min") is .Some(mn) {
+                if !mn.is_null() {
+                    let .Some(mv) = mr_parse_f64_node(mn) else {
+                        return .Malformed("invalid histogram min")
+                    }
+                    pt.min = .Some(mv)
+                }
+            }
+            if root.get("max") is .Some(mx) {
+                if !mx.is_null() {
+                    let .Some(mv) = mr_parse_f64_node(mx) else {
+                        return .Malformed("invalid histogram max")
+                    }
+                    pt.max = .Some(mv)
+                }
+            }
+            if pt.min is .Some(lo) {
+                if pt.max is .Some(hi) {
+                    if lo > hi { return .Malformed("histogram min exceeds max") }
+                }
+            }
+            if root.get("explicitBounds") is .Some(bnode) {
+                if !bnode.is_null() {
+                    match mr_parse_f64_bounds(bnode) {
+                        .Ok(bs) => { pt.explicit_bounds = move bs }
+                        .Err(msg) => { return .Malformed(msg) }
+                    }
+                }
+            }
+            if root.get("bucketCounts") is .Some(bcnode) {
+                if !bcnode.is_null() {
+                    match mr_parse_u64_list(bcnode) {
+                        .Ok(cs) => {
+                            if !cs.is_empty() {
+                                pt.bucket_counts = move cs
+                                pt.has_buckets = true
+                            }
+                        }
+                        .Err(msg) => { return .Malformed(msg) }
+                    }
+                }
+            }
+            if pt.has_buckets {
+                if pt.bucket_counts.len() != pt.explicit_bounds.len() + 1 {
+                    return .Malformed("histogram bucketCounts length must equal explicitBounds length + 1")
+                }
+                let bsum: u64 = 0
+                for c in pt.bucket_counts {
+                    let .Some(next) = mr_checked_add_u64(bsum, c) else {
+                        return .Malformed("histogram bucketCounts sum overflow")
+                    }
+                    bsum = next
+                }
+                if pt.has_count {
+                    if bsum != pt.count {
+                        return .Malformed("histogram count does not match sum of bucketCounts")
+                    }
+                } else {
+                    pt.count = bsum
+                    pt.has_count = true
+                }
+            } else if !pt.explicit_bounds.is_empty() {
+                return .Malformed("histogram has explicitBounds without bucketCounts")
+            }
+            .Ok(move pt)
+        }
+        .ExponentialHistogram => {
+            match mr_parse_temporality(root) {
+                .Ok(t) => { pt.temporality = t }
+                .Err(msg) => { return .Malformed(msg) }
+            }
+            if no_recorded_value {
+                return .Ok(move pt)
+            }
+            let scale: i64 = 0
+            if root.get("scale") is .Some(scnode) {
+                if !scnode.is_null() {
+                    let .Some(sv) = mr_parse_i64_node(scnode) else {
+                        return .Malformed("invalid exponential histogram scale")
+                    }
+                    scale = sv
+                }
+            }
+            if scale < METRIC_REDUCE_MIN_EXP_SCALE || scale > METRIC_REDUCE_MAX_EXP_SCALE {
+                return .Malformed("exponential histogram scale out of supported range [-10, 20]")
+            }
+            pt.exp_scale = scale
+
+            let zc: u64 = 0
+            if root.get("zeroCount") is .Some(znode) {
+                if !znode.is_null() {
+                    let .Some(zv) = mr_parse_u64_node(znode) else {
+                        return .Malformed("invalid exponential histogram zeroCount")
+                    }
+                    zc = zv
+                }
+            }
+            pt.exp_zero_count = zc
+
+            let zt = 0.0
+            if root.get("zeroThreshold") is .Some(ztnode) {
+                if !ztnode.is_null() {
+                    let .Some(v) = mr_parse_f64_node(ztnode) else {
+                        return .Malformed("invalid exponential histogram zeroThreshold")
+                    }
+                    if v < 0.0 { return .Malformed("exponential histogram zeroThreshold must be non-negative") }
+                    zt = v
+                }
+            }
+            pt.exp_zero_threshold = zt
+
+            match mr_parse_exp_buckets(root, "positive", scale) {
+                .Ok(b) => { pt.exp_pos = move b }
+                .Err(msg) => { return .Malformed(msg) }
+            }
+            match mr_parse_exp_buckets(root, "negative", scale) {
+                .Ok(b) => { pt.exp_neg = move b }
+                .Err(msg) => { return .Malformed(msg) }
+            }
+
+            let total_buckets = zc
+            for c in pt.exp_pos.counts {
+                let .Some(next) = mr_checked_add_u64(total_buckets, c) else {
+                    return .Malformed("exponential histogram bucket count overflow")
+                }
+                total_buckets = next
+            }
+            for c in pt.exp_neg.counts {
+                let .Some(next) = mr_checked_add_u64(total_buckets, c) else {
+                    return .Malformed("exponential histogram bucket count overflow")
+                }
+                total_buckets = next
+            }
+            if root.get("count") is .Some(cnode) {
+                if !cnode.is_null() {
+                    let .Some(c) = mr_parse_u64_node(cnode) else {
+                        return .Malformed("invalid exponential histogram count")
+                    }
+                    if c != total_buckets {
+                        return .Malformed("exponential histogram count does not match bucket sum")
+                    }
+                    pt.count = c
+                    pt.has_count = true
+                }
+            }
+            if !pt.has_count {
+                pt.count = total_buckets
+                pt.has_count = true
+            }
+            if root.get("sum") is .Some(snode) {
+                if !snode.is_null() {
+                    let .Some(sv) = mr_parse_f64_node(snode) else {
+                        return .Malformed("invalid exponential histogram sum")
+                    }
+                    pt.sum = .Some(sv)
+                }
+            }
+            if root.get("min") is .Some(mn) {
+                if !mn.is_null() {
+                    let .Some(mv) = mr_parse_f64_node(mn) else {
+                        return .Malformed("invalid exponential histogram min")
+                    }
+                    pt.min = .Some(mv)
+                }
+            }
+            if root.get("max") is .Some(mx) {
+                if !mx.is_null() {
+                    let .Some(mv) = mr_parse_f64_node(mx) else {
+                        return .Malformed("invalid exponential histogram max")
+                    }
+                    pt.max = .Some(mv)
+                }
+            }
+            if pt.min is .Some(lo) {
+                if pt.max is .Some(hi) {
+                    if lo > hi { return .Malformed("exponential histogram min exceeds max") }
+                }
+            }
+            pt.has_buckets = true
+            .Ok(move pt)
+        }
+        .Summary => {
+            pt.temporality = .Cumulative
+            if no_recorded_value {
+                return .Ok(move pt)
+            }
+            if root.get("count") is .Some(cnode) {
+                if !cnode.is_null() {
+                    let .Some(c) = mr_parse_u64_node(cnode) else {
+                        return .Malformed("invalid summary count")
+                    }
+                    pt.count = c
+                    pt.has_count = true
+                }
+            }
+            if root.get("sum") is .Some(snode) {
+                if !snode.is_null() {
+                    let .Some(sv) = mr_parse_f64_node(snode) else {
+                        return .Malformed("invalid summary sum")
+                    }
+                    pt.sum = .Some(sv)
+                }
+            }
+            .Ok(move pt)
+        }
+        .Unknown => .Malformed("unknown metric kind")
+    }
+}
+
+// Quantile interpolation for explicit bucket histograms with honest bounds.
+priv fn metric_reduce_quantile_from_explicit(
+    bounds: [f64],
+    counts: [u64],
+    quantile: f64,
+    exact_min: Option<f64>,
+    exact_max: Option<f64>,
+) -> Option<MetricQuantile> {
+    if !std.f64.is_finite(quantile) || quantile < 0.0 || quantile > 1.0 { return .None }
+    if counts.len() != bounds.len() + 1 { return .None }
+    for i in 0..bounds.len() {
+        if !mr_is_valid_f64(bounds[i]) { return .None }
+        if i > 0 && !(bounds[i] > bounds[i - 1]) { return .None }
+    }
+    let total: u64 = 0
+    let first_non_empty: Option<u64> = .None
+    let last_non_empty: Option<u64> = .None
+    for i in 0..counts.len() {
+        let .Some(next) = mr_checked_add_u64(total, counts[i]) else { return .None }
+        total = next
+        if counts[i] > 0 {
+            if first_non_empty.is_none() { first_non_empty = .Some(i) }
+            last_non_empty = .Some(i)
+        }
+    }
+    if total == 0 { return .None }
+
+    let target = quantile * total.to_f64()
+    let cum_prev: u64 = 0
+    let k: u64 = 0
+    let found = for i in 0..counts.len() {
+        let c = counts[i]
+        if c == 0 { continue }
+        let cum_next = cum_prev + c
+        if cum_next.to_f64() >= target || i == (last_non_empty ?? i) {
+            k = i
+            break true
+        }
+        cum_prev = cum_next
+    } else {
+        false
+    }
+    if !found { return .None }
+
+    let bucket_count = counts[k]
+    let rank_in_bucket = std.f64.clamp(target - cum_prev.to_f64(), 0.0, bucket_count.to_f64())
+    let frac = std.f64.clamp(rank_in_bucket / bucket_count.to_f64(), 0.0, 1.0)
+    let is_first_non_empty = first_non_empty == .Some(k)
+    let is_last_non_empty = last_non_empty == .Some(k)
+    let b_len = bounds.len()
+
+    let lo: Option<f64> = if k > 0 { .Some(bounds[k - 1]) } else { .None }
+    let hi: Option<f64> = if k < b_len { .Some(bounds[k]) } else { .None }
+
+    // Tighten outer bucket bounds when exact min/max is known and consistent.
+    if is_first_non_empty {
+        if exact_min is .Some(mn) {
+            if mr_is_valid_f64(mn) {
+                let fits_hi = match hi { .Some(h) => mn <= h, .None => true }
+                if fits_hi {
+                    lo = match lo {
+                        .Some(l) => .Some(std.f64.max(l, mn))
+                        .None => .Some(mn)
+                    }
+                }
+            }
+        }
+    }
+    if is_last_non_empty {
+        if exact_max is .Some(mx) {
+            if mr_is_valid_f64(mx) {
+                let fits_lo = match lo { .Some(l) => mx >= l, .None => true }
+                if fits_lo {
+                    hi = match hi {
+                        .Some(h) => .Some(std.f64.min(h, mx))
+                        .None => .Some(mx)
+                    }
+                }
+            }
+        }
+    }
+
+    match (lo, hi) {
+        (.Some(l), .Some(h)) => {
+            if h < l { return .None }
+            let est = l + frac * (h - l)
+            if !mr_is_valid_f64(est) { return .None }
+            .Some(MetricQuantile {
+                quantile,
+                value: .Some(std.f64.clamp(est, l, h)),
+                lower_bound: .Some(l),
+                upper_bound: .Some(h),
+                lower_unbounded: false,
+                upper_unbounded: false,
+            })
+        }
+        (.None, .Some(h)) => {
+            // First bucket (-inf, b_0] without known min.
+            // If b_0 > 0, interpolate linearly on [0, b_0] while keeping lower_bound = .None
+            // so callers know the lower bound is not proven non-negative.
+            let est: Option<f64> = if h > 0.0 {
+                let v = frac * h
+                if mr_is_valid_f64(v) { .Some(std.f64.clamp(v, 0.0, h)) } else { .None }
+            } else {
+                .None
+            }
+            .Some(MetricQuantile {
+                quantile,
+                value: est,
+                lower_bound: .None,
+                upper_bound: .Some(h),
+                lower_unbounded: true,
+                upper_unbounded: false,
+            })
+        }
+        (.Some(l), .None) => {
+            // Overflow (+Inf) bucket without known max: refuse to fabricate a point estimate.
+            .Some(MetricQuantile {
+                quantile,
+                value: .None,
+                lower_bound: .Some(l),
+                upper_bound: .None,
+                lower_unbounded: false,
+                upper_unbounded: true,
+            })
+        }
+        (.None, .None) => {
+            .Some(MetricQuantile {
+                quantile,
+                value: .None,
+                lower_bound: .None,
+                upper_bound: .None,
+                lower_unbounded: true,
+                upper_unbounded: true,
+            })
+        }
+    }
+}
+
+// Sparse exponential histogram helpers (bounded allocations, lossless downscaling).
+
+priv fn mr_sparse_exp_empty(scale: i64, zero_threshold: f64) -> MrSparseExp {
+    MrSparseExp {
+        scale,
+        zero_count: 0,
+        zero_threshold,
+        pos: Map.new(),
+        neg: Map.new(),
+    }
+}
+
+priv fn mr_sparse_exp_add_bucket(mut m: Map<i64, u64>, idx: i64, count: u64) -> Result<(), str> {
+    if count == 0 { return .Ok(()) }
+    if m.get_view(idx) is .Some(existing) {
+        let .Some(sum) = mr_checked_add_u64(existing, count) else {
+            return .Err("exponential bucket count overflow")
+        }
+        m.insert(idx, sum)
+        return .Ok(())
+    }
+    if m.len() >= METRIC_REDUCE_MAX_BUCKETS {
+        return .Err("exponential histogram exceeds maximum distinct bucket limit")
+    }
+    m.insert(idx, count)
+    .Ok(())
+}
+
+priv fn mr_sparse_exp_from_point(pt: MrPoint) -> Result<MrSparseExp, str> {
+    let sp = mr_sparse_exp_empty(pt.exp_scale, pt.exp_zero_threshold)
+    sp.zero_count = pt.exp_zero_count
+    for i in 0..pt.exp_pos.counts.len() {
+        let c = pt.exp_pos.counts[i]
+        if c == 0 { continue }
+        let .Some(idx) = mr_checked_add_i64(pt.exp_pos.offset, i.to_i64()) else {
+            return .Err("exponential positive bucket index overflow")
+        }
+        match mr_sparse_exp_add_bucket(mut sp.pos, idx, c) {
+            .Ok(_) => {}
+            .Err(msg) => { return .Err(msg) }
+        }
+    }
+    for i in 0..pt.exp_neg.counts.len() {
+        let c = pt.exp_neg.counts[i]
+        if c == 0 { continue }
+        let .Some(idx) = mr_checked_add_i64(pt.exp_neg.offset, i.to_i64()) else {
+            return .Err("exponential negative bucket index overflow")
+        }
+        match mr_sparse_exp_add_bucket(mut sp.neg, idx, c) {
+            .Ok(_) => {}
+            .Err(msg) => { return .Err(msg) }
+        }
+    }
+    .Ok(move sp)
+}
+
+priv fn mr_map_get_u64(m: Map<i64, u64>, idx: i64) -> u64 {
+    let .Some(v) = m.get_view(idx) else { return 0 }
+    v
+}
+
+priv fn mr_sparse_exp_downscale(src: MrSparseExp, target_scale: i64) -> Result<MrSparseExp, str> {
+    if target_scale > src.scale { return .Err("cannot upscale exponential histogram") }
+    let shift = src.scale - target_scale
+    let out = mr_sparse_exp_empty(target_scale, src.zero_threshold)
+    out.zero_count = src.zero_count
+    let pos_keys = src.pos.keys_view()
+    for i in 0..pos_keys.len() {
+        let idx = pos_keys[i]
+        let c = mr_map_get_u64(src.pos, idx)
+        if c == 0 { continue }
+        let new_idx = mr_floor_div_pow2(idx, shift)
+        let .Some(new_next) = mr_checked_add_i64(new_idx, 1) else {
+            return .Err("downscaled exponential index overflow")
+        }
+        if mr_exp_bound(new_idx, target_scale).is_none() || mr_exp_bound(new_next, target_scale).is_none() {
+            return .Err("downscaled exponential boundary out of range")
+        }
+        match mr_sparse_exp_add_bucket(mut out.pos, new_idx, c) {
+            .Ok(_) => {}
+            .Err(msg) => { return .Err(msg) }
+        }
+    }
+    let neg_keys = src.neg.keys_view()
+    for i in 0..neg_keys.len() {
+        let idx = neg_keys[i]
+        let c = mr_map_get_u64(src.neg, idx)
+        if c == 0 { continue }
+        let new_idx = mr_floor_div_pow2(idx, shift)
+        let .Some(new_next) = mr_checked_add_i64(new_idx, 1) else {
+            return .Err("downscaled exponential index overflow")
+        }
+        if mr_exp_bound(new_idx, target_scale).is_none() || mr_exp_bound(new_next, target_scale).is_none() {
+            return .Err("downscaled exponential boundary out of range")
+        }
+        match mr_sparse_exp_add_bucket(mut out.neg, new_idx, c) {
+            .Ok(_) => {}
+            .Err(msg) => { return .Err(msg) }
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn mr_sparse_exp_merge(mut acc: MrSparseExp, add: MrSparseExp) -> Result<(), str> {
+    let target = std.num.min<i64>(acc.scale, add.scale)
+    if acc.scale > target {
+        match mr_sparse_exp_downscale(acc, target) {
+            .Ok(x) => { acc = move x }
+            .Err(msg) => { return .Err(msg) }
+        }
+    }
+    let rhs = if add.scale > target {
+        match mr_sparse_exp_downscale(add, target) {
+            .Ok(x) => move x
+            .Err(msg) => { return .Err(msg) }
+        }
+    } else {
+        add.clone()
+    }
+    let .Some(zsum) = mr_checked_add_u64(acc.zero_count, rhs.zero_count) else {
+        return .Err("exponential zeroCount overflow")
+    }
+    acc.zero_count = zsum
+    acc.zero_threshold = std.f64.max(acc.zero_threshold, rhs.zero_threshold)
+    let pos_keys = rhs.pos.keys_view()
+    for i in 0..pos_keys.len() {
+        let idx = pos_keys[i]
+        let c = mr_map_get_u64(rhs.pos, idx)
+        match mr_sparse_exp_add_bucket(mut acc.pos, idx, c) {
+            .Ok(_) => {}
+            .Err(msg) => { return .Err(msg) }
+        }
+    }
+    let neg_keys = rhs.neg.keys_view()
+    for i in 0..neg_keys.len() {
+        let idx = neg_keys[i]
+        let c = mr_map_get_u64(rhs.neg, idx)
+        match mr_sparse_exp_add_bucket(mut acc.neg, idx, c) {
+            .Ok(_) => {}
+            .Err(msg) => { return .Err(msg) }
+        }
+    }
+    .Ok(())
+}
+
+// Diffs cumulative exponential histogram curr - prev (downscaling prev if curr shrunk scale).
+// Returns .Ok(.Some(diff)) on clean diff, .Ok(.None) when a reset is detected.
+priv fn mr_sparse_exp_diff(move prev: MrSparseExp, curr: MrSparseExp) -> Result<Option<MrSparseExp>, str> {
+    if curr.scale > prev.scale {
+        // Scale increased -> reset / re-instrumentation.
+        return .Ok(.None)
+    }
+    let aligned_prev = if prev.scale > curr.scale {
+        match mr_sparse_exp_downscale(prev, curr.scale) {
+            .Ok(x) => move x
+            .Err(msg) => { return .Err(msg) }
+        }
+    } else {
+        move prev
+    }
+    if curr.zero_count < aligned_prev.zero_count {
+        return .Ok(.None)
+    }
+    let p_pos_keys = aligned_prev.pos.keys_view()
+    for i in 0..p_pos_keys.len() {
+        let idx = p_pos_keys[i]
+        let pc = mr_map_get_u64(aligned_prev.pos, idx)
+        let cc = mr_map_get_u64(curr.pos, idx)
+        if cc < pc { return .Ok(.None) }
+    }
+    let p_neg_keys = aligned_prev.neg.keys_view()
+    for i in 0..p_neg_keys.len() {
+        let idx = p_neg_keys[i]
+        let pc = mr_map_get_u64(aligned_prev.neg, idx)
+        let cc = mr_map_get_u64(curr.neg, idx)
+        if cc < pc { return .Ok(.None) }
+    }
+
+    let diff = mr_sparse_exp_empty(curr.scale, std.f64.max(curr.zero_threshold, aligned_prev.zero_threshold))
+    diff.zero_count = curr.zero_count - aligned_prev.zero_count
+    let c_pos_keys = curr.pos.keys_view()
+    for i in 0..c_pos_keys.len() {
+        let idx = c_pos_keys[i]
+        let cc = mr_map_get_u64(curr.pos, idx)
+        let pc = mr_map_get_u64(aligned_prev.pos, idx)
+        let dc = cc - pc
+        if dc > 0 {
+            match mr_sparse_exp_add_bucket(mut diff.pos, idx, dc) {
+                .Ok(_) => {}
+                .Err(msg) => { return .Err(msg) }
+            }
+        }
+    }
+    let c_neg_keys = curr.neg.keys_view()
+    for i in 0..c_neg_keys.len() {
+        let idx = c_neg_keys[i]
+        let cc = mr_map_get_u64(curr.neg, idx)
+        let pc = mr_map_get_u64(aligned_prev.neg, idx)
+        let dc = cc - pc
+        if dc > 0 {
+            match mr_sparse_exp_add_bucket(mut diff.neg, idx, dc) {
+                .Ok(_) => {}
+                .Err(msg) => { return .Err(msg) }
+            }
+        }
+    }
+    .Ok(.Some(move diff))
+}
+
+@derive(Copy)
+priv struct MrRangeBucket {
+    lo: f64,
+    hi: f64,
+    count: u64,
+}
+
+priv fn mr_sparse_exp_ordered_buckets(sp: MrSparseExp) -> Option<Vec<MrRangeBucket>> {
+    let neg_entries: Vec<MrExpEntry> = []
+    let nk = sp.neg.keys_view()
+    for i in 0..nk.len() {
+        let idx = nk[i]
+        let c = mr_map_get_u64(sp.neg, idx)
+        if c > 0 { neg_entries.push(MrExpEntry { idx, count: c }) }
+    }
+    // Negative buckets: descending idx goes from most negative toward 0.
+    neg_entries.sort_by { (a: MrExpEntry, b: MrExpEntry) -> std.Ordering =>
+        if a.idx > b.idx { .Less }
+        else if a.idx < b.idx { .Greater }
+        else { .Equal }
+    }
+
+    let pos_entries: Vec<MrExpEntry> = []
+    let pk = sp.pos.keys_view()
+    for i in 0..pk.len() {
+        let idx = pk[i]
+        let c = mr_map_get_u64(sp.pos, idx)
+        if c > 0 { pos_entries.push(MrExpEntry { idx, count: c }) }
+    }
+    // Positive buckets: ascending idx goes from smallest positive upward.
+    pos_entries.sort_by { (a: MrExpEntry, b: MrExpEntry) -> std.Ordering =>
+        if a.idx < b.idx { .Less }
+        else if a.idx > b.idx { .Greater }
+        else { .Equal }
+    }
+
+    let out: Vec<MrRangeBucket> = Vec.with_capacity(neg_entries.len() + pos_entries.len() + 1)
+    for e in neg_entries {
+        let .Some(idx_next) = mr_checked_add_i64(e.idx, 1) else { return .None }
+        let .Some(mag_lo) = mr_exp_bound(e.idx, sp.scale) else { return .None }
+        let .Some(mag_hi) = mr_exp_bound(idx_next, sp.scale) else { return .None }
+        out.push(MrRangeBucket { lo: -mag_hi, hi: -mag_lo, count: e.count })
+    }
+    if sp.zero_count > 0 {
+        out.push(MrRangeBucket { lo: -sp.zero_threshold, hi: sp.zero_threshold, count: sp.zero_count })
+    }
+    for e in pos_entries {
+        let .Some(idx_next) = mr_checked_add_i64(e.idx, 1) else { return .None }
+        let .Some(lo) = mr_exp_bound(e.idx, sp.scale) else { return .None }
+        let .Some(hi) = mr_exp_bound(idx_next, sp.scale) else { return .None }
+        out.push(MrRangeBucket { lo, hi, count: e.count })
+    }
+    .Some(move out)
+}
+
+priv fn mr_quantile_from_ranges(
+    buckets: [MrRangeBucket],
+    total: u64,
+    quantile: f64,
+    exact_min: Option<f64>,
+    exact_max: Option<f64>,
+) -> Option<MetricQuantile> {
+    if total == 0 || buckets.is_empty() { return .None }
+    if !std.f64.is_finite(quantile) || quantile < 0.0 || quantile > 1.0 { return .None }
+    let target = quantile * total.to_f64()
+    let cum_prev: u64 = 0
+    let k: u64 = 0
+    for i in 0..buckets.len() {
+        let b = buckets[i]
+        let cum_next = cum_prev + b.count
+        if cum_next.to_f64() >= target || i + 1 == buckets.len() {
+            k = i
+            break
+        }
+        cum_prev = cum_next
+    }
+    let b = buckets[k]
+    if b.count == 0 { return .None }
+    let lo = b.lo
+    let hi = b.hi
+    if k == 0 {
+        if exact_min is .Some(mn) {
+            if mr_is_valid_f64(mn) && mn <= hi { lo = std.f64.max(lo, mn) }
+        }
+    }
+    if k + 1 == buckets.len() {
+        if exact_max is .Some(mx) {
+            if mr_is_valid_f64(mx) && mx >= lo { hi = std.f64.min(hi, mx) }
+        }
+    }
+    if hi < lo { return .None }
+    let rank_in = std.f64.clamp(target - cum_prev.to_f64(), 0.0, b.count.to_f64())
+    let frac = std.f64.clamp(rank_in / b.count.to_f64(), 0.0, 1.0)
+    let est = lo + frac * (hi - lo)
+    if !mr_is_valid_f64(est) { return .None }
+    .Some(MetricQuantile {
+        quantile,
+        value: .Some(std.f64.clamp(est, lo, hi)),
+        lower_bound: .Some(lo),
+        upper_bound: .Some(hi),
+        lower_unbounded: false,
+        upper_unbounded: false,
+    })
+}
+
+priv fn mr_bounds_equal(a: [f64], b: [f64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn mr_finish_status(has_result: bool, caveats: [MetricCaveat], invalid: bool) -> MetricReduceStatus {
+    if invalid { return .Invalid }
+    if !has_result { return .InsufficientData }
+    if caveats.is_empty() { .Ok } else { .Partial }
+}
+
+priv fn mr_apply_quantile_caveats(mut caveats: Vec<MetricCaveat>, q: Option<MetricQuantile>) {
+    let .Some(est) = q else { return }
+    if est.lower_unbounded {
+        mr_add_caveat(mut caveats, "quantile_lower_unbounded",
+            "Quantile fell in the first explicit bucket without a known minimum; lower bound is unbounded")
+    }
+    if est.upper_unbounded {
+        mr_add_caveat(mut caveats, "quantile_upper_unbounded",
+            "Quantile fell in the overflow (+Inf) bucket without a known maximum; point estimate omitted and only lower bound is reported")
+    }
+}
+
+// Gauge / Hand-Built / Non-Monotonic Cumulative Sum (UpDownCounter) reducer.
+priv fn mr_reduce_gauge(
+    points: [MrPoint],
+    move name: str,
+    move unit: str,
+    kind: MetricKind,
+    temporality: MetricTemporality,
+    is_monotonic: Option<bool>,
+    move coverage: MetricCoverage,
+    move caveats: Vec<MetricCaveat>,
+) -> MetricReduction {
+    let valid_count: u64 = 0
+    let avg = 0.0
+    let min_v = 0.0
+    let max_v = 0.0
+    let first_v = 0.0
+    let last_v = 0.0
+    let first_ms: i64 = 0
+    let last_ms: i64 = 0
+
+    for p in points {
+        if p.no_recorded_value { continue }
+        valid_count += 1
+        if valid_count == 1 {
+            avg = p.value
+            min_v = p.value
+            max_v = p.value
+            first_v = p.value
+            first_ms = p.at_ms
+        } else {
+            let delta = p.value - avg
+            let next_avg = avg + delta / valid_count.to_f64()
+            if !mr_is_valid_f64(next_avg) {
+                mr_add_caveat(mut caveats, "numeric_overflow", "Gauge mean overflowed finite floating-point range")
+                return MetricReduction {
+                    status: .Invalid, name, unit, kind, temporality, is_monotonic, coverage, caveats,
+                }
+            }
+            avg = next_avg
+            if p.value < min_v { min_v = p.value }
+            if p.value > max_v { max_v = p.value }
+        }
+        last_v = p.value
+        last_ms = p.at_ms
+    }
+
+    if valid_count == 0 {
+        mr_add_caveat(mut caveats, "no_recorded_values", "No points with recorded values inside the requested window")
+        return MetricReduction {
+            status: .InsufficientData, name, unit, kind, temporality, is_monotonic, coverage, caveats,
+        }
+    }
+
+    coverage.first_at_ms = .Some(first_ms)
+    coverage.last_at_ms = .Some(last_ms)
+    let span = if valid_count >= 2 && last_ms > first_ms { last_ms - first_ms } else { 0 }
+    coverage.observed_span_ms = span
+    coverage.covered_ms = std.num.clamp<i64>(span, 0, coverage.window_ms)
+    coverage.coverage_ratio = mr_coverage_ratio(coverage.covered_ms, coverage.window_ms)
+
+    let net_change: Option<f64> = if valid_count >= 2 {
+        let diff = last_v - first_v
+        if mr_is_valid_f64(diff) { .Some(diff) } else { .None }
+    } else {
+        .None
+    }
+
+    let stats = MetricGaugeStats {
+        sample_count: valid_count,
+        avg,
+        min: min_v,
+        max: max_v,
+        last: last_v,
+        last_at_ms: last_ms,
+        net_change,
+    }
+    let status = mr_finish_status(true, caveats.view_of(), false)
+    MetricReduction {
+        status,
+        name,
+        unit,
+        kind,
+        temporality,
+        is_monotonic,
+        coverage,
+        gauge: .Some(stats),
+        caveats,
+    }
+}
+
+// Monotonic cumulative counter reducer via successive deltas and reset handling.
+priv fn mr_reduce_cumulative_counter(
+    points: [MrPoint],
+    prior: Option<MrPoint>,
+    start_ms: i64,
+    end_ms: i64,
+    move name: str,
+    move unit: str,
+    move coverage: MetricCoverage,
+    move caveats: Vec<MetricCaveat>,
+) -> MetricReduction {
+    let has_prev = false
+    let prev_at: i64 = 0
+    let prev_val = 0.0
+    let prev_start: Option<i64> = .None
+    let saw_gap = false
+    let prev_is_prior = false
+
+    if prior is .Some(p0) {
+        if !p0.no_recorded_value {
+            has_prev = true
+            prev_at = p0.at_ms
+            prev_val = p0.value
+            prev_start = p0.start_ms
+            prev_is_prior = true
+        }
+    }
+
+    let total_delta = 0.0
+    let observed_delta = 0.0
+    let observed_span_ms: i64 = 0
+    let interval_count: u64 = 0
+    let reset_count: u64 = 0
+    let spans: Vec<MrSpan> = []
+    let last_val: Option<f64> = .None
+    let last_at: Option<i64> = .None
+    let first_valid_at: Option<i64> = .None
+
+    for p in points {
+        if p.no_recorded_value {
+            saw_gap = true
+            mr_add_caveat(mut caveats, "staleness_gap",
+                "Encountered OTLP NO_RECORDED_VALUE staleness marker; continuity broken unless startTimeUnixNano confirms no reset")
+            continue
+        }
+        if first_valid_at.is_none() { first_valid_at = .Some(p.at_ms) }
+        last_val = .Some(p.value)
+        last_at = .Some(p.at_ms)
+
+        if !has_prev {
+            // Single-point or first-point fresh start inside [start_ms, p.at_ms).
+            if p.start_ms is .Some(sm) {
+                if sm >= start_ms && sm < p.at_ms {
+                    let dt = p.at_ms - sm
+                    total_delta += p.value
+                    observed_delta += p.value
+                    observed_span_ms += dt
+                    interval_count += 1
+                    spans.push(MrSpan { start: sm, end: p.at_ms })
+                    mr_add_caveat(mut caveats, "inferred_from_start_time",
+                        "Initial cumulative delta inferred from in-window startTimeUnixNano")
+                }
+            }
+            has_prev = true
+            prev_at = p.at_ms
+            prev_val = p.value
+            prev_start = p.start_ms
+            prev_is_prior = false
+            saw_gap = false
+            continue
+        }
+
+        // If a staleness marker occurred between prev and p, only preserve continuity
+        // if startTimeUnixNano matches and value did not drop.
+        if saw_gap {
+            let continuous = match (prev_start, p.start_ms) {
+                (.Some(ps), .Some(cs)) => ps == cs && p.value >= prev_val
+                _ => false
+            }
+            saw_gap = false
+            if !continuous {
+                if p.start_ms is .Some(sm) {
+                    if sm >= start_ms && sm < p.at_ms {
+                        let dt = p.at_ms - sm
+                        total_delta += p.value
+                        observed_delta += p.value
+                        observed_span_ms += dt
+                        interval_count += 1
+                        spans.push(MrSpan { start: sm, end: p.at_ms })
+                    }
+                }
+                prev_at = p.at_ms
+                prev_val = p.value
+                prev_start = p.start_ms
+                prev_is_prior = false
+                continue
+            }
+        }
+
+        // If prior preceded start_ms and this point lands right AT start_ms,
+        // [prior.at_ms, start_ms] lies entirely outside [start_ms, end_ms); adopt p as exact start baseline.
+        if prev_is_prior && p.at_ms == start_ms {
+            prev_at = p.at_ms
+            prev_val = p.value
+            prev_start = p.start_ms
+            prev_is_prior = false
+            continue
+        }
+
+        if p.at_ms == prev_at {
+            mr_add_caveat(mut caveats, "duplicate_timestamp",
+                "Skipped zero-duration interval between duplicate timestamps")
+            prev_val = p.value
+            prev_start = p.start_ms
+            prev_is_prior = false
+            continue
+        }
+
+        let explicit_reset = false
+        let start_inconsistent = false
+        match (prev_start, p.start_ms) {
+            (.Some(ps), .Some(cs)) => {
+                if cs > ps { explicit_reset = true }
+                else if cs < ps { start_inconsistent = true }
+            }
+            _ => {}
+        }
+        if start_inconsistent {
+            mr_add_caveat(mut caveats, "inconsistent_start_time",
+                "Cumulative point had an earlier startTimeUnixNano than the preceding point; interval skipped")
+            prev_at = p.at_ms
+            prev_val = p.value
+            prev_start = p.start_ms
+            prev_is_prior = false
+            continue
+        }
+
+        let value_drop = p.value < prev_val
+        if explicit_reset || value_drop {
+            reset_count += 1
+            if p.start_ms is .Some(cs) {
+                if cs >= prev_at && cs < p.at_ms {
+                    // Exact post-reset duration [cs, p.at_ms] is known.
+                    let full_dt = p.at_ms - cs
+                    let ov_start = std.num.max<i64>(cs, start_ms)
+                    if p.at_ms > ov_start {
+                        let ov_dt = p.at_ms - ov_start
+                        let frac = ov_dt.to_f64() / full_dt.to_f64()
+                        let step_in = p.value * frac
+                        if !mr_is_valid_f64(total_delta + step_in) || !mr_is_valid_f64(observed_delta + p.value) {
+                            mr_add_caveat(mut caveats, "numeric_overflow", "Counter delta overflowed finite range")
+                            return MetricReduction {
+                                status: .Invalid, name, unit, kind: .Sum, temporality: .Cumulative,
+                                is_monotonic: .Some(true), coverage, caveats,
+                            }
+                        }
+                        total_delta += step_in
+                        observed_delta += p.value
+                        observed_span_ms += full_dt
+                        interval_count += 1
+                        spans.push(MrSpan { start: ov_start, end: p.at_ms })
+                        if cs < start_ms {
+                            mr_add_caveat(mut caveats, "prior_boundary_prorated",
+                                "Interval straddling window start was linearly prorated to [start_ms, end_ms)")
+                        }
+                    }
+                    mr_add_caveat(mut caveats, "counter_reset_detected",
+                        "Monotonic counter reset detected; pre-reset tail before restart is uncovered")
+                    prev_at = p.at_ms
+                    prev_val = p.value
+                    prev_start = p.start_ms
+                    prev_is_prior = false
+                    continue
+                }
+            }
+            // Reset without usable post-reset startTimeUnixNano.
+            if p.value > 0.0 {
+                let full_dt = p.at_ms - prev_at
+                let ov_start = std.num.max<i64>(prev_at, start_ms)
+                let ov_dt = p.at_ms - ov_start
+                let frac = ov_dt.to_f64() / full_dt.to_f64()
+                let step_in = p.value * frac
+                if !mr_is_valid_f64(total_delta + step_in) || !mr_is_valid_f64(observed_delta + p.value) {
+                    mr_add_caveat(mut caveats, "numeric_overflow", "Counter delta overflowed finite range")
+                    return MetricReduction {
+                        status: .Invalid, name, unit, kind: .Sum, temporality: .Cumulative,
+                        is_monotonic: .Some(true), coverage, caveats,
+                    }
+                }
+                total_delta += step_in
+                observed_delta += p.value
+                observed_span_ms += full_dt
+                interval_count += 1
+                spans.push(MrSpan { start: ov_start, end: p.at_ms })
+                if prev_is_prior {
+                    coverage.prior_used = true
+                    mr_add_caveat(mut caveats, "prior_boundary_prorated",
+                        "Interval from prior baseline straddling window start was linearly prorated")
+                }
+                mr_add_caveat(mut caveats, "counter_reset_estimated_lower_bound",
+                    "Counter reset detected without startTimeUnixNano; post-reset value used as a lower-bound delta")
+            } else {
+                // Reset straight to 0 with unknown reset time: do NOT emit a false zero interval.
+                mr_add_caveat(mut caveats, "counter_reset_uncovered",
+                    "Counter reset to zero without startTimeUnixNano; interval excluded to avoid a false zero rate")
+            }
+            prev_at = p.at_ms
+            prev_val = p.value
+            prev_start = p.start_ms
+            prev_is_prior = false
+            continue
+        }
+
+        // Normal monotonic step: p.value >= prev_val and p.at_ms > prev_at.
+        let step_raw = p.value - prev_val
+        let full_dt = p.at_ms - prev_at
+        let ov_start = std.num.max<i64>(prev_at, start_ms)
+        let ov_dt = p.at_ms - ov_start
+        let frac = ov_dt.to_f64() / full_dt.to_f64()
+        let step_in = step_raw * frac
+        if !mr_is_valid_f64(step_raw) || !mr_is_valid_f64(total_delta + step_in) || !mr_is_valid_f64(observed_delta + step_raw) {
+            mr_add_caveat(mut caveats, "numeric_overflow", "Counter delta overflowed finite range")
+            return MetricReduction {
+                status: .Invalid, name, unit, kind: .Sum, temporality: .Cumulative,
+                is_monotonic: .Some(true), coverage, caveats,
+            }
+        }
+        total_delta += step_in
+        observed_delta += step_raw
+        observed_span_ms += full_dt
+        interval_count += 1
+        spans.push(MrSpan { start: ov_start, end: p.at_ms })
+        if prev_is_prior {
+            coverage.prior_used = true
+            if prev_at < start_ms {
+                mr_add_caveat(mut caveats, "prior_boundary_prorated",
+                    "Interval from prior baseline straddling window start was linearly prorated")
+            }
+        }
+        prev_at = p.at_ms
+        prev_val = p.value
+        prev_start = p.start_ms
+        prev_is_prior = false
+    }
+
+    coverage.first_at_ms = first_valid_at
+    coverage.last_at_ms = last_at
+    coverage.reset_count = reset_count
+    coverage.observed_span_ms = observed_span_ms
+    coverage.covered_ms = mr_union_covered_ms(mut spans, start_ms, end_ms)
+    coverage.coverage_ratio = mr_coverage_ratio(coverage.covered_ms, coverage.window_ms)
+
+    if interval_count == 0 || coverage.covered_ms <= 0 {
+        if reset_count > 0 {
+            mr_add_caveat(mut caveats, "reset_only_no_delta",
+                "Only uncovered counter reset transitions were observed; rate omitted to avoid a false zero")
+        } else if coverage.valid_points == 1 {
+            mr_add_caveat(mut caveats, "missing_baseline_single_point",
+                "Single cumulative counter point without a prior baseline or in-window startTimeUnixNano; cannot derive delta or rate")
+        } else {
+            mr_add_caveat(mut caveats, "insufficient_counter_coverage",
+                "No positive-duration counter intervals available in window")
+        }
+        return MetricReduction {
+            status: .InsufficientData,
+            name,
+            unit,
+            rate_unit: mr_rate_unit(unit),
+            kind: .Sum,
+            temporality: .Cumulative,
+            is_monotonic: .Some(true),
+            coverage,
+            caveats,
+        }
+    }
+
+    let rate = total_delta / (coverage.covered_ms.to_f64() / 1000.0)
+    if !mr_is_valid_f64(rate) {
+        mr_add_caveat(mut caveats, "numeric_overflow", "Computed counter rate overflowed finite range")
+        return MetricReduction {
+            status: .Invalid,
+            name,
+            unit,
+            rate_unit: mr_rate_unit(unit),
+            kind: .Sum,
+            temporality: .Cumulative,
+            is_monotonic: .Some(true),
+            coverage,
+            caveats,
+        }
+    }
+    if coverage.covered_ms < coverage.window_ms {
+        mr_add_caveat(mut caveats, "partial_coverage",
+            "Observed counter intervals cover only part of the requested window")
+    }
+
+    let stats = MetricCounterStats {
+        is_monotonic: true,
+        temporality: .Cumulative,
+        total_delta: .Some(total_delta),
+        observed_delta: .Some(observed_delta),
+        rate_per_sec: .Some(rate),
+        interval_count,
+        reset_count,
+        last_value: last_val,
+        last_at_ms: last_at,
+    }
+    let status = mr_finish_status(true, caveats.view_of(), false)
+    MetricReduction {
+        status,
+        name,
+        unit,
+        rate_unit: mr_rate_unit(unit),
+        kind: .Sum,
+        temporality: .Cumulative,
+        is_monotonic: .Some(true),
+        coverage,
+        counter: .Some(stats),
+        caveats,
+    }
+}
+
+// Delta temporality counter/sum reducer (uses startTimeUnixNano or prior/prev timestamp fallback).
+priv fn mr_reduce_delta_counter(
+    points: [MrPoint],
+    prior: Option<MrPoint>,
+    start_ms: i64,
+    end_ms: i64,
+    move name: str,
+    move unit: str,
+    is_monotonic: bool,
+    move coverage: MetricCoverage,
+    move caveats: Vec<MetricCaveat>,
+) -> MetricReduction {
+    let has_prev_at = false
+    let prev_at: i64 = 0
+    let prev_is_prior = false
+    if prior is .Some(p0) {
+        has_prev_at = true
+        prev_at = p0.at_ms
+        prev_is_prior = true
+    }
+
+    let observed_delta = 0.0
+    let total_delta = 0.0
+    let rate_delta = 0.0
+    let rate_span_ms: i64 = 0
+    let observed_span_ms: i64 = 0
+    let valid_seen: u64 = 0
+    let interval_count: u64 = 0
+    let spans: Vec<MrSpan> = []
+    let max_interval_end: i64 = start_ms
+    let has_interval_end = false
+    let last_val: Option<f64> = .None
+    let last_at: Option<i64> = .None
+    let first_valid_at: Option<i64> = .None
+
+    for p in points {
+        if p.no_recorded_value {
+            mr_add_caveat(mut caveats, "staleness_gap",
+                "Skipped OTLP NO_RECORDED_VALUE delta point")
+            has_prev_at = false
+            prev_is_prior = false
+            continue
+        }
+
+        let explicit_start: Option<i64> = match p.start_ms {
+            .Some(sm) if sm < p.at_ms => .Some(sm)
+            _ => .None
+        }
+
+        // Determine interval [iv_start, p.at_ms] if known or inferable.
+        let iv_start: Option<i64> = if explicit_start is .Some(sm) {
+            .Some(sm)
+        } else if has_prev_at && prev_at < p.at_ms {
+            mr_add_caveat(mut caveats, "delta_interval_inferred_from_prev_timestamp",
+                "Delta point lacked startTimeUnixNano; interval inferred from preceding timestamp")
+            if prev_is_prior { coverage.prior_used = true }
+            .Some(prev_at)
+        } else {
+            mr_add_caveat(mut caveats, "missing_delta_interval_duration",
+                "Delta point lacked startTimeUnixNano and prior timestamp; excluded from rate calculation")
+            .None
+        }
+
+        if iv_start is .Some(s0) {
+            let full_dt = p.at_ms - s0
+            if p.at_ms <= start_ms {
+                // Entire delta interval ended at or before window start (0ms overlap with [start_ms, end_ms)).
+                mr_add_caveat(mut caveats, "delta_interval_precedes_window",
+                    "Delta point at window start covered an interval entirely before start_ms and was excluded")
+                has_prev_at = true
+                prev_at = p.at_ms
+                prev_is_prior = false
+                continue
+            }
+            if has_interval_end && s0 < max_interval_end {
+                mr_add_caveat(mut caveats, "overlapping_delta_intervals",
+                    "Consecutive delta intervals overlapped in time; coverage unioned to avoid exceeding window duration")
+            }
+            let ov_start = std.num.max<i64>(s0, start_ms)
+            let ov_dt = p.at_ms - ov_start
+            let frac = ov_dt.to_f64() / full_dt.to_f64()
+            let in_val = p.value * frac
+            if !mr_is_valid_f64(observed_delta + p.value) || !mr_is_valid_f64(total_delta + in_val) || !mr_is_valid_f64(rate_delta + in_val) {
+                mr_add_caveat(mut caveats, "numeric_overflow", "Delta counter sum overflowed finite range")
+                return MetricReduction {
+                    status: .Invalid, name, unit, rate_unit: mr_rate_unit(unit),
+                    kind: .Sum, temporality: .Delta, is_monotonic: .Some(is_monotonic), coverage, caveats,
+                }
+            }
+            if s0 < start_ms {
+                mr_add_caveat(mut caveats, "delta_interval_straddled_window_start",
+                    "Delta interval straddling window start was linearly prorated to [start_ms, end_ms)")
+            }
+            observed_delta += p.value
+            total_delta += in_val
+            rate_delta += in_val
+            rate_span_ms = mr_saturating_add_i64(rate_span_ms, ov_dt)
+            observed_span_ms = mr_saturating_add_i64(observed_span_ms, full_dt)
+            interval_count += 1
+            spans.push(MrSpan { start: ov_start, end: p.at_ms })
+            if !has_interval_end || p.at_ms > max_interval_end {
+                max_interval_end = p.at_ms
+                has_interval_end = true
+            }
+        } else {
+            if !mr_is_valid_f64(observed_delta + p.value) || !mr_is_valid_f64(total_delta + p.value) {
+                mr_add_caveat(mut caveats, "numeric_overflow", "Delta counter sum overflowed finite range")
+                return MetricReduction {
+                    status: .Invalid, name, unit, rate_unit: mr_rate_unit(unit),
+                    kind: .Sum, temporality: .Delta, is_monotonic: .Some(is_monotonic), coverage, caveats,
+                }
+            }
+            observed_delta += p.value
+            total_delta += p.value
+        }
+
+        if first_valid_at.is_none() { first_valid_at = .Some(p.at_ms) }
+        last_val = .Some(p.value)
+        last_at = .Some(p.at_ms)
+        valid_seen += 1
+        has_prev_at = true
+        prev_at = p.at_ms
+        prev_is_prior = false
+    }
+
+    coverage.first_at_ms = first_valid_at
+    coverage.last_at_ms = last_at
+    coverage.observed_span_ms = observed_span_ms
+    coverage.covered_ms = mr_union_covered_ms(mut spans, start_ms, end_ms)
+    coverage.coverage_ratio = mr_coverage_ratio(coverage.covered_ms, coverage.window_ms)
+
+    if valid_seen == 0 {
+        mr_add_caveat(mut caveats, "no_recorded_values", "No valid delta intervals inside the requested window")
+        return MetricReduction {
+            status: .InsufficientData,
+            name,
+            unit,
+            rate_unit: mr_rate_unit(unit),
+            kind: .Sum,
+            temporality: .Delta,
+            is_monotonic: .Some(is_monotonic),
+            coverage,
+            caveats,
+        }
+    }
+
+    let rate_opt: Option<f64> = if interval_count > 0 && rate_span_ms > 0 {
+        let r = rate_delta / (rate_span_ms.to_f64() / 1000.0)
+        if mr_is_valid_f64(r) { .Some(r) } else {
+            mr_add_caveat(mut caveats, "numeric_overflow", "Delta counter rate overflowed finite range")
+            .None
+        }
+    } else {
+        .None
+    }
+    if coverage.covered_ms < coverage.window_ms {
+        mr_add_caveat(mut caveats, "partial_coverage",
+            "Observed delta intervals cover only part of the requested window")
+    }
+
+    let stats = MetricCounterStats {
+        is_monotonic,
+        temporality: .Delta,
+        total_delta: .Some(total_delta),
+        observed_delta: .Some(observed_delta),
+        rate_per_sec: rate_opt,
+        interval_count,
+        reset_count: 0,
+        last_value: last_val,
+        last_at_ms: last_at,
+    }
+    let status = mr_finish_status(true, caveats.view_of(), false)
+    MetricReduction {
+        status,
+        name,
+        unit,
+        rate_unit: mr_rate_unit(unit),
+        kind: .Sum,
+        temporality: .Delta,
+        is_monotonic: .Some(is_monotonic),
+        coverage,
+        counter: .Some(stats),
+        caveats,
+    }
+}
+
+// Explicit Histogram reducer (Cumulative diffs with prior/resets vs Delta merge).
+priv fn mr_reduce_explicit_histogram(
+    points: [MrPoint],
+    prior: Option<MrPoint>,
+    start_ms: i64,
+    end_ms: i64,
+    move name: str,
+    move unit: str,
+    temporality: MetricTemporality,
+    move coverage: MetricCoverage,
+    move caveats: Vec<MetricCaveat>,
+) -> MetricReduction {
+    if temporality == .Unspecified || temporality == .None {
+        mr_add_caveat(mut caveats, "unspecified_temporality",
+            "Histogram aggregationTemporality is unspecified; refusing to guess delta vs cumulative")
+        return MetricReduction {
+            status: .Invalid, name, unit, kind: .Histogram, temporality, coverage, caveats,
+        }
+    }
+
+    let total_count: u64 = 0
+    let sum_complete = true
+    let total_sum = 0.0
+    let min_complete = true
+    let max_complete = true
+    let exact_min: Option<f64> = .None
+    let exact_max: Option<f64> = .None
+    let merged_bounds: Vec<f64> = []
+    let merged_buckets: Vec<u64> = []
+    let has_bucket_schema = false
+    let buckets_valid = true
+    let spans: Vec<MrSpan> = []
+    let observed_span_ms: i64 = 0
+    let segments: u64 = 0
+    let reset_count: u64 = 0
+    let first_valid_at: Option<i64> = .None
+    let last_valid_at: Option<i64> = .None
+
+    if temporality == .Delta {
+        let has_prev_at = false
+        let prev_at: i64 = 0
+        let prev_is_prior = false
+        if prior is .Some(p0) {
+            has_prev_at = true
+            prev_at = p0.at_ms
+            prev_is_prior = true
+        }
+        for p in points {
+            if p.no_recorded_value {
+                mr_add_caveat(mut caveats, "staleness_gap", "Skipped OTLP NO_RECORDED_VALUE histogram point")
+                has_prev_at = false
+                prev_is_prior = false
+                continue
+            }
+            if p.start_ms is .Some(sm) {
+                if sm < p.at_ms && p.at_ms <= start_ms {
+                    mr_add_caveat(mut caveats, "delta_interval_precedes_window",
+                        "Delta histogram at window start covered an interval before start_ms and was excluded")
+                    has_prev_at = true
+                    prev_at = p.at_ms
+                    prev_is_prior = false
+                    continue
+                }
+            }
+            if first_valid_at.is_none() { first_valid_at = .Some(p.at_ms) }
+            last_valid_at = .Some(p.at_ms)
+            segments += 1
+
+            let .Some(next_count) = mr_checked_add_u64(total_count, p.count) else {
+                mr_add_caveat(mut caveats, "numeric_overflow", "Histogram count overflowed u64")
+                return MetricReduction {
+                    status: .Invalid, name, unit, kind: .Histogram, temporality, coverage, caveats,
+                }
+            }
+            total_count = next_count
+
+            if p.sum is .Some(sv) {
+                if sum_complete {
+                    if !mr_is_valid_f64(total_sum + sv) {
+                        sum_complete = false
+                        mr_add_caveat(mut caveats, "numeric_overflow", "Histogram sum overflowed finite range")
+                    } else {
+                        total_sum += sv
+                    }
+                }
+            } else if p.count > 0 {
+                sum_complete = false
+                mr_add_caveat(mut caveats, "histogram_sum_missing",
+                    "One or more histogram points omitted sum; total sum and weighted mean omitted")
+            }
+
+            if p.count > 0 {
+                if p.min is .Some(mn) {
+                    if min_complete {
+                        exact_min = match exact_min {
+                            .Some(cur) => .Some(std.f64.min(cur, mn))
+                            .None => .Some(mn)
+                        }
+                    }
+                } else {
+                    min_complete = false
+                    exact_min = .None
+                }
+                if p.max is .Some(mx) {
+                    if max_complete {
+                        exact_max = match exact_max {
+                            .Some(cur) => .Some(std.f64.max(cur, mx))
+                            .None => .Some(mx)
+                        }
+                    }
+                } else {
+                    max_complete = false
+                    exact_max = .None
+                }
+            }
+
+            if buckets_valid {
+                if !p.has_buckets {
+                    if p.count > 0 {
+                        buckets_valid = false
+                        mr_add_caveat(mut caveats, "histogram_buckets_missing",
+                            "Histogram point omitted bucketCounts; quantiles unavailable")
+                    }
+                } else if !has_bucket_schema {
+                    merged_bounds = p.explicit_bounds.clone()
+                    merged_buckets = p.bucket_counts.clone()
+                    has_bucket_schema = true
+                } else if !mr_bounds_equal(merged_bounds.view_of(), p.explicit_bounds.view_of()) {
+                    buckets_valid = false
+                    mr_add_caveat(mut caveats, "histogram_bounds_mismatch",
+                        "Histogram explicitBounds changed across points; quantiles omitted while count/sum/mean remain exact")
+                } else {
+                    for i in 0..merged_buckets.len() {
+                        let .Some(bc) = mr_checked_add_u64(merged_buckets[i], p.bucket_counts[i]) else {
+                            buckets_valid = false
+                            mr_add_caveat(mut caveats, "numeric_overflow", "Histogram bucket count overflowed u64")
+                            break
+                        }
+                        merged_buckets[i] = bc
+                    }
+                }
+            }
+
+            if p.start_ms is .Some(sm) {
+                if sm < p.at_ms {
+                    if sm < start_ms {
+                        mr_add_caveat(mut caveats, "delta_interval_straddled_window_start",
+                            "Delta histogram interval straddled window start; counts included unprorated with exact observed span")
+                    }
+                    observed_span_ms += p.at_ms - sm
+                    spans.push(MrSpan { start: sm, end: p.at_ms })
+                }
+            } else if has_prev_at && prev_at < p.at_ms {
+                if prev_is_prior { coverage.prior_used = true }
+                observed_span_ms += p.at_ms - prev_at
+                spans.push(MrSpan { start: prev_at, end: p.at_ms })
+                mr_add_caveat(mut caveats, "delta_interval_inferred_from_prev_timestamp",
+                    "Delta histogram lacked startTimeUnixNano; interval span inferred from preceding timestamp")
+            }
+            has_prev_at = true
+            prev_at = p.at_ms
+            prev_is_prior = false
+        }
+    } else {
+        // Cumulative explicit histogram.
+        let has_prev = false
+        let prev_pt = MrPoint { at_ms: 0 }
+        let prev_is_prior = false
+        let saw_gap = false
+        if prior is .Some(p0) {
+            if !p0.no_recorded_value {
+                has_prev = true
+                prev_pt = p0.clone()
+                prev_is_prior = true
+            }
+        }
+
+        for p in points {
+            if p.no_recorded_value {
+                saw_gap = true
+                mr_add_caveat(mut caveats, "staleness_gap",
+                    "Encountered OTLP NO_RECORDED_VALUE staleness marker in cumulative histogram")
+                continue
+            }
+            if first_valid_at.is_none() { first_valid_at = .Some(p.at_ms) }
+            last_valid_at = .Some(p.at_ms)
+
+            if !has_prev {
+                if p.start_ms is .Some(sm) {
+                    if sm >= start_ms && sm < p.at_ms {
+                        segments += 1
+                        total_count = p.count
+                        if p.sum is .Some(sv) { total_sum = sv }
+                        else if p.count > 0 {
+                            sum_complete = false
+                            mr_add_caveat(mut caveats, "histogram_sum_missing",
+                                "Cumulative histogram omitted sum; total sum and mean unavailable")
+                        }
+                        if p.count > 0 {
+                            exact_min = p.min
+                            exact_max = p.max
+                            if exact_min.is_none() { min_complete = false }
+                            if exact_max.is_none() { max_complete = false }
+                        }
+                        if p.has_buckets {
+                            merged_bounds = p.explicit_bounds.clone()
+                            merged_buckets = p.bucket_counts.clone()
+                            has_bucket_schema = true
+                        } else if p.count > 0 {
+                            buckets_valid = false
+                        }
+                        observed_span_ms += p.at_ms - sm
+                        spans.push(MrSpan { start: sm, end: p.at_ms })
+                        mr_add_caveat(mut caveats, "inferred_from_start_time",
+                            "Initial cumulative histogram segment inferred from in-window startTimeUnixNano")
+                    }
+                }
+                has_prev = true
+                prev_pt = p.clone()
+                prev_is_prior = false
+                saw_gap = false
+                continue
+            }
+
+            if saw_gap {
+                let continuous = match (prev_pt.start_ms, p.start_ms) {
+                    (.Some(ps), .Some(cs)) => ps == cs && p.count >= prev_pt.count
+                    _ => false
+                }
+                saw_gap = false
+                if !continuous {
+                    prev_pt = p.clone()
+                    prev_is_prior = false
+                    continue
+                }
+            }
+
+            if prev_is_prior && p.at_ms == start_ms {
+                prev_pt = p.clone()
+                prev_is_prior = false
+                continue
+            }
+
+            if p.at_ms == prev_pt.at_ms {
+                mr_add_caveat(mut caveats, "duplicate_timestamp",
+                    "Skipped zero-duration cumulative histogram step between duplicate timestamps")
+                prev_pt = p.clone()
+                prev_is_prior = false
+                continue
+            }
+
+            let explicit_reset = false
+            let start_inconsistent = false
+            match (prev_pt.start_ms, p.start_ms) {
+                (.Some(ps), .Some(cs)) => {
+                    if cs > ps { explicit_reset = true }
+                    else if cs < ps { start_inconsistent = true }
+                }
+                _ => {}
+            }
+            if start_inconsistent {
+                mr_add_caveat(mut caveats, "inconsistent_start_time",
+                    "Cumulative histogram startTimeUnixNano moved backward; step skipped")
+                prev_pt = p.clone()
+                prev_is_prior = false
+                continue
+            }
+
+            let bounds_match = prev_pt.has_buckets && p.has_buckets &&
+                mr_bounds_equal(prev_pt.explicit_bounds.view_of(), p.explicit_bounds.view_of())
+            let bucket_drop = false
+            if bounds_match {
+                for i in 0..p.bucket_counts.len() {
+                    if p.bucket_counts[i] < prev_pt.bucket_counts[i] {
+                        bucket_drop = true
+                        break
+                    }
+                }
+            }
+            let is_reset = explicit_reset || p.count < prev_pt.count || bucket_drop
+
+            if is_reset {
+                reset_count += 1
+                let use_post_reset = false
+                let step_start = prev_pt.at_ms
+                if p.start_ms is .Some(cs) {
+                    if cs >= prev_pt.at_ms && cs < p.at_ms {
+                        use_post_reset = true
+                        step_start = cs
+                        mr_add_caveat(mut caveats, "histogram_reset_detected",
+                            "Cumulative histogram reset detected; pre-reset tail before restart is uncovered")
+                    }
+                }
+                if !use_post_reset {
+                    if p.count > 0 {
+                        use_post_reset = true
+                        mr_add_caveat(mut caveats, "histogram_reset_estimated_lower_bound",
+                            "Cumulative histogram reset without startTimeUnixNano; post-reset counts used as a lower bound")
+                    } else {
+                        mr_add_caveat(mut caveats, "histogram_reset_uncovered",
+                            "Cumulative histogram reset to zero without startTimeUnixNano; excluded to avoid a false zero")
+                    }
+                }
+                if use_post_reset {
+                    segments += 1
+                    let .Some(next_c) = mr_checked_add_u64(total_count, p.count) else {
+                        mr_add_caveat(mut caveats, "numeric_overflow", "Histogram count overflowed u64")
+                        return MetricReduction {
+                            status: .Invalid, name, unit, kind: .Histogram, temporality, coverage, caveats,
+                        }
+                    }
+                    total_count = next_c
+                    if p.sum is .Some(sv) {
+                        if sum_complete {
+                            if !mr_is_valid_f64(total_sum + sv) {
+                                sum_complete = false
+                                mr_add_caveat(mut caveats, "numeric_overflow", "Histogram sum overflowed finite range")
+                            } else {
+                                total_sum += sv
+                            }
+                        }
+                    } else if p.count > 0 {
+                        sum_complete = false
+                        mr_add_caveat(mut caveats, "histogram_sum_missing",
+                            "Post-reset histogram omitted sum; total sum and mean unavailable")
+                    }
+                    if p.count > 0 {
+                        if p.min is .Some(mn) {
+                            if min_complete {
+                                exact_min = match exact_min {
+                                    .Some(cur) => .Some(std.f64.min(cur, mn))
+                                    .None => .Some(mn)
+                                }
+                            }
+                        } else {
+                            min_complete = false
+                            exact_min = .None
+                        }
+                        if p.max is .Some(mx) {
+                            if max_complete {
+                                exact_max = match exact_max {
+                                    .Some(cur) => .Some(std.f64.max(cur, mx))
+                                    .None => .Some(mx)
+                                }
+                            }
+                        } else {
+                            max_complete = false
+                            exact_max = .None
+                        }
+                    }
+                    if buckets_valid {
+                        if !p.has_buckets {
+                            if p.count > 0 { buckets_valid = false }
+                        } else if !has_bucket_schema {
+                            merged_bounds = p.explicit_bounds.clone()
+                            merged_buckets = p.bucket_counts.clone()
+                            has_bucket_schema = true
+                        } else if !mr_bounds_equal(merged_bounds.view_of(), p.explicit_bounds.view_of()) {
+                            buckets_valid = false
+                            mr_add_caveat(mut caveats, "histogram_bounds_mismatch",
+                                "Histogram explicitBounds changed across reset; quantiles omitted")
+                        } else {
+                            for i in 0..merged_buckets.len() {
+                                let .Some(bc) = mr_checked_add_u64(merged_buckets[i], p.bucket_counts[i]) else {
+                                    buckets_valid = false
+                                    break
+                                }
+                                merged_buckets[i] = bc
+                            }
+                        }
+                    }
+                    observed_span_ms += p.at_ms - step_start
+                    spans.push(MrSpan { start: step_start, end: p.at_ms })
+                }
+                prev_pt = p.clone()
+                prev_is_prior = false
+                continue
+            }
+
+            // Normal cumulative diff: p - prev_pt.
+            // Diffed cumulative histograms cannot recover exact window min/max from lifetime min/max.
+            min_complete = false
+            max_complete = false
+            exact_min = .None
+            exact_max = .None
+
+            let dc = p.count - prev_pt.count
+            let .Some(next_c) = mr_checked_add_u64(total_count, dc) else {
+                mr_add_caveat(mut caveats, "numeric_overflow", "Histogram count overflowed u64")
+                return MetricReduction {
+                    status: .Invalid, name, unit, kind: .Histogram, temporality, coverage, caveats,
+                }
+            }
+            total_count = next_c
+
+            match (prev_pt.sum, p.sum) {
+                (.Some(ps), .Some(cs)) => {
+                    if sum_complete {
+                        let ds = if dc == 0 { 0.0 } else { cs - ps }
+                        if !mr_is_valid_f64(ds) || !mr_is_valid_f64(total_sum + ds) {
+                            sum_complete = false
+                            mr_add_caveat(mut caveats, "numeric_overflow", "Histogram sum diff overflowed finite range")
+                        } else {
+                            total_sum += ds
+                        }
+                    }
+                }
+                _ => {
+                    if dc > 0 {
+                        sum_complete = false
+                        mr_add_caveat(mut caveats, "histogram_sum_missing",
+                            "Cumulative histogram endpoint omitted sum; total sum and weighted mean omitted")
+                    }
+                }
+            }
+
+            if buckets_valid {
+                let prev_zero_implicit = !prev_pt.has_buckets && prev_pt.count == 0
+                if !p.has_buckets {
+                    if dc > 0 {
+                        buckets_valid = false
+                        mr_add_caveat(mut caveats, "histogram_buckets_missing",
+                            "Histogram endpoint omitted bucketCounts; quantiles omitted")
+                    }
+                } else if !prev_pt.has_buckets && !prev_zero_implicit {
+                    if dc > 0 {
+                        buckets_valid = false
+                        mr_add_caveat(mut caveats, "histogram_buckets_missing",
+                            "Histogram endpoint omitted bucketCounts; quantiles omitted")
+                    }
+                } else if !prev_zero_implicit && !bounds_match {
+                    buckets_valid = false
+                    mr_add_caveat(mut caveats, "histogram_bounds_mismatch",
+                        "Cumulative histogram explicitBounds changed between consecutive points; bucket diff and quantiles omitted")
+                } else if !has_bucket_schema {
+                    merged_bounds = p.explicit_bounds.clone()
+                    let diffs: Vec<u64> = Vec.with_capacity(p.bucket_counts.len())
+                    for i in 0..p.bucket_counts.len() {
+                        let prev_b = if prev_zero_implicit { 0u64 } else { prev_pt.bucket_counts[i] }
+                        diffs.push(p.bucket_counts[i] - prev_b)
+                    }
+                    merged_buckets = move diffs
+                    has_bucket_schema = true
+                } else if !mr_bounds_equal(merged_bounds.view_of(), p.explicit_bounds.view_of()) {
+                    buckets_valid = false
+                    mr_add_caveat(mut caveats, "histogram_bounds_mismatch",
+                        "Cumulative histogram explicitBounds changed across segments; quantiles omitted")
+                } else {
+                    for i in 0..merged_buckets.len() {
+                        let prev_b = if prev_zero_implicit { 0u64 } else { prev_pt.bucket_counts[i] }
+                        let diff_b = p.bucket_counts[i] - prev_b
+                        let .Some(bc) = mr_checked_add_u64(merged_buckets[i], diff_b) else {
+                            buckets_valid = false
+                            break
+                        }
+                        merged_buckets[i] = bc
+                    }
+                }
+            }
+
+            segments += 1
+            observed_span_ms += p.at_ms - prev_pt.at_ms
+            spans.push(MrSpan { start: prev_pt.at_ms, end: p.at_ms })
+            if prev_is_prior {
+                coverage.prior_used = true
+                if prev_pt.at_ms < start_ms {
+                    mr_add_caveat(mut caveats, "prior_baseline_precedes_window",
+                        "Cumulative histogram diff includes prior baseline before start_ms; discrete counts are unprorated over observed_span_ms")
+                }
+            }
+            prev_pt = p.clone()
+            prev_is_prior = false
+        }
+    }
+
+    coverage.first_at_ms = first_valid_at
+    coverage.last_at_ms = last_valid_at
+    coverage.reset_count = reset_count
+    coverage.observed_span_ms = observed_span_ms
+    coverage.covered_ms = mr_union_covered_ms(mut spans, start_ms, end_ms)
+    coverage.coverage_ratio = mr_coverage_ratio(coverage.covered_ms, coverage.window_ms)
+
+    if segments == 0 {
+        if reset_count > 0 {
+            mr_add_caveat(mut caveats, "reset_only_no_delta",
+                "Only uncovered histogram resets were observed; stats omitted to avoid false zeros")
+        } else if temporality == .Cumulative && coverage.valid_points == 1 {
+            mr_add_caveat(mut caveats, "missing_baseline_single_point",
+                "Single cumulative histogram point without a prior baseline or in-window startTimeUnixNano")
+        } else {
+            mr_add_caveat(mut caveats, "no_recorded_values", "No valid histogram segments in window")
+        }
+        return MetricReduction {
+            status: .InsufficientData, name, unit, kind: .Histogram, temporality, coverage, caveats,
+        }
+    }
+
+    let sum_opt: Option<f64> = if sum_complete && mr_is_valid_f64(total_sum) { .Some(total_sum) } else { .None }
+    let mean_opt: Option<f64> = if total_count > 0 {
+        match sum_opt {
+            .Some(sv) => {
+                let m = sv / total_count.to_f64()
+                if mr_is_valid_f64(m) { .Some(m) } else { .None }
+            }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let rate_opt: Option<f64> = if observed_span_ms > 0 {
+        let r = total_count.to_f64() / (observed_span_ms.to_f64() / 1000.0)
+        if mr_is_valid_f64(r) { .Some(r) } else { .None }
+    } else {
+        .None
+    }
+
+    let p50: Option<MetricQuantile> = .None
+    let p90: Option<MetricQuantile> = .None
+    let p95: Option<MetricQuantile> = .None
+    let p99: Option<MetricQuantile> = .None
+    if buckets_valid && has_bucket_schema && total_count > 0 {
+        p50 = metric_reduce_quantile_from_explicit(merged_bounds.view_of(), merged_buckets.view_of(), 0.50, exact_min, exact_max)
+        p90 = metric_reduce_quantile_from_explicit(merged_bounds.view_of(), merged_buckets.view_of(), 0.90, exact_min, exact_max)
+        p95 = metric_reduce_quantile_from_explicit(merged_bounds.view_of(), merged_buckets.view_of(), 0.95, exact_min, exact_max)
+        p99 = metric_reduce_quantile_from_explicit(merged_bounds.view_of(), merged_buckets.view_of(), 0.99, exact_min, exact_max)
+        mr_apply_quantile_caveats(mut caveats, p50)
+        mr_apply_quantile_caveats(mut caveats, p90)
+        mr_apply_quantile_caveats(mut caveats, p95)
+        mr_apply_quantile_caveats(mut caveats, p99)
+    }
+
+    if coverage.covered_ms < coverage.window_ms {
+        mr_add_caveat(mut caveats, "partial_coverage",
+            "Observed histogram intervals cover only part of the requested window")
+    }
+
+    let stats = MetricHistogramStats {
+        temporality,
+        is_exponential: false,
+        count: total_count,
+        sum: sum_opt,
+        mean: mean_opt,
+        min: if total_count > 0 && min_complete { exact_min } else { .None },
+        max: if total_count > 0 && max_complete { exact_max } else { .None },
+        rate_per_sec: rate_opt,
+        bucket_count: if buckets_valid && has_bucket_schema { merged_buckets.len() } else { 0 },
+        scale: .None,
+        p50,
+        p90,
+        p95,
+        p99,
+    }
+    let status = mr_finish_status(true, caveats.view_of(), false)
+    MetricReduction {
+        status,
+        name,
+        unit,
+        rate_unit: "/s",
+        kind: .Histogram,
+        temporality,
+        coverage,
+        histogram: .Some(stats),
+        caveats,
+    }
+}
+
+// Exponential Histogram reducer (sparse bounded buckets, lossless downscaling).
+priv fn mr_reduce_exp_histogram(
+    points: [MrPoint],
+    prior: Option<MrPoint>,
+    start_ms: i64,
+    end_ms: i64,
+    move name: str,
+    move unit: str,
+    temporality: MetricTemporality,
+    move coverage: MetricCoverage,
+    move caveats: Vec<MetricCaveat>,
+) -> MetricReduction {
+    if temporality == .Unspecified || temporality == .None {
+        mr_add_caveat(mut caveats, "unspecified_temporality",
+            "ExponentialHistogram aggregationTemporality is unspecified; refusing to guess delta vs cumulative")
+        return MetricReduction {
+            status: .Invalid, name, unit, kind: .ExponentialHistogram, temporality, coverage, caveats,
+        }
+    }
+
+    let total_count: u64 = 0
+    let sum_complete = true
+    let total_sum = 0.0
+    let min_complete = true
+    let max_complete = true
+    let exact_min: Option<f64> = .None
+    let exact_max: Option<f64> = .None
+    let has_merged = false
+    let merged = mr_sparse_exp_empty(0, 0.0)
+    let buckets_valid = true
+    let spans: Vec<MrSpan> = []
+    let observed_span_ms: i64 = 0
+    let segments: u64 = 0
+    let reset_count: u64 = 0
+    let first_valid_at: Option<i64> = .None
+    let last_valid_at: Option<i64> = .None
+
+    if temporality == .Delta {
+        let has_prev_at = false
+        let prev_at: i64 = 0
+        let prev_is_prior = false
+        if prior is .Some(p0) {
+            has_prev_at = true
+            prev_at = p0.at_ms
+            prev_is_prior = true
+        }
+        for p in points {
+            if p.no_recorded_value {
+                mr_add_caveat(mut caveats, "staleness_gap",
+                    "Skipped OTLP NO_RECORDED_VALUE exponential histogram point")
+                has_prev_at = false
+                prev_is_prior = false
+                continue
+            }
+            if p.start_ms is .Some(sm) {
+                if sm < p.at_ms && p.at_ms <= start_ms {
+                    mr_add_caveat(mut caveats, "delta_interval_precedes_window",
+                        "Delta exponential histogram at window start covered an interval before start_ms and was excluded")
+                    has_prev_at = true
+                    prev_at = p.at_ms
+                    prev_is_prior = false
+                    continue
+                }
+            }
+            if first_valid_at.is_none() { first_valid_at = .Some(p.at_ms) }
+            last_valid_at = .Some(p.at_ms)
+            segments += 1
+
+            let .Some(next_c) = mr_checked_add_u64(total_count, p.count) else {
+                mr_add_caveat(mut caveats, "numeric_overflow", "Exponential histogram count overflowed u64")
+                return MetricReduction {
+                    status: .Invalid, name, unit, kind: .ExponentialHistogram, temporality, coverage, caveats,
+                }
+            }
+            total_count = next_c
+
+            if p.sum is .Some(sv) {
+                if sum_complete {
+                    if !mr_is_valid_f64(total_sum + sv) {
+                        sum_complete = false
+                        mr_add_caveat(mut caveats, "numeric_overflow", "Exponential histogram sum overflowed finite range")
+                    } else {
+                        total_sum += sv
+                    }
+                }
+            } else if p.count > 0 {
+                sum_complete = false
+                mr_add_caveat(mut caveats, "histogram_sum_missing",
+                    "One or more exponential histogram points omitted sum; total sum and weighted mean omitted")
+            }
+
+            if p.count > 0 {
+                if p.min is .Some(mn) {
+                    if min_complete {
+                        exact_min = match exact_min {
+                            .Some(cur) => .Some(std.f64.min(cur, mn))
+                            .None => .Some(mn)
+                        }
+                    }
+                } else {
+                    min_complete = false
+                    exact_min = .None
+                }
+                if p.max is .Some(mx) {
+                    if max_complete {
+                        exact_max = match exact_max {
+                            .Some(cur) => .Some(std.f64.max(cur, mx))
+                            .None => .Some(mx)
+                        }
+                    }
+                } else {
+                    max_complete = false
+                    exact_max = .None
+                }
+            }
+
+            if buckets_valid {
+                match mr_sparse_exp_from_point(p) {
+                    .Ok(sp) => {
+                        if !has_merged {
+                            merged = move sp
+                            has_merged = true
+                        } else {
+                            if sp.scale != merged.scale {
+                                mr_add_caveat(mut caveats, "exp_histogram_downscaled",
+                                    "Exponential histogram points with different scales were losslessly downscaled to the minimum scale")
+                            }
+                            match mr_sparse_exp_merge(mut merged, sp) {
+                                .Ok(_) => {}
+                                .Err(_) => {
+                                    buckets_valid = false
+                                    mr_add_caveat(mut caveats, "exp_bucket_limit_exceeded",
+                                        "Merged exponential histogram exceeded distinct bucket limit; quantiles omitted")
+                                }
+                            }
+                        }
+                    }
+                    .Err(_) => {
+                        buckets_valid = false
+                        mr_add_caveat(mut caveats, "exp_bucket_limit_exceeded",
+                            "Exponential histogram buckets exceeded safe bounds; quantiles omitted")
+                    }
+                }
+            }
+
+            if p.start_ms is .Some(sm) {
+                if sm < p.at_ms {
+                    if sm < start_ms {
+                        mr_add_caveat(mut caveats, "delta_interval_straddled_window_start",
+                            "Delta exponential histogram interval straddled window start; counts included unprorated")
+                    }
+                    observed_span_ms += p.at_ms - sm
+                    spans.push(MrSpan { start: sm, end: p.at_ms })
+                }
+            } else if has_prev_at && prev_at < p.at_ms {
+                if prev_is_prior { coverage.prior_used = true }
+                observed_span_ms += p.at_ms - prev_at
+                spans.push(MrSpan { start: prev_at, end: p.at_ms })
+                mr_add_caveat(mut caveats, "delta_interval_inferred_from_prev_timestamp",
+                    "Delta exponential histogram lacked startTimeUnixNano; interval span inferred from preceding timestamp")
+            }
+            has_prev_at = true
+            prev_at = p.at_ms
+            prev_is_prior = false
+        }
+    } else {
+        // Cumulative exponential histogram.
+        let has_prev = false
+        let prev_pt = MrPoint { at_ms: 0 }
+        let prev_is_prior = false
+        let saw_gap = false
+        if prior is .Some(p0) {
+            if !p0.no_recorded_value {
+                has_prev = true
+                prev_pt = p0.clone()
+                prev_is_prior = true
+            }
+        }
+
+        for p in points {
+            if p.no_recorded_value {
+                saw_gap = true
+                mr_add_caveat(mut caveats, "staleness_gap",
+                    "Encountered OTLP NO_RECORDED_VALUE staleness marker in cumulative exponential histogram")
+                continue
+            }
+            if first_valid_at.is_none() { first_valid_at = .Some(p.at_ms) }
+            last_valid_at = .Some(p.at_ms)
+
+            if !has_prev {
+                if p.start_ms is .Some(sm) {
+                    if sm >= start_ms && sm < p.at_ms {
+                        segments += 1
+                        total_count = p.count
+                        if p.sum is .Some(sv) { total_sum = sv }
+                        else if p.count > 0 {
+                            sum_complete = false
+                            mr_add_caveat(mut caveats, "histogram_sum_missing",
+                                "Cumulative exponential histogram omitted sum; total sum and mean unavailable")
+                        }
+                        if p.count > 0 {
+                            exact_min = p.min
+                            exact_max = p.max
+                            if exact_min.is_none() { min_complete = false }
+                            if exact_max.is_none() { max_complete = false }
+                        }
+                        match mr_sparse_exp_from_point(p) {
+                            .Ok(sp) => {
+                                merged = move sp
+                                has_merged = true
+                            }
+                            .Err(_) => { buckets_valid = false }
+                        }
+                        observed_span_ms += p.at_ms - sm
+                        spans.push(MrSpan { start: sm, end: p.at_ms })
+                        mr_add_caveat(mut caveats, "inferred_from_start_time",
+                            "Initial cumulative exponential histogram segment inferred from in-window startTimeUnixNano")
+                    }
+                }
+                has_prev = true
+                prev_pt = p.clone()
+                prev_is_prior = false
+                saw_gap = false
+                continue
+            }
+
+            if saw_gap {
+                let continuous = match (prev_pt.start_ms, p.start_ms) {
+                    (.Some(ps), .Some(cs)) => ps == cs && p.count >= prev_pt.count
+                    _ => false
+                }
+                saw_gap = false
+                if !continuous {
+                    prev_pt = p.clone()
+                    prev_is_prior = false
+                    continue
+                }
+            }
+
+            if prev_is_prior && p.at_ms == start_ms {
+                prev_pt = p.clone()
+                prev_is_prior = false
+                continue
+            }
+
+            if p.at_ms == prev_pt.at_ms {
+                mr_add_caveat(mut caveats, "duplicate_timestamp",
+                    "Skipped zero-duration cumulative exponential histogram step between duplicate timestamps")
+                prev_pt = p.clone()
+                prev_is_prior = false
+                continue
+            }
+
+            let explicit_reset = false
+            let start_inconsistent = false
+            match (prev_pt.start_ms, p.start_ms) {
+                (.Some(ps), .Some(cs)) => {
+                    if cs > ps { explicit_reset = true }
+                    else if cs < ps { start_inconsistent = true }
+                }
+                _ => {}
+            }
+            if start_inconsistent {
+                mr_add_caveat(mut caveats, "inconsistent_start_time",
+                    "Cumulative exponential histogram startTimeUnixNano moved backward; step skipped")
+                prev_pt = p.clone()
+                prev_is_prior = false
+                continue
+            }
+
+            let prev_sp_res = mr_sparse_exp_from_point(prev_pt)
+            let curr_sp_res = mr_sparse_exp_from_point(p)
+            let diff_opt: Option<MrSparseExp> = .None
+            let is_reset = explicit_reset || p.count < prev_pt.count
+
+            if !is_reset {
+                match (prev_sp_res, curr_sp_res) {
+                    (.Ok(ps), .Ok(cs)) => {
+                        if ps.scale > cs.scale {
+                            mr_add_caveat(mut caveats, "exp_histogram_downscaled",
+                                "Cumulative exponential histogram scale shrank; prior snapshot downscaled losslessly for exact diff")
+                        }
+                        match mr_sparse_exp_diff(move ps, cs) {
+                            .Ok(.Some(d)) => { diff_opt = .Some(move d) }
+                            .Ok(.None) => { is_reset = true }
+                            .Err(_) => {
+                                buckets_valid = false
+                                mr_add_caveat(mut caveats, "exp_bucket_limit_exceeded",
+                                    "Exponential histogram bucket diff exceeded safe bounds; quantiles omitted")
+                            }
+                        }
+                    }
+                    _ => {
+                        buckets_valid = false
+                        mr_add_caveat(mut caveats, "exp_bucket_limit_exceeded",
+                            "Exponential histogram bucket conversion exceeded safe bounds; quantiles omitted")
+                    }
+                }
+            }
+
+            if is_reset {
+                reset_count += 1
+                let use_post_reset = false
+                let step_start = prev_pt.at_ms
+                if p.start_ms is .Some(cs) {
+                    if cs >= prev_pt.at_ms && cs < p.at_ms {
+                        use_post_reset = true
+                        step_start = cs
+                        mr_add_caveat(mut caveats, "histogram_reset_detected",
+                            "Cumulative exponential histogram reset detected; pre-reset tail is uncovered")
+                    }
+                }
+                if !use_post_reset {
+                    if p.count > 0 {
+                        use_post_reset = true
+                        mr_add_caveat(mut caveats, "histogram_reset_estimated_lower_bound",
+                            "Cumulative exponential histogram reset without startTimeUnixNano; post-reset counts used as lower bound")
+                    } else {
+                        mr_add_caveat(mut caveats, "histogram_reset_uncovered",
+                            "Cumulative exponential histogram reset to zero without startTimeUnixNano; excluded to avoid a false zero")
+                    }
+                }
+                if use_post_reset {
+                    segments += 1
+                    let .Some(next_c) = mr_checked_add_u64(total_count, p.count) else {
+                        mr_add_caveat(mut caveats, "numeric_overflow", "Exponential histogram count overflowed u64")
+                        return MetricReduction {
+                            status: .Invalid, name, unit, kind: .ExponentialHistogram, temporality, coverage, caveats,
+                        }
+                    }
+                    total_count = next_c
+                    if p.sum is .Some(sv) {
+                        if sum_complete {
+                            if !mr_is_valid_f64(total_sum + sv) {
+                                sum_complete = false
+                                mr_add_caveat(mut caveats, "numeric_overflow", "Exponential histogram sum overflowed finite range")
+                            } else {
+                                total_sum += sv
+                            }
+                        }
+                    } else if p.count > 0 {
+                        sum_complete = false
+                        mr_add_caveat(mut caveats, "histogram_sum_missing",
+                            "Post-reset exponential histogram omitted sum; total sum and mean unavailable")
+                    }
+                    if p.count > 0 {
+                        if p.min is .Some(mn) {
+                            if min_complete {
+                                exact_min = match exact_min {
+                                    .Some(cur) => .Some(std.f64.min(cur, mn))
+                                    .None => .Some(mn)
+                                }
+                            }
+                        } else {
+                            min_complete = false
+                            exact_min = .None
+                        }
+                        if p.max is .Some(mx) {
+                            if max_complete {
+                                exact_max = match exact_max {
+                                    .Some(cur) => .Some(std.f64.max(cur, mx))
+                                    .None => .Some(mx)
+                                }
+                            }
+                        } else {
+                            max_complete = false
+                            exact_max = .None
+                        }
+                    }
+                    if buckets_valid {
+                        match mr_sparse_exp_from_point(p) {
+                            .Ok(sp) => {
+                                if !has_merged {
+                                    merged = move sp
+                                    has_merged = true
+                                } else {
+                                    match mr_sparse_exp_merge(mut merged, sp) {
+                                        .Ok(_) => {}
+                                        .Err(_) => {
+                                            buckets_valid = false
+                                            mr_add_caveat(mut caveats, "exp_bucket_limit_exceeded",
+                                                "Merged exponential histogram exceeded bucket limit; quantiles omitted")
+                                        }
+                                    }
+                                }
+                            }
+                            .Err(_) => { buckets_valid = false }
+                        }
+                    }
+                    observed_span_ms += p.at_ms - step_start
+                    spans.push(MrSpan { start: step_start, end: p.at_ms })
+                }
+                prev_pt = p.clone()
+                prev_is_prior = false
+                continue
+            }
+
+            // Clean cumulative diff.
+            min_complete = false
+            max_complete = false
+            exact_min = .None
+            exact_max = .None
+
+            let dc = p.count - prev_pt.count
+            let .Some(next_c) = mr_checked_add_u64(total_count, dc) else {
+                mr_add_caveat(mut caveats, "numeric_overflow", "Exponential histogram count overflowed u64")
+                return MetricReduction {
+                    status: .Invalid, name, unit, kind: .ExponentialHistogram, temporality, coverage, caveats,
+                }
+            }
+            total_count = next_c
+
+            match (prev_pt.sum, p.sum) {
+                (.Some(ps), .Some(cs)) => {
+                    if sum_complete {
+                        let ds = if dc == 0 { 0.0 } else { cs - ps }
+                        if !mr_is_valid_f64(ds) || !mr_is_valid_f64(total_sum + ds) {
+                            sum_complete = false
+                            mr_add_caveat(mut caveats, "numeric_overflow", "Exponential histogram sum diff overflowed finite range")
+                        } else {
+                            total_sum += ds
+                        }
+                    }
+                }
+                _ => {
+                    if dc > 0 {
+                        sum_complete = false
+                        mr_add_caveat(mut caveats, "histogram_sum_missing",
+                            "Cumulative exponential histogram endpoint omitted sum; total sum and weighted mean omitted")
+                    }
+                }
+            }
+
+            if buckets_valid {
+                if diff_opt is .Some(d) {
+                    if !has_merged {
+                        merged = move d
+                        has_merged = true
+                    } else {
+                        match mr_sparse_exp_merge(mut merged, d) {
+                            .Ok(_) => {}
+                            .Err(_) => {
+                                buckets_valid = false
+                                mr_add_caveat(mut caveats, "exp_bucket_limit_exceeded",
+                                    "Merged exponential histogram exceeded bucket limit; quantiles omitted")
+                            }
+                        }
+                    }
+                }
+            }
+
+            segments += 1
+            observed_span_ms += p.at_ms - prev_pt.at_ms
+            spans.push(MrSpan { start: prev_pt.at_ms, end: p.at_ms })
+            if prev_is_prior {
+                coverage.prior_used = true
+                if prev_pt.at_ms < start_ms {
+                    mr_add_caveat(mut caveats, "prior_baseline_precedes_window",
+                        "Cumulative exponential histogram diff includes prior baseline before start_ms; discrete counts are unprorated")
+                }
+            }
+            prev_pt = p.clone()
+            prev_is_prior = false
+        }
+    }
+
+    coverage.first_at_ms = first_valid_at
+    coverage.last_at_ms = last_valid_at
+    coverage.reset_count = reset_count
+    coverage.observed_span_ms = observed_span_ms
+    coverage.covered_ms = mr_union_covered_ms(mut spans, start_ms, end_ms)
+    coverage.coverage_ratio = mr_coverage_ratio(coverage.covered_ms, coverage.window_ms)
+
+    if segments == 0 {
+        if reset_count > 0 {
+            mr_add_caveat(mut caveats, "reset_only_no_delta",
+                "Only uncovered exponential histogram resets were observed; stats omitted to avoid false zeros")
+        } else if temporality == .Cumulative && coverage.valid_points == 1 {
+            mr_add_caveat(mut caveats, "missing_baseline_single_point",
+                "Single cumulative exponential histogram point without prior baseline or in-window startTimeUnixNano")
+        } else {
+            mr_add_caveat(mut caveats, "no_recorded_values", "No valid exponential histogram segments in window")
+        }
+        return MetricReduction {
+            status: .InsufficientData, name, unit, kind: .ExponentialHistogram, temporality, coverage, caveats,
+        }
+    }
+
+    let sum_opt: Option<f64> = if sum_complete && mr_is_valid_f64(total_sum) { .Some(total_sum) } else { .None }
+    let mean_opt: Option<f64> = if total_count > 0 {
+        match sum_opt {
+            .Some(sv) => {
+                let m = sv / total_count.to_f64()
+                if mr_is_valid_f64(m) { .Some(m) } else { .None }
+            }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let rate_opt: Option<f64> = if observed_span_ms > 0 {
+        let r = total_count.to_f64() / (observed_span_ms.to_f64() / 1000.0)
+        if mr_is_valid_f64(r) { .Some(r) } else { .None }
+    } else {
+        .None
+    }
+
+    let p50: Option<MetricQuantile> = .None
+    let p90: Option<MetricQuantile> = .None
+    let p95: Option<MetricQuantile> = .None
+    let p99: Option<MetricQuantile> = .None
+    let active_buckets: u64 = 0
+    if buckets_valid && has_merged && total_count > 0 {
+        if mr_sparse_exp_ordered_buckets(merged) is .Some(ordered) {
+            active_buckets = ordered.len()
+            p50 = mr_quantile_from_ranges(ordered.view_of(), total_count, 0.50, exact_min, exact_max)
+            p90 = mr_quantile_from_ranges(ordered.view_of(), total_count, 0.90, exact_min, exact_max)
+            p95 = mr_quantile_from_ranges(ordered.view_of(), total_count, 0.95, exact_min, exact_max)
+            p99 = mr_quantile_from_ranges(ordered.view_of(), total_count, 0.99, exact_min, exact_max)
+        } else {
+            mr_add_caveat(mut caveats, "exp_bucket_bounds_out_of_range",
+                "Exponential histogram bucket boundaries overflowed finite range; quantiles omitted")
+        }
+    }
+
+    if coverage.covered_ms < coverage.window_ms {
+        mr_add_caveat(mut caveats, "partial_coverage",
+            "Observed exponential histogram intervals cover only part of the requested window")
+    }
+
+    let stats = MetricHistogramStats {
+        temporality,
+        is_exponential: true,
+        count: total_count,
+        sum: sum_opt,
+        mean: mean_opt,
+        min: if total_count > 0 && min_complete { exact_min } else { .None },
+        max: if total_count > 0 && max_complete { exact_max } else { .None },
+        rate_per_sec: rate_opt,
+        bucket_count: active_buckets,
+        scale: if buckets_valid && has_merged { .Some(merged.scale) } else { .None },
+        p50,
+        p90,
+        p95,
+        p99,
+    }
+    let status = mr_finish_status(true, caveats.view_of(), false)
+    MetricReduction {
+        status,
+        name,
+        unit,
+        rate_unit: "/s",
+        kind: .ExponentialHistogram,
+        temporality,
+        coverage,
+        histogram: .Some(stats),
+        caveats,
+    }
+}
+
+// Legacy OTLP Summary reducer: diffs cumulative count/sum honestly and refuses to merge pre-baked quantiles.
+priv fn mr_reduce_summary(
+    points: [MrPoint],
+    prior: Option<MrPoint>,
+    start_ms: i64,
+    end_ms: i64,
+    move name: str,
+    move unit: str,
+    move coverage: MetricCoverage,
+    move caveats: Vec<MetricCaveat>,
+) -> MetricReduction {
+    mr_add_caveat(mut caveats, "summary_quantiles_unaggregatable",
+        "OTLP summary quantileValues cannot be aggregated across points; only cumulative count, sum, mean, and rate are computed")
+
+    let has_prev = false
+    let prev_pt = MrPoint { at_ms: 0 }
+    let prev_is_prior = false
+    if prior is .Some(p0) {
+        if !p0.no_recorded_value && p0.has_count {
+            has_prev = true
+            prev_pt = p0.clone()
+            prev_is_prior = true
+        }
+    }
+
+    let total_count: u64 = 0
+    let sum_complete = true
+    let total_sum = 0.0
+    let spans: Vec<MrSpan> = []
+    let observed_span_ms: i64 = 0
+    let segments: u64 = 0
+    let reset_count: u64 = 0
+    let first_valid_at: Option<i64> = .None
+    let last_valid_at: Option<i64> = .None
+
+    for p in points {
+        if p.no_recorded_value || !p.has_count { continue }
+        if first_valid_at.is_none() { first_valid_at = .Some(p.at_ms) }
+        last_valid_at = .Some(p.at_ms)
+
+        if !has_prev {
+            if p.start_ms is .Some(sm) {
+                if sm >= start_ms && sm < p.at_ms {
+                    segments += 1
+                    total_count = p.count
+                    if p.sum is .Some(sv) { total_sum = sv } else if p.count > 0 { sum_complete = false }
+                    observed_span_ms += p.at_ms - sm
+                    spans.push(MrSpan { start: sm, end: p.at_ms })
+                    mr_add_caveat(mut caveats, "inferred_from_start_time",
+                        "Initial summary delta inferred from in-window startTimeUnixNano")
+                }
+            }
+            has_prev = true
+            prev_pt = p.clone()
+            prev_is_prior = false
+            continue
+        }
+
+        if prev_is_prior && p.at_ms == start_ms {
+            prev_pt = p.clone()
+            prev_is_prior = false
+            continue
+        }
+        if p.at_ms == prev_pt.at_ms {
+            prev_pt = p.clone()
+            prev_is_prior = false
+            continue
+        }
+
+        let explicit_reset = match (prev_pt.start_ms, p.start_ms) {
+            (.Some(ps), .Some(cs)) => cs > ps
+            _ => false
+        }
+        if explicit_reset || p.count < prev_pt.count {
+            reset_count += 1
+            if p.start_ms is .Some(cs) {
+                if cs >= prev_pt.at_ms && cs < p.at_ms {
+                    segments += 1
+                    let .Some(next_c) = mr_checked_add_u64(total_count, p.count) else {
+                        return MetricReduction {
+                            status: .Invalid, name, unit, kind: .Summary, temporality: .Cumulative, coverage, caveats,
+                        }
+                    }
+                    total_count = next_c
+                    if p.sum is .Some(sv) {
+                        if sum_complete && mr_is_valid_f64(total_sum + sv) { total_sum += sv } else { sum_complete = false }
+                    } else if p.count > 0 { sum_complete = false }
+                    observed_span_ms += p.at_ms - cs
+                    spans.push(MrSpan { start: cs, end: p.at_ms })
+                    mr_add_caveat(mut caveats, "histogram_reset_detected", "Summary counter reset detected")
+                }
+            } else if p.count > 0 {
+                segments += 1
+                let .Some(next_c) = mr_checked_add_u64(total_count, p.count) else {
+                    return MetricReduction {
+                        status: .Invalid, name, unit, kind: .Summary, temporality: .Cumulative, coverage, caveats,
+                    }
+                }
+                total_count = next_c
+                if p.sum is .Some(sv) {
+                    if sum_complete && mr_is_valid_f64(total_sum + sv) { total_sum += sv } else { sum_complete = false }
+                } else { sum_complete = false }
+                observed_span_ms += p.at_ms - prev_pt.at_ms
+                spans.push(MrSpan { start: prev_pt.at_ms, end: p.at_ms })
+                mr_add_caveat(mut caveats, "histogram_reset_estimated_lower_bound",
+                    "Summary counter reset without startTimeUnixNano; post-reset counts used as lower bound")
+            } else {
+                mr_add_caveat(mut caveats, "histogram_reset_uncovered",
+                    "Summary counter reset to zero without startTimeUnixNano; excluded to avoid a false zero")
+            }
+            prev_pt = p.clone()
+            prev_is_prior = false
+            continue
+        }
+
+        let dc = p.count - prev_pt.count
+        let .Some(next_c) = mr_checked_add_u64(total_count, dc) else {
+            return MetricReduction {
+                status: .Invalid, name, unit, kind: .Summary, temporality: .Cumulative, coverage, caveats,
+            }
+        }
+        total_count = next_c
+        match (prev_pt.sum, p.sum) {
+            (.Some(ps), .Some(cs)) => {
+                if sum_complete {
+                    let ds = if dc == 0 { 0.0 } else { cs - ps }
+                    if mr_is_valid_f64(ds) && mr_is_valid_f64(total_sum + ds) { total_sum += ds } else { sum_complete = false }
+                }
+            }
+            _ => { if dc > 0 { sum_complete = false } }
+        }
+        segments += 1
+        observed_span_ms += p.at_ms - prev_pt.at_ms
+        spans.push(MrSpan { start: prev_pt.at_ms, end: p.at_ms })
+        if prev_is_prior { coverage.prior_used = true }
+        prev_pt = p.clone()
+        prev_is_prior = false
+    }
+
+    coverage.first_at_ms = first_valid_at
+    coverage.last_at_ms = last_valid_at
+    coverage.reset_count = reset_count
+    coverage.observed_span_ms = observed_span_ms
+    coverage.covered_ms = mr_union_covered_ms(mut spans, start_ms, end_ms)
+    coverage.coverage_ratio = mr_coverage_ratio(coverage.covered_ms, coverage.window_ms)
+
+    if segments == 0 {
+        mr_add_caveat(mut caveats, "missing_baseline_single_point",
+            "Insufficient summary points to compute a cumulative delta")
+        return MetricReduction {
+            status: .InsufficientData, name, unit, kind: .Summary, temporality: .Cumulative, coverage, caveats,
+        }
+    }
+
+    let sum_opt: Option<f64> = if sum_complete && mr_is_valid_f64(total_sum) { .Some(total_sum) } else { .None }
+    let mean_opt: Option<f64> = if total_count > 0 {
+        match sum_opt {
+            .Some(sv) => {
+                let m = sv / total_count.to_f64()
+                if mr_is_valid_f64(m) { .Some(m) } else { .None }
+            }
+            .None => .None
+        }
+    } else { .None }
+    let rate_opt: Option<f64> = if observed_span_ms > 0 {
+        let r = total_count.to_f64() / (observed_span_ms.to_f64() / 1000.0)
+        if mr_is_valid_f64(r) { .Some(r) } else { .None }
+    } else { .None }
+
+    MetricReduction {
+        status: .Partial,
+        name,
+        unit,
+        rate_unit: "/s",
+        kind: .Summary,
+        temporality: .Cumulative,
+        coverage,
+        histogram: .Some(MetricHistogramStats {
+            temporality: .Cumulative,
+            is_exponential: false,
+            count: total_count,
+            sum: sum_opt,
+            mean: mean_opt,
+            rate_per_sec: rate_opt,
+        }),
+        caveats,
+    }
+}
+
+// Primary entry point: reduce ONE partitioned, chronologically ordered same-type metric series
+// over the half-open window [start_ms, end_ms) with an optional prior baseline signal (< start_ms).
+priv fn metric_reduce(
+    points: Vec<Signal>,
+    start_ms: i64,
+    end_ms: i64,
+    prior: Option<Signal>,
+) -> MetricReduction {
+    let caveats: Vec<MetricCaveat> = []
+    if start_ms < 0 || end_ms <= start_ms || end_ms > MAX_TIME {
+        mr_add_caveat(mut caveats, "invalid_window",
+            "Window must satisfy 0 <= start_ms < end_ms <= MAX_TIME")
+        return MetricReduction {
+            status: .Invalid,
+            coverage: MetricCoverage {
+                window_start_ms: start_ms,
+                window_end_ms: end_ms,
+                window_ms: 0,
+                input_points: points.len(),
+            },
+            caveats,
+        }
+    }
+
+    let window_ms = end_ms - start_ms
+    let coverage = MetricCoverage {
+        window_start_ms: start_ms,
+        window_end_ms: end_ms,
+        window_ms,
+        input_points: points.len(),
+    }
+
+    if points.len() > METRIC_REDUCE_MAX_POINTS {
+        mr_add_caveat(mut caveats, "series_limit_exceeded",
+            "Input series exceeds maximum point limit; refused to prevent unbounded allocation")
+        return MetricReduction { status: .Invalid, coverage, caveats }
+    }
+
+    let doc = std.json.Doc.new()
+
+    // Parse and validate optional prior baseline (must strictly precede start_ms).
+    let parsed_prior: Option<MrPoint> = .None
+    if prior is .Some(p0) {
+        if p0.at_ms <= 0 || p0.at_ms >= start_ms {
+            mr_add_caveat(mut caveats, "invalid_prior_timestamp",
+                "Prior baseline timestamp must be positive and strictly less than window start_ms; ignored")
+        } else {
+            match mr_parse_point(p0, mut doc) {
+                .Ok(mp) => { parsed_prior = .Some(move mp) }
+                .Malformed(_) => {
+                    mr_add_caveat(mut caveats, "malformed_prior",
+                        "Prior baseline signal was malformed or out of range; ignored")
+                }
+            }
+        }
+    }
+
+    // Parse in-window points, verify chronological order and homogeneous schema.
+    let parsed: Vec<MrPoint> = []
+    let has_prev_ts = false
+    let prev_ts: i64 = 0
+    let series_kind = MetricKind.Unknown
+    let series_temp = MetricTemporality.None
+    let series_mono: Option<bool> = .None
+    let series_name = ""
+    let series_unit = ""
+
+    for i in 0..points.len() {
+        let s = points[i]
+        if s.at_ms < start_ms || s.at_ms >= end_ms {
+            coverage.out_of_window_points += 1
+            mr_add_caveat(mut caveats, "out_of_window_points_ignored",
+                "Points outside half-open window [start_ms, end_ms) were excluded")
+            continue
+        }
+        coverage.in_window_points += 1
+
+        if has_prev_ts && s.at_ms < prev_ts {
+            mr_add_caveat(mut caveats, "out_of_order_timestamps",
+                "In-window metric series is not chronologically ordered; reduction aborted")
+            return MetricReduction {
+                status: .Invalid, name: series_name, unit: series_unit,
+                kind: series_kind, temporality: series_temp, is_monotonic: series_mono,
+                coverage, caveats,
+            }
+        }
+        prev_ts = s.at_ms
+        has_prev_ts = true
+
+        if s.kind != "metric" {
+            mr_add_caveat(mut caveats, "non_metric_signal",
+                "Series contained a non-metric signal; reduction aborted")
+            return MetricReduction {
+                status: .Invalid, name: series_name, unit: series_unit,
+                kind: series_kind, temporality: series_temp, is_monotonic: series_mono,
+                coverage, caveats,
+            }
+        }
+
+        match mr_parse_point(s, mut doc) {
+            .Malformed(_) => {
+                coverage.malformed_points += 1
+                mr_add_caveat(mut caveats, "malformed_points_skipped",
+                    "One or more malformed or out-of-range metric points were skipped")
+                continue
+            }
+            .Ok(mp) => {
+                if series_kind == .Unknown {
+                    series_kind = mp.kind
+                    series_temp = mp.temporality
+                    series_mono = mp.is_monotonic
+                } else {
+                    if mp.kind != series_kind {
+                        mr_add_caveat(mut caveats, "schema_mismatch",
+                            "Series mixed different metric types; reduction aborted")
+                        return MetricReduction {
+                            status: .Invalid, name: series_name, unit: series_unit,
+                            kind: series_kind, temporality: series_temp, is_monotonic: series_mono,
+                            coverage, caveats,
+                        }
+                    }
+                    if mp.temporality != series_temp {
+                        mr_add_caveat(mut caveats, "temporality_mismatch",
+                            "Series mixed different aggregation temporalities; reduction aborted")
+                        return MetricReduction {
+                            status: .Invalid, name: series_name, unit: series_unit,
+                            kind: series_kind, temporality: series_temp, is_monotonic: series_mono,
+                            coverage, caveats,
+                        }
+                    }
+                    if mp.is_monotonic != series_mono {
+                        mr_add_caveat(mut caveats, "monotonicity_mismatch",
+                            "Series mixed monotonic and non-monotonic sums; reduction aborted")
+                        return MetricReduction {
+                            status: .Invalid, name: series_name, unit: series_unit,
+                            kind: series_kind, temporality: series_temp, is_monotonic: series_mono,
+                            coverage, caveats,
+                        }
+                    }
+                }
+
+                if !mp.name.is_empty() {
+                    if series_name.is_empty() {
+                        series_name = mp.name.clone()
+                    } else if mp.name != series_name {
+                        mr_add_caveat(mut caveats, "metric_name_mismatch",
+                            "Series mixed multiple metric names; reduction aborted")
+                        return MetricReduction {
+                            status: .Invalid, name: series_name, unit: series_unit,
+                            kind: series_kind, temporality: series_temp, is_monotonic: series_mono,
+                            coverage, caveats,
+                        }
+                    }
+                }
+
+                if !mp.unit.is_empty() {
+                    if series_unit.is_empty() {
+                        series_unit = mp.unit.clone()
+                    } else if mp.unit != series_unit {
+                        mr_add_caveat(mut caveats, "unit_mismatch",
+                            "Series mixed incompatible units; reduction aborted")
+                        return MetricReduction {
+                            status: .Invalid, name: series_name, unit: series_unit,
+                            kind: series_kind, temporality: series_temp, is_monotonic: series_mono,
+                            coverage, caveats,
+                        }
+                    }
+                }
+
+                if mp.no_recorded_value {
+                    coverage.no_value_points += 1
+                } else {
+                    coverage.valid_points += 1
+                }
+                parsed.push(move mp)
+            }
+        }
+    }
+
+    if coverage.in_window_points == 0 {
+        mr_add_caveat(mut caveats, "no_in_window_points",
+            "No points fell within half-open window [start_ms, end_ms)")
+        return MetricReduction { status: .InsufficientData, coverage, caveats }
+    }
+
+    if parsed.is_empty() {
+        return MetricReduction {
+            status: .Invalid, name: series_name, unit: series_unit,
+            kind: series_kind, temporality: series_temp, is_monotonic: series_mono,
+            coverage, caveats,
+        }
+    }
+
+    // Verify prior schema matches the in-window series; ignore mismatched prior with a caveat.
+    let usable_prior: Option<MrPoint> = match parsed_prior {
+        .Some(pp) => {
+            let name_ok = pp.name.is_empty() || series_name.is_empty() || pp.name == series_name
+            let unit_ok = pp.unit.is_empty() || series_unit.is_empty() || pp.unit == series_unit
+            if pp.kind == series_kind && pp.temporality == series_temp && pp.is_monotonic == series_mono && name_ok && unit_ok {
+                .Some(move pp)
+            } else {
+                mr_add_caveat(mut caveats, "prior_schema_mismatch",
+                    "Prior baseline schema or unit did not match the series and was ignored")
+                .None
+            }
+        }
+        .None => .None
+    }
+
+    match series_kind {
+        .HandBuilt | .Gauge => {
+            mr_reduce_gauge(parsed.view_of(), move series_name, move series_unit,
+                series_kind, series_temp, series_mono, move coverage, move caveats)
+        }
+        .Sum => {
+            let mono = series_mono ?? false
+            match series_temp {
+                .Cumulative => {
+                    if mono {
+                        mr_reduce_cumulative_counter(parsed.view_of(), usable_prior, start_ms, end_ms,
+                            move series_name, move series_unit, move coverage, move caveats)
+                    } else {
+                        mr_reduce_gauge(parsed.view_of(), move series_name, move series_unit,
+                            .Sum, .Cumulative, .Some(false), move coverage, move caveats)
+                    }
+                }
+                .Delta => {
+                    mr_reduce_delta_counter(parsed.view_of(), usable_prior, start_ms, end_ms,
+                        move series_name, move series_unit, mono, move coverage, move caveats)
+                }
+                _ => {
+                    mr_add_caveat(mut caveats, "unspecified_temporality",
+                        "Sum aggregationTemporality is unspecified; refusing to guess delta vs cumulative")
+                    MetricReduction {
+                        status: .Invalid, name: series_name, unit: series_unit,
+                        kind: .Sum, temporality: series_temp, is_monotonic: series_mono,
+                        coverage, caveats,
+                    }
+                }
+            }
+        }
+        .Histogram => {
+            mr_reduce_explicit_histogram(parsed.view_of(), usable_prior, start_ms, end_ms,
+                move series_name, move series_unit, series_temp, move coverage, move caveats)
+        }
+        .ExponentialHistogram => {
+            mr_reduce_exp_histogram(parsed.view_of(), usable_prior, start_ms, end_ms,
+                move series_name, move series_unit, series_temp, move coverage, move caveats)
+        }
+        .Summary => {
+            mr_reduce_summary(parsed.view_of(), usable_prior, start_ms, end_ms,
+                move series_name, move series_unit, move coverage, move caveats)
+        }
+        .Unknown => {
+            MetricReduction { status: .Invalid, coverage, caveats }
+        }
+    }
+}
+
+// Convenience wrapper accepting ekg.Window.
+priv fn metric_reduce_window(
+    points: Vec<Signal>,
+    w: Window,
+    prior: Option<Signal>,
+) -> MetricReduction {
+    metric_reduce(points, w.start, w.end, prior)
+}

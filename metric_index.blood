@@ -1,0 +1,89 @@
+namespace ekg
+
+// A measurement's value, timestamp and distribution change at each export.
+// Only the instrument, resource, scope and stable dimensions identify a series.
+priv fn metric_reserved(key:str) -> bool {
+    match key {
+        "otel.type" | "otel.exemplars" | "aggregationTemporality" | "isMonotonic" |
+        "count" | "sum" | "min" | "max" | "explicitBounds" | "bucketCounts" | "quantileValues" |
+        "zeroCount" | "positive" | "negative" | "scale" | "zeroThreshold" | "flags" | "startTimeUnixNano" => true
+        _ => false
+    }
+}
+
+@derive(std.Json)
+priv struct MetricExemplar { at_ms:i64, trace_id:str, span_id:str, value:f64 }
+
+// Exemplars often carry filtered-out, high-cardinality attributes. Retain
+// just enough to look up a trace. Untrusted input never supplies a target URL.
+priv fn add_exemplars(mut obj:std.json.ObjectBuilder,pt:std.json.Value) {
+    let .Some(list)=pt.get_view("exemplars") else {return}
+    let kept:Vec<MetricExemplar> = []
+    for raw in items(list) {
+        if kept.len()>=8 {break}
+        let trace_id=lower(get(raw,"traceId"))
+        let span_id=lower(get(raw,"spanId"))
+        let at_ms=nano_ms(raw,"timeUnixNano",0)
+        let value=decimal(raw,"asDouble",decimal(raw,"asInt",1.0e110))
+        if !valid_id(trace_id,32) || (!span_id.is_empty() && !valid_id(span_id,16)) {continue}
+        if at_ms<1 || at_ms>MAX_TIME || !mr_is_valid_f64(value) {continue}
+        kept.push(MetricExemplar {at_ms,trace_id,span_id,value})
+    }
+    if !kept.is_empty() {obj.push("otel.exemplars",std.json.Value.parse(std.json.encode(kept)) ?? .Null)}
+}
+
+// OTLP permits exporters to reorder attributes on every batch, including in
+// nested KeyValueLists. Sort object entries only and keep array order intact.
+priv fn metric_label_json(v:std.json.Value,depth:u64=0) -> str {
+    if depth>=16 {return v.encode()}
+    if v is .Object {keys,values} {
+        let fields:Vec<str> = []
+        let otel=depth==0 && !get(v,"otel.type").is_empty()
+        for i in 0..keys.len() {
+            if otel && metric_reserved(keys[i]) {continue}
+            fields.push("${std.json.encode(keys[i])}:${metric_label_json(values[i],depth+1)}")
+        }
+        fields.sort_by {a,b => a.cmp(b)}
+        return "{${std.text.join(fields,",")}}"
+    }
+    if v is .List(xs) {
+        let fields:Vec<str> = []
+        for i in 0..xs.len() {fields.push(metric_label_json(xs[i],depth+1))}
+        return "[${std.text.join(fields,",")}]"
+    }
+    v.encode()
+}
+
+priv fn metric_key(s:Signal) -> str {
+    let v=std.json.Value.parse(s.attrs) ?? .Null
+    let typ=get(v,"otel.type")
+    let temporality=match get(v,"aggregationTemporality") {
+        "1" | "DELTA" | "AGGREGATION_TEMPORALITY_DELTA" => "delta"
+        "2" | "CUMULATIVE" | "AGGREGATION_TEMPORALITY_CUMULATIVE" => "cumulative"
+        _ => "unknown"
+    }
+    let mono=if get(v,"isMonotonic")=="true" {"monotonic"} else {"other"}
+    let identity:Vec<str> = [s.project.clone(),s.source.clone(),s.name.clone(),s.unit.clone(),typ,temporality,mono,metric_label_json(v)]
+    content_digest(std.json.encode(identity))
+}
+
+priv fn save_metric_key(tx:sql.Tx,id:i64,s:Signal) needs {sql.Db} fails {sql.Error} {
+    let size=(s.name.len()+s.source.len()+s.attrs.len()+s.unit.len()+s.trace_id.len()+s.span_id.len()+
+        s.parent_id.len()+s.campaign.len()+s.session_id.len()+s.project.len()+s.level.len()+192).to_i64()
+    let _=tx.exec(sql"""
+        INSERT INTO metric_keys(signal_id,series_id,sample_ms,bytes)
+        VALUES($id,${metric_key(s)},${s.at_ms},$size)
+        """)?
+}
+
+priv fn backfill_metrics(tx:sql.Tx) needs {sql.Db} fails {sql.Error} {
+    let after:i64=0
+    while true {
+        let page=tx.query_as<Signal>(sql"SELECT * FROM signals WHERE kind='metric' AND id>$after ORDER BY id LIMIT 256")?
+        for s in page {
+            save_metric_key(tx,s.id,s)?
+            after=s.id
+        }
+        if page.len()<256 {break}
+    }
+}
