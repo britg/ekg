@@ -1,0 +1,304 @@
+namespace ekg
+
+priv fn find_raw_heartbeat_header(home_dir_path: str, files: Vec<str>, home_prefix: str, hb: BackupHeartbeatRow) -> Option<str> needs { std.sys.Fs } {
+    let suffix = "-${hb.id}-v${hb.token_version}.header"
+    for rel in files {
+        let candidate = if home_prefix.is_empty() { rel.clone() }
+            else if rel.starts_with("$home_prefix/") { rel[home_prefix.len() + 1..rel.len()].clone() }
+            else { continue }
+        if !candidate.contains("/") && candidate.starts_with("heartbeat-") && candidate.ends_with(suffix) &&
+           verify_heartbeat_header(std.path.join(home_dir_path, candidate), hb.token_digest) {
+            return .Some(rel.clone())
+        }
+    }
+    .None
+}
+
+priv fn add_comp_missing(mut report: BackupPreflight, component: str, item: str, msg: str) {
+    push_unique(mut report.missing_components, component)
+    report.issues.push(msg.clone())
+    if component == "database" { push_unique(mut report.components.database.missing, item) }
+    else if component == "media" { push_unique(mut report.components.media.missing, item) }
+    else if component == "configuration" { push_unique(mut report.components.configuration.missing, item) }
+    else { push_unique(mut report.components.credentials.missing, item) }
+}
+
+priv fn add_comp_issue(mut report: BackupPreflight, component: str, msg: str) {
+    report.issues.push(msg.clone())
+    if component == "database" { report.components.database.issues.push(msg.clone()) }
+    else if component == "media" { report.components.media.issues.push(msg.clone()) }
+    else if component == "configuration" { report.components.configuration.issues.push(msg.clone()) }
+    else { report.components.credentials.issues.push(msg.clone()) }
+}
+
+priv fn run_preflight(from_raw: str, preferred_scratch_parent: str = "") -> (BackupPreflight, Option<BackupManifest>, Option<DbInventory>, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let report = BackupPreflight {}
+    let abs_from = normalize_abs(from_raw) catch {
+        Invalid { reason } => { report.safe = false; report.issues.push(reason); return (report, .None, .None, "") }
+    }
+    let root_stat = std.sys.Fs.lstat(abs_from) catch {
+        std.sys.IoError { .. } => { report.safe = false; report.issues.push("Backup directory does not exist."); return (report, .None, .None, "") }
+    }
+    if root_stat.kind != .Dir {
+        report.safe = false
+        report.issues.push(if root_stat.kind == .Symlink { "Backup root must be a real directory, not a symbolic link." } else { "Backup path must be a directory." })
+        return (report, .None, .None, "")
+    }
+    if root_stat.mode & 63 != 0 { report.safe = false; report.issues.push("Backup directory must be owner-only (0700).") }
+    let root_canon = trim_trailing_slash(std.sys.Fs.resolve(abs_from) catch {
+        std.sys.IoError { .. } => { report.safe = false; report.issues.push("Cannot resolve backup directory."); return (report, .None, .None, "") }
+    })
+
+    let scanned = ScannedTree { files: [], has_unsafe: false, issues: [] }
+    scan_tree_rec(root_canon, root_canon, "", 0, mut scanned)
+    if scanned.has_unsafe {
+        report.safe = false
+        for issue in scanned.issues { report.issues.push(issue.clone()) }
+    }
+
+    let has_manifest = scanned.files.contains("backup.json")
+    let has_dot_ekg = (try std.sys.Fs.lstat(std.path.join(root_canon, ".ekg"))).is_ok()
+    report.layout = if has_manifest { "managed" } else if has_dot_ekg { "docker_data" } else { "raw_home" }
+    let home_prefix = if report.layout == "docker_data" { ".ekg" } else { "" }
+    let home_root = if home_prefix.is_empty() { root_canon.clone() } else { std.path.join(root_canon, home_prefix) }
+
+    // 0. Parse and verify manifest (for managed backups)
+    let manifest_opt: Option<BackupManifest> = .None
+    if has_manifest {
+        let mpath = std.path.join(root_canon, "backup.json")
+        let mread = try {
+            let mstat = std.sys.Fs.lstat(mpath) ?? fail Invalid { reason: "Manifest unreadable." }
+            if mstat.kind != .File || mstat.mode & 63 != 0 { fail Invalid { reason: "backup.json must be an owner-only 0600 regular file." } }
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(mpath, BACKUP_MANIFEST_MAX) ?? fail Invalid { reason: "Cannot read backup.json." }
+            let text = bytes.to_str() ?? fail Invalid { reason: "backup.json must be UTF-8." }
+            let m = std.json.decode<BackupManifest>(text) ?? fail Invalid { reason: "backup.json is not valid manifest JSON." }
+            if m.format != BACKUP_FORMAT { fail Invalid { reason: "Unsupported backup format '${m.format}'." } }
+            (m, mstat.len.to_i64())
+        }
+        match mread {
+            .Ok((m, mlen)) => {
+                report.format = m.format.clone(); report.version = m.version.clone(); report.created_ms = m.created_ms
+                report.config = m.config.clone()
+                report.components.configuration.files += 1; report.components.configuration.bytes += mlen
+                manifest_opt = .Some(m)
+            }
+            .Err(Invalid { reason }) => { report.components.configuration.status = "corrupted"; add_comp_issue(mut report, "configuration", reason) }
+        }
+    }
+    if manifest_opt is .Some(m) {
+        let manifest_paths = Set.new<str>()
+        manifest_paths.insert("backup.json")
+        for entry in m.files {
+            if !safe_rel_path(entry.path) { report.safe = false; report.issues.push("Manifest references an unsafe path: ${entry.path}"); continue }
+            manifest_paths.insert(entry.path.clone())
+            let full = std.path.join(root_canon, entry.path)
+            if (try std.sys.Fs.lstat(full)).is_err() {
+                add_comp_missing(mut report, entry.component, entry.path.clone(), "Missing backed-up file: ${entry.path}")
+                continue
+            }
+            match try stream_hash_nofollow(full, true) {
+                .Ok((len, sha)) => {
+                    if len != entry.bytes || !std.crypto.ct_eq(sha, entry.sha256) { add_comp_issue(mut report, entry.component, "Checksum or size mismatch for ${entry.path}") }
+                    else { report.files_verified += 1 }
+                }
+                .Err(Invalid { reason }) => { report.safe = false; report.issues.push("${entry.path}: $reason") }
+            }
+        }
+        for rel in scanned.files {
+            if !manifest_paths.contains(rel) { report.safe = false; report.issues.push("Unaccounted file present in managed backup: $rel") }
+        }
+    }
+
+    // 1. Validate database in a private disposable scratch copy (rehearsing migrate() without mutating backup)
+    let db_path = std.path.join(root_canon, "ekg.sqlite")
+    let inv_opt: Option<DbInventory> = .None
+    if !scanned.files.contains("ekg.sqlite") {
+        if (try std.sys.Fs.lstat(db_path)) is .Ok(st) && st.kind != .File {
+            report.components.database.status = "unsafe"
+            report.components.database.issues.push("Database entry ekg.sqlite is not a regular file.")
+        } else {
+            report.components.database.status = "missing"
+            add_comp_missing(mut report, "database", "ekg.sqlite", "Missing database file: ekg.sqlite")
+        }
+    } else {
+        let scratch_pref = first(preferred_scratch_parent, trim_trailing_slash(std.path.parent(root_canon) ?? ""))
+        try {
+            let saw_sidecar = check_no_uncheckpointed_sidecars(db_path, report.layout != "managed")?
+            if saw_sidecar && report.layout != "managed" {
+                report.warnings.push("Raw backup includes empty SQLite sidecar files (-wal/-shm/-journal); take future cold backups with ekg backup create after stopping the collector.")
+            }
+            verify_sqlite_header(db_path)?
+            let (sc_dir, sc_db, db_len) = open_scratch_copy(db_path, scratch_pref)?
+            defer { std.sys.Fs.remove_tree(sc_dir) ?? () }
+            let inv = inspect_disposable_db(sc_db, sc_dir, now())?
+            report.components.database.files = 1; report.components.database.bytes = db_len.to_i64()
+            report.summary = inv.summary.clone()
+            report.components.database.status = if report.components.database.issues.is_empty() && report.components.database.missing.is_empty() { "ok" } else { "corrupted" }
+            if inv.summary.stale_collector_run { report.warnings.push("Backup database contains a stale collector_runs record; restore will clear it.") }
+            inv_opt = .Some(inv)
+        } catch {
+            Invalid { reason } => { report.components.database.status = "corrupted"; add_comp_issue(mut report, "database", "Database verification failed: $reason") }
+            err => { report.components.database.status = "corrupted"; add_comp_issue(mut report, "database", "Database verification failed ($err).") }
+        }
+    }
+
+    // 2. Validate media component
+    if inv_opt is .Some(inv) {
+        let media_root = std.path.join(home_root, "media")
+        for asset in inv.assets {
+            if !slug(asset.id) || asset.id.len() != 64 { add_comp_issue(mut report, "media", "Invalid media asset identifier in database."); continue }
+            match try std.sys.Fs.lstat(std.path.join(media_root, asset.id)) {
+                .Ok(st) => {
+                    if st.kind != .File { report.safe = false; add_comp_issue(mut report, "media", "Media ${asset.reference} is not a regular file.") }
+                    else if st.mode & 63 != 0 { report.safe = false; report.components.media.issues.push("Media ${asset.reference} is not owner-only (0600).") }
+                    else if st.len.to_i64() != asset.stored_bytes { add_comp_issue(mut report, "media", "Media ${asset.reference} size mismatch (expected ${asset.stored_bytes}, found ${st.len}).") }
+                    else {
+                        report.components.media.files += 1; report.components.media.bytes += st.len.to_i64()
+                        if asset.stored_bytes < asset.total_bytes { report.warnings.push("Media ${asset.reference} was an incomplete upload (${asset.stored_bytes}/${asset.total_bytes} bytes).") }
+                    }
+                }
+                .Err(_) => add_comp_missing(mut report, "media", asset.reference.clone(), "Missing media file for ${asset.reference}.")
+            }
+        }
+        report.components.media.status = if !report.components.media.missing.is_empty() { "missing" }
+            else if !report.components.media.issues.is_empty() { "corrupted" } else { "ok" }
+    } else {
+        report.components.media.status = "unverified"
+        report.components.media.issues.push("Cannot verify media references without a readable database.")
+    }
+
+    // 3. Validate configuration component
+    let host_account_ids: Vec<str> = []
+    let check_env_cfg = manifest_opt.is_none() || (manifest_opt is .Some(m) && m.config.config_file_included)
+    let check_acc_cfg = manifest_opt.is_none() || (manifest_opt is .Some(m) && m.config.host_accounts_file_included)
+    if manifest_opt is .Some(m) && (!slug(m.config.project) || m.config.port == 0 || m.config.retention_days < 1 || m.config.retention_days > 3650 || !names("0 pages 1").contains(m.config.public_status)) {
+        add_comp_issue(mut report, "configuration", "Manifest contains invalid runtime configuration fields.")
+    }
+    let found_raw_cfg = false
+    if check_env_cfg {
+        let env_path = std.path.join(root_canon, "config/service.env")
+        if (try std.sys.Fs.lstat(env_path)) is .Ok(st) {
+            found_raw_cfg = true
+            let _ = read_private_config_text(env_path, "Configuration file") catch { Invalid { reason } => { add_comp_issue(mut report, "configuration", "config/service.env: $reason"); "" } }
+            report.components.configuration.files += 1; report.components.configuration.bytes += st.len.to_i64()
+        } else if manifest_opt.is_some() {
+            add_comp_missing(mut report, "configuration", "config/service.env", "Missing configuration file: config/service.env")
+        }
+    }
+    if check_acc_cfg {
+        let acc_path = std.path.join(root_canon, "config/accounts.json")
+        if (try std.sys.Fs.lstat(acc_path)) is .Ok(st) {
+            found_raw_cfg = true
+            match try verify_accounts_json_file(acc_path) {
+                .Ok((ids, missing_envs)) => {
+                    for id in ids { host_account_ids.push(id.clone()) }
+                    for env_name in missing_envs { report.warnings.push("config/accounts.json references environment variable '$env_name'; supply it on cutover.") }
+                }
+                .Err(Invalid { reason }) => add_comp_issue(mut report, "configuration", "config/accounts.json: $reason")
+            }
+            report.components.configuration.files += 1; report.components.configuration.bytes += st.len.to_i64()
+        } else if manifest_opt.is_some() {
+            add_comp_missing(mut report, "configuration", "config/accounts.json", "Missing accounts configuration file: config/accounts.json")
+        }
+    }
+    if manifest_opt.is_none() && !found_raw_cfg {
+        add_comp_missing(mut report, "configuration", "backup.json", "Missing configuration snapshot (backup.json or config/). Create cold backups with 'ekg backup create --to DIR'.")
+    }
+    report.components.configuration.status = if !report.components.configuration.missing.is_empty() { "missing" }
+        else if !report.components.configuration.issues.is_empty() { "corrupted" } else { "ok" }
+
+    // 4. Validate credentials component (NEVER prints secret values!)
+    let expect_managed_keys = if manifest_opt is .Some(m) { m.config.managed_keys } else { true }
+    if expect_managed_keys {
+        let seen_keys: Vec<str> = []
+        for kname in ["owner.key", "ingest.key", "reader.key"] {
+            let kpath = std.path.join(home_root, kname)
+            if (try std.sys.Fs.lstat(kpath)) is .Ok(st) {
+                match try verify_key_file(kpath) {
+                    .Ok(val) => {
+                        if seen_keys.contains(val) { add_comp_issue(mut report, "credentials", "Instance keys must be distinct ($kname).") }
+                        else { seen_keys.push(val) }
+                        report.components.credentials.files += 1; report.components.credentials.bytes += st.len.to_i64()
+                    }
+                    .Err(Invalid { reason }) => add_comp_issue(mut report, "credentials", "$kname: $reason")
+                }
+            } else {
+                add_comp_missing(mut report, "credentials", kname.clone(), "Missing instance key file: $kname")
+            }
+        }
+    } else {
+        report.warnings.push("Backup uses externally managed tokens; supply EKG_TOKEN, EKG_READ_TOKEN and EKG_INGEST_TOKEN via environment on cutover.")
+    }
+
+    let secrets_prefix = if home_prefix.is_empty() { "secrets/" } else { "$home_prefix/secrets/" }
+    for rel in scanned.files {
+        if !rel.starts_with(secrets_prefix) { continue }
+        let leaf = rel[secrets_prefix.len()..rel.len()].clone()
+        if leaf.starts_with("pending-") || leaf.ends_with(".lock") { continue }
+        let full = std.path.join(root_canon, rel)
+        let ok = if leaf.starts_with("client-") { (try verify_client_file(full)).is_ok() } else { (try read_secret(full)).is_ok() }
+        if !ok { add_comp_issue(mut report, "credentials", "Invalid credential file: $rel") }
+        else if (try std.sys.Fs.lstat(full)) is .Ok(st) { report.components.credentials.files += 1; report.components.credentials.bytes += st.len.to_i64() }
+    }
+
+    if inv_opt is .Some(inv) {
+        let managed_ids: Vec<str> = []
+        for conn in inv.connections {
+            managed_ids.push(conn.id.clone())
+            let probe_acc = Account { id: conn.id.clone(), network: conn.network.clone(), base: conn.base.clone() }
+            if needs_secret(probe_acc) && (try std.sys.Fs.lstat(secret_path(home_root, conn.id))).is_err() {
+                add_comp_missing(mut report, "credentials", "account:${conn.id}", "Missing stored credential for managed account '${conn.id}' (${conn.network}).")
+            }
+        }
+        for hb in inv.heartbeats {
+            if report.layout == "managed" {
+                let managed_hb = std.path.join(root_canon, "heartbeats/heartbeat-${hb.id}-v${hb.token_version}.header")
+                if (try std.sys.Fs.lstat(managed_hb)) is .Ok(st) {
+                    if !verify_heartbeat_header(managed_hb, hb.token_digest) {
+                        add_comp_issue(mut report, "credentials", "Heartbeat header for '${hb.name}' (#${hb.id}) does not match the database digest.")
+                    } else { report.components.credentials.files += 1; report.components.credentials.bytes += st.len.to_i64() }
+                } else { add_comp_missing(mut report, "credentials", "heartbeat:${hb.name}", "Missing heartbeat header for '${hb.name}' (#${hb.id}).") }
+            } else if find_raw_heartbeat_header(home_root, scanned.files, home_prefix, hb) is .Some(rel) {
+                if (try std.sys.Fs.lstat(std.path.join(root_canon, rel))) is .Ok(st) { report.components.credentials.files += 1; report.components.credentials.bytes += st.len.to_i64() }
+            } else { add_comp_missing(mut report, "credentials", "heartbeat:${hb.name}", "Missing or mismatched heartbeat header for '${hb.name}' (#${hb.id}).") }
+        }
+        for target in inv.pending_targets {
+            if !managed_ids.contains(target) && !host_account_ids.contains(target) {
+                report.warnings.push("Pending post targets host-configured account '$target'; provide matching EKG_ACCOUNTS_FILE or EKG_ACCOUNTS on cutover.")
+            }
+        }
+    }
+
+    report.components.credentials.status = if !report.components.credentials.missing.is_empty() { "missing" }
+        else if !report.components.credentials.issues.is_empty() { "corrupted" }
+        else if !report.safe { "unsafe" } else { "ok" }
+
+    if report.summary.pending_posts > 0 { report.warnings.push("Backup has ${report.summary.pending_posts} pending post(s) (${report.summary.overdue_posts} overdue). Restore into a fresh home with jobs paused and review before cutover.") }
+    if report.summary.active_monitors > 0 || report.summary.active_digests > 0 || report.summary.heartbeats > 0 {
+        report.warnings.push("Backup includes active monitors (${report.summary.active_monitors}), heartbeats (${report.summary.heartbeats}) or digests (${report.summary.active_digests}); keep only one live scheduler.")
+    }
+    if report.config.host_accounts_env_configured && !report.config.host_accounts_file_included {
+        report.warnings.push("Host accounts were supplied via EKG_ACCOUNTS env var at backup time and are not stored in the backup.")
+    }
+
+    report.ready = report.safe && report.missing_components.is_empty() && report.issues.is_empty()
+    if report.ready {
+        report.next_steps.push("Restore into a fresh empty home with 'ekg backup restore --from DIR --to FRESH_HOME'.")
+        report.next_steps.push("Inspect queued posts, receipts, storage and accounts with jobs paused before cutover.")
+    } else {
+        report.next_steps.push("Resolve every listed missing component or safety issue before attempting a restore.")
+    }
+    (report, manifest_opt, inv_opt, root_canon)
+}
+
+priv fn backup_preflight(args: Vec<str>) -> Answer
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let opts = parse_backup_args(args, "from", "json") catch {
+        Invalid { reason } => return command_error("invalid_arguments", reason, "Use ekg backup preflight --from DIR [--json]")
+    }
+    let from_raw = opts.lookup("from") ?? ""
+    if from_raw.is_empty() { return command_error("invalid_arguments", "Specify a private backup directory with --from DIR.", "Use ekg backup preflight --from DIR") }
+    let (report, _, _, _) = run_preflight(from_raw)
+    Answer { ok: report.ready, json: std.json.encode(report) }
+}
