@@ -1,90 +1,165 @@
 namespace ekg
 
-@derive(sql.Row, std.Json)
-priv struct AlertRoute {
-    id: i64, project: str, account: str, network: str, created_ms: i64, priority:str,
+@derive(sql.Row)
+priv struct RouteRow {
+    id:i64,project:str,account:str,network:str,created_ms:i64,priority:str,interests:str,
 }
 
-@derive(sql.Row, std.Json)
+@derive(std.Json)
+priv struct AlertRoute {
+    id:i64,project:str,account:str,network:str,created_ms:i64,priority:str,topics:Vec<str>,
+}
+
+@derive(sql.Row,std.Json)
 priv struct AlertDelivery {
-    id: i64, project: str, account: str, network: str, incident_id: i64, transition: str,
-    created_ms: i64, next_ms: i64, attempts: i64, state: str, note: str,
+    id:i64,project:str,account:str,network:str,incident_id:i64,transition:str,
+    created_ms:i64,next_ms:i64,attempts:i64,state:str,note:str,
+    topic:str,subject:str,post_id:i64,thread_id:i64,inbox_id:i64,total:i64,deadline_ms:i64,
 }
 
 priv fn alert_network(network: str) -> bool { names("slack discord telegram webhook").contains(network) }
 
-priv fn alert_routes(project: str) -> Vec<AlertRoute> needs { sql.Db } fails { sql.Error } {
+priv fn alert_topic(name:str) -> bool { names("incidents publishing auth inbox").contains(name) }
+
+priv fn route_select() -> sql.Query {
     sql"""
-        SELECT r.*,coalesce(f.priority,'all') AS priority FROM alert_routes r LEFT JOIN alert_filters f ON f.route_id=r.id
-        WHERE r.project=$project ORDER BY r.account
-        """.query_as<AlertRoute>()?
+        SELECT r.*,coalesce(f.priority,'all') AS priority,coalesce(group_concat(s.topic,' '),'') AS interests
+        FROM alert_routes r LEFT JOIN alert_filters f ON f.route_id=r.id LEFT JOIN alert_topics s ON s.route_id=r.id
+        """
 }
 
-priv fn alert_history(project: str, limit: i64) -> Vec<AlertDelivery> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM routed_notices WHERE project=$project ORDER BY id DESC LIMIT $limit".query_as<AlertDelivery>()?
+priv fn route_info(r:RouteRow) -> AlertRoute {
+    let topics:Vec<str> = []
+    let selected=names(r.interests)
+    for topic in ["incidents","publishing","auth","inbox"] { if selected.contains(topic) { topics.push(topic.clone()) } }
+    AlertRoute {id:r.id,project:r.project.clone(),account:r.account.clone(),network:r.network.clone(),created_ms:r.created_ms,
+        priority:r.priority.clone(),topics}
 }
 
-priv fn add_alert_route(cfg: Settings, project: str, id: str, t: i64, priority:str="") -> AlertRoute needs { sql.Db } fails { sql.Error, Invalid } {
-    let selected=first(priority,"all")
-    if !names("all general warning critical").contains(selected) {
-        fail Invalid { reason:"Choose all, general, warning or critical" }
+priv fn alert_routes(project:str) -> Vec<AlertRoute> needs {sql.Db} fails {sql.Error} {
+    let rows=sql"${route_select()} WHERE r.project=$project GROUP BY r.id ORDER BY r.account".query_as<RouteRow>()?
+    let out:Vec<AlertRoute> = []
+    for r in rows {out.push(route_info(r))}
+    out
+}
+
+priv fn alert_history(project:str,limit:i64,topic:str="",destination:str="") -> Vec<AlertDelivery> needs {sql.Db} fails {sql.Error} {
+    sql"""
+        SELECT id,project,account,network,incident_id,transition,created_ms,next_ms,attempts,state,note,
+            'incidents' AS topic,'' AS subject,0 AS post_id,0 AS thread_id,0 AS inbox_id,1 AS total,0 AS deadline_ms
+        FROM routed_notices WHERE project=$project AND ($topic='' OR $topic='incidents') AND ($destination='' OR account=$destination)
+        UNION ALL
+        SELECT id,project,account,network,0 AS incident_id,transition,created_ms,next_ms,attempts,state,note,
+            topic,subject,post_id,thread_id,inbox_id,total,deadline_ms
+        FROM social_notices WHERE project=$project AND ($topic='' OR topic=$topic) AND ($destination='' OR account=$destination)
+        ORDER BY created_ms DESC,id DESC LIMIT $limit
+        """.query_as<AlertDelivery>()?
+}
+
+priv fn alert_topics(raw:std.json.Value) -> Vec<str> fails {Invalid} {
+    let out:Vec<str> = []
+    if raw.is_null() {return out}
+    for value in items(raw) {
+        let topic=string(value)
+        if !value.is_str() || !alert_topic(topic) || out.contains(topic) {
+            fail Invalid {reason:"Choose each topic at most once from incidents, publishing, auth and inbox"}
+        }
+        out.push(topic)
     }
-    let a = account(cfg,project,id) ?? fail Invalid { reason: "Account not found" }
+    if out.is_empty() {fail Invalid {reason:"Select at least one notification topic or remove this route"}}
+    out
+}
+
+priv fn add_alert_route(cfg:Settings,project:str,id:str,t:i64,priority:str="",topics:std.json.Value=std.json.Value.Null)
+    -> AlertRoute needs {sql.Db} fails {sql.Error,Invalid} {
+    let requested=alert_topics(topics)?
+    if !priority.is_empty() && !names("all general warning critical").contains(priority) {
+        fail Invalid {reason:"Choose all, general, warning or critical"}
+    }
+    let a=account(cfg,project,id) ?? fail Invalid {reason:"Account not found"}
     if cfg.demo || !alert_network(a.network) || !publish_capable(a) {
-        fail Invalid { reason: "Use a connected Slack, Discord, Telegram or webhook account" }
+        fail Invalid {reason:"Use a connected Slack, Discord, Telegram or webhook account"}
     }
     sql.tx_write({ mut tx =>
-        let _ = tx.exec(sql"INSERT OR IGNORE INTO alert_routes(project,account,network,created_ms) VALUES($project,$id,${a.network},$t)")?
-        let r=tx.query_one<AlertRoute>(sql"SELECT *,$selected AS priority FROM alert_routes WHERE project=$project AND account=$id")?
+        let _=tx.exec(sql"INSERT OR IGNORE INTO alert_routes(project,account,network,created_ms) VALUES($project,$id,${a.network},$t)")?
+        let r=tx.query_one<RouteRow>(sql"${route_select()} WHERE r.project=$project AND r.account=$id GROUP BY r.id")?
+        if r.network!=a.network {fail Invalid {reason:"Destination changed. Stop this route and authorize the new destination separately."}}
+        let selected=first(priority,r.priority)
         let _=tx.exec(sql"""
             INSERT INTO alert_filters(route_id,priority) VALUES(${r.id},$selected)
             ON CONFLICT(route_id) DO UPDATE SET priority=excluded.priority
             """)?
-        r
-    })?
-}
-
-priv fn stop_alerts(project: str, id: i64) needs { sql.Db } fails { sql.Error, Invalid } {
-    sql.tx_write({ mut tx =>
-        let row = tx.returning_opt<AlertRoute>(sql"DELETE FROM alert_routes WHERE project=$project AND id=$id RETURNING *,'all' AS priority")? ??
-            fail Invalid { reason: "No alert route with that id" }
-        let _=tx.exec(sql"DELETE FROM alert_filters WHERE route_id=$id")?
-        let _ = tx.exec(sql"""
-            UPDATE routed_notices SET state='cancelled'
-            WHERE project=$project AND account=${row.account} AND state='pending'
+        let subscriptions=if !requested.is_empty() {requested.clone()} else {names(first(r.interests,"incidents"))}
+        let _=tx.exec(sql"DELETE FROM alert_topics WHERE route_id=${r.id}")?
+        for name in subscriptions {
+            let _=tx.exec(sql"INSERT INTO alert_topics(route_id,topic) VALUES(${r.id},$name)")?
+        }
+        if !subscriptions.contains("incidents") {
+            let _=tx.exec(sql"UPDATE routed_notices SET state='cancelled' WHERE project=$project AND account=$id AND state='pending'")?
+        }
+        let _=tx.exec(sql"""
+            UPDATE social_notices SET state='cancelled' WHERE route_id=${r.id} AND state='pending'
+            AND topic NOT IN (SELECT topic FROM alert_topics WHERE route_id=${r.id})
             """)?
+        route_info(tx.query_one<RouteRow>(sql"${route_select()} WHERE r.id=${r.id} GROUP BY r.id")?)
     })?
 }
 
-priv fn dispatch_notice(cfg: Settings, task: AlertDelivery, i: Incident) -> Delivery needs { Transport } {
-    let a = account(cfg,i.project,task.account) ?? return failed("Account unavailable")
-    if cfg.demo || !alert_network(a.network) || task.network != a.network || !publish_capable(a) {
+priv fn stop_alerts(project:str,id:i64) needs {sql.Db} fails {sql.Error,Invalid} {
+    sql.tx_write({ mut tx =>
+        let row=tx.query_opt<RouteRow>(sql"${route_select()} WHERE r.project=$project AND r.id=$id GROUP BY r.id")? ??
+            fail Invalid {reason:"No alert route with that id"}
+        let _=tx.exec(sql"DELETE FROM alert_routes WHERE id=$id")?
+        let _=tx.exec(sql"DELETE FROM alert_filters WHERE route_id=$id")?
+        let _=tx.exec(sql"DELETE FROM alert_topics WHERE route_id=$id")?
+        let _=tx.exec(sql"""
+            UPDATE routed_notices SET state='cancelled' WHERE project=$project AND account=${row.account} AND state='pending'
+            """)?
+        let _=tx.exec(sql"UPDATE social_notices SET state='cancelled' WHERE route_id=$id AND state='pending'")?
+    })?
+}
+
+priv fn send_alert(cfg:Settings,task:AlertDelivery,message:str,path:str,payload:str) -> Delivery needs {Transport} {
+    let a=account(cfg,task.project,task.account) ?? return failed("Account unavailable")
+    if cfg.demo || !alert_network(a.network) || task.network!=a.network || !publish_capable(a) {
         return failed("Verify alert destination and credential")
     }
-    if a.network == "webhook" {
-        let headers = bearer(a.secret)
-        headers.push("Idempotency-Key: ekg-alert-${task.id}-${task.created_ms}")
-        let payload = """
-            {"event":${j(task.transition)},"incident":${std.json.encode(i)}}
-            """
-        let res = Transport.send(json_post(a.base,headers,payload))
-        if accepted(res) { return sent("","") }
+    if a.network=="webhook" {
+        let headers=bearer(a.secret)
+        let prefix=if task.topic=="incidents" {"ekg-alert"} else {"ekg-social"}
+        headers.push("Idempotency-Key: $prefix-${task.id}-${task.created_ms}")
+        let res=Transport.send(json_post(a.base,headers,payload))
+        if accepted(res) {return sent("","")}
         return rejection(res,true)
     }
-    let human = if task.transition=="resolved" { "Resolved" } else if task.transition=="escalated" { "Escalated" } else { "Incident" }
-    let body = "$human · ${i.project} · ${i.name}\n${i.detail}\n${stamp(task.created_ms)}"
-    if !cfg.origin.is_empty() { body.push("\n${cfg.origin}/alerts?project=${url(i.project)}") }
-    let p = Post { id: -task.id, project: i.project.clone(), target: task.account.clone(), body, media: "{}",
-        campaign: "",state: "sending",created_ms: task.created_ms,due_ms: task.created_ms,sent_ms: 0,attempts: task.attempts,
-        next_ms: task.next_ms,remote_id: "",url: "",note: "" }
+    let body="$message\n${stamp(task.created_ms)}"
+    if !cfg.origin.is_empty() {body.push("\n${cfg.origin}$path")}
+    let p=Post {id:-task.id,project:task.project.clone(),target:task.account.clone(),body,media:"{}",campaign:"",state:"sending",
+        created_ms:task.created_ms,due_ms:task.created_ms,sent_ms:0,attempts:task.attempts,next_ms:task.next_ms,remote_id:"",url:"",note:""}
     publish_chat(a,p,Attachments {})
+}
+
+priv fn finish_alert(cfg:Settings,task:AlertDelivery,result:Delivery,t:i64) needs {sql.Db,std.sys.Fs} fails {sql.Error} {
+    if result.unauthorized {
+        if account(cfg,task.project,task.account) is .Some(a) {deactivate_key(cfg,task.project,a,t)?}
+    }
+    let state=if result.state!="retry" {result.state.clone()} else if task.attempts>=5 {
+        if result.ambiguous {"uncertain"} else {"failed"}
+    } else {"pending"}
+    let delay=std.num.max<i64>(task.attempts*60,result.backoff_s)*1000
+    let table=if task.topic=="incidents" {sql"routed_notices"} else {sql"social_notices"}
+    let _=sql"""
+        UPDATE $table SET state=$state,note=${result.note},next_ms=${t+delay}
+        WHERE id=${task.id} AND state='sending' AND attempts=${task.attempts}
+        """.exec()?
 }
 
 priv fn route_notice(cfg: Settings, t: i64) -> bool needs { sql.Db, Transport, std.sys.Fs } fails { sql.Error } {
     let job = sql"""
         UPDATE routed_notices SET state='sending',attempts=attempts+1,next_ms=$t
         WHERE id=(SELECT id FROM routed_notices WHERE state='pending' AND next_ms<=$t ORDER BY next_ms,id LIMIT 1)
-        AND state='pending' RETURNING *
+        AND state='pending' RETURNING *, 'incidents' AS topic,'' AS subject,0 AS post_id,0 AS thread_id,0 AS inbox_id,
+            1 AS total,0 AS deadline_ms
         """.returning_opt<AlertDelivery>()?
     let .Some(task) = job else { return false }
     let event = sql"${incident_query()} WHERE i.project=${task.project} AND i.id=${task.incident_id}".query_one<Incident>()?
@@ -96,53 +171,79 @@ priv fn route_notice(cfg: Settings, t: i64) -> bool needs { sql.Db, Transport, s
         return true
     }
     let ready=connected(cfg,task.project)?
-    let result=dispatch_notice(ready,task,event)
-    if result.unauthorized {
-        if account(ready,task.project,task.account) is .Some(a) { deactivate_key(cfg,task.project,a,t)? }
-    }
-    let state = if result.state != "retry" { result.state } else if task.attempts >= 5 { "failed" } else { "pending" }
-    let delay = std.num.max<i64>(task.attempts * 60,result.backoff_s) * 1000
-    let _ = sql"""
-        UPDATE routed_notices SET state=$state,note=${result.note},next_ms=${t + delay}
-        WHERE id=${task.id} AND state='sending' AND attempts=${task.attempts}
-        """.exec()?
+    let human=if task.transition=="resolved" {"Resolved"} else if task.transition=="escalated" {"Escalated"} else {"Incident"}
+    let body="$human · ${event.project} · ${event.name}\n${event.detail}"
+    let payload="""
+        {"event":${j(task.transition)},"incident":${std.json.encode(event)}}
+        """
+    let result=send_alert(ready,task,body,"/alerts?project=${url(event.project)}",payload)
+    finish_alert(ready,task,result,t)?
     true
 }
 
-priv fn alerts_config(cfg: Settings, c: Panel) -> str needs { sql.Db } fails { sql.Error } {
-    let ids: Vec<str> = []
-    for a in accounts_for(cfg,c.project) { if a.can_publish && alert_network(a.network) { ids.push(a.id.clone()) } }
-    let rows = ""
-    for r in alert_routes(c.project)? {
-        rows.push("""
-            <tr><td>${esc(r.account)}</td><td>${esc(r.network)}</td><td>${esc(r.priority)}</td>
-            <td>${action_form(c,"alert_route_remove",r.id,"Stop alerts")}</td></tr>
+priv fn alert_preferences(c:Panel,control:str,topics:Vec<str>,priority:str,label:str) -> str {
+    let choices=""
+    for (key,description) in [("incidents","Incidents and recoveries"),("publishing","Failed or uncertain deliveries and paused threads"),
+                             ("auth","Expiring or rejected credentials"),("inbox","New replies and mentions, grouped by sync")] {
+        let check=if topics.contains(key) {" checked"} else {""}
+        choices.push("""
+            <label class="target"><input type="checkbox" name="topics" value="$key"$check>${esc(description)}</label>
             """)
     }
-    let destinations = table("Account|Network|Receive|Action",rows,"No connected accounts receive alerts.")
-    let hook = if cfg.alerts.is_empty() { "" } else { "<p>The host also sends incident updates to its configured webhook.</p>" }
-    let add = if c.demo { "<p>Live notifications are disabled in the demo.</p>" }
-              else if ids.is_empty() { anchor(link(c,"accounts"),"Connect a chat account or webhook →") } else {
-        """
-        ${form_open(c,"alert_route_add")}<div class="stack">
-        <label>Notify this account${dropdown("account",ids,ids[0])}</label>
-        <label>Receive<select name="priority">
-        <option value="all">All incidents</option><option value="general">Monitor and rule alerts only</option>
-        <option value="warning">SLO warnings only</option><option value="critical">Critical SLO burns only</option></select></label>
-        <label class="target"><input type="checkbox" name="confirm" value="true" required>
-        Allow incident and recovery messages in this channel.</label><button>Enable notifications</button>
-        </div></form>
-        """
+    """
+    ${form_open(c,"alert_route_add")}<div class="stack">
+    $control
+    <fieldset class="stack"><legend>Send this channel</legend>$choices</fieldset>
+    <label>Incident filter<select name="priority">
+    ${select_option("all","All incidents",priority)}${select_option("general","Monitor and rule alerts only",priority)}
+    ${select_option("warning","SLO warnings only",priority)}${select_option("critical","Critical SLO burns only",priority)}
+    </select></label>
+    <label class="target"><input type="checkbox" name="confirm" value="true" required>
+    This channel is authorized for the selected topics.</label><button>${esc(label)}</button>
+    </div></form>
+    """
+}
+
+priv fn alert_subject(d:AlertDelivery) -> str {
+    if d.topic=="incidents" { return "Incident #${d.incident_id}" }
+    let name=if d.topic=="publishing" {"Post #${d.post_id}"} else if d.topic=="inbox" {counted(d.total,"inbox item")} else {"Credential"}
+    anchor(social_location(d),"$name · ${d.subject}")
+}
+
+priv fn alerts_config(cfg: Settings, c: Panel) -> str needs { sql.Db } fails { sql.Error } {
+    let ids:Vec<str> = []
+    let active:Vec<str> = []
+    let rows=""
+    for r in alert_routes(c.project)? {
+        active.push(r.account.clone())
+        let summary=std.text.join(r.topics," · ")
+        let filter=if r.topics.contains("incidents") {"<small>Incident filter · ${esc(r.priority)}</small>"} else {""}
+        let edit=alert_preferences(c,hidden("account",r.account),r.topics,r.priority,"Save topics")
+        rows.push("""
+            <div class="pad stack"><div class="row summary"><strong>${esc(r.account)} · ${esc(r.network)}</strong>
+            ${action_form(c,"alert_route_remove",r.id,"Stop alerts")}</div><div>${esc(summary)}</div>$filter
+            <details><summary>Change topics for ${esc(r.account)}</summary>$edit</details></div>
+            """)
     }
-    let history = ""
-    for d in alert_history(c.project,10)? {
+    for a in accounts_for(cfg,c.project) {
+        if a.can_publish && alert_network(a.network) && !active.contains(a.id) {ids.push(a.id.clone())}
+    }
+    let hook=if cfg.alerts.is_empty() {""} else {"<p>The host also sends incident updates to its configured webhook.</p>"}
+    let add=if c.demo {"<p>Live notifications are disabled in the demo.</p>"}
+        else if ids.is_empty() {anchor(link(c,"accounts"),"Connect a chat account or webhook →")} else {
+            let control="<label>Notify this account${dropdown("account",ids,ids[0])}</label>"
+            alert_preferences(c,control,["incidents"],"all","Enable notifications")
+        }
+    let history=""
+    for d in alert_history(c.project,15)? {
+        let event=d.transition.replace("_"," ")
         history.push("""
-            <tr><td>#${d.incident_id}</td><td>${esc(d.account)}</td><td>${esc(d.transition)}</td>
+            <tr><td>${alert_subject(d)}<br><small>${esc(event)}</small></td><td>${esc(d.account)}</td>
             <td>${badge(d.state)}<br><small>${esc(d.note)}</small></td><td>${ago(c.t,d.created_ms)}</td></tr>
             """)
     }
-    let recent = table("Incident|Account|Change|Delivery|When",history,"No notifications in this project yet.")
-    let channels = box("Notify a channel","$destinations<div class=\"pad stack\">$hook$add</div>")
+    let recent=table("Update|Channel|Delivery|When",history,"No notifications in this project yet.")
+    let channels=box("Notify a channel","$rows<div class=\"pad stack\">$hook$add<p>Social alerts contain local IDs and counts. Message text and credentials stay on the collector.</p></div>")
     "<div class=\"columns\">$channels${box("Recent notifications",recent)}</div>"
 }
 

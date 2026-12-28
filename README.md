@@ -388,6 +388,29 @@ The [multiwindow burn-rate approach](https://sre.google/workbook/alerting-on-slo
 
 Use `ekg alerts add --project shop --account ops --priority critical --confirm` to restrict an alert route. Other choices are `warning`, `general` for monitors and rules, and `all` (the default). Recovery goes to the routes that received the opening or escalation.
 
+### Get social notifications
+
+Open **Uptime & alerts** and use a connected Slack, Discord, Telegram or webhook account. Keep a separate channel for sensitive operational messages. Confirm the destination and selected topics before enabling delivery.
+
+```sh
+ekg alerts list --project shop
+ekg alerts add --project shop --account ops --topics incidents,publishing,auth,inbox --confirm
+ekg alerts history --project shop --account ops --topic publishing
+```
+
+A new route defaults to `incidents` only. Omitting `--topics` on an existing route keeps its subscriptions. An explicit list replaces them and cancels pending messages for removed topics. In-flight requests may already have reached the channel. The incident priority filter, silences and the optional `EKG_ALERT_WEBHOOK` apply to incidents only.
+
+| Topic | When a notification is queued |
+| --- | --- |
+| `incidents` | An eligible monitor, rule or SLO opens, escalates or recovers |
+| `publishing` | A delivery fails, becomes uncertain or leaves a thread paused after a confirmed send |
+| `auth` | A credential is rejected, expires or approaches a known expiry. Renewable grants use the refresh deadline with seven days of warning. Other grants use a one-day warning. Choose a different account to receive its notices. |
+| `inbox` | Each sync that discovers new replies or mentions produces one count and a link to the latest item. The initial import skips items older than 24 hours or without a timestamp. Subsequent syncs skip known timestamps older than 24 hours. |
+
+Social webhooks include `topic`, `event`, `project`, `subject` (the source account), `created_ms`, `tool` and `url`. Depending on the topic they include local post, thread or inbox IDs, a count or an expiry time. Configure `EKG_ORIGIN` to include links. Post copy, reply text, author names, provider responses and credentials stay out of these notifications. Incident webhooks keep their existing `event` and `incident` fields.
+
+Inspect `ekg alerts history` for failed or uncertain deliveries. Webhooks receive a stable `Idempotency-Key` on retry. Check the destination before retrying a post when the outcome is uncertain.
+
 ## Inspect infrastructure
 
 ```sh

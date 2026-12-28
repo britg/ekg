@@ -1,0 +1,139 @@
+namespace ekg
+
+priv fn alert_fixture(t:i64) -> Settings {
+    let cfg=Settings {origin:"https://collector.example",accounts:demo_accounts()}
+    cfg.accounts.push(Account {id:"ops",network:"webhook",base:"https://ops.example/alerts",secret:"key-only"})
+    cfg.accounts.push(Account {id:"delayed",network:"webhook",base:"https://ops.example/retry"})
+    cfg.accounts.push(Account {id:"studio",network:"x",secret:"hidden-access",renewable:true,expires_ms:t+MINUTE,refresh_expires_ms:t+3*DAY})
+    cfg
+}
+
+priv layer SocialAlerts:Transport {
+    fn send(req:Outgoing) -> Reply {
+        let body=std.json.Value.parse_bytes(req.payload) ?? .Null
+        let raw=body.encode()
+        assert !raw.contains("key-only") && !raw.contains("hidden-access") && !raw.contains("private-text")
+        assert !raw.contains("private-name") && !raw.contains("provider-body") && !raw.contains("remote-secret")
+        if req.address=="https://ops.example/retry" {return Reply {status:429,retry_after:87}}
+        assert req.address=="https://ops.example/alerts" && req.headers.contains("Authorization: Bearer key-only")
+        assert get(body,"project")=="shop" && get(body,"url").starts_with("https://collector.example/")
+        let topic=get(body,"topic")
+        assert names("inbox publishing auth").contains(topic)
+        if topic=="inbox" {assert integer(body,"total",0)==2 && integer(body,"inbox_id",0)>0}
+        if topic=="publishing" {
+            assert integer(body,"post_id",0)>0 && integer(body,"thread_id",0)>0
+            assert get(body,"tool").starts_with("ekg_")
+        }
+        return Reply {status:204}
+    }
+}
+
+test "subscriptions require consent, preserve incident defaults and never broaden existing routes on migration" {
+    provide {std.sys.Host,sql.sqlite.Memory,SocialAlerts} {
+        migrate()?
+        let cfg=alert_fixture(100)
+        let old=add_alert_route(cfg,"shop","ops",100)?
+        assert old.topics.len()==1 && old.topics.contains("incidents")
+        let _=sql"DELETE FROM alert_topics WHERE route_id=${old.id}".exec()?
+        let topics=std.json.Value.parse(r#"["publishing","auth"]"#)?
+        let social=add_alert_route(cfg,"shop","delayed",100,"critical",topics)?
+        let _=sql"DELETE FROM data_migrations WHERE name='alert-topics-v1'".exec()?
+        migrate()?
+        let updated=add_alert_route(cfg,"shop","delayed",200,"warning")?
+        assert updated.id==social.id && updated.topics.len()==2 && !updated.topics.contains("incidents")
+        assert updated.priority=="warning" && alert_routes("shop")?[1].topics.contains("incidents")
+        for invalid in ["[]",r#"["typo"]"#,r#"["auth","auth"]"#,"[7]"] {
+            let bad=std.json.Value.parse(invalid)?
+            let result:Option<AlertRoute> = try add_alert_route(cfg,"shop","ops",300,"",bad)
+            assert result.is_none()
+        }
+        let change=std.json.Value.parse(r#"{"project":"shop","account":"ops","topics":["inbox"],"confirm":false}"#)?
+        assert !run_command(cfg,"alert_route_add",change,false).ok
+        assert alert_routes("shop")?[1].topics.contains("incidents")
+        sql.tx_write({mut tx => transition(tx,"shop","outage","down",true,410,false)?})?
+        assert alert_history("shop",5,"incidents")?.len()==1 && alert_history("shop",5)?[0].account=="ops"
+        let _=add_alert_route(cfg,"shop","ops",500,"",topics)?
+        assert alert_history("shop",5)?[0].state=="cancelled" && !route_notice(cfg,700)?
+    }
+}
+
+test "thread uncertainty, pause and failure each notify once without post content or provider response" {
+    provide {std.sys.Host,sql.sqlite.Memory,SocialAlerts} {
+        migrate()?
+        let t=now()
+        let cfg=alert_fixture(t)
+        let _=add_alert_route(cfg,"shop","ops",t,"",std.json.Value.parse(r#"["publishing"]"#)?)?
+        let row=thread_fixture(cfg,"shop","orbit-social",t)?
+        let _=publish_thread(cfg,"shop",thread_choice(row),t)?
+        let root=claim_post(t)? ?? fail Invalid {reason:"missing root"}
+        complete(cfg,root,uncertain("provider-body"),t)?
+        complete(cfg,root,uncertain("provider-body"),t+1)?
+        assert alert_history("shop",50)?.len()==1 && alert_history("another",10)?.is_empty()
+        assert social_delivery(cfg,t+2)? && !social_delivery(cfg,t+3)?
+        let d=alert_history("shop",5)?[0]
+        assert d.state=="sent" && d.transition=="post_uncertain" && d.thread_id==row.id
+        assert social_message(d).contains("ekg_post_reconcile")
+        let receipt=std.json.Value.parse(r#"{"state":"sent","remote_id":"at://did:plc:k/app.bsky.feed.post/root","cid":"cid"}"#)?
+        let _=reconcile(cfg,"shop",root.id,receipt,t+10)?
+        assert social_delivery(cfg,t+11)?
+        assert alert_history("shop",5)?[0].transition=="thread_paused"
+        let _=publish_thread(cfg,"shop",thread_choice(thread_get("shop",row.id)?.thread),t+20)?
+        let second=claim_post(t+21)? ?? fail Invalid {reason:"missing second"}
+        complete(cfg,second,failed("provider-body"),t+21)?
+        assert social_delivery(cfg,t+22)?
+        let events=alert_history("shop",5,"publishing","ops")?
+        assert events.len()==3 && events[0].transition=="post_failed" && !std.json.encode(events).contains("provider-body")
+        assert alert_history("shop",5,"auth","ops")?.is_empty()
+    }
+}
+
+test "new inbox items share one private notice per sync, retries respect backoff and changing topics cancels pending delivery" {
+    provide {std.sys.Host,sql.sqlite.Memory,SocialAlerts} {
+        migrate()?
+        let t=now()
+        let cfg=alert_fixture(t)
+        let topics=std.json.Value.parse(r#"["inbox"]"#)?
+        let _=add_alert_route(cfg,"shop","ops",t,"",topics)?
+        let _=add_alert_route(cfg,"shop","delayed",t,"",topics)?
+        let src=FeedSource {profile:cfg.accounts[0].clone()}
+        let rows:Vec<Comment> = [Comment {remote_id:"remote-secret",author:"private-name",body:"private-text",created_ms:t-50},
+            Comment {remote_id:"two",created_ms:t-100},Comment {remote_id:"old",created_ms:t-2*DAY},Comment {remote_id:"unknown"}]
+        sql.tx_write({mut tx =>
+            assert insert_comments(mut tx,"shop",src,rows,t,t-10*DAY,true)?==4
+            assert insert_comments(mut tx,"shop",src,rows,t+10,t-10*DAY)?==0
+        })?
+        assert social_delivery(cfg,t)? && social_delivery(cfg,t)? && !social_delivery(cfg,t+86000)?
+        let receipts=alert_history("shop",10,"inbox")?
+        assert receipts.len()==2 && receipts[0].total==2 && receipts[0].inbox_id>0
+        let retry=alert_history("shop",10,"inbox","delayed")?[0]
+        assert retry.state=="pending" && retry.attempts==1 && retry.next_ms==t+87000
+        let _=add_alert_route(cfg,"shop","delayed",t+100,"",std.json.Value.parse(r#"["auth"]"#)?)?
+        assert !social_delivery(cfg,t+90000)? && alert_history("shop",5,"inbox","delayed")?[0].state=="cancelled"
+    }
+}
+
+test "auth alerts use refresh expiry for renewable grants, suppress repeats and invalidate stale notices" {
+    provide {std.sys.Host,sql.sqlite.Memory,SocialAlerts} {
+        migrate()?
+        let t=now()
+        let cfg=alert_fixture(t)
+        let _=add_alert_route(cfg,"shop","ops",t,"",std.json.Value.parse(r#"["auth"]"#)?)?
+        grant_warnings(cfg,t)?
+        grant_warnings(cfg,t+MINUTE)?
+        assert alert_history("shop",5)?.len()==1 && social_delivery(cfg,t+MINUTE)?
+        let first=alert_history("shop",5)?[0]
+        assert first.transition=="grant_expiring" && first.deadline_ms==t+3*DAY
+        grant_warnings(cfg,t+4*DAY)?
+        assert social_delivery(cfg,t+4*DAY)? && alert_history("shop",1)?[0].transition=="grant_expired"
+        mark_expired("shop","studio",t+4*DAY+1)?
+        mark_expired("shop","studio",t+4*DAY+2)?
+        assert alert_history("shop",10)?.len()==3
+        reset_credential("studio")?
+        assert !social_delivery(cfg,t+5*DAY)? && alert_history("shop",1)?[0].state=="cancelled"
+        mark_expired("shop","studio",t+6*DAY)?
+        assert social_delivery(cfg,t+6*DAY)?
+        assert alert_history("shop",1)?[0].transition=="grant_rejected"
+        mark_expired("shop","ops",t+7*DAY)?
+        assert !social_delivery(cfg,t+7*DAY)?
+    }
+}
