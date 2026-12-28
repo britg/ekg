@@ -68,11 +68,13 @@ For the next step, inspect `next` in `ekg_setup_status` or `ekg_diagnose`. These
 | Profile | Intended work |
 | --- | --- |
 | `setup` | Instrument a project, connect selected accounts and verify the first observations |
-| `pulse` | Read the current evidence of life and investigate a trace |
+| `pulse` | Follow a delivered launch from clicks to a failed request and trace |
 | `observe` | Inspect and manage telemetry, AI usage, product journeys, releases, dashboards, SLOs, uptime and incidents |
 | `social` | Manage accounts, publishing, analytics, campaigns and the inbox |
 | `drafts` | Inspect and preview. The only writes are creating private drafts |
 | `all` | The full catalog, the default on `/mcp` and stdio |
+
+`pulse` and `observe` show launch summaries only after a delivery. They omit draft bodies, reserved links and inbox conversations. To check access after an unknown-tool error, ask `ekg_find_tool` for the exact name, such as `{"q":"ekg_launch_get"}`. It gives the required profile or role without running the tool.
 
 A profile leaves the underlying credential unchanged. Use a reader key or `--read-only` for inspection. Anyone with an owner key can switch to another endpoint. A local agent with shell access can use the CLI.
 
