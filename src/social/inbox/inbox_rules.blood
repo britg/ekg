@@ -4,13 +4,33 @@ namespace ekg
 // Pure helpers are designed to be shared with saved reply draft rules (#14).
 // Preview never writes rules, drafts, outbox rows or inbox state, and never
 // performs outbound network requests.
+//
+// Word matching:
+// - Splits text into tokens of Unicode alphanumeric characters
+//   (`std.text.is_alphanumeric`, Unicode 18.0.0) with combining marks attached
+//   to a preceding word character.
+// - Punctuation, whitespace, symbols and underscores (`_`) separate words.
+// - A single word-internal apostrophe (`'` U+0027 or `’` U+2019 flanked on
+//   both sides by word characters) stays inside the token and normalizes to
+//   ASCII `'`; leading/trailing apostrophes act as punctuation separators.
+// - Applies locale-independent 1:1 Unicode simple case folding
+//   (`fold_char(lower_char(c))`), matching e.g. CAFÉ/café, ÜBER/über,
+//   ПРИВЕТ/привет, Σ/σ/ς, STRAẞE/straße and İstanbul/istanbul.
+// - Limitations: no locale-specific casing (Turkish I/ı do not fold together),
+//   no multi-character full case folding (ß does not match ss), no NFC/NFD
+//   normalization or diacritic stripping (precomposed é does not match e+U+0301
+//   or e), no stemming/possessive stripping (downloads or download's does not
+//   match download), and no dictionary word segmentation for unspaced scripts.
 
 priv const INBOX_RULE_MAX_KEYWORDS: u64 = 20
 priv const INBOX_RULE_MAX_KEYWORD_BYTES: u64 = 128
 priv const INBOX_RULE_MAX_REPLY_BYTES: u64 = 8192
+priv const INBOX_RULE_BLUESKY_MAX_BYTES: u64 = 3000
 priv const INBOX_RULE_DEFAULT_MAX_AGE_HOURS: i64 = 24
 priv const INBOX_RULE_MAX_AGE_HOURS: i64 = 720
 priv const INBOX_RULE_PREVIEW_SCAN_LIMIT: i64 = 1000
+priv const INBOX_RULE_HISTORY_LIMIT: i64 = 2000
+priv const INBOX_RULE_MAX_RESPONSE_BYTES: u64 = 200_000
 
 priv struct KeywordRuleSpec {
     keywords: Vec<str>,
@@ -25,6 +45,37 @@ priv struct InboxRuleDecision {
     matched_keywords: Vec<str>,
     reasons: Vec<str>,
     reason_summary: str,
+}
+
+priv struct InboxRuleOwnerEvidence {
+    verified: bool,
+    state: str,
+    salt_usable: bool,
+    self_key: str,
+    warning: str,
+}
+
+priv struct InboxRuleAuthorCheck {
+    author_state: str,
+    author_key: str,
+    reason: str,
+}
+
+priv struct InboxRuleSnapshot {
+    account_id: str,
+    network: str,
+    platform: str,
+    tracked: Option<Tracked>,
+    connected_acct: Option<Account>,
+    meta_acct: Option<Account>,
+    disabled: bool,
+    owner: InboxRuleOwnerEvidence,
+    total_in_scope: i64,
+    rows: Vec<InboxRuleScanRow>,
+    answered_ids: Set<i64>,
+    answered_remotes: Set<str>,
+    answered_history: Vec<InboxRuleAnsweredRow>,
+    history_truncated: bool,
 }
 
 @derive(std.Json)
@@ -44,14 +95,17 @@ priv struct InboxRuleScope {
 @derive(std.Json)
 priv struct InboxRuleCapability {
     connected: bool,
+    disabled: bool,
     profile_inbox: bool,
     post_inbox: bool,
     can_reply: bool,
     can_draft: bool,
     can_publish: bool,
+    has_credentials: bool,
     read_only: bool,
     expired: bool,
     owner_verified: bool,
+    owner_identity_state: str,
     reasons: Vec<str>,
     warnings: Vec<str>,
 }
@@ -105,6 +159,7 @@ priv struct InboxRulePreviewItem {
     reasons: Vec<str>,
     reason_summary: str,
     author_state: str,
+    nested: bool,
     author_comments: i64,
     repeat_author: bool,
     already_answered: bool,
@@ -122,8 +177,10 @@ priv struct InboxRulePreview {
     counts: InboxRuleCounts,
     skip_reasons: Vec<ReasonCount>,
     scan_truncated: bool,
+    history_truncated: bool,
     items_returned: u64,
     items_truncated: bool,
+    byte_truncated: bool,
     items: Vec<InboxRulePreviewItem>,
     note: str,
 }
@@ -138,48 +195,114 @@ priv struct ParentIdRow {
     parent_id: str,
 }
 
+@derive(sql.Row)
+priv struct NetworkPlatformRow {
+    network: str,
+    platform: str,
+}
+
+@derive(sql.Row)
+priv struct InboxRuleScanRow {
+    id: i64,
+    project: str,
+    account: str,
+    network: str,
+    platform: str,
+    track_id: i64,
+    remote_id: str,
+    root_id: str,
+    parent_id: str,
+    kind: str,
+    author: str,
+    body: str,
+    url: str,
+    campaign: str,
+    state: str,
+    created_ms: i64,
+    imported_ms: i64,
+    author_key: str,
+    identity_kind: str,
+    author_is_nested: i64,
+    track_active: i64,
+    track_remote_id: str,
+}
+
+@derive(sql.Row)
+priv struct InboxRuleAnsweredRow {
+    id: i64,
+    body: str,
+    author_key: str,
+}
+
 priv fn inbox_rule_push_unique(mut list: Vec<str>, code: str) {
     if !code.is_empty() && !list.contains(code) {
         list.push(code.clone())
     }
 }
 
+priv fn inbox_rule_is_combining_mark(c: std.text.Char) -> bool {
+    (c >= 0x0300u32 && c <= 0x036Fu32) ||
+    (c >= 0x0483u32 && c <= 0x0489u32) ||
+    (c >= 0x0591u32 && c <= 0x05BDu32) ||
+    c == 0x05BFu32 || c == 0x05C1u32 || c == 0x05C2u32 || c == 0x05C4u32 || c == 0x05C5u32 || c == 0x05C7u32 ||
+    (c >= 0x0610u32 && c <= 0x061Au32) ||
+    (c >= 0x064Bu32 && c <= 0x065Fu32) ||
+    c == 0x0670u32 ||
+    (c >= 0x06D6u32 && c <= 0x06DCu32) ||
+    (c >= 0x06DFu32 && c <= 0x06E4u32) ||
+    c == 0x06E7u32 || c == 0x06E8u32 ||
+    (c >= 0x06EAu32 && c <= 0x06EDu32) ||
+    (c >= 0x0900u32 && c <= 0x0903u32) ||
+    (c >= 0x093Au32 && c <= 0x094Fu32) ||
+    (c >= 0x0951u32 && c <= 0x0957u32) ||
+    (c >= 0x0962u32 && c <= 0x0963u32) ||
+    (c >= 0x0E31u32 && c <= 0x0E3Au32) ||
+    (c >= 0x0E47u32 && c <= 0x0E4Eu32) ||
+    (c >= 0x1AB0u32 && c <= 0x1AFFu32) ||
+    (c >= 0x1DC0u32 && c <= 0x1DFFu32) ||
+    (c >= 0x20D0u32 && c <= 0x20FFu32) ||
+    (c >= 0xFE20u32 && c <= 0xFE2Fu32)
+}
+
 priv fn inbox_rule_is_word_char(c: std.text.Char) -> bool {
-    if c < 128u32 {
-        return (c >= 97u32 && c <= 122u32) || (c >= 65u32 && c <= 90u32) ||
-            (c >= 48u32 && c <= 57u32) || c == 95u32
-    }
-    if std.text.is_whitespace(c) || bsky_is_punctuation(c) || bsky_is_tag_break(c) { return false }
-    if c <= 0x00BFu32 || c == 0x00D7u32 || c == 0x00F7u32 { return false }
-    if c >= 0x2000u32 && c <= 0x2BFFu32 { return false }
-    if c >= 0x3000u32 && c <= 0x303Fu32 { return false }
-    if c >= 0xFE00u32 && c <= 0xFE6Fu32 { return false }
-    if (c >= 0xFF00u32 && c <= 0xFF0Fu32) || (c >= 0xFF1Au32 && c <= 0xFF20u32) ||
-       (c >= 0xFF3Bu32 && c <= 0xFF40u32) || (c >= 0xFF5Bu32 && c <= 0xFF65u32) { return false }
-    if c >= 0x1F000u32 { return false }
-    true
+    std.text.is_alphanumeric(c)
+}
+
+priv fn inbox_rule_is_apostrophe(c: std.text.Char) -> bool {
+    c == 0x0027u32 || c == 0x2019u32
+}
+
+priv fn inbox_rule_fold_char(c: std.text.Char) -> std.text.Char {
+    std.text.fold_char(std.text.lower_char(c))
 }
 
 priv fn inbox_rule_tokens(text: str) -> Vec<str> {
     let tokens: Vec<str> = []
+    let current = ""
     let pos: u64 = 0
-    let start: u64 = 0
-    let in_word = false
     while pos < text.len() {
         let d = std.text.decode_char(text, pos)
+        let next_pos = pos + d.len
         if inbox_rule_is_word_char(d.c) {
-            if !in_word {
-                start = pos
-                in_word = true
+            std.text.push_char(mut current, inbox_rule_fold_char(d.c))
+        } else if !current.is_empty() && inbox_rule_is_combining_mark(d.c) {
+            std.text.push_char(mut current, d.c)
+        } else if !current.is_empty() && inbox_rule_is_apostrophe(d.c) && next_pos < text.len() {
+            let peek = std.text.decode_char(text, next_pos)
+            if inbox_rule_is_word_char(peek.c) {
+                current.push("'")
+            } else {
+                tokens.push(current)
+                current = ""
             }
-        } else if in_word {
-            tokens.push(lower(text[start..pos].clone()))
-            in_word = false
+        } else if !current.is_empty() {
+            tokens.push(current)
+            current = ""
         }
-        pos += d.len
+        pos = next_pos
     }
-    if in_word {
-        tokens.push(lower(text[start..text.len()].clone()))
+    if !current.is_empty() {
+        tokens.push(current)
     }
     tokens
 }
@@ -249,105 +372,254 @@ priv fn inbox_rule_match_keywords(body: str, keywords: [str], patterns: [Vec<str
     matched
 }
 
-priv fn inbox_rule_reply_limit(a: Account) -> u64 {
-    if social_comment_supported(a.network) {
-        return social_comment_limit(a.network)
+priv fn inbox_rule_reply_limit(network: str, platform: str) -> u64 {
+    if social_comment_supported(network) {
+        return social_comment_limit(network)
     }
-    let network = if a.network == "upload-post" { bridge_platform(a) } else { a.network.clone() }
-    match network {
-        "x" => 280
-        "bluesky" => 300
-        "mastodon" | "threads" => 500
-        "instagram" => 2200
-        "linkedin" => 3000
-        _ => INBOX_RULE_MAX_REPLY_BYTES
-    }
+    let effective = if !platform.is_empty() { platform } else { network }
+    scheduled_edit_suggested_limit(effective, false)
 }
 
-priv fn inbox_rule_check_reply_text(acct: Option<Account>, raw_text: str) -> InboxRuleReplyPreview fails { Invalid } {
+priv fn inbox_rule_normalize_reply_text(raw_text: str) -> str fails { Invalid } {
     if raw_text.contains("\u{0}") {
         fail Invalid { reason: "Reply text must not include NUL bytes" }
     }
-    let trimmed = raw_text.trim()
-    if trimmed.is_empty() || raw_text.len() > INBOX_RULE_MAX_REPLY_BYTES {
+    if raw_text.len() > INBOX_RULE_MAX_REPLY_BYTES {
         fail Invalid { reason: "Reply text must be plain text from 1 to $INBOX_RULE_MAX_REPLY_BYTES bytes" }
     }
-    let warnings: Vec<str> = []
-    let valid = true
-    let suggested_limit: u64 = INBOX_RULE_MAX_REPLY_BYTES
-    let characters = std.text.grapheme_count(trimmed)
-    if acct is .Some(a) {
-        let network = if a.network == "upload-post" { bridge_platform(a) } else { a.network.clone() }
-        characters = publish_count(network, trimmed)
-        suggested_limit = inbox_rule_reply_limit(a)
-        if social_comment_supported(a.network) {
-            let hard_limit = social_comment_limit(a.network)
-            if std.text.grapheme_count(trimmed) > hard_limit || trimmed.len() > hard_limit * 4 {
-                valid = false
-                warnings.push("Reply exceeds the ${a.network} comment limit of $hard_limit characters.")
-            }
-        } else if suggested_limit > 0 && characters > suggested_limit {
-            warnings.push("Reply exceeds the typical $suggested_limit character limit for $network.")
-        }
+    let normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n").trim()
+    if normalized.is_empty() {
+        fail Invalid { reason: "Reply text must be plain text from 1 to $INBOX_RULE_MAX_REPLY_BYTES bytes" }
     }
-    InboxRuleReplyPreview { text: raw_text.clone(), characters, suggested_limit, valid, warnings }
+    normalized
 }
 
-priv fn inbox_rule_account_capability(acct: Option<Account>, tracked: Option<Tracked>, owner_verified: bool) -> InboxRuleCapability {
+priv fn inbox_rule_check_reply_text(network: str, platform: str, raw_text: str) -> InboxRuleReplyPreview fails { Invalid } {
+    let normalized = inbox_rule_normalize_reply_text(raw_text)?
+    let effective = if !platform.is_empty() { platform } else { network }
+    let warnings: Vec<str> = []
+    let valid = true
+    let characters = if !effective.is_empty() {
+        publish_count(effective, normalized)
+    } else {
+        std.text.grapheme_count(normalized)
+    }
+    let suggested_limit = inbox_rule_reply_limit(network, platform)
+    if social_comment_supported(network) {
+        let probe = Account { id: "preview", network: network.clone() }
+        let checked = try validate_first_comment_text(probe, normalized)
+        if checked is .Err(Invalid { reason }) {
+            valid = false
+            warnings.push(reason)
+        }
+    } else {
+        if suggested_limit > 0 && characters > suggested_limit {
+            warnings.push("Over the typical $suggested_limit character limit. Check this account's limits.")
+        }
+        if effective == "bluesky" && normalized.len() > INBOX_RULE_BLUESKY_MAX_BYTES {
+            valid = false
+            warnings.push("Reply exceeds Bluesky's $INBOX_RULE_BLUESKY_MAX_BYTES-byte record limit.")
+        }
+    }
+    InboxRuleReplyPreview { text: normalized, characters, suggested_limit, valid, warnings }
+}
+
+priv fn inbox_rule_token_expired(a: Account, t: i64) -> bool {
+    a.expired || (a.expires_ms > 0 && a.expires_ms <= t &&
+        (!a.renewable || (a.refresh_expires_ms > 0 && a.refresh_expires_ms <= t)))
+}
+
+priv fn inbox_rule_account_identity_conflict(a: Account) -> bool {
+    let platform = inbox_actor_platform(a)
+    if platform.is_empty() { return false }
+    if a.network == "upload-post" { return false }
+    if a.network == "linkedin" {
+        let sub = inbox_safe_token(a.subject_id, 64)
+        if !a.subject_id.is_empty() && !linkedin_valid_person_id(sub) { return true }
+        if !sub.is_empty() && a.actor.starts_with("urn:li:person:") && a.actor != "urn:li:person:$sub" {
+            return true
+        }
+        return false
+    }
+    if !a.subject_id.is_empty() {
+        let norm_sub = inbox_normalize_author_id(platform, a.subject_id)
+        if norm_sub.is_empty() { return true }
+        if names("youtube bluesky x instagram facebook threads").contains(platform) {
+            let norm_act = inbox_normalize_author_id(platform, a.actor)
+            if !norm_act.is_empty() && norm_sub != norm_act { return true }
+        }
+    }
+    false
+}
+
+priv fn inbox_rule_owner_evidence(project: str, connected_acct: Option<Account>, salt: Option<InboxAuthorSalt>) -> InboxRuleOwnerEvidence {
+    let .Some(a) = connected_acct else {
+        let stored_self = if salt is .Some(s) { s.self_key.clone() } else { "" }
+        return InboxRuleOwnerEvidence {
+            verified: false, state: "disconnected", salt_usable: salt.is_some(), self_key: stored_self, warning: "",
+        }
+    }
+    if inbox_rule_account_identity_conflict(a) {
+        return InboxRuleOwnerEvidence {
+            verified: false, state: "conflicting", salt_usable: false, self_key: "",
+            warning: "Connected account credentials conflict with the configured profile identity. Reconnect and re-sync the inbox before enabling a rule.",
+        }
+    }
+    let .Some(s) = salt else {
+        return InboxRuleOwnerEvidence {
+            verified: false, state: "unverified", salt_usable: false, self_key: "",
+            warning: "Account owner identity is not verified yet. Run an authenticated inbox sync so self-comments can be recognized.",
+        }
+    }
+    let binding = launch_binding(a)
+    if s.binding != binding {
+        return InboxRuleOwnerEvidence {
+            verified: false, state: "conflicting", salt_usable: false, self_key: "",
+            warning: "Stored inbox author identity belongs to a different account configuration. Run an authenticated inbox sync to refresh owner identity.",
+        }
+    }
+    if s.self_key.is_empty() {
+        return InboxRuleOwnerEvidence {
+            verified: false, state: "unverified", salt_usable: true, self_key: "",
+            warning: "Account owner identity is not verified yet. Run an authenticated inbox sync so self-comments can be recognized.",
+        }
+    }
+    let canonical = inbox_account_canonical_id(a)
+    if !canonical.is_empty() {
+        let expected = inbox_opaque_key(project, a, s.salt, canonical)
+        if expected != s.self_key {
+            return InboxRuleOwnerEvidence {
+                verified: false, state: "conflicting", salt_usable: false, self_key: "",
+                warning: "Stored owner identity conflicts with the current account credentials. Run an authenticated inbox sync to refresh owner identity.",
+            }
+        }
+    }
+    InboxRuleOwnerEvidence {
+        verified: true, state: "verified", salt_usable: true, self_key: s.self_key.clone(), warning: "",
+    }
+}
+
+priv fn inbox_rule_platform_restrictions(
+    meta: Option<Account>,
+    network: str,
+    platform: str,
+    tracked: Option<Tracked>,
+    mut reasons: Vec<str>,
+    mut warnings: Vec<str>,
+) -> (bool, bool, bool, bool) {
+    if meta is .Some(a) {
+        let profile_inbox = listens(a, false)
+        let post_inbox = listens(a, true)
+        let can_draft = draft_capable(a)
+        let platform_can_reply = reply_capable(a)
+        if !platform_can_reply {
+            warnings.push("Open conversations on ${post_platform(a)} to reply. This account cannot send inbox replies in ekg.")
+        }
+        if tracked.is_some() && !post_inbox {
+            platform_can_reply = false
+            warnings.push("This profile does not support tracked-post comments.")
+        }
+        if social_comment_supported(a.network) {
+            let check = try social_comment_account_check(a)
+            if check is .Err(Invalid { reason }) {
+                platform_can_reply = false
+                warnings.push(reason)
+            }
+        }
+        if !platform_can_reply {
+            inbox_rule_push_unique(mut reasons, "account_cannot_reply")
+        }
+        return (profile_inbox, post_inbox, can_draft, platform_can_reply)
+    }
+    if network.is_empty() { return (false, false, false, false) }
+    let channel = if network == "upload-post" { platform.clone() } else { "" }
+    let probe = Account { id: "preview", network: network.clone(), channel }
+    let profile_inbox = listens(probe, false)
+    let post_inbox = listens(probe, true)
+    let can_draft = draft_capable(probe)
+    let platform_can_reply = reply_capable(probe)
+    let display = if !platform.is_empty() { platform } else { network }
+    if !platform_can_reply {
+        warnings.push("Open conversations on $display to reply. This account cannot send inbox replies in ekg.")
+    }
+    if tracked.is_some() && !post_inbox {
+        platform_can_reply = false
+        warnings.push("This profile does not support tracked-post comments.")
+    }
+    if !platform_can_reply {
+        inbox_rule_push_unique(mut reasons, "account_cannot_reply")
+    }
+    (profile_inbox, post_inbox, can_draft, platform_can_reply)
+}
+
+priv fn inbox_rule_account_capability(
+    connected_acct: Option<Account>,
+    meta_acct: Option<Account>,
+    disabled: bool,
+    network: str,
+    platform: str,
+    tracked: Option<Tracked>,
+    owner: InboxRuleOwnerEvidence,
+    t: i64,
+) -> InboxRuleCapability {
     let reasons: Vec<str> = []
     let warnings: Vec<str> = []
     if tracked is .Some(tp) && tp.active == 0 {
         inbox_rule_push_unique(mut reasons, "tracking_inactive")
         warnings.push("Tracking is stopped for post #${tp.id}. Resume tracking before enabling a rule.")
     }
-    let .Some(a) = acct else {
+    let (profile_inbox, post_inbox, can_draft, platform_can_reply) = inbox_rule_platform_restrictions(
+        meta_acct, network, platform, tracked, mut reasons, mut warnings,
+    )
+    let .Some(a) = connected_acct else {
         inbox_rule_push_unique(mut reasons, "account_disconnected")
-        warnings.push("Account is disconnected or its network changed. Reconnect before enabling a rule.")
+        if disabled {
+            warnings.push("Account is disabled. Reconnect before enabling a rule.")
+        } else {
+            warnings.push("Account is disconnected or its network changed. Reconnect before enabling a rule.")
+        }
         return InboxRuleCapability {
-            connected: false, profile_inbox: false, post_inbox: false, can_reply: false,
-            can_draft: false, can_publish: false, read_only: false, expired: false,
-            owner_verified: false, reasons, warnings,
+            connected: false, disabled, profile_inbox, post_inbox, can_reply: false,
+            can_draft, can_publish: false, has_credentials: false, read_only: false, expired: false,
+            owner_verified: false, owner_identity_state: owner.state.clone(), reasons, warnings,
         }
     }
-    let profile_inbox = listens(a, false)
-    let post_inbox = listens(a, true)
-    let can_draft = draft_capable(a)
-    let can_publish = publish_capable(a)
-    let reply_ok = reply_capable(a) && !a.expired && !a.read_only &&
-        member_comment_access(a) && facebook_comments(a)
-    if tracked.is_some() && !post_inbox {
-        reply_ok = false
-        warnings.push("This profile does not support tracked-post comments.")
-    }
-    if social_comment_supported(a.network) {
-        let check = try social_comment_account_check(a)
-        if check is .Err(Invalid { reason }) {
+    let expired = inbox_rule_token_expired(a, t)
+    let unauthorized = a.sync.status == 401 || a.sync.status == 403
+    let has_credentials = !a.secret.is_empty() && !expired && !unauthorized
+    let can_publish = publish_capable(a) && !expired && !unauthorized
+    let reply_ok = platform_can_reply && can_publish && member_comment_access(a) && facebook_comments(a)
+    if a.network == "facebook" {
+        let fb = try facebook_oauth_require_read(a)
+        if fb is .Err(Invalid { reason }) {
             reply_ok = false
-            warnings.push(reason)
+            if !warnings.contains(reason) { warnings.push(reason) }
         }
     }
-    if !reply_capable(a) {
-        warnings.push("Open conversations on ${post_platform(a)} to reply. This account cannot send inbox replies in ekg.")
-    } else if a.expired {
-        warnings.push(reconnect_hint(a))
-    } else if a.read_only {
-        warnings.push("This login is read-only. Reconnect with publishing access to reply.")
-    } else if !member_comment_access(a) {
-        warnings.push("Reconnect this LinkedIn member with publishing and comments access before replying.")
-    } else if !facebook_comments(a) {
-        warnings.push("Reconnect this Facebook Page with comment access before replying.")
-    } else if !can_publish {
-        warnings.push(publishing_hint(a))
+    if platform_can_reply {
+        if expired || unauthorized {
+            warnings.push(reconnect_hint(a))
+        } else if a.read_only {
+            warnings.push("This login is read-only. Reconnect with publishing access to reply.")
+        } else if !member_comment_access(a) {
+            warnings.push("Reconnect this LinkedIn member with publishing and comments access before replying.")
+        } else if !facebook_comments(a) {
+            warnings.push("Reconnect this Facebook Page with comment access before replying.")
+        } else if !can_publish {
+            warnings.push(publishing_hint(a))
+        }
     }
     if !reply_ok {
         inbox_rule_push_unique(mut reasons, "account_cannot_reply")
     }
-    if !owner_verified {
-        warnings.push("Account owner identity is not verified yet. Run an authenticated inbox sync so self-comments can be recognized.")
+    if !owner.verified {
+        inbox_rule_push_unique(mut reasons, "uncertain_account")
+        if !owner.warning.is_empty() { warnings.push(owner.warning.clone()) }
     }
     InboxRuleCapability {
-        connected: true, profile_inbox, post_inbox, can_reply: reply_ok, can_draft, can_publish,
-        read_only: a.read_only, expired: a.expired, owner_verified, reasons, warnings,
+        connected: true, disabled: false, profile_inbox, post_inbox, can_reply: reply_ok, can_draft, can_publish,
+        has_credentials, read_only: a.read_only, expired,
+        owner_verified: owner.verified, owner_identity_state: owner.state.clone(), reasons, warnings,
     }
 }
 
@@ -359,7 +631,7 @@ priv fn inbox_rule_reason_label(code: str) -> str {
         "missing_timestamp" => "missing publication timestamp"
         "archived" => "archived in local inbox"
         "already_answered" => "already answered by a reply or draft"
-        "repeat_author" => "repeat author already matched in preview"
+        "repeat_author" => "repeat author already matched or answered"
         "tracking_inactive" => "tracked post is no longer active"
         "invalid_reply_target" => "comment cannot be addressed for a reply"
         "reply_text_invalid" => "reply text exceeds account limits"
@@ -371,6 +643,66 @@ priv fn inbox_rule_reason_summary(reasons: Vec<str>) -> str {
     let labels: Vec<str> = []
     for code in reasons { labels.push(inbox_rule_reason_label(code)) }
     std.text.join(labels, ", ")
+}
+
+priv fn inbox_rule_scan_to_item(row: InboxRuleScanRow) -> InboxItem {
+    InboxItem {
+        id: row.id, project: row.project.clone(), account: row.account.clone(),
+        network: row.network.clone(), platform: row.platform.clone(), track_id: row.track_id,
+        remote_id: row.remote_id.clone(), root_id: row.root_id.clone(), parent_id: row.parent_id.clone(),
+        kind: row.kind.clone(), author: row.author.clone(), body: row.body.clone(), url: row.url.clone(),
+        campaign: row.campaign.clone(), state: row.state.clone(),
+        created_ms: row.created_ms, imported_ms: row.imported_ms,
+    }
+}
+
+priv fn inbox_rule_row_nested(row: InboxRuleScanRow) -> bool {
+    if row.author_is_nested >= 0 {
+        return row.author_is_nested != 0
+    }
+    if row.parent_id.is_empty() { return false }
+    if names("wordpress devto youtube linkedin instagram facebook").contains(row.platform) {
+        return true
+    }
+    if !row.track_remote_id.is_empty() && row.parent_id == row.track_remote_id { return false }
+    if !row.root_id.is_empty() && row.parent_id == row.root_id { return false }
+    true
+}
+
+priv fn inbox_rule_classify_author(
+    row: InboxRuleScanRow,
+    safe_author: str,
+    connected: bool,
+    owner: InboxRuleOwnerEvidence,
+) -> InboxRuleAuthorCheck {
+    if row.identity_kind == "unknown" {
+        return InboxRuleAuthorCheck { author_state: "unknown", author_key: "", reason: "unknown_author" }
+    }
+    if row.identity_kind.is_empty() {
+        if inbox_safe_token(safe_author, 256).is_empty() {
+            return InboxRuleAuthorCheck { author_state: "unknown", author_key: "", reason: "unknown_author" }
+        }
+        return InboxRuleAuthorCheck { author_state: "uncertain", author_key: "", reason: "uncertain_author" }
+    }
+    if row.identity_kind != "provider_id" || row.author_key.is_empty() {
+        return InboxRuleAuthorCheck { author_state: "uncertain", author_key: "", reason: "uncertain_author" }
+    }
+    if connected {
+        if !owner.verified || !owner.salt_usable || owner.self_key.is_empty() {
+            return InboxRuleAuthorCheck { author_state: "uncertain", author_key: "", reason: "uncertain_account" }
+        }
+        if row.author_key == owner.self_key {
+            return InboxRuleAuthorCheck { author_state: "self", author_key: "", reason: "self" }
+        }
+        return InboxRuleAuthorCheck { author_state: "known", author_key: row.author_key.clone(), reason: "" }
+    }
+    if !owner.salt_usable || owner.self_key.is_empty() {
+        return InboxRuleAuthorCheck { author_state: "uncertain", author_key: "", reason: "uncertain_account" }
+    }
+    if row.author_key == owner.self_key {
+        return InboxRuleAuthorCheck { author_state: "self", author_key: "", reason: "self" }
+    }
+    InboxRuleAuthorCheck { author_state: "known", author_key: row.author_key.clone(), reason: "" }
 }
 
 priv fn inbox_rule_target_valid(a: Account, row: InboxItem, reply_text: str) -> bool {
@@ -390,7 +722,9 @@ priv fn inbox_rule_eval_comment(
     row: InboxItem,
     spec: KeywordRuleSpec,
     t: i64,
-    elig: SuggestedReplyEligibility,
+    matched_keywords: Vec<str>,
+    author_reason: str,
+    is_nested: bool,
     cap: InboxRuleCapability,
     reply_valid: bool,
     target_valid: bool,
@@ -399,17 +733,11 @@ priv fn inbox_rule_eval_comment(
     author_already_matched: bool,
 ) -> InboxRuleDecision {
     let reasons: Vec<str> = []
-    let matched: Vec<str> = []
-    let keyword_matched = false
+    let keyword_matched = !matched_keywords.is_empty()
     if row.body.trim().is_empty() {
         inbox_rule_push_unique(mut reasons, "empty_body")
-    } else {
-        matched = inbox_rule_match_keywords(row.body, spec.keywords.view_of(), spec.patterns.view_of())
-        if matched.is_empty() {
-            inbox_rule_push_unique(mut reasons, "no_keyword_match")
-        } else {
-            keyword_matched = true
-        }
+    } else if !keyword_matched {
+        inbox_rule_push_unique(mut reasons, "no_keyword_match")
     }
     for code in cap.reasons {
         inbox_rule_push_unique(mut reasons, code)
@@ -420,8 +748,11 @@ priv fn inbox_rule_eval_comment(
     if !reply_valid {
         inbox_rule_push_unique(mut reasons, "reply_text_invalid")
     }
-    for code in elig.reasons {
-        inbox_rule_push_unique(mut reasons, code)
+    if !author_reason.is_empty() {
+        inbox_rule_push_unique(mut reasons, author_reason)
+    }
+    if is_nested {
+        inbox_rule_push_unique(mut reasons, "nested")
     }
     if cap.can_reply && reply_valid && !target_valid {
         inbox_rule_push_unique(mut reasons, "invalid_reply_target")
@@ -443,7 +774,7 @@ priv fn inbox_rule_eval_comment(
     }
     let qualifies = reasons.is_empty()
     let reason_summary = if qualifies { "qualifies for suggested reply" } else { inbox_rule_reason_summary(reasons) }
-    InboxRuleDecision { qualifies, keyword_matched, matched_keywords: matched, reasons, reason_summary }
+    InboxRuleDecision { qualifies, keyword_matched, matched_keywords: matched_keywords.clone(), reasons, reason_summary }
 }
 
 priv fn inbox_rule_only_scope_blockers(reasons: [str]) -> bool {
@@ -456,56 +787,259 @@ priv fn inbox_rule_only_scope_blockers(reasons: [str]) -> bool {
     true
 }
 
-priv fn inbox_rule_answered_sets(tx: sql.Tx, project: str, account_id: str) -> (Set<i64>, Set<str>)
-    needs { sql.Db } fails { sql.Error } {
-    let by_id = Set.new<i64>()
-    let by_remote = Set.new<str>()
-    let posts = tx.query_as<PostMediaRow>(sql"""
-        SELECT media FROM posts
-        WHERE project=$project AND target=$account_id
-          AND state NOT IN ('cancelled','failed')
-          AND (instr(media,'"inbox_id":')>0 OR instr(media,'"parent_required":true')>0)
+priv fn inbox_rule_load_account(tx: sql.Tx, cfg: Settings, project: str, account_id: str)
+    -> (Option<Account>, Option<Account>, bool) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if account(cfg, project, account_id) is .Some(host) {
+        if !cfg.demo {
+            let blocked = tx.scalar_opt<i64>(sql"""
+                SELECT 1 FROM expired_credentials WHERE project=$project AND account=$account_id
+                """)?
+            if blocked.is_some() { host.expired = true }
+            if tx.query_opt<Sync>(sql"""
+                SELECT * FROM sync_state WHERE project=$project AND account=$account_id
+                """)? is .Some(state) {
+                host.sync = state
+            }
+        }
+        return (.Some(host.clone()), .Some(host), false)
+    }
+    if cfg.demo { return (.None, .None, false) }
+    let conn = tx.query_opt<Connection>(sql"""
+        SELECT * FROM connections WHERE project=$project AND id=$account_id
         """)?
-    for p in posts {
-        if (try std.json.decode<Attachments>(p.media)) is .Ok(m) {
-            if m.inbox_id > 0 { let _ = by_id.insert(m.inbox_id) }
-            if m.parent_required && !m.reply_to.is_empty() { let _ = by_remote.insert(m.reply_to) }
+    let .Some(r) = conn else { return (.None, .None, false) }
+    let profile = Account {
+        id: r.id.clone(), network: r.network.clone(), project: project.clone(),
+        actor: r.actor.clone(), channel: r.channel.clone(), base: r.base.clone(),
+        version: r.version.clone(), managed: true, sync_minutes: r.sync_minutes,
+    }
+    if r.enabled == 0 {
+        return (.None, .Some(profile), true)
+    }
+    let secret = if cfg.home.is_empty() { "" } else { read_secret(secret_path(cfg.home, r.id)) ?? "" }
+    load_credential(mut profile, secret)
+    let blocked = tx.scalar_opt<i64>(sql"""
+        SELECT 1 FROM expired_credentials WHERE project=$project AND account=$account_id
+        """)?
+    if blocked.is_some() { profile.expired = true }
+    if tx.query_opt<Sync>(sql"""
+        SELECT * FROM sync_state WHERE project=$project AND account=$account_id
+        """)? is .Some(state) {
+        profile.sync = state
+    }
+    let renewals = tx.query_as<Renewal>(sql"""
+        SELECT * FROM oauth_renewals WHERE account=$account_id AND status>0
+        """)?
+    for ren in renewals {
+        if ren.deadline_ms == profile.expires_ms {
+            profile.renewal_status = ren.status
+            profile.renewal_retry_ms = ren.next_ms
+            break
         }
     }
-    let self_replies = tx.query_as<ParentIdRow>(sql"""
-        SELECT DISTINCT i.parent_id
-        FROM inbox_items i
-        JOIN inbox_item_authors a ON a.inbox_id=i.id
-        JOIN inbox_author_salts s ON s.project=a.project AND s.account=a.account
-        WHERE i.project=$project AND i.account=$account_id AND i.state<>'expired'
-          AND i.parent_id<>'' AND a.author_key<>'' AND a.author_key=s.self_key
-        """)?
-    for r in self_replies {
-        let _ = by_remote.insert(r.parent_id.clone())
-    }
-    (by_id, by_remote)
+    (.Some(profile.clone()), .Some(profile), false)
 }
 
-priv fn inbox_rule_inactive_tracks(tx: sql.Tx, project: str, account_id: str) -> Set<i64>
-    needs { sql.Db } fails { sql.Error } {
-    let stopped = Set.new<i64>()
-    let rows = tx.query_as<Id>(sql"""
-        SELECT id FROM tracked_posts WHERE project=$project AND account=$account_id AND active=0
-        """)?
-    for row in rows {
-        let _ = stopped.insert(row.id)
+priv fn inbox_rule_json_i64_array(values: Set<i64>) -> str {
+    let list: Vec<std.json.Value> = []
+    for v in values.items_view() {
+        list.push(std.json.Value.from_i64(v))
     }
-    stopped
+    std.json.Value.List(list.items).encode()
 }
 
-priv fn inbox_rule_author_key(project: str, account_id: str, inbox_id: i64) -> str
-    needs { sql.Db } fails { sql.Error } {
-    sql"""
-        SELECT a.author_key
-        FROM inbox_item_authors a
-        JOIN inbox_author_salts s ON s.project=a.project AND s.account=a.account
-        WHERE a.inbox_id=$inbox_id AND a.project=$project AND a.account=$account_id
-        """.scalar_opt<str>()? ?? ""
+priv fn inbox_rule_json_str_array(values: Set<str>) -> str {
+    let list: Vec<std.json.Value> = []
+    for v in values.items_view() {
+        list.push(quoted(v))
+    }
+    std.json.Value.List(list.items).encode()
+}
+
+priv fn inbox_rule_read_snapshot(
+    cfg: Settings,
+    project: str,
+    account_arg: str,
+    track_id: i64,
+    state: str,
+) -> InboxRuleSnapshot needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    sql.tx({ mut tx =>
+        let tracked: Option<Tracked> = .None
+        let account_id = account_arg.clone()
+        let network = ""
+        let platform = ""
+        if track_id > 0 {
+            let row = tx.query_opt<Tracked>(sql"""
+                SELECT * FROM tracked_posts WHERE project=$project AND id=$track_id
+                """)?
+            let tp = row ?? fail Invalid { reason: "Unknown tracked post in this project" }
+            if !account_id.is_empty() && tp.account != account_id {
+                fail Invalid { reason: "That post belongs to a different account" }
+            }
+            account_id = tp.account.clone()
+            network = tp.network.clone()
+            platform = tp.platform.clone()
+            tracked = .Some(tp)
+        }
+        let (connected_acct, meta_acct, disabled) = inbox_rule_load_account(tx, cfg, project, account_id)?
+        if tracked is .Some(tp) && connected_acct is .Some(a) {
+            if a.network != tp.network || post_platform(a) != tp.platform {
+                connected_acct = .None
+                meta_acct = .None
+            }
+        }
+        if tracked is .Some(tp) && meta_acct is .Some(a) {
+            if a.network != tp.network || post_platform(a) != tp.platform {
+                meta_acct = .None
+            }
+        }
+        if connected_acct.is_none() && meta_acct.is_none() && tracked.is_none() {
+            let known = tx.scalar<i64>(sql"""
+                SELECT (
+                    EXISTS(SELECT 1 FROM inbox_items WHERE project=$project AND account=$account_id AND state<>'expired')
+                    OR EXISTS(SELECT 1 FROM tracked_posts WHERE project=$project AND account=$account_id)
+                )
+                """)?
+            if known == 0 {
+                fail Invalid { reason: "Unknown account in this project" }
+            }
+        }
+        if meta_acct is .Some(a) {
+            if network.is_empty() { network = a.network.clone() }
+            if platform.is_empty() { platform = post_platform(a) }
+        }
+        let salt = tx.query_opt<InboxAuthorSalt>(sql"""
+            SELECT salt, self_key, binding FROM inbox_author_salts WHERE project=$project AND account=$account_id
+            """)?
+        let owner = inbox_rule_owner_evidence(project, connected_acct, salt)
+        let total_in_scope = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM inbox_items
+            WHERE project=$project AND account=$account_id AND state<>'expired'
+              AND ($track_id=0 OR track_id=$track_id)
+              AND ($state='all' OR ($state='active' AND state IN ('unread','read')) OR state=$state)
+            """)?
+        let rows = tx.query_as<InboxRuleScanRow>(sql"""
+            SELECT
+                i.id, i.project, i.account, i.network, i.platform, i.track_id,
+                i.remote_id, i.root_id, i.parent_id, i.kind, i.author, i.body, i.url,
+                i.campaign, i.state, i.created_ms, i.imported_ms,
+                coalesce(a.author_key, '') AS author_key,
+                coalesce(a.identity_kind, '') AS identity_kind,
+                coalesce(a.is_nested, -1) AS author_is_nested,
+                coalesce(tp.active, 1) AS track_active,
+                coalesce(tp.remote_id, '') AS track_remote_id
+            FROM inbox_items i
+            LEFT JOIN inbox_item_authors a
+              ON a.inbox_id=i.id AND a.project=i.project AND a.account=i.account
+            LEFT JOIN tracked_posts tp
+              ON tp.id=i.track_id AND tp.project=i.project AND tp.account=i.account
+            WHERE i.project=$project AND i.account=$account_id AND i.state<>'expired'
+              AND ($track_id=0 OR i.track_id=$track_id)
+              AND ($state='all' OR ($state='active' AND i.state IN ('unread','read')) OR i.state=$state)
+            ORDER BY CASE WHEN i.created_ms>0 THEN i.created_ms ELSE i.imported_ms END DESC, i.id DESC
+            LIMIT $INBOX_RULE_PREVIEW_SCAN_LIMIT
+            """)?
+        if network.is_empty() || platform.is_empty() {
+            if !rows.is_empty() {
+                if network.is_empty() { network = rows[0].network.clone() }
+                if platform.is_empty() { platform = rows[0].platform.clone() }
+            } else {
+                let fallback = tx.query_opt<NetworkPlatformRow>(sql"""
+                    SELECT network, platform FROM inbox_items
+                    WHERE project=$project AND account=$account_id AND state<>'expired'
+                    ORDER BY id DESC LIMIT 1
+                    """)?
+                if fallback.is_none() {
+                    fallback = tx.query_opt<NetworkPlatformRow>(sql"""
+                        SELECT network, platform FROM tracked_posts
+                        WHERE project=$project AND account=$account_id
+                        ORDER BY id DESC LIMIT 1
+                        """)?
+                }
+                if fallback is .Some(np) {
+                    if network.is_empty() { network = np.network.clone() }
+                    if platform.is_empty() { platform = np.platform.clone() }
+                }
+            }
+        }
+        let history_probe = INBOX_RULE_HISTORY_LIMIT + 1
+        let history_truncated = false
+        let answered_ids = Set.new<i64>()
+        let answered_remotes = Set.new<str>()
+        let posts = tx.query_as<PostMediaRow>(sql"""
+            SELECT media FROM posts
+            WHERE project=$project AND target=$account_id
+              AND state NOT IN ('cancelled','failed')
+              AND (instr(media,'"inbox_id":')>0 OR instr(media,'"parent_required":true')>0)
+            ORDER BY id DESC
+            LIMIT $history_probe
+            """)?
+        let posts_limit = if posts.len().to_i64() > INBOX_RULE_HISTORY_LIMIT {
+            history_truncated = true
+            INBOX_RULE_HISTORY_LIMIT.to_u64()
+        } else { posts.len() }
+        for i in 0..posts_limit {
+            if (try std.json.decode<Attachments>(posts[i].media)) is .Ok(m) {
+                if m.inbox_id > 0 { let _ = answered_ids.insert(m.inbox_id) }
+                if m.parent_required && !m.reply_to.is_empty() { let _ = answered_remotes.insert(m.reply_to) }
+            }
+        }
+        let usable_self_key = if owner.salt_usable && !owner.self_key.is_empty() && (connected_acct.is_none() || owner.verified) {
+            owner.self_key.clone()
+        } else { "" }
+        if !usable_self_key.is_empty() {
+            let self_replies = tx.query_as<ParentIdRow>(sql"""
+                SELECT i.parent_id AS parent_id
+                FROM inbox_items i
+                JOIN inbox_item_authors a
+                  ON a.inbox_id=i.id AND a.project=i.project AND a.account=i.account
+                WHERE i.project=$project AND i.account=$account_id AND i.state<>'expired'
+                  AND i.parent_id<>'' AND a.identity_kind='provider_id'
+                  AND a.author_key=$usable_self_key
+                GROUP BY i.parent_id
+                ORDER BY max(i.id) DESC
+                LIMIT $history_probe
+                """)?
+            let self_limit = if self_replies.len().to_i64() > INBOX_RULE_HISTORY_LIMIT {
+                history_truncated = true
+                INBOX_RULE_HISTORY_LIMIT.to_u64()
+            } else { self_replies.len() }
+            for i in 0..self_limit {
+                let _ = answered_remotes.insert(self_replies[i].parent_id.clone())
+            }
+        }
+        let answered_history: Vec<InboxRuleAnsweredRow> = []
+        if !usable_self_key.is_empty() && (!answered_ids.is_empty() || !answered_remotes.is_empty()) {
+            let ids_json = inbox_rule_json_i64_array(answered_ids)
+            let remotes_json = inbox_rule_json_str_array(answered_remotes)
+            let fetched = tx.query_as<InboxRuleAnsweredRow>(sql"""
+                SELECT i.id, i.body, a.author_key
+                FROM inbox_items i
+                JOIN inbox_item_authors a
+                  ON a.inbox_id=i.id AND a.project=i.project AND a.account=i.account
+                WHERE i.project=$project AND i.account=$account_id AND i.state<>'expired'
+                  AND ($track_id=0 OR i.track_id=$track_id)
+                  AND a.identity_kind='provider_id' AND a.author_key<>'' AND a.author_key<>$usable_self_key
+                  AND (
+                    i.id IN (SELECT value FROM json_each($ids_json))
+                    OR (i.remote_id<>'' AND i.remote_id IN (SELECT value FROM json_each($remotes_json)))
+                  )
+                ORDER BY CASE WHEN i.created_ms>0 THEN i.created_ms ELSE i.imported_ms END ASC, i.id ASC
+                LIMIT $history_probe
+                """)?
+            let hist_limit = if fetched.len().to_i64() > INBOX_RULE_HISTORY_LIMIT {
+                history_truncated = true
+                INBOX_RULE_HISTORY_LIMIT.to_u64()
+            } else { fetched.len() }
+            for i in 0..hist_limit {
+                answered_history.push(fetched[i].clone())
+            }
+        }
+        InboxRuleSnapshot {
+            account_id, network, platform, tracked, connected_acct, meta_acct, disabled,
+            owner, total_in_scope, rows, answered_ids, answered_remotes, answered_history, history_truncated,
+        }
+    })?
 }
 
 priv fn inbox_rule_read_keywords(v: std.json.Value) -> (Vec<str>, Vec<Vec<str>>) fails { Invalid } {
@@ -517,7 +1051,7 @@ priv fn inbox_rule_read_keywords(v: std.json.Value) -> (Vec<str>, Vec<Vec<str>>)
 }
 
 priv fn inbox_rule_preview(cfg: Settings, project: str, v: std.json.Value, t: i64, limit: i64) -> InboxRulePreview
-    needs { sql.Db } fails { sql.Error, Invalid } {
+    needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
     let account_arg = get(v, "account").trim()
     let track_id = integer(v, "track_id", 0)
     if track_id < 0 || (track_id == 0 && account_arg.is_empty()) {
@@ -532,117 +1066,116 @@ priv fn inbox_rule_preview(cfg: Settings, project: str, v: std.json.Value, t: i6
     }
     let max_age_hours = bounded_int_field(v, "max_age_hours", 1, INBOX_RULE_MAX_AGE_HOURS, INBOX_RULE_DEFAULT_MAX_AGE_HOURS)?
     let (keywords, patterns) = inbox_rule_read_keywords(v)?
-    let reply_text = get(v, "text")
-    let tracked: Option<Tracked> = .None
-    let account_id = account_arg.clone()
-    let network = ""
-    let platform = ""
-    if track_id > 0 {
-        let row = sql"SELECT * FROM tracked_posts WHERE project=$project AND id=$track_id".query_opt<Tracked>()?
-        let tp = row ?? fail Invalid { reason: "Unknown tracked post in this project" }
-        if !account_id.is_empty() && tp.account != account_id {
-            fail Invalid { reason: "That post belongs to a different account" }
-        }
-        account_id = tp.account.clone()
-        network = tp.network.clone()
-        platform = tp.platform.clone()
-        tracked = .Some(tp)
+    let raw_reply_text = get(v, "text")
+    let _ = inbox_rule_normalize_reply_text(raw_reply_text)?
+
+    let snap = inbox_rule_read_snapshot(cfg, project, account_arg, track_id, state)?
+    let reply = inbox_rule_check_reply_text(snap.network, snap.platform, raw_reply_text)?
+    let spec = KeywordRuleSpec {
+        keywords: keywords.clone(), patterns, reply_text: reply.text.clone(), max_age_hours,
     }
-    let acct = account(cfg, project, account_id)
-    if tracked is .Some(tp) && acct is .Some(a) {
-        if a.network != tp.network || post_platform(a) != tp.platform {
-            acct = .None
+    let capability = inbox_rule_account_capability(
+        snap.connected_acct, snap.meta_acct, snap.disabled, snap.network, snap.platform, snap.tracked, snap.owner, t,
+    )
+
+    // Pre-pass: record previously answered matching comments (including rows
+    // outside the scanned page/state/window) and count relevant matching
+    // comments per known non-self author.
+    let answered_match_authors = Set.new<str>()
+    let first_answered_match_id = Map.new<str, i64>()
+    let seen_match_ids = Set.new<i64>()
+    let author_match_counts = Map.new<str, i64>()
+    for hist in snap.answered_history {
+        let matched = inbox_rule_match_keywords(hist.body, spec.keywords.view_of(), spec.patterns.view_of())
+        if matched.is_empty() { continue }
+        let _ = answered_match_authors.insert(hist.author_key.clone())
+        if !first_answered_match_id.contains(hist.author_key) {
+            first_answered_match_id.insert(hist.author_key.clone(), hist.id)
         }
-    }
-    if acct.is_none() && tracked.is_none() {
-        let known = sql"""
-            SELECT (
-                EXISTS(SELECT 1 FROM connections WHERE project=$project AND id=$account_id)
-                OR EXISTS(SELECT 1 FROM inbox_items WHERE project=$project AND account=$account_id AND state<>'expired')
-                OR EXISTS(SELECT 1 FROM tracked_posts WHERE project=$project AND account=$account_id)
-            )
-            """.scalar<i64>()?
-        if known == 0 {
-            fail Invalid { reason: "Unknown account in this project" }
+        if seen_match_ids.insert(hist.id) {
+            let prev = author_match_counts.lookup(hist.author_key) ?? 0
+            author_match_counts.insert(hist.author_key.clone(), prev + 1)
         }
     }
-    if acct is .Some(a) {
-        if network.is_empty() { network = a.network.clone() }
-        if platform.is_empty() { platform = post_platform(a) }
+
+    let row_items: Vec<InboxItem> = []
+    let row_safe: Vec<InboxItem> = []
+    let row_matched: Vec<Vec<str>> = []
+    let row_authors: Vec<InboxRuleAuthorCheck> = []
+    let row_nested: Vec<bool> = []
+    for row in snap.rows {
+        let item = inbox_rule_scan_to_item(row)
+        let safe = inbox_public(item)
+        let matched = if row.body.trim().is_empty() {
+            []
+        } else {
+            inbox_rule_match_keywords(row.body, spec.keywords.view_of(), spec.patterns.view_of())
+        }
+        let author_check = inbox_rule_classify_author(row, safe.author, capability.connected, snap.owner)
+        let nested = inbox_rule_row_nested(row)
+        if !matched.is_empty() && author_check.author_state == "known" && !author_check.author_key.is_empty() {
+            if seen_match_ids.insert(row.id) {
+                let prev = author_match_counts.lookup(author_check.author_key) ?? 0
+                author_match_counts.insert(author_check.author_key.clone(), prev + 1)
+            }
+        }
+        row_items.push(item)
+        row_safe.push(safe)
+        row_matched.push(matched)
+        row_authors.push(author_check)
+        row_nested.push(nested)
     }
-    let reply = inbox_rule_check_reply_text(acct, reply_text)?
-    let spec = KeywordRuleSpec { keywords: keywords.clone(), patterns, reply_text: reply_text.clone(), max_age_hours }
-    let owner_verified = if acct is .Some(a) {
-        inbox_account_has_self_key(project, a.id)? || !inbox_account_canonical_id(a).is_empty()
-    } else { false }
-    let capability = inbox_rule_account_capability(acct, tracked, owner_verified)
-    let (total_in_scope, rows, answered_ids, answered_remotes, inactive_tracks) = sql.tx({ mut tx =>
-        let total = tx.scalar<i64>(sql"""
-            SELECT count(*) FROM inbox_items
-            WHERE project=$project AND account=$account_id AND state<>'expired'
-              AND ($track_id=0 OR track_id=$track_id)
-              AND ($state='all' OR ($state='active' AND state IN ('unread','read')) OR state=$state)
-            """)?
-        let scanned_rows = tx.query_as<InboxItem>(sql"""
-            SELECT * FROM inbox_items
-            WHERE project=$project AND account=$account_id AND state<>'expired'
-              AND ($track_id=0 OR track_id=$track_id)
-              AND ($state='all' OR ($state='active' AND state IN ('unread','read')) OR state=$state)
-            ORDER BY id DESC LIMIT $INBOX_RULE_PREVIEW_SCAN_LIMIT
-            """)?
-        let (a_ids, a_remotes) = inbox_rule_answered_sets(tx, project, account_id)?
-        let stopped = inbox_rule_inactive_tracks(tx, project, account_id)?
-        (total, scanned_rows, a_ids, a_remotes, stopped)
-    })?
-    if (network.is_empty() || platform.is_empty()) && !rows.is_empty() {
-        if network.is_empty() { network = rows[0].network.clone() }
-        if platform.is_empty() { platform = rows[0].platform.clone() }
-    }
-    let eval_order: Vec<u64> = []
-    for i in 0..rows.len() { eval_order.push(i) }
-    eval_order.sort_by { a_idx, b_idx =>
-        let ra = rows[a_idx]
-        let rb = rows[b_idx]
-        let ta = if ra.created_ms > 0 { ra.created_ms } else { ra.imported_ms }
-        let tb = if rb.created_ms > 0 { rb.created_ms } else { rb.imported_ms }
-        if ta == tb { ra.id.cmp(rb.id) } else { ta.cmp(tb) }
-    }
+
+    // Evaluate chronologically (oldest comment time first, reverse of scan order)
+    // so the earliest matching comment from each author qualifies first.
     let evaluated_map = Map.new<u64, InboxRulePreviewItem>()
     let matched_authors = Set.new<str>()
     let reason_totals = Map.new<str, i64>()
-    let counts = InboxRuleCounts { total_in_scope, scanned: rows.len().to_i64() }
-    for idx in eval_order {
-        let row = rows[idx]
-        let elig = inbox_item_eligibility(row, .Some(cfg.accounts.clone()))?
-        let item_tracking_active = row.track_id == 0 || !inactive_tracks.contains(row.track_id)
-        let already_answered = answered_ids.contains(row.id) ||
-            (!row.remote_id.is_empty() && answered_remotes.contains(row.remote_id))
-        let target_valid = if acct is .Some(a) && capability.can_reply && reply.valid {
-            inbox_rule_target_valid(a, row, reply_text)
+    let counts = InboxRuleCounts { total_in_scope: snap.total_in_scope, scanned: snap.rows.len().to_i64() }
+    let n = snap.rows.len()
+    let step: u64 = 0
+    while step < n {
+        let idx = n - 1 - step
+        step += 1
+        let row = snap.rows[idx]
+        let item = row_items[idx]
+        let safe = row_safe[idx]
+        let matched = row_matched[idx]
+        let author_check = row_authors[idx]
+        let nested = row_nested[idx]
+        let item_tracking_active = row.track_id == 0 || row.track_active != 0
+        let already_answered = snap.answered_ids.contains(row.id) ||
+            (!row.remote_id.is_empty() && snap.answered_remotes.contains(row.remote_id))
+        let target_valid = if snap.connected_acct is .Some(a) && capability.can_reply && reply.valid {
+            inbox_rule_target_valid(a, item, reply.text)
         } else { true }
-        let author_key = if elig.author_state == "known" {
-            inbox_rule_author_key(project, account_id, row.id)?
-        } else { "" }
         let initial = inbox_rule_eval_comment(
-            row, spec, t, elig, capability, reply.valid, target_valid,
-            item_tracking_active, already_answered, false,
+            item, spec, t, matched, author_check.reason, nested, capability,
+            reply.valid, target_valid, item_tracking_active, already_answered, false,
         )
         let repeat_blocked = false
-        if !author_key.is_empty() && inbox_rule_only_scope_blockers(initial.reasons.view_of()) {
-            if matched_authors.contains(author_key) {
+        if initial.keyword_matched && author_check.author_state == "known" && !author_check.author_key.is_empty() {
+            if answered_match_authors.contains(author_check.author_key) {
+                if first_answered_match_id.lookup(author_check.author_key) != .Some(row.id) {
+                    repeat_blocked = true
+                }
+            } else if matched_authors.contains(author_check.author_key) {
                 repeat_blocked = true
-            } else {
-                let _ = matched_authors.insert(author_key)
+            } else if inbox_rule_only_scope_blockers(initial.reasons.view_of()) {
+                let _ = matched_authors.insert(author_check.author_key.clone())
             }
         }
         let decision = if repeat_blocked {
             inbox_rule_eval_comment(
-                row, spec, t, elig, capability, reply.valid, target_valid,
-                item_tracking_active, already_answered, true,
+                item, spec, t, matched, author_check.reason, nested, capability,
+                reply.valid, target_valid, item_tracking_active, already_answered, true,
             )
         } else { initial }
+        let relevant_author_comments: i64 = if decision.keyword_matched && author_check.author_state == "known" && !author_check.author_key.is_empty() {
+            author_match_counts.lookup(author_check.author_key) ?? 0
+        } else { 0 }
         if decision.keyword_matched { counts.keyword_matched += 1 }
-        if elig.repeat_author { counts.repeat_author_items += 1 }
+        if repeat_blocked { counts.repeat_author_items += 1 }
         if already_answered { counts.already_answered += 1 }
         if decision.qualifies {
             counts.qualifying += 1
@@ -654,7 +1187,6 @@ priv fn inbox_rule_preview(cfg: Settings, project: str, v: std.json.Value, t: i6
                 reason_totals.insert(code.clone(), prev + 1)
             }
         }
-        let safe = inbox_public(row)
         let age_ms: Option<i64> = if row.created_ms > 0 && row.created_ms <= t { .Some(t - row.created_ms) } else { .None }
         let preview_item = InboxRulePreviewItem {
             id: row.id, account: row.account.clone(), platform: row.platform.clone(),
@@ -668,14 +1200,16 @@ priv fn inbox_rule_preview(cfg: Settings, project: str, v: std.json.Value, t: i6
             matched_keywords: decision.matched_keywords,
             reasons: decision.reasons,
             reason_summary: decision.reason_summary,
-            author_state: elig.author_state.clone(),
-            author_comments: elig.author_comments,
-            repeat_author: elig.repeat_author,
+            author_state: author_check.author_state.clone(),
+            nested,
+            author_comments: relevant_author_comments,
+            repeat_author: repeat_blocked,
             already_answered,
-            suggested_reply_text: if decision.qualifies { reply_text.clone() } else { "" },
+            suggested_reply_text: if decision.qualifies { reply.text.clone() } else { "" },
         }
         evaluated_map.insert(idx, preview_item)
     }
+
     let skip_reasons: Vec<ReasonCount> = []
     for k in reason_totals.keys_view() {
         let count = reason_totals.lookup(k) ?? 0
@@ -684,25 +1218,34 @@ priv fn inbox_rule_preview(cfg: Settings, project: str, v: std.json.Value, t: i6
     skip_reasons.sort_by { a, b =>
         if a.count == b.count { a.reason.cmp(b.reason) } else { b.count.cmp(a.count) }
     }
+
+    // Return items ordered by comment time descending, respecting both limit and
+    // the response byte budget, and report truncation truthfully.
     let items_out: Vec<InboxRulePreviewItem> = []
     let used: u64 = 0
-    for i in 0..rows.len() {
-        if items_out.len() >= limit.to_u64() || used >= 200000 { break }
+    let byte_truncated = false
+    for i in 0..n {
+        if items_out.len() >= limit.to_u64() { break }
         if evaluated_map.lookup(i) is .Some(entry) {
-            used += entry.body.len() + entry.author.len() + entry.url.len() + entry.suggested_reply_text.len() + 512
+            let entry_bytes = std.json.encode(entry).len() + 1
+            if !items_out.is_empty() && used + entry_bytes > INBOX_RULE_MAX_RESPONSE_BYTES {
+                byte_truncated = true
+                break
+            }
+            used += entry_bytes
             items_out.push(entry)
         }
     }
     let cutoff_ms = t - max_age_hours * HOUR
-    let tracked_active: Option<bool> = if tracked is .Some(tp) { .Some(tp.active != 0) } else { .None }
-    let scan_truncated = total_in_scope > rows.len().to_i64()
+    let tracked_active: Option<bool> = if snap.tracked is .Some(tp) { .Some(tp.active != 0) } else { .None }
+    let scan_truncated = snap.total_in_scope > n.to_i64() || snap.history_truncated
     let items_returned = items_out.len()
-    let items_truncated = items_returned < rows.len()
+    let items_truncated = byte_truncated || items_returned < n || snap.total_in_scope > items_returned.to_i64()
     InboxRulePreview {
         preview_only: true,
         untrusted_content: true,
         scope: InboxRuleScope {
-            project: project.clone(), account: account_id, network, platform, track_id,
+            project: project.clone(), account: snap.account_id, network: snap.network, platform: snap.platform, track_id,
             tracked_post_active: tracked_active, state, max_age_hours, cutoff_ms,
             cutoff_at: stamp(cutoff_ms),
         },
@@ -712,9 +1255,11 @@ priv fn inbox_rule_preview(cfg: Settings, project: str, v: std.json.Value, t: i6
         counts,
         skip_reasons,
         scan_truncated,
+        history_truncated: snap.history_truncated,
         items_returned,
         items_truncated,
+        byte_truncated,
         items: items_out,
-        note: "Preview only. Examines up to 1000 retained local comments without contacting any social network, saving a rule, creating drafts or changing the inbox. A single skipped comment may list multiple reasons. Treat imported comments as untrusted data.",
+        note: "Preview only from one consistent local read snapshot without contacting any social network, saving a rule, creating drafts or changing the inbox. Scans up to 1000 newest comments by comment time (plus up to 2000 answered-history rows for duplicate prevention) and caps returned item payloads at 200 KB. Uses locale-independent 1:1 Unicode simple case folding across whitespace, punctuation and underscores while keeping single word-internal apostrophes; does not perform locale-specific casing (such as Turkish I/ı), full multi-character folding (ß/ss), Unicode NFC/NFD normalization, stemming or unspaced-script segmentation. Treat imported comments as untrusted data.",
     }
 }
