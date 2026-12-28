@@ -1,0 +1,167 @@
+namespace ekg
+
+// Content counters and media insights have separate permissions and can arrive at different times.
+@derive(std.Json)
+priv struct InstagramInsights {
+    product:str,checked_ms:i64,status:i64=0,available:Vec<str>=[],missing:Vec<str>=[],
+    skip_rate_pct:Option<f64> = .None, note:str="",
+}
+
+priv struct InstagramReading {
+    result:InstagramInsights, counters:Vec<Counter>=[], cooldown_ms:i64=0,
+}
+
+priv fn instagram_read_status(res:Reply) -> i64 {
+    if res.status<=0 || res.status>=500 || res.status==408 {return res.status}
+    facebook_oauth_classify_status(res)
+}
+
+priv fn instagram_media_fields(a:Account) -> str {
+    let fields="like_count,comments_count,timestamp,media_type,permalink"
+    if a.channel=="facebook" {fields.push(",media_product_type")}
+    fields
+}
+
+priv fn instagram_product(track:Tracked,meta:std.json.Value) -> str needs {sql.Db} fails {sql.Error} {
+    let product=get(meta,"media_product_type")
+    if names("FEED REELS STORY AD").contains(product) {return product}
+    // Instagram Login does not offer media_product_type. Prefer the saved delivery and the permalink.
+    if track.post_id>0 {
+        let original=sql"""
+            SELECT media FROM posts WHERE id=${track.post_id} AND project=${track.project} AND target=${track.account}
+            """.scalar_opt<str>()?
+        if original is .Some(encoded) {
+            let m=std.json.decode<Attachments>(encoded) ?? Attachments {}
+            if instagram_story(m) {return "STORY"}
+            if m.urls.len()>1 || m.media_type=="image" {return "FEED"}
+            if m.urls.len()==1 && is_video(m,m.urls[0]) {return "REELS"}
+        }
+    }
+    let permalink=lower(get(meta,"permalink").split("?")[0])
+    if permalink.contains("/stories/") {return "STORY"}
+    if permalink.contains("/reel/") || permalink.contains("/reels/") {return "REELS"}
+    if permalink.contains("/p/") || get(meta,"media_type")=="CAROUSEL_ALBUM" {return "FEED"}
+    "UNKNOWN"
+}
+
+priv fn ig_media_metrics(product:str) -> Vec<str> {
+    match product {
+        "FEED" => names("reach views shares saved follows profile_visits")
+        "REELS" => names("reach views shares saved reels_skip_rate")
+        "STORY" => names("reach views shares replies link_clicks")
+        "AD" => []
+        _ => names("reach views shares")
+    }
+}
+
+priv fn ig_metric_name(metric:str) -> str {
+    match metric {
+        "saved" => "saves"
+        "follows" => "new_followers"
+        "profile_visits" => "profile_views"
+        "link_clicks" => "clicks"
+        "reels_skip_rate" => "skip_rate_pct"
+        _ => metric.clone()
+    }
+}
+
+priv fn ig_lifetime_value(row:std.json.Value) -> std.json.Value {
+    if first(get(row,"period"),"lifetime")!="lifetime" {return .Null}
+    let values=items(field(row,"values"))
+    if values.len()==1 {return field(values[0],"value")}
+    if !values.is_empty() {return .Null}
+    field(field(row,"total_value"),"value")
+}
+
+priv fn decode_ig_insights(product:str,t:i64,res:Reply) -> InstagramReading {
+    let requested=ig_media_metrics(product)
+    let r=InstagramReading {result:InstagramInsights {product:product.clone(),checked_ms:t,status:res.status}}
+    if accepted(res) {
+        for row in items(field(response_data(res),"data")) {
+            let metric=get(row,"name")
+            if !requested.contains(metric) {continue}
+            let name=ig_metric_name(metric)
+            if r.result.available.contains(name) {continue}
+            let v=ig_lifetime_value(row)
+            if metric=="reels_skip_rate" {
+                let rate=v.as_f64() ?? continue
+                if !std.f64.is_finite(rate) || rate<0.0 || rate>100.0 {continue}
+                r.result.skip_rate_pct=.Some(rate)
+            } else {
+                let n=v.as_i64() ?? continue
+                if n<0 || n>9_000_000_000_000_000 {continue}
+                add_counter(mut r.counters,name,n)
+            }
+            r.result.available.push(name)
+        }
+    }
+    for metric in requested {
+        let name=ig_metric_name(metric)
+        if !r.result.available.contains(name) {r.result.missing.push(name)}
+    }
+    if res.status==429 {
+        r.cooldown_ms=std.num.clamp<i64>(res.retry_after,300,86400)*1000
+        r.result.note="Instagram limited insight requests. Refresh after the account cooldown."
+    } else if res.status==401 {
+        r.result.note="Reconnect this account to refresh Instagram insights."
+    } else if res.status==403 && product=="STORY" {
+        r.result.note="Check insight permissions and Story eligibility. A Story may have too few viewers or be past 24 hours."
+    } else if res.status==403 {
+        r.result.note="Check the owner’s Instagram insights permission for this media."
+    } else if !accepted(res) {
+        r.result.note="Insights unavailable. Check access and supported metrics for this media."
+    } else if r.result.available.is_empty() {
+        r.result.note="No insights returned for this media. Results can lag up to 48 hours."
+    } else if !r.result.missing.is_empty() {
+        r.result.note="Some insights are unavailable."
+    }
+    r
+}
+
+priv fn read_ig_insights(cfg:Settings,track:Tracked,t:i64,meta:std.json.Value) -> InstagramReading
+    needs {sql.Db,std.sys.Fs,Transport} fails {sql.Error} {
+    let product=instagram_product(track,meta)?
+    let metrics=ig_media_metrics(product)
+    if metrics.is_empty() {
+        return InstagramReading {result:InstagramInsights {product,checked_ms:t,note:"Organic insights exclude ads."}}
+    }
+    let profile=account(connected(cfg,track.project)?,track.project,track.account)
+    let unavailable=InstagramReading {result:InstagramInsights {product:product.clone(),checked_ms:t,note:"Reconnect the original Instagram account."}}
+    let .Some(a)=profile else {return unavailable}
+    if a.network!="instagram" || a.expired || a.secret.is_empty() || !a.analytics || !digits(track.remote_id) {return unavailable}
+    let response=read_authorized(cfg,track.project,a,t) { authorized =>
+        let base="${graph_root(authorized)}/${track.remote_id}/insights?metric="
+        let result=Transport.send(Outgoing {address:"$base${std.text.join(metrics,",")}",headers:bearer(authorized.secret)})
+        result.status=instagram_read_status(result)
+        // Some media predates a metric. Limit fallback to an explicit invalid-parameter response.
+        if result.status==400 && metrics.len()>3 && facebook_oauth_parse_error(result) is .Some(err) && err.code==100 {
+            result=Transport.send(Outgoing {address:"${base}reach,views,shares",headers:bearer(authorized.secret)})
+            result.status=instagram_read_status(result)
+        }
+        result
+    }?
+    decode_ig_insights(product,t,response)
+}
+
+priv fn save_ig_insights(tx:sql.Tx,id:i64,info:InstagramInsights) needs {sql.Db} fails {sql.Error} {
+    let _=tx.exec(sql"""
+        INSERT INTO instagram_insights(track_id,checked_ms,summary) VALUES($id,${info.checked_ms},${std.json.encode(info)})
+        ON CONFLICT(track_id) DO UPDATE SET checked_ms=excluded.checked_ms,summary=excluded.summary
+        """)?
+}
+
+priv fn ig_insights_for(track:Tracked) -> Option<InstagramInsights> needs {sql.Db} fails {sql.Error} {
+    if track.network!="instagram" {return .None}
+    let raw=sql"SELECT summary FROM instagram_insights WHERE track_id=${track.id}".scalar_opt<str>()? ?? return .None
+    .Some(std.json.decode<InstagramInsights>(raw) ?? return .None)
+}
+
+priv fn ig_insight_note(info:InstagramInsights,t:i64) -> str {
+    let details:Vec<str>=[]
+    if info.product!="UNKNOWN" {details.push(info.product.clone())}
+    details.push("Insights ${ago(t,info.checked_ms)}")
+    if info.skip_rate_pct is .Some(rate) {details.push("${number(rate)}% skipped in the first 3 seconds")}
+    if !info.missing.is_empty() {details.push("Missing ${std.text.join(info.missing,", ")}")}
+    let note=if info.note.is_empty() {""} else {" ${esc(info.note)}"}
+    "<p><small>${esc(std.text.join(details," · "))}$note</small></p>"
+}

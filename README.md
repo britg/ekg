@@ -608,6 +608,22 @@ For individual posts, `--published-at` takes the original RFC 3339 timestamp or 
 
 Post analytics show lifetime counts and movement between samples. Automatic tracking slows down as posts age and ends after 30 days. Manual refresh remains available. A project dashboard can combine up to twelve live widgets. Use `ekg dashboards templates` to choose a template or inspect all widget types. Save the current revision before changing the layout.
 
+### Instagram media insights
+
+Connect the owner’s professional account with `instagram_business_manage_insights` for Instagram Login or `instagram_manage_insights` for Facebook Login. Import brings in the first counters. Refresh a tracked item to see its organic [media insights](https://developers.facebook.com/docs/instagram-platform/instagram-graph-api/reference/ig-media/insights/).
+
+```sh
+ekg post sync --project shop --id 42
+ekg post stats --project shop --account studio --rank-by reach
+ekg post history --project shop --id 42 --metric saves --range 7d
+```
+
+Start with `tracking.error` and `insights.note`. A successful refresh can have likes and comments while deeper insights are still missing. The `available` and `missing` lists describe the latest insight request. Check `checked_ms` for its age. Use history for older readings. A missing value can mean insufficient access, a small audience or a delay of up to 48 hours.
+
+- Feed posts can include reach, views, shares, saves, follows and profile visits.
+- Reels can include reach, views, shares, saves and the percentage skipped in the first three seconds (`insights.skip_rate_pct`).
+- Stories can include reach, views, shares, replies and link taps. Story insights are available for 24 hours. Meta excludes some replies in Europe and Japan and can return zero for authors in those regions.
+
 ## Follow conversations
 
 Use `ekg accounts` to check `profile_inbox` and `post_inbox` support. For example, the following reads public GitHub issue and pull request conversation comments on a connected repository.

@@ -1,0 +1,125 @@
+namespace ekg
+
+priv layer IgMediaFixture(status:i64):Transport {
+    fn send(req:Outgoing) -> Reply {
+        assert req.method=="GET" && req.headers.contains("Authorization: Bearer fake-ig-insights")
+        assert req.address.starts_with("https://graph.instagram.com/v27.0/555")
+        if req.address.contains("?fields=") {
+            assert !req.address.contains("media_product_type")
+            return Reply {status:200,body:r#"{"id":"555","like_count":22,"comments_count":3,"media_type":"VIDEO","permalink":"https://www.instagram.com/reel/Post/"}"#}
+        }
+        assert req.address.contains("/insights?metric=reach,views,shares,saved,reels_skip_rate")
+        if status==429 {return Reply {status:429,body:r#"{"error":{"message":"private reason"}}"#,retry_after:1800}}
+        if status==403 {return Reply {status:403,body:r#"{"error":{"message":"private reason"}}"#}}
+        if status==204 {return Reply {status:200,body:r#"{"data":[]}"#}}
+        Reply {status:200,body:r#"{"data":[
+            {"name":"reach","period":"lifetime","values":[{"value":316}]},
+            {"name":"shares","period":"lifetime","values":[{"value":0}]},
+            {"name":"views","total_value":{"value":478}},
+            {"name":"saved","values":[{"value":11}]},
+            {"name":"reels_skip_rate","period":"lifetime","values":[{"value":12.75}]}
+        ]}"#}
+    }
+}
+
+test "Instagram media insights augment the same post without losing zero, precision or previous samples" {
+    provide {std.sys.Host,sql.sqlite.Memory} {
+        provide {std.sys.MemFs()} {
+            migrate()?
+            let a=Account {id:"updates",network:"instagram",actor:"123",secret:"fake-ig-insights",sync_minutes:60}
+            let cfg=Settings {home:"/vault",project:"shop",accounts:[a]}
+            let t=4*DAY
+            let w=Window {start:t-HOUR,end:t+HOUR}
+            let track=track_external(cfg,"shop",std.json.Value.parse(r#"{"account":"updates","remote_id":"555"}"#)?,t)?
+            provide {IgMediaFixture(200)} {
+                let report=report_for(sync_post(cfg,"shop",track.id,t,true)?,w)?
+                let info=report.insights ?? fail Invalid {reason:"Expected insights"}
+                assert info.product=="REELS" && info.missing.is_empty() && info.skip_rate_pct==.Some(12.75)
+                assert report.metrics.len()==6
+                assert report.metrics.any({m=>m.name=="saves" && m.total==11})
+                assert report.metrics.any({m=>m.name=="shares" && m.total==0})
+                assert report.metrics.any({m=>m.name=="views" && m.total==478})
+                assert report.metrics.any({m=>m.name=="likes" && m.total==22})
+                let wrong:Option<Tracked>=try sync_post(cfg,"other",track.id,t+1,true)
+                assert wrong.is_none()
+            }
+            for code in [204i64,403,429] {
+                provide {IgMediaFixture(code)} {
+                    let report=report_for(sync_post(cfg,"shop",track.id,t+code,true)?,w)?
+                    let info=report.insights ?? fail Invalid {reason:"Expected status"}
+                    assert info.available.is_empty() && !info.note.is_empty() && info.missing.contains("views")
+                    assert report.metrics.len()==2 && report.tracking.error.is_empty()
+                    assert !std.json.encode(report).contains("private reason")
+                    assert post_history("shop",track.id,"reach",w,12)?[0].total==316
+                    assert post_history("other",track.id,"reach",w,12)?.is_empty()
+                }
+            }
+            assert sql"SELECT until_ms FROM post_sync_limits WHERE account='updates'".scalar<i64>()?==t+429+30*MINUTE
+            provide {IgMediaFixture(200)} {
+                let blocked:Option<Tracked>=try sync_post(cfg,"shop",track.id,t+MINUTE,true)
+                assert blocked.is_none()
+            }
+        }
+    }
+}
+
+test "Instagram only requests surface-specific counters and accepts lifetime measurements" {
+    assert instagram_read_status(Reply {status:500,body:r#"{"error":{"code":2}}"#})==500
+    assert instagram_read_status(Reply {status:400,body:r#"{"error":{"code":190}}"#})==401
+    assert instagram_read_status(Reply {status:400,body:r#"{"error":{"code":4}}"#})==429
+    let ig=Account {id:"photo",actor:"123",network:"instagram",channel:"facebook"}
+    assert post_request(ig,"111")?.address.contains("media_product_type")
+    assert !ig_media_metrics("STORY").contains("saved") && ig_media_metrics("STORY").contains("replies")
+    assert !ig_media_metrics("UNKNOWN").contains("saved") && ig_media_metrics("AD").is_empty()
+    let data=Reply {status:200,body:r#"{"data":[
+        {"name":"reach","period":"day","values":[{"value":4}]},
+        {"name":"views","values":[{"value":1},{"value":10}]},
+        {"name":"shares","values":[{"value":-4}]},
+        {"name":"saved","values":[{"value":null}]},
+        {"name":"profile_visits","values":[{"value":21}]},
+        {"name":"follows","values":[{"value":4}]},
+        {"name":"replies","values":[{"value":400}]},
+        {"name":"reels_skip_rate","values":[{"value":102}]}
+    ]}"#}
+    let info=decode_ig_insights("FEED",100,data)
+    assert info.counters.len()==2 && info.result.available==["profile_views","new_followers"]
+    assert info.result.missing==["reach","views","shares","saves"]
+    assert decode_ig_insights("REELS",100,data).result.skip_rate_pct.is_none()
+    let story=decode_ig_insights("STORY",110,data)
+    assert story.counters.len()==1 && story.counters[0].total==400
+}
+
+priv layer IgStoryFixture:Transport {
+    fn send(req:Outgoing) -> Reply {
+        let base="https://graph.facebook.com/v27.0/555"
+        assert req.method=="GET" && req.address.starts_with(base)
+        if req.address.contains("?fields=") {
+            assert req.address.contains("media_product_type")
+            return Reply {status:200,body:r#"{"id":"555","media_product_type":"STORY","timestamp":"2026-01-02T00:00:00+0000"}"#}
+        }
+        if req.address=="$base/insights?metric=reach,views,shares" {
+            return Reply {status:200,body:r#"{"data":[{"name":"reach","values":[{"value":3}]}]}"#}
+        }
+        assert req.address=="$base/insights?metric=reach,views,shares,replies,link_clicks"
+        Reply {status:400,body:r#"{"error":{"code":100,"message":"Unsupported field"}}"#}
+    }
+}
+
+test "Old Story media can return partial insight counters and expires 24 hours after publication" {
+    provide {std.sys.Host,sql.sqlite.Memory,IgStoryFixture} {
+        provide {std.sys.MemFs()} {
+            migrate()?
+            let a=Account {id:"studio",network:"instagram",actor:"123",channel:"facebook",secret:"fake-ig-story",sync_minutes:60}
+            let cfg=Settings {home:"/vault",project:"shop",accounts:[a]}
+            let start=provider_time("2026-01-02T00:00:00Z")
+            let t=start+22*HOUR
+            let track=track_external(cfg,"shop",std.json.Value.parse(r#"{"account":"studio","remote_id":"555"}"#)?,t)?
+            let report=report_for(sync_post(cfg,"shop",track.id,t,true)?,Window {start,end:t+1})?
+            assert report.tracking.next_ms==t+HOUR && report.published_ms==.Some(start)
+            assert report.metrics.len()==1 && report.metrics[0].name=="reach" && report.metrics[0].total==3
+            let info=report.insights ?? fail Invalid {reason:"Expected insights"}
+            assert info.product=="STORY" && info.missing==["views","shares","replies","clicks"]
+            assert sync_post(cfg,"shop",track.id,t+HOUR,false)?.next_ms==0
+        }
+    }
+}
