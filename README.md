@@ -778,6 +778,10 @@ ekg link outcomes --project shop --campaign v2 --goal signup --range 7d
 ekg link outcomes --project shop --post-id 42 --goal checkout_complete --site store
 ```
 
+In **Campaigns**, choose a goal event and a time range. Open **Sessions** to see which visits converted, **Requests** for browser errors, or **Failed trace** to inspect a linked backend span. Use **Link outcomes** to return to the same link. Published launch posts also have a **Visits and conversions** link in the calendar.
+
+Try it offline with `ekg demo`. In **Campaigns**, compare the two Orbit announcements for the `install` goal. Follow the community post to the failed install request and check the status code.
+
 Each row represents one standalone link or a confirmed launch delivery. The report counts a visit only after a tagged page view on the destination site. Repeat goals in one session increase `goal_events` once per event and `goal_sessions` once per session. A direct link has no redirect counter, so `clicks` is null. Zero observed sessions leaves the conversion rate unknown.
 
 Follow `next` to inspect a linked failure or fetch another page. To repeat a measurement, use the returned window as `--from-ms` (inclusive) and `--to-ms` (exclusive) without `--range`. Tags can be copied, and consent or sampling can hide activity. These observations cannot establish causation.
