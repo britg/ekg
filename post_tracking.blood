@@ -1,0 +1,150 @@
+namespace ekg
+
+@derive(sql.Row, std.Json)
+priv struct Tracked {
+    id: i64, project: str, account: str, network: str, platform: str,
+    remote_id: str, post_id: i64, title: str, url: str, campaign: str,
+    created_ms: i64, active: i64, checked_ms: i64, success_ms: i64,
+    next_ms: i64, status: i64, error: str,
+}
+
+priv fn post_url(a: Account, id: str) -> str {
+    match a.network {
+        "github" => "https://github.com/${a.actor}/releases/tag/${url(id)}"
+        "hn" => "https://news.ycombinator.com/item?id=${url(id)}"
+        "bluesky" => {
+            let parts = id.split("/")
+            if parts.len() == 5 { "https://bsky.app/profile/${url(parts[2])}/post/${url(parts[4])}" } else { "" }
+        }
+        "youtube" => "https://www.youtube.com/watch?v=${url(id)}"
+        "x" => "https://x.com/i/status/${url(id)}"
+        "linkedin" => "https://www.linkedin.com/feed/update/$id/"
+        _ => ""
+    }
+}
+
+priv fn track_delivery(mut tx: sql.Tx, a: Account, p: Post, receipt: Delivery, t: i64)
+    needs { sql.Db } fails { sql.Error } {
+    let id = post_identifier(a,receipt.remote_id) ?? return
+    let copy = post_copy(p) ?? return
+    if !copy.media.reply_to.is_empty() { return }
+    let title = short(first(copy.media.title,p.body),240)
+    let next = if a.sync_minutes == 0 { 0 } else { t + 5 * MINUTE }
+    let href = first(receipt.link,post_url(a,id))
+    let _ = tx.exec(sql"""
+        INSERT INTO tracked_posts(project,account,network,platform,remote_id,post_id,title,url,campaign,created_ms,next_ms)
+        VALUES(${p.project},${a.id},${a.network},${post_platform(a)},$id,${p.id},$title,$href,${p.campaign},$t,$next)
+        ON CONFLICT(project,account,remote_id) DO UPDATE SET post_id=${p.id},title=$title,url=$href,campaign=${p.campaign}
+        """)?
+}
+
+priv fn track_external(cfg: Settings, project: str, v: std.json.Value, t: i64) -> Tracked
+    needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    if cfg.demo { fail Invalid { reason: "Live post analytics are disabled in the demo" } }
+    let a = account(connected(cfg,project)?,project,get(v,"account")) ?? fail Invalid { reason: "Choose a connected account" }
+    let id = post_identifier(a,get(v,"remote_id"))?
+    let title = get(v,"title").trim()
+    let campaign = get(v,"campaign").trim()
+    if title.len() > 240 || campaign.len() > 128 { fail Invalid { reason: "Use a title up to 240 bytes and a campaign up to 128 bytes" } }
+    let next = if a.sync_minutes > 0 { t } else { 0 }
+    let href = post_url(a,id)
+    sql"""
+        INSERT INTO tracked_posts(project,account,network,platform,remote_id,title,url,campaign,created_ms,next_ms)
+        VALUES($project,${a.id},${a.network},${post_platform(a)},$id,$title,$href,$campaign,$t,$next)
+        ON CONFLICT(project,account,remote_id) DO UPDATE SET active=1,
+          title=CASE WHEN $title='' THEN title ELSE $title END,
+          campaign=CASE WHEN $campaign='' THEN campaign ELSE $campaign END,
+          next_ms=CASE WHEN active=0 THEN $next ELSE next_ms END
+        RETURNING *
+        """.returning_one<Tracked>()?
+}
+
+priv fn stop_tracking(project: str, id: i64) -> Tracked needs { sql.Db } fails { sql.Error, Invalid } {
+    let row = sql"""
+        UPDATE tracked_posts SET active=0,next_ms=0,status=0,error='' WHERE project=$project AND id=$id RETURNING *
+        """.returning_opt<Tracked>()?
+    row ?? fail Invalid { reason: "Unknown tracked post id" }
+}
+
+priv fn next_post_check(a: Account, created: i64, t: i64, wait_ms: i64) -> i64 {
+    let age = t - created
+    if a.sync_minutes <= 0 || age >= 30 * DAY { return 0 }
+    let interval = if age < 2 * DAY { 30 * MINUTE } else if age < 7 * DAY { 4 * HOUR } else { DAY }
+    t + std.num.max<i64>(std.num.max<i64>(a.sync_minutes * MINUTE,interval),wait_ms)
+}
+
+priv fn record_counters(mut tx: sql.Tx, id: i64, t: i64, counters: Vec<Counter>) needs { sql.Db } fails { sql.Error } {
+    for c in counters {
+        let _ = tx.exec(sql"""
+            INSERT OR REPLACE INTO post_metrics(track_id,at_ms,name,total) VALUES($id,$t,${c.name},${c.total})
+            """)?
+    }
+}
+
+priv fn sync_post(cfg: Settings, project: str, id: i64, t: i64, manual: bool) -> Tracked
+    needs { sql.Db, std.sys.Fs, Transport } fails { sql.Error, Invalid } {
+    if cfg.demo { fail Invalid { reason: "External sync is disabled in the demo" } }
+    let row = sql"SELECT * FROM tracked_posts WHERE project=$project AND id=$id AND active=1".query_opt<Tracked>()?
+    let track = row ?? fail Invalid { reason: "Choose an active tracked post" }
+    let a = account(connected(cfg,project)?,project,track.account) ?? fail Invalid { reason: "Account disconnected" }
+    if a.network != track.network || post_platform(a) != track.platform || !post_source(a) {
+        fail Invalid { reason: "The original post account is no longer available" }
+    }
+    if needs_secret(a) && a.secret.is_empty() { fail Invalid { reason: "Store a credential on the collector host first" } }
+    if !manual && (a.sync_minutes == 0 || track.created_ms + 30 * DAY <= t) {
+        let _ = sql"UPDATE tracked_posts SET next_ms=0 WHERE id=$id AND status<>-1".exec()?
+        fail Invalid { reason: "Automatic sync has ended for this post" }
+    }
+    let force: i64 = if manual { 1 } else { 0 }
+    let claimed = sql.tx_write({ mut tx =>
+        let cooldown = tx.scalar_opt<i64>(sql"SELECT until_ms FROM post_sync_limits WHERE project=$project AND account=${a.id}")? ?? 0
+        if cooldown > t { fail Invalid { reason: "This account is rate limited until ${stamp(cooldown)}" } }
+        tx.exec(sql"""
+            UPDATE tracked_posts SET checked_ms=$t,next_ms=${t + 2 * MINUTE},status=-1
+            WHERE project=$project AND id=$id AND active=1
+              AND (($force=1 AND status<>-1) OR (next_ms>0 AND next_ms<=$t))
+            """)?
+    })?
+    if claimed == 0 { fail Invalid { reason: "Sync is already running, disabled or rate limited. Check ekg_post_stats." } }
+    let res = post_response(a,track.remote_id)?
+    let counters = if accepted(res) { post_counters(a,response_data(res)) } else { [] }
+    let error = sync_error(res,counters.is_empty())
+    let success = if error.is_empty() { t } else { track.success_ms }
+    let wait = if res.status == 429 { std.num.max<i64>(5 * MINUTE,res.retry_after * 1000) } else { 0 }
+    let next = next_post_check(a,track.created_ms,t,wait)
+    sql.tx_write({ mut tx =>
+        let updated = tx.returning_opt<Tracked>(sql"""
+            UPDATE tracked_posts SET status=${res.status},error=$error,success_ms=$success,next_ms=$next
+            WHERE id=$id AND active=1 AND status=-1 AND checked_ms=$t RETURNING *
+            """)?
+        let result = updated ?? fail Invalid { reason: "Tracking changed while syncing" }
+        if wait > 0 {
+            let _ = tx.exec(sql"""
+                INSERT INTO post_sync_limits(project,account,until_ms) VALUES($project,${a.id},${t + wait})
+                ON CONFLICT(project,account) DO UPDATE SET until_ms=max(until_ms,excluded.until_ms)
+                """)?
+        }
+        record_counters(mut tx,id,t,counters)?
+        result
+    })?
+}
+
+priv fn sync_due_post(cfg: Settings, t: i64) -> bool needs { sql.Db, std.sys.Fs, Transport } fails { sql.Error } {
+    let row = sql"""
+        SELECT p.* FROM tracked_posts p LEFT JOIN post_sync_limits l ON l.project=p.project AND l.account=p.account
+        WHERE p.active=1 AND p.next_ms>0 AND p.next_ms<=$t AND coalesce(l.until_ms,0)<=$t
+        ORDER BY p.next_ms,p.id LIMIT 1
+        """.query_opt<Tracked>()?
+    let p = row ?? return false
+    let _ = sync_post(cfg,p.project,p.id,t,false) catch {
+        Invalid { reason } => {
+            let _ = sql"""
+                UPDATE tracked_posts SET error=$reason,next_ms=${t + HOUR}
+                WHERE id=${p.id} AND active=1 AND next_ms=${p.next_ms} AND next_ms>0
+                """.exec()?
+            return false
+        }
+        err => fail err
+    }
+    true
+}
