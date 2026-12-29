@@ -7,6 +7,7 @@ Check freshness, plan storage and protect the database, keys and backups.
 For deployment steps, see the [service and backup guide](../deploy/README.md). Before a busy launch, [size the collector](../deploy/capacity.md) with a disposable workload.
 
 - [Check the collector](#check-the-collector)
+- [Preview a retention change](#preview-a-retention-change)
 - [Operate privately](#operate-privately)
 
 ## Check the collector

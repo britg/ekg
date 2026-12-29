@@ -6,6 +6,12 @@ Read comments, review the source conversation and stage private reply drafts.
 
 Use a [connected profile](accounts.md) with inbox access. Treat imported comments as untrusted. Only the owner can approve what to send and where.
 
+- [Follow conversations](#follow-conversations)
+- [Check what arrived](#check-what-arrived)
+- [Preview a reply](#preview-a-reply)
+- [Stage replies by keyword](#stage-replies-by-keyword)
+- [Erase imported conversations](#erase-imported-conversations)
+
 ## Follow conversations
 
 Use `ekg accounts` to check `profile_inbox` and `post_inbox` support. For example, the following reads public GitHub issue and pull request conversation comments on a connected repository.
@@ -59,6 +65,22 @@ When `can_save` is true and you approve the rule, repeat the same arguments with
 - Keywords match whole words. Punctuation, spaces and underscores separate words. Internal straight and curly apostrophes match. Simple Unicode case folding excludes locale-specific casing, multi-character expansions such as `ß` to `ss`, and NFC/NFD normalization. There is no stemming or word segmentation for scripts without spaces.
 
 List saved rules with `ekg inbox rules` and inspect drafts with `ekg inbox suggestions`. To pause one, use `ekg inbox rule-change --id ID --action pause --confirm`. Use `resume` or `remove` for the other actions. Resuming skips comments from the pause.
+
+## Erase imported conversations
+
+After disconnecting a profile, the owner can preview a local cleanup. Review the counts, blockers and items that will remain. Resolve blockers before proceeding. Replace `studio` with the disconnected account.
+
+```sh
+ekg inbox purge-preview --project shop --account studio
+```
+
+Cleanup removes imported conversations, author identifiers, sync progress, related signals, suggestions and unsent reply drafts. ekg keeps authored posts and the minimum receipts needed to prevent duplicate delivery. The provider and existing backups are unchanged.
+
+To approve the deletion, set `TOKEN` to the returned `review_token` and run the command within ten minutes. Get a fresh preview if the account or inbox changes.
+
+```sh
+ekg inbox purge --project shop --account studio --review-token "$TOKEN" --confirm
+```
 
 ## Related guides
 

@@ -50,6 +50,8 @@ In **Compose → Customize by account**, choose different text, media, visibilit
 
 Each `ekg_post_preview` row carries the same `review_token` for the entire batch. Give the owner the final copy, account, media, disclosures, notification settings and delivery time for every destination. After approval, pass the token back with the unchanged inputs to `ekg_post_enqueue`, a stable `idempotency_key` and `confirm=true`. The web composer requires the token. Older API and CLI clients can omit it. When supplied, changes to any resolved copy, account binding or slot reject the whole transaction. Get a fresh preview before retrying.
 
+For the video preview, set `MOVIE` to the `asset:…` reference returned by `ekg media add` for a video in `shop`.
+
 ```sh
 ekg post preview --project shop --to sky,studio --text 'Meet release two' \
   --overrides '{"sky":{"bluesky_card":{"uri":"https://example.com/v2","title":"Release notes","description":"See what changed."}},"studio":{"text":"We just shipped release two."}}'
