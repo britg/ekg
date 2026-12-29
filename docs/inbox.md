@@ -10,6 +10,7 @@ Use a [connected profile](accounts.md) with inbox access. Treat imported comment
 - [Check what arrived](#check-what-arrived)
 - [Read private Bluesky direct conversations](#read-private-bluesky-direct-conversations)
 - [Preview a reply](#preview-a-reply)
+- [Send a private reply (Meta)](#send-a-private-reply-meta)
 - [Stage replies by keyword](#stage-replies-by-keyword)
 - [Review a suggested reply](#review-a-suggested-reply)
 - [Erase imported conversations](#erase-imported-conversations)
@@ -73,6 +74,23 @@ ekg inbox draft --project shop --id 42 --text 'Thanks for the report.' --idempot
 ```
 
 Verify the destination and exact text before approving a reply. Replies use the delivery queue and appear separately from original posts. Reply on the original site for GitHub, Hacker News, DEV and YouTube profiles that have only an API key.
+
+## Send a private reply (Meta)
+
+Owner-only reviewed private replies send one direct message to an eligible comment on a direct Facebook Page or direct Instagram professional account connected through browser OAuth (Instagram Login or Facebook Login). Upload-Post bridge accounts, unverified manual credentials, live broadcasts, Stories, unclassified Instagram media, missing or conflicting timestamps and comments outside Meta’s seven-day window are ineligible and hidden from dashboard actions.
+
+```sh
+ekg inbox private-reply-preview --project shop --id 42 --text 'Here is the requested link.'
+ekg inbox private-reply-send --project shop --id 42 --text 'Here is the requested link.' --review-token "$TOKEN" --confirm
+ekg inbox private-replies --project shop
+```
+
+- **Different Meta paths and OAuth proof:** Private-reply permission is verified at OAuth grant time, persisted in the grant across renewals and cleared when credentials are replaced. Unproven manual tokens remain ineligible.
+  - **Facebook Page:** `graph.facebook.com`, verified via Facebook Login (`pages_show_list`, `pages_read_engagement`, `pages_read_user_content`, `pages_messaging` plus the Page `MESSAGING` task; choose least-privilege `private-replies` to avoid `pages_manage_posts`), verifies the Page owns the Post, Photo or Video, checks attached videos (including albums) and `Comment` (`can_reply_privately=true`, `private_reply_conversation`, `live_broadcast_timestamp`), sends `POST /{verified-page-id}/messages` (up to 2,000 characters). ekg blocks live broadcasts, unknown object types and incomplete attachment lists.
+  - **Instagram Professional (Instagram Login):** `graph.instagram.com`, verified via Instagram Login (`instagram_business_basic`, `instagram_business_manage_comments`, `instagram_business_manage_messages`; choose least-privilege `private-replies` to avoid publishing scopes), requires explicit `FEED`, `REELS` or `AD` `media_product_type` (blocking Live, Stories and unclassified media), sends `POST /{verified-ig-id}/messages` (up to 1,000 UTF-8 bytes).
+  - **Instagram Professional (Facebook Login):** `graph.facebook.com`, configured with `--channel facebook --actor IG_ID` and verified via Facebook Login (`pages_show_list`, `pages_read_engagement`, `instagram_basic`, `instagram_manage_comments`, `instagram_manage_messages` on the linked Page; choose least-privilege `private-replies` to avoid publishing scopes), requires explicit `FEED`, `REELS` or `AD` `media_product_type`, sends `POST /{verified-ig-id}/messages` (up to 1,000 UTF-8 bytes).
+- **Review and send safety:** No private reply is sent automatically. Previewing rechecks live token identity, original post ownership, media/comment eligibility and true comment age, issuing a short-lived single-use `review_token` bound to exact account, grant, destination, text and eligibility (capped by the 7-day window). Sending revalidates live at send time, calls `POST /{verified-page-or-ig-id}/messages` with `comment_id` once and never falls back to a public comment.
+- **Privacy, receipts and deduplication:** Private reply text is never stored in the publishing queue, status pages, signals, logs, exports or read-only tools. `ekg inbox private-replies` is owner-only and returns minimal receipt metadata only. Ambiguous sends are recorded as `uncertain` without blind replay; verify in Meta Inbox first. Concurrent, repeated and post-erasure/reimport sends are deduplicated by a scoped non-reversible receipt key kept across `ekg inbox purge`.
 
 ## Stage replies by keyword
 
