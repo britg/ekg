@@ -1,0 +1,731 @@
+namespace ekg
+
+// Preview, approval token issuance/verification, live revalidation at send
+// time, atomic deduplication and minimal receipt listing for Meta private
+// replies (#18).
+
+priv fn private_reply_push_unique(mut list: Vec<str>, item: str) {
+    if !item.is_empty() && !list.contains(item) { list.push(item.clone()) }
+}
+
+priv fn private_reply_normalize_text(network: str, raw: str) -> (str, u64, u64, u64, u64) fails { Invalid } {
+    if raw.contains("\u{0}") {
+        fail Invalid { reason: "Private reply text must not include NUL bytes." }
+    }
+    let text = raw.replace("\r\n", "\n").replace("\r", "\n").trim()
+    if text.is_empty() {
+        fail Invalid { reason: "Write plain-text private reply copy before previewing." }
+    }
+    let max_chars = if network == "instagram" { PRIVATE_REPLY_IG_MAX_CHARS } else { PRIVATE_REPLY_FB_MAX_CHARS }
+    let max_bytes = if network == "instagram" { PRIVATE_REPLY_IG_MAX_BYTES } else { PRIVATE_REPLY_FB_MAX_BYTES }
+    let chars = std.text.grapheme_count(text)
+    let bytes = text.len()
+    if chars > max_chars || bytes > max_bytes {
+        if network == "instagram" {
+            fail Invalid { reason: "Instagram private replies must be UTF-8 plain text up to $max_chars characters and $max_bytes bytes." }
+        }
+        fail Invalid { reason: "Facebook Page private replies must be UTF-8 plain text up to $max_chars characters." }
+    }
+    (text, chars, bytes, max_chars, max_bytes)
+}
+
+priv struct PrivateReplyDedupeInput {
+    project: str,
+    network: str,
+    verified_owner_id: str,
+    comment_remote_id: str,
+}
+
+priv fn private_reply_dedupe_key(input: PrivateReplyDedupeInput) -> str {
+    if input.verified_owner_id.is_empty() || input.comment_remote_id.is_empty() { return "" }
+    content_digest(launch_tuple([
+        "meta-private-reply-v1",
+        input.project.clone(),
+        input.network.clone(),
+        input.verified_owner_id.clone(),
+        input.comment_remote_id.clone(),
+    ]))
+}
+
+priv struct PrivateReplyBindingInput {
+    project: str,
+    provider_path: str,
+    item_id: i64,
+    post_remote_id: str,
+    comment_remote_id: str,
+    verified_owner_id: str,
+    verified_target_id: str,
+    comment_created_ms: i64,
+    text_digest: str,
+}
+
+priv fn private_reply_binding_hash(a: Account, input: PrivateReplyBindingInput) -> str {
+    content_digest(launch_tuple([
+        "meta-private-reply-binding-v1",
+        input.project.clone(),
+        a.id.clone(),
+        a.network.clone(),
+        a.channel.clone(),
+        input.provider_path.clone(),
+        graph_root(a),
+        launch_binding(a),
+        a.subject_id.clone(),
+        a.grant_identity.clone(),
+        std.text.join(a.private_reply_scopes, ","),
+        content_digest(a.secret),
+        "${input.item_id}",
+        input.post_remote_id.clone(),
+        input.comment_remote_id.clone(),
+        input.verified_owner_id.clone(),
+        input.verified_target_id.clone(),
+        "${input.comment_created_ms}",
+        input.text_digest.clone(),
+    ]))
+}
+
+priv fn private_reply_blocker_label(code: str) -> str {
+    match code {
+        "account_read_only" => "account login is read-only"
+        "account_expired" => "account credential expired or was revoked"
+        "missing_credential" => "account credential is missing on the collector host"
+        "unverified_credential" => "manual or unverified credential lacks OAuth private reply proof"
+        "missing_oauth_consent" => "OAuth grant did not affirmatively include required private reply permissions"
+        "invalid_account_actor" => "account is missing a valid numeric Meta account ID"
+        "credential_identity_mismatch" => "credential identity does not match the configured Meta profile"
+        "credential_unauthorized" => "Meta rejected the access token"
+        "credential_unverified" => "Meta could not verify credential identity"
+        "account_not_professional" => "Instagram account is not a verified professional account"
+        "missing_permissions" => "credential lacks required Meta private reply permissions"
+        "post_missing" => "original post tracking record is missing or inactive"
+        "post_unavailable" => "original post could not be verified on Meta"
+        "post_owner_mismatch" => "original post is not owned by this verified account"
+        "live_broadcast_unsupported" => "comments on live broadcasts are ineligible"
+        "unsupported_media_type" | "unsupported_post_type" => "unsupported media or post type"
+        "invalid_comment_id" | "comment_unavailable" => "comment could not be verified on Meta"
+        "comment_post_mismatch" => "comment does not belong to the verified post"
+        "comment_hidden" => "hidden comment is ineligible"
+        "self_comment" => "cannot privately reply to this account's own comment"
+        "can_reply_privately_false" => "Meta reports can_reply_privately=false"
+        "can_reply_privately_missing" => "Meta did not confirm can_reply_privately=true"
+        "missing_or_unreliable_timestamp" => "comment timestamp is missing or unreliable"
+        "comment_expired_window" => "comment is outside Meta's 7-day private reply window"
+        "already_sent" => "a private reply was already sent to this comment"
+        "uncertain_delivery_exists" => "an earlier private reply attempt is uncertain and blocks replay"
+        "send_in_progress" => "another private reply send to this comment is in progress"
+        "provider_rate_limited" => "Meta rate limited verification"
+        "provider_unavailable" => "Meta verification is temporarily unavailable"
+        _ => code.replace("_", " ")
+    }
+}
+
+priv fn private_reply_blocker_summary(blockers: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for code in blockers { parts.push(private_reply_blocker_label(code)) }
+    std.text.join(parts, ", ")
+}
+
+priv fn private_reply_find_blocking_receipt(
+    tx: sql.Tx,
+    project: str,
+    dedupe_key: str,
+) -> Option<PrivateReplyReceipt> needs { sql.Db } fails { sql.Error } {
+    if dedupe_key.is_empty() { return .None }
+    let row = tx.query_opt<PrivateReplyRow>(sql"""
+        SELECT * FROM inbox_private_replies
+        WHERE project=$project AND dedupe_key=$dedupe_key
+          AND state IN ('sending', 'sent', 'uncertain')
+        ORDER BY id DESC LIMIT 1
+        """)?
+    if row is .Some(r) { return .Some(private_reply_to_receipt(r)) }
+    .None
+}
+
+priv struct PrivateReplyLocalState {
+    post_remote_id: str = "",
+    blockers: Vec<str> = [],
+    warnings: Vec<str> = [],
+    existing_receipt: Option<PrivateReplyReceipt> = .None,
+}
+
+priv fn private_reply_local_state(
+    project: str,
+    a: Account,
+    item: InboxItem,
+    provider_path: str,
+    t: i64,
+) -> PrivateReplyLocalState needs { sql.Db } fails { sql.Error } {
+    let required_permissions = meta_private_reply_required_permissions(provider_path)
+    let blockers: Vec<str> = []
+    let warnings: Vec<str> = []
+    let post_remote_id = ""
+    let local_self = false
+    let existing_receipt: Option<PrivateReplyReceipt> = .None
+
+    let pre_dedupe_key = private_reply_dedupe_key(PrivateReplyDedupeInput {
+        project: project.clone(),
+        network: a.network.clone(),
+        verified_owner_id: first(a.subject_id, a.actor),
+        comment_remote_id: item.remote_id.clone(),
+    })
+
+    sql.tx_with(.ReadOnly, { mut tx =>
+        if item.track_id > 0 {
+            let track = tx.query_opt<Tracked>(sql"""
+                SELECT * FROM tracked_posts
+                WHERE project=$project AND id=${item.track_id} AND account=${a.id}
+                """)?
+            if track is .Some(tp) {
+                if tp.active != 1 || tp.network != a.network || tp.platform != post_platform(a) {
+                    private_reply_push_unique(mut blockers, "post_missing")
+                    private_reply_push_unique(mut warnings, "The tracked post for this comment is inactive or changed account.")
+                } else if !item.root_id.is_empty() && item.root_id != tp.remote_id {
+                    private_reply_push_unique(mut blockers, "comment_post_mismatch")
+                    private_reply_push_unique(mut warnings, "The comment's root post ID does not match the tracked post.")
+                } else {
+                    post_remote_id = tp.remote_id.clone()
+                }
+            } else {
+                private_reply_push_unique(mut blockers, "post_missing")
+                private_reply_push_unique(mut warnings, "The original tracked post for this comment is missing.")
+            }
+        } else {
+            post_remote_id = item.root_id.clone()
+        }
+        let author_meta = tx.query_opt<InboxAuthorMeta>(sql"""
+            SELECT a.inbox_id, a.author_key, a.identity_kind, a.is_nested, s.self_key, s.binding
+            FROM inbox_item_authors a
+            JOIN inbox_author_salts s ON s.project=a.project AND s.account=a.account
+            WHERE a.inbox_id=${item.id} AND a.project=$project AND a.account=${a.id}
+            """)?
+        if author_meta is .Some(m) && !m.author_key.is_empty() && !m.self_key.is_empty() && m.author_key == m.self_key {
+            local_self = true
+        }
+        existing_receipt = private_reply_find_blocking_receipt(tx, project, pre_dedupe_key)?
+        if existing_receipt.is_none() {
+            let by_item = tx.query_opt<PrivateReplyRow>(sql"""
+                SELECT * FROM inbox_private_replies
+                WHERE project=$project AND inbox_id=${item.id}
+                  AND state IN ('sending', 'sent', 'uncertain')
+                ORDER BY id DESC LIMIT 1
+                """)?
+            if by_item is .Some(r) {
+                existing_receipt = .Some(private_reply_to_receipt(r))
+            }
+        }
+    })?
+
+    if local_self {
+        private_reply_push_unique(mut blockers, "self_comment")
+        private_reply_push_unique(mut warnings, "Cannot send a private reply to this account's own comment.")
+    }
+    if post_remote_id.is_empty() || (try post_identifier(a, post_remote_id)).is_err() {
+        private_reply_push_unique(mut blockers, "post_missing")
+        private_reply_push_unique(mut warnings, "Missing a valid original post ID for this comment.")
+    }
+    if (provider_path == "facebook_page" && !meta_fb_comment_id_ok(item.remote_id)) ||
+       (provider_path != "facebook_page" && !meta_ig_comment_id_ok(item.remote_id)) {
+        private_reply_push_unique(mut blockers, "invalid_comment_id")
+        private_reply_push_unique(mut warnings, "Comment does not have a valid Meta comment identifier.")
+    }
+    if item.created_ms <= 0 || item.created_ms > t + PRIVATE_REPLY_MAX_CLOCK_SKEW_MS {
+        private_reply_push_unique(mut blockers, "missing_or_unreliable_timestamp")
+        private_reply_push_unique(mut warnings, "Imported comment is missing a reliable creation timestamp.")
+    } else if t >= item.created_ms + PRIVATE_REPLY_WINDOW_MS {
+        private_reply_push_unique(mut blockers, "comment_expired_window")
+        private_reply_push_unique(mut warnings, "Comment is outside Meta's 7-day private reply window.")
+    }
+    if !social_comment_pos_digits(a.actor, 64) {
+        private_reply_push_unique(mut blockers, "invalid_account_actor")
+        private_reply_push_unique(mut warnings, "This Meta profile requires a numeric account or Page ID in actor.")
+    }
+    if a.expired {
+        private_reply_push_unique(mut blockers, "account_expired")
+        private_reply_push_unique(mut warnings, reconnect_hint(a))
+    }
+    if a.secret.is_empty() {
+        private_reply_push_unique(mut blockers, "missing_credential")
+        private_reply_push_unique(mut warnings, "Store a verified Meta OAuth credential on the collector host before previewing private replies.")
+    } else if !a.managed || a.grant_identity.is_empty() || a.subject_id.is_empty() {
+        private_reply_push_unique(mut blockers, "unverified_credential")
+        private_reply_push_unique(mut warnings, "Private replies require a verified Meta OAuth sign-in grant with ${std.text.join(required_permissions, ", ")}. Unverified manual credentials are ineligible.")
+    } else {
+        if a.subject_id != a.actor {
+            private_reply_push_unique(mut blockers, "credential_identity_mismatch")
+            private_reply_push_unique(mut warnings, "Stored OAuth identity does not match the configured Meta account ID.")
+        }
+        if !a.private_replies || !meta_private_reply_grant_scopes_valid(provider_path, a.private_reply_scopes) {
+            if a.read_only {
+                private_reply_push_unique(mut blockers, "account_read_only")
+            }
+            private_reply_push_unique(mut blockers, "missing_oauth_consent")
+            private_reply_push_unique(mut warnings, "Reconnect this account under Accounts and opt in to private replies (${std.text.join(required_permissions, ", ")}).")
+        }
+        if a.network == "facebook" && !a.page_comments {
+            private_reply_push_unique(mut blockers, "missing_oauth_consent")
+            private_reply_push_unique(mut warnings, "Reconnect this Facebook Page with comment and private reply access.")
+        }
+    }
+    if existing_receipt is .Some(rec) {
+        if rec.state == "sent" {
+            private_reply_push_unique(mut blockers, "already_sent")
+            private_reply_push_unique(mut warnings, "A private reply was already sent to this comment (receipt #${rec.id}). Meta allows only one private reply per comment.")
+        } else if rec.state == "uncertain" {
+            private_reply_push_unique(mut blockers, "uncertain_delivery_exists")
+            private_reply_push_unique(mut warnings, "An earlier private reply attempt to this comment has an uncertain delivery outcome (receipt #${rec.id}). Check Meta Inbox first; ekg will not replay blindly or fall back to a public reply.")
+        } else {
+            private_reply_push_unique(mut blockers, "send_in_progress")
+            private_reply_push_unique(mut warnings, "Another private reply send to this comment is already in progress (receipt #${rec.id}).")
+        }
+    }
+    PrivateReplyLocalState { post_remote_id, blockers, warnings, existing_receipt }
+}
+
+priv fn private_reply_evaluate(
+    cfg: Settings,
+    project: str,
+    inbox_id: i64,
+    raw_text: str,
+    t: i64,
+) -> PrivateReplyEvaluation needs { sql.Db, std.sys.Fs, Transport } fails { sql.Error, Invalid } {
+    if cfg.demo {
+        fail Invalid { reason: "Private replies are disabled in the demo." }
+    }
+    if inbox_id <= 0 {
+        fail Invalid { reason: "Provide a positive inbox comment id from this project." }
+    }
+    let item = sql"""
+        SELECT * FROM inbox_items
+        WHERE project=$project AND id=$inbox_id AND state<>'expired'
+        """.query_opt<InboxItem>()? ?? fail Invalid { reason: "Choose an active inbox comment from this project." }
+    if !names("facebook instagram").contains(item.network) {
+        fail Invalid { reason: "Private replies are supported only on direct Facebook Page and direct Instagram professional comments." }
+    }
+    let ready_cfg = connected(cfg, project)?
+    let a = account(ready_cfg, project, item.account) ?? fail Invalid { reason: "Account disconnected. Reconnect ${item.account} before sending a private reply." }
+    if a.network != item.network || post_platform(a) != item.platform {
+        fail Invalid { reason: "Connected account ${item.account} no longer matches this comment's network." }
+    }
+    let provider_path = meta_private_reply_path(a)
+    if provider_path.is_empty() {
+        fail Invalid { reason: "Private replies require a direct Facebook Page or direct Instagram professional account (Instagram Login or Facebook Login)." }
+    }
+
+    let (normalized_text, characters, bytes, max_characters, max_bytes) = private_reply_normalize_text(a.network, raw_text)?
+    let text_digest = content_digest(normalized_text)
+    let api_host = meta_private_reply_host(a)
+    let required_permissions = meta_private_reply_required_permissions(provider_path)
+    let local = private_reply_local_state(project, a, item, provider_path, t)?
+    let post_remote_id = local.post_remote_id
+    let blockers = local.blockers
+    let warnings = local.warnings
+    let existing_receipt = local.existing_receipt
+    let pre_dedupe_key = private_reply_dedupe_key(PrivateReplyDedupeInput {
+        project: project.clone(),
+        network: a.network.clone(),
+        verified_owner_id: first(a.subject_id, a.actor),
+        comment_remote_id: item.remote_id.clone(),
+    })
+
+    let verified_owner_id = ""
+    let verified_target_id = ""
+    let verified_handle = ""
+    let verified_permissions: Vec<str> = []
+    let comment_created_ms: i64 = 0
+    let window_expires_ms: i64 = 0
+
+    // Perform live Meta verification when local preconditions are satisfied.
+    if blockers.is_empty() {
+        let live = meta_private_reply_verify_live(
+            ready_cfg,
+            project,
+            a,
+            provider_path,
+            post_remote_id,
+            item.remote_id,
+            item.created_ms,
+            t,
+        )?
+        verified_owner_id = live.verified_owner_id
+        verified_target_id = live.verified_target_id
+        verified_handle = live.verified_handle
+        verified_permissions = live.verified_permissions
+        comment_created_ms = live.comment_created_ms
+        window_expires_ms = live.window_expires_ms
+        for b in live.blockers { private_reply_push_unique(mut blockers, b) }
+        for w in live.warnings { private_reply_push_unique(mut warnings, w) }
+        if account(connected(cfg, project)?, project, a.id) is .Some(refreshed) {
+            a = refreshed
+        }
+    }
+
+    // Re-check deduplication against the verified owner ID (survives erasure & reimport).
+    let dedupe_owner = first(verified_owner_id, first(a.subject_id, a.actor))
+    let dedupe_key = private_reply_dedupe_key(PrivateReplyDedupeInput {
+        project: project.clone(),
+        network: a.network.clone(),
+        verified_owner_id: dedupe_owner,
+        comment_remote_id: item.remote_id.clone(),
+    })
+    if existing_receipt.is_none() && !dedupe_key.is_empty() && dedupe_key != pre_dedupe_key {
+        existing_receipt = sql.tx_with(.ReadOnly, { mut tx =>
+            private_reply_find_blocking_receipt(tx, project, dedupe_key)?
+        })?
+        if existing_receipt is .Some(rec) {
+            if rec.state == "sent" {
+                private_reply_push_unique(mut blockers, "already_sent")
+                private_reply_push_unique(mut warnings, "A private reply was already sent to this comment (receipt #${rec.id}). Meta allows only one private reply per comment.")
+            } else if rec.state == "uncertain" {
+                private_reply_push_unique(mut blockers, "uncertain_delivery_exists")
+                private_reply_push_unique(mut warnings, "An earlier private reply attempt to this comment has an uncertain delivery outcome (receipt #${rec.id}). Check Meta Inbox first; ekg will not replay blindly or fall back to a public reply.")
+            } else {
+                private_reply_push_unique(mut blockers, "send_in_progress")
+                private_reply_push_unique(mut warnings, "Another private reply send to this comment is already in progress (receipt #${rec.id}).")
+            }
+        }
+    }
+
+    let binding_hash = if blockers.is_empty() {
+        private_reply_binding_hash(a, PrivateReplyBindingInput {
+            project: project.clone(),
+            provider_path: provider_path.clone(),
+            item_id: item.id,
+            post_remote_id: post_remote_id.clone(),
+            comment_remote_id: item.remote_id.clone(),
+            verified_owner_id: verified_owner_id.clone(),
+            verified_target_id: verified_target_id.clone(),
+            comment_created_ms,
+            text_digest: text_digest.clone(),
+        })
+    } else { "" }
+
+    let comment_remote_id = item.remote_id.clone()
+    PrivateReplyEvaluation {
+        account: a,
+        item,
+        provider_path,
+        api_host,
+        required_permissions,
+        verified_permissions,
+        verified_owner_id,
+        verified_target_id,
+        verified_handle,
+        post_remote_id,
+        comment_remote_id,
+        comment_created_ms,
+        window_expires_ms,
+        normalized_text,
+        text_digest,
+        characters,
+        bytes,
+        max_characters,
+        max_bytes,
+        dedupe_key,
+        binding_hash,
+        blockers,
+        warnings,
+        existing_receipt,
+    }
+}
+
+priv fn inbox_private_reply_preview(
+    cfg: Settings,
+    project: str,
+    v: std.json.Value,
+    t: i64,
+    scope: ToolScope,
+) -> PrivateReplyPreview needs { sql.Db, std.sys.Fs, Transport, std.sys.Random } fails { sql.Error, Invalid } {
+    if scope.read_only {
+        fail Invalid { reason: "Private reply previews require owner access." }
+    }
+    let id = integer(v, "id", 0)
+    let eval = private_reply_evaluate(cfg, project, id, get(v, "text"), t)?
+    let can_send = eval.blockers.is_empty()
+    let review_token = ""
+    let expires_ms: i64 = 0
+    if can_send {
+        let raw_token = token() ?? fail Invalid { reason: "Could not issue a private reply review token." }
+        let token_hash = content_digest(raw_token)
+        let deadline = std.num.min<i64>(t + PRIVATE_REPLY_PREVIEW_TTL_MS, eval.window_expires_ms)
+        if deadline <= t {
+            can_send = false
+            private_reply_push_unique(mut eval.blockers, "comment_expired_window")
+            private_reply_push_unique(mut eval.warnings, "Comment is outside Meta's 7-day private reply window.")
+        } else {
+            sql.tx_write({ mut tx =>
+                let _ = tx.exec(sql"DELETE FROM inbox_private_reply_reviews WHERE expires_ms<=$t")?
+                let _ = tx.exec(sql"""
+                    INSERT INTO inbox_private_reply_reviews(
+                        token_hash, project, account, inbox_id, dedupe_key,
+                        binding_hash, text_digest, created_ms, expires_ms
+                    ) VALUES(
+                        $token_hash, $project, ${eval.account.id}, ${eval.item.id}, ${eval.dedupe_key},
+                        ${eval.binding_hash}, ${eval.text_digest}, $t, $deadline
+                    )
+                    """)?
+            })?
+            review_token = raw_token
+            expires_ms = deadline
+        }
+    }
+    let safe = inbox_public(eval.item)
+    let endpoint_path = if eval.verified_target_id.is_empty() { "" } else { "/${eval.verified_target_id}/messages" }
+    let note = if can_send {
+        "Private direct message preview only. Nothing was sent or queued publicly. Meta allows at most one private reply per comment within 7 days; follow-up messages require the commenter to reply first. Pass this exact id, text, review_token and confirm=true to ekg_inbox_private_reply_send before expiry. Never falls back to a public comment."
+    } else {
+        "Private direct message preview only. Delivery is blocked: ${private_reply_blocker_summary(eval.blockers)}. No message was sent and no public fallback was attempted."
+    }
+    PrivateReplyPreview {
+        preview_only: true,
+        untrusted_content: true,
+        delivery_channel: "private_direct_message",
+        public_fallback: false,
+        project: project.clone(),
+        inbox_id: eval.item.id,
+        account: eval.account.id.clone(),
+        network: eval.account.network.clone(),
+        channel: eval.account.channel.clone(),
+        provider_path: eval.provider_path,
+        api_host: eval.api_host,
+        endpoint_path,
+        required_permissions: eval.required_permissions,
+        verified_permissions: eval.verified_permissions,
+        verified_owner_id: eval.verified_owner_id,
+        verified_target_id: eval.verified_target_id,
+        verified_handle: eval.verified_handle,
+        post_remote_id: eval.post_remote_id,
+        comment_remote_id: eval.comment_remote_id,
+        comment: PrivateReplyCommentRef {
+            id: safe.id,
+            kind: safe.kind,
+            state: safe.state,
+            author: safe.author,
+            body: safe.body,
+            url: safe.url,
+            created_ms: safe.created_ms,
+            created_at: if safe.created_ms > 0 { stamp(safe.created_ms) } else { "" },
+        },
+        reply_text: eval.normalized_text,
+        characters: eval.characters,
+        bytes: eval.bytes,
+        max_characters: eval.max_characters,
+        max_bytes: eval.max_bytes,
+        comment_created_ms: eval.comment_created_ms,
+        comment_created_at: if eval.comment_created_ms > 0 { stamp(eval.comment_created_ms) } else { "" },
+        window_expires_ms: eval.window_expires_ms,
+        window_expires_at: if eval.window_expires_ms > 0 { stamp(eval.window_expires_ms) } else { "" },
+        can_send,
+        blockers: eval.blockers,
+        warnings: eval.warnings,
+        review_token,
+        expires_ms,
+        expires_at: if expires_ms > 0 { stamp(expires_ms) } else { "" },
+        existing_receipt: eval.existing_receipt,
+        note,
+    }
+}
+
+priv fn inbox_private_reply_send(
+    cfg: Settings,
+    project: str,
+    v: std.json.Value,
+    t: i64,
+    scope: ToolScope,
+) -> PrivateReplySendResult needs { sql.Db, std.sys.Fs, Transport, std.sys.Clock } fails { sql.Error, Invalid } {
+    if scope.read_only {
+        fail Invalid { reason: "Sending private replies requires owner access." }
+    }
+    if cfg.demo {
+        fail Invalid { reason: "Private replies are disabled in the demo." }
+    }
+    if !(field(v, "confirm").as_bool() is .Some(true)) {
+        fail Invalid { reason: "Preview with ekg_inbox_private_reply_preview and set confirm=true only after explicit owner approval." }
+    }
+    let id = integer(v, "id", 0)
+    if id <= 0 {
+        fail Invalid { reason: "Provide a positive inbox comment id from this project." }
+    }
+    let raw_token = get(v, "review_token").trim()
+    if raw_token.len() != 64 || !slug(raw_token) {
+        fail Invalid { reason: "Invalid or missing review_token. Run ekg_inbox_private_reply_preview first." }
+    }
+    let token_hash = content_digest(raw_token)
+
+    // Fast-fail if the review token does not exist, belongs to another project/item, or expired.
+    let saved_review = sql"""
+        SELECT * FROM inbox_private_reply_reviews
+        WHERE token_hash=$token_hash AND project=$project AND inbox_id=$id
+        """.query_opt<PrivateReplyReviewRow>()?
+    let review = saved_review ?? fail Invalid {
+        reason: "Review token is unknown, already used, or belongs to a different project or comment. Run ekg_inbox_private_reply_preview again."
+    }
+    if review.expires_ms <= t {
+        let _ = sql"DELETE FROM inbox_private_reply_reviews WHERE token_hash=$token_hash".exec()?
+        fail Invalid { reason: "Private reply preview expired. Run ekg_inbox_private_reply_preview again before sending." }
+    }
+
+    // Revalidate everything live at send time (account, credential, permissions, post owner, comment eligibility & 7-day age).
+    let eval = private_reply_evaluate(cfg, project, id, get(v, "text"), t)?
+    if !std.crypto.ct_eq(review.text_digest, eval.text_digest) {
+        fail Invalid { reason: "Private reply text changed after preview. Run ekg_inbox_private_reply_preview again for the exact text." }
+    }
+    if !eval.blockers.is_empty() {
+        fail Invalid { reason: "Cannot send private reply: ${private_reply_blocker_summary(eval.blockers)}" }
+    }
+    if !std.crypto.ct_eq(review.binding_hash, eval.binding_hash) ||
+       !std.crypto.ct_eq(review.dedupe_key, eval.dedupe_key) ||
+       review.account != eval.account.id {
+        fail Invalid { reason: "Account, destination, credential or comment eligibility changed after preview. Run ekg_inbox_private_reply_preview again." }
+    }
+
+    // Atomically consume the single-use review token and reserve the unique dedupe slot BEFORE any POST.
+    let send_t = std.num.max<i64>(t, now())
+    if send_t >= eval.window_expires_ms {
+        fail Invalid { reason: "Comment passed Meta's 7-day private reply window before send. No message was sent." }
+    }
+    let reserved = sql.tx_write({ mut tx =>
+        let active_item = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM inbox_items
+            WHERE project=$project AND id=$id AND account=${eval.account.id} AND state<>'expired'
+            """)?
+        if active_item != 1 {
+            fail Invalid { reason: "Comment is no longer available in this project. No message was sent." }
+        }
+        if eval.account.managed {
+            let conn_ok = tx.scalar<i64>(sql"""
+                SELECT count(*) FROM connections
+                WHERE project=$project AND id=${eval.account.id} AND enabled=1
+                  AND network=${eval.account.network} AND actor=${eval.account.actor} AND channel=${eval.account.channel}
+                """)?
+            if conn_ok != 1 {
+                fail Invalid { reason: "Account changed or was disconnected before send. No message was sent." }
+            }
+        }
+        let exp_count = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM expired_credentials
+            WHERE project=$project AND account=${eval.account.id}
+            """)?
+        if exp_count > 0 {
+            fail Invalid { reason: "Account credential was marked expired before send. No message was sent." }
+        }
+        let consumed = tx.exec(sql"""
+            DELETE FROM inbox_private_reply_reviews
+            WHERE token_hash=$token_hash AND project=$project AND account=${eval.account.id}
+              AND inbox_id=$id AND dedupe_key=${eval.dedupe_key}
+              AND binding_hash=${eval.binding_hash} AND text_digest=${eval.text_digest}
+              AND expires_ms>$send_t
+            """)?
+        if consumed != 1 {
+            fail Invalid { reason: "Private reply preview expired, was already used, or no longer matches. Run ekg_inbox_private_reply_preview again." }
+        }
+        let _ = tx.exec(sql"""
+            DELETE FROM inbox_private_reply_reviews
+            WHERE project=$project AND dedupe_key=${eval.dedupe_key}
+            """)?
+        tx.returning_opt<PrivateReplyRow>(sql"""
+            INSERT OR IGNORE INTO inbox_private_replies(
+                project, account, network, channel, provider_path, inbox_id,
+                dedupe_key, post_remote_id, comment_remote_id, verified_target_id,
+                text_digest, char_count, state, message_id, http_status, note,
+                erased, created_ms, updated_ms
+            ) VALUES(
+                $project, ${eval.account.id}, ${eval.account.network}, ${eval.account.channel},
+                ${eval.provider_path}, ${eval.item.id}, ${eval.dedupe_key},
+                ${eval.post_remote_id}, ${eval.comment_remote_id}, ${eval.verified_target_id},
+                ${eval.text_digest}, ${eval.characters.to_i64()}, 'sending', '', 0,
+                'Sending private reply via Meta.', 0, $send_t, $send_t
+            )
+            RETURNING *
+            """)? ?? fail Invalid {
+                reason: "A private reply for this comment is already sent, uncertain, or in progress. Inspect ekg_inbox_private_replies; ekg will not send a duplicate or fall back to a public reply."
+            }
+    })?
+
+    // Execute the single direct Meta POST /{verified-user-or-page-id}/messages call.
+    // Re-load the credential from the fresh account (which may have been refreshed during live verification).
+    let fresh_acct = account(connected(cfg, project)?, project, eval.account.id) ?? eval.account.clone()
+    let outcome = meta_private_reply_post(fresh_acct, MetaPrivateReplyPostSpec {
+        provider_path: eval.provider_path.clone(),
+        verified_target_id: eval.verified_target_id.clone(),
+        comment_id: eval.comment_remote_id.clone(),
+        text: eval.normalized_text.clone(),
+    })
+    let done_t = std.num.max<i64>(send_t, now())
+    if outcome.unauthorized {
+        deactivate_key(cfg, project, fresh_acct, done_t)?
+    }
+    let finalized = sql.tx_write({ mut tx =>
+        let row = tx.returning_one<PrivateReplyRow>(sql"""
+            UPDATE inbox_private_replies
+            SET state=${outcome.state}, message_id=${outcome.message_id},
+                http_status=${outcome.http_status}, note=${outcome.note}, updated_ms=$done_t
+            WHERE id=${reserved.id} AND project=$project AND state='sending'
+            RETURNING *
+            """)?
+        if outcome.state == "sent" {
+            let _ = tx.exec(sql"""
+                UPDATE inbox_items SET state='read'
+                WHERE project=$project AND account=${eval.account.id} AND id=${eval.item.id} AND state='unread'
+                """)?
+        }
+        row
+    })?
+    let receipt = private_reply_to_receipt(finalized)
+    PrivateReplySendResult {
+        delivery_channel: "private_direct_message",
+        public_fallback: false,
+        sent: receipt.state == "sent",
+        uncertain: receipt.state == "uncertain",
+        rejected: receipt.state == "rejected",
+        note: receipt.note.clone(),
+        receipt,
+    }
+}
+
+priv fn inbox_private_replies_list(
+    project: str,
+    v: std.json.Value,
+    limit: i64,
+    scope: ToolScope,
+) -> PrivateReplyList needs { sql.Db } fails { sql.Error, Invalid } {
+    if scope.read_only {
+        fail Invalid { reason: "Inspecting private reply receipts requires owner access." }
+    }
+    let id = integer(v, "id", 0)
+    let inbox_id = integer(v, "inbox_id", 0)
+    let account_id = get(v, "account").trim()
+    let state = first(get(v, "state"), "all")
+    if id < 0 || inbox_id < 0 {
+        fail Invalid { reason: "Receipt and inbox IDs must be non-negative integers." }
+    }
+    if !account_id.is_empty() && !slug(account_id) {
+        fail Invalid { reason: "Invalid account slug." }
+    }
+    if !names("all sent uncertain sending rejected").contains(state) {
+        fail Invalid { reason: "Choose state all, sent, uncertain, sending or rejected." }
+    }
+    let rows = sql"""
+        SELECT * FROM inbox_private_replies
+        WHERE project=$project
+          AND ($id=0 OR id=$id)
+          AND ($inbox_id=0 OR inbox_id=$inbox_id)
+          AND ($account_id='' OR account=$account_id)
+          AND ($state='all' OR state=$state)
+        ORDER BY id DESC
+        LIMIT $limit
+        """.query_as<PrivateReplyRow>()?
+    let out: Vec<PrivateReplyReceipt> = []
+    for r in rows { out.push(private_reply_to_receipt(r)) }
+    PrivateReplyList { project: project.clone(), count: out.len(), items: out }
+}
+
+priv fn inbox_private_reply_receipt_for_item(project: str, inbox_id: i64) -> Option<PrivateReplyReceipt>
+    needs { sql.Db } fails { sql.Error } {
+    let row = sql"""
+        SELECT * FROM inbox_private_replies
+        WHERE project=$project AND inbox_id=$inbox_id
+          AND state IN ('sending', 'sent', 'uncertain')
+        ORDER BY id DESC LIMIT 1
+        """.query_opt<PrivateReplyRow>()?
+    if row is .Some(r) { return .Some(private_reply_to_receipt(r)) }
+    .None
+}
