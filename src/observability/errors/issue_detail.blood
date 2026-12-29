@@ -46,6 +46,8 @@ priv struct IssueSample {
     stack_preview: str,
     frames: Vec<MappedFrame> = [],
     attributes: Vec<IssueAttr>,
+    issue_key: str = "",
+    fingerprint: str = "",
     trace_path: str,
     session_path: str,
 }
@@ -93,6 +95,9 @@ priv struct IssueDetail {
     samples_truncated: bool,
     history: Vec<IssueTransition>,
     history_truncated: bool,
+    resolved_from_key: str = "",
+    combined_members: Vec<IssueCombinedMember> = [],
+    combine_history: Vec<IssueCombineAudit> = [],
     dashboard_path: str,
     dashboard_note: str = "",
     permalink: str,
@@ -109,6 +114,7 @@ priv struct IssueTargetRow {
     id: i64,
     source: str,
     name: str,
+    requested_key: str = "",
 }
 
 @derive(sql.Row)
@@ -163,6 +169,7 @@ priv struct IssueSampleRow {
     browser_user: i64 = 0,
     attrs: str,
     user_id: str,
+    issue_key: str = "",
 }
 
 @derive(sql.Row)
@@ -586,6 +593,8 @@ priv fn issue_build_sample(project: str, range: str, row: IssueSampleRow) -> Iss
         exception_message: sanitize_issue_text(msg_source, 360),
         stack_preview: sanitize_stack_preview(raw_stack, 320),
         attributes: issue_extract_safe_attrs(data),
+        issue_key: row.issue_key.clone(),
+        fingerprint: short(row.issue_key, 12),
         trace_path: issue_detail_link(project,range,true,trace_id),
         session_path: issue_detail_link(project,range,false,session_id),
     }
@@ -749,41 +758,80 @@ priv fn check_issue_key(key:str) fails {Invalid} {
     }
 }
 
+priv fn resolve_canonical_target(project: str, row: IssueTargetRow)
+    -> IssueTargetRow needs { sql.Db } fails { sql.Error } {
+    if row.issue_key.is_empty() { return row.clone() }
+    let canonical = canonical_issue_key_any(project, row.issue_key)?
+    if canonical == row.issue_key { return row.clone() }
+    let primary = sql"""
+        SELECT i.id,i.source,s.name,i.issue_key,i.kind,i.reason,i.summary,i.exception_type,${row.issue_key} AS requested_key
+        FROM signal_issues i JOIN signals s ON s.id=i.id
+        WHERE i.project=$project AND i.issue_key=$canonical
+        ORDER BY i.id DESC LIMIT 1
+        """.query_opt<IssueTargetRow>()?
+    if primary is .Some(p) { return p }
+    let saved = sql"""
+        SELECT 0 AS id,source,'' AS name,issue_key,'' AS kind,'expired' AS reason,
+               '' AS summary,'' AS exception_type,${row.issue_key} AS requested_key
+        FROM issue_decisions WHERE project=$project AND issue_key=$canonical LIMIT 1
+        """.query_opt<IssueTargetRow>()?
+    if saved is .Some(p) { return p }
+    IssueTargetRow { issue_key: canonical, requested_key: row.issue_key.clone(), ..row.clone() }
+}
+
 priv fn resolve_issue_target(project: str, id: i64, source: str, name: str, key: str)
     -> IssueTargetRow needs { sql.Db } fails { sql.Error, Invalid } {
     if !slug(project) {
         fail Invalid { reason: "Use a project slug of 1–64 letters, digits, dots, dashes or underscores" }
     }
     let rows=sql"""
-        SELECT i.id,i.source,s.name,i.issue_key,i.kind,i.reason,i.summary,i.exception_type
+        SELECT i.id,i.source,s.name,i.issue_key,i.kind,i.reason,i.summary,i.exception_type,'' AS requested_key
         FROM signal_issues i JOIN signals s ON s.id=i.id WHERE i.project=$project
         """
     if id > 0 {
         let row=sql"$rows AND i.id=$id".query_opt<IssueTargetRow>()?
-        return row ?? fail Invalid { reason: "Issue not found in this project. Refresh ekg_issues and choose a current issue id." }
+        let found = row ?? fail Invalid { reason: "Issue not found in this project. Refresh ekg_issues and choose a current issue id." }
+        return resolve_canonical_target(project, found)?
     }
     if !key.is_empty() {
         check_issue_key(key)?
-        let row=sql"$rows AND i.issue_key=$key ORDER BY i.id DESC LIMIT 1".query_opt<IssueTargetRow>()?
-        if row is .Some(x) {return x}
+        let canonical = canonical_issue_key_any(project, key)?
+        let row=sql"$rows AND i.issue_key=$canonical ORDER BY i.id DESC LIMIT 1".query_opt<IssueTargetRow>()?
+        if row is .Some(x) {
+            return IssueTargetRow { requested_key: if canonical != key { key.clone() } else { "" }, ..x }
+        }
+        let member_row=sql"$rows AND i.issue_key IN (SELECT member_key FROM issue_combine_members WHERE project=$project AND primary_key=$canonical AND undone_ms=0) ORDER BY i.id DESC LIMIT 1".query_opt<IssueTargetRow>()?
+        if member_row is .Some(x) {
+            return IssueTargetRow { issue_key: canonical.clone(), requested_key: if canonical != key { key.clone() } else { "" }, ..x }
+        }
         let saved=sql"""
             SELECT 0 AS id,source,'' AS name,issue_key,'' AS kind,'expired' AS reason,
-                   '' AS summary,'' AS exception_type
-            FROM issue_decisions WHERE project=$project AND issue_key=$key LIMIT 1
+                   '' AS summary,'' AS exception_type,'' AS requested_key
+            FROM issue_decisions WHERE project=$project AND issue_key=$canonical LIMIT 1
             """.query_opt<IssueTargetRow>()?
-        return saved ?? fail Invalid {reason:"Issue not found in this project."}
+        if saved is .Some(x) {
+            return IssueTargetRow { requested_key: if canonical != key { key.clone() } else { "" }, ..x }
+        }
+        fail Invalid {reason:"Issue not found in this project."}
     }
     if !source.is_empty() && !name.is_empty() {
         let matches=sql"""
-            SELECT i.issue_key FROM signal_issues i JOIN signals s ON s.id=i.id
+            SELECT coalesce(m.primary_key,i.issue_key) AS issue_key
+            FROM signal_issues i JOIN signals s ON s.id=i.id
+            LEFT JOIN issue_combine_members m
+              ON m.project=i.project AND m.source=i.source AND m.member_key=i.issue_key AND m.undone_ms=0
             WHERE i.project=$project AND i.source=$source AND (s.name=$name OR i.summary=$name)
-            GROUP BY i.issue_key LIMIT 2
+            GROUP BY coalesce(m.primary_key,i.issue_key) LIMIT 2
             """.query_as<IssueMatch>()?
         if matches.len()>1 {
             fail Invalid {reason:"Multiple causes share this name. Choose an id or issue_key from ekg_issues."}
         }
         if !matches.is_empty() {
-            return sql"$rows AND i.issue_key=${matches[0].issue_key} ORDER BY i.id DESC LIMIT 1".query_one<IssueTargetRow>()?
+            let ck = matches[0].issue_key.clone()
+            let primary = sql"$rows AND i.issue_key=$ck ORDER BY i.id DESC LIMIT 1".query_opt<IssueTargetRow>()?
+            if primary is .Some(p) { return p }
+            let via_member = sql"$rows AND i.issue_key IN (SELECT member_key FROM issue_combine_members WHERE project=$project AND primary_key=$ck AND undone_ms=0) ORDER BY i.id DESC LIMIT 1".query_one<IssueTargetRow>()?
+            return IssueTargetRow { issue_key: ck, ..via_member }
         }
         let known = sql"""
             SELECT count(*) FROM issue_states
@@ -851,8 +899,12 @@ priv fn load_issue_detail(
         let sampling=sql"$issue_scope ORDER BY s.at_ms DESC,s.id DESC LIMIT $scan_limit"
         let candidate_rows=tx.query_as<IssueSampleRow>(sql"""
             SELECT s.id,s.at_ms,s.kind,s.level,s.name,s.value,s.unit,
-                   s.trace_id,s.span_id,s.session_id,0 AS browser_session,0 AS browser_user,s.attrs,coalesce(u.uid,'') AS user_id
-            FROM signals s LEFT JOIN signal_users u ON s.id=u.signal_id AND u.project=s.project WHERE $sampling
+                   s.trace_id,s.span_id,s.session_id,0 AS browser_session,0 AS browser_user,s.attrs,
+                   coalesce(u.uid,'') AS user_id,coalesce(si.issue_key,'') AS issue_key
+            FROM signals s
+            LEFT JOIN signal_users u ON s.id=u.signal_id AND u.project=s.project
+            LEFT JOIN signal_issues si ON si.id=s.id
+            WHERE $sampling
             """)?
         for sample in mut candidate_rows {
             if (try edges.by_span.get(sample.id)) is .Ok(i) {
@@ -1007,9 +1059,11 @@ priv fn load_issue_detail(
     }
 
     let (history, history_truncated) = load_issue_history(project, source, key, st_row, 50, watch, w.end)?
+    let effective_range = first(range_arg, "24h")
+    let combined_members = if key.is_empty() { [] } else { load_combined_members(project, source, key, w, effective_range)? }
+    let combine_history = if key.is_empty() { [] } else { load_issue_combine_audits(project, source, key, 20)? }
     if watch is .Some(current) {watch=.Some(IssueWatch {source:sanitize_issue_text(current.source,256),..current.clone()})}
     let canonical_id = if win.latest_id > 0 { win.latest_id } else if target.id > 0 { target.id } else { overall.latest_id }
-    let effective_range = first(range_arg, "24h")
     let handoff_builder = dashboard_link("issues", project)
     link_range(mut handoff_builder, effective_range)
     link_window(mut handoff_builder, w)
@@ -1072,6 +1126,9 @@ priv fn load_issue_detail(
         samples_truncated,
         history,
         history_truncated,
+        resolved_from_key: if target.requested_key != key { target.requested_key.clone() } else { "" },
+        combined_members,
+        combine_history,
         dashboard_path: issue_handoff.dashboard_path,
         dashboard_note: issue_handoff.dashboard_note,
         permalink,
