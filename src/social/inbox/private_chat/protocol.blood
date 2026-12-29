@@ -1,0 +1,406 @@
+namespace ekg
+
+// Bluesky chat XRPC protocol helpers (`chat.bsky.convo.*` from
+// bluesky-social/bsky/lexicons/chat/bsky/convo).
+//
+// Security invariants:
+// - All authenticated requests target ONLY the account's validated PDS origin
+//   (exact_origin of configured base, or https://bsky.social).
+// - Never follow redirects or forward tokens to URLs from didDoc, embeds,
+//   cursors or response fields.
+// - Verify actor DID via createSession + getSession before any chat access.
+// - Always attach `atproto-proxy: did:web:api.bsky.chat#bsky_chat`.
+// - Never send messages (read-only: listConvos, getMessages, getLog only).
+
+priv struct BskyChatSession {
+    root: str,
+    did: str,
+    handle: str,
+    jwt: str,
+}
+
+priv struct BskyChatMemberInput {
+    did: str,
+    handle: str,
+    display_name: str,
+    chat_disabled: bool,
+}
+
+priv struct BskyChatMessageInput {
+    message_id: str,
+    rev: str,
+    sender_did: str,
+    body: str,
+    deleted: bool,
+    sent_at_ms: i64,
+}
+
+priv struct BskyChatConvoInput {
+    convo_id: str,
+    rev: str,
+    status: str,
+    muted: bool,
+    unread_count: i64,
+    members: Vec<BskyChatMemberInput>,
+    last_message: Option<BskyChatMessageInput>,
+}
+
+priv struct BskyChatConvoPage {
+    valid: bool = true,
+    cursor: str = "",
+    convos: Vec<BskyChatConvoInput> = [],
+    skipped_groups: i64 = 0,
+}
+
+priv struct BskyChatMessagePage {
+    valid: bool = true,
+    cursor: str = "",
+    messages: Vec<BskyChatMessageInput> = [],
+    related_profiles: Vec<BskyChatMemberInput> = [],
+}
+
+priv struct BskyChatLogEvent {
+    kind: str,
+    rev: str,
+    convo_id: str,
+    message: Option<BskyChatMessageInput> = .None,
+    related_profiles: Vec<BskyChatMemberInput> = [],
+}
+
+priv struct BskyChatLogPage {
+    valid: bool = true,
+    cursor: str = "",
+    events: Vec<BskyChatLogEvent> = [],
+}
+
+priv fn bsky_chat_pds_root(a: Account) -> str fails { Invalid } {
+    if a.network != "bluesky" {
+        fail Invalid { reason: "Private Bluesky direct conversations require a bluesky account." }
+    }
+    let raw = a.base.trim()
+    if raw.is_empty() { return BSKY_HOST.clone() }
+    exact_origin(raw)?
+}
+
+priv fn bsky_chat_clean_text(raw: str, max_len: u64) -> str {
+    short(raw.replace("\u{0}", "").trim(), max_len)
+}
+
+priv fn bsky_chat_valid_convo_id(raw: str) -> bool {
+    !raw.is_empty() && raw.len() <= 256 && can_address(raw) && !raw.contains("/") && !raw.contains("?") && !raw.contains("#")
+}
+
+priv fn bsky_chat_valid_msg_id(raw: str) -> bool {
+    !raw.is_empty() && raw.len() <= 256 && can_address(raw)
+}
+
+priv fn bsky_chat_b64url_val(b: u8) -> i64 {
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_i64() }
+    if b >= 'a' && b <= 'z' { return 26 + (b - 'a').to_i64() }
+    if b >= '0' && b <= '9' { return 52 + (b - '0').to_i64() }
+    if b == '-' || b == '+' { return 62 }
+    if b == '_' || b == '/' { return 63 }
+    -1
+}
+
+priv fn bsky_chat_b64url_decode(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.len() > 8192 { return .None }
+    let trimmed = raw.clone()
+    while trimmed.ends_with("=") { trimmed = trimmed[0..trimmed.len() - 1].clone() }
+    if trimmed.len() % 4 == 1 { return .None }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let rem = trimmed.len() - i
+        let a = bsky_chat_b64url_val(trimmed.byte(i))
+        let b = if rem > 1 { bsky_chat_b64url_val(trimmed.byte(i + 1)) } else { -1 }
+        if a < 0 || b < 0 { return .None }
+        out.push(((a << 2) | (b >> 4)).to_u8())
+        if rem > 2 {
+            let c = bsky_chat_b64url_val(trimmed.byte(i + 2))
+            if c < 0 { return .None }
+            out.push((((b & 15) << 4) | (c >> 2)).to_u8())
+            if rem > 3 {
+                let d = bsky_chat_b64url_val(trimmed.byte(i + 3))
+                if d < 0 { return .None }
+                out.push((((c & 3) << 6) | d).to_u8())
+            }
+        }
+        i += 4
+    }
+    let text = std.text.from_utf8_slice(out.view_of()) ?? return .None
+    .Some(text)
+}
+
+// Pre-flight check on standard ATProto JWTs: an unprivileged app password
+// carries `"scope":"com.atproto.appPass"` rather than `com.atproto.appPassPrivileged`.
+// Opaque/non-JWT tokens defer scope enforcement to the PDS response.
+priv fn bsky_chat_jwt_lacks_scope(jwt: str) -> bool {
+    let parts = jwt.split(".")
+    if parts.len() != 3 { return false }
+    let .Some(payload) = bsky_chat_b64url_decode(parts[1]) else { return false }
+    let data = std.json.Value.parse(payload) ?? return false
+    get(data, "scope") == "com.atproto.appPass"
+}
+
+priv fn bsky_chat_scope_error_reply(res: Reply) -> bool {
+    if res.status == 403 { return true }
+    if res.status != 400 && res.status != 401 { return false }
+    let data = response_data(res)
+    let code = lower(get(data, "error"))
+    let msg = lower(get(data, "message"))
+    code == "scopemissing" || code == "forbidden" ||
+        msg.contains("scope") || msg.contains("privileged") ||
+        msg.contains("direct message") || msg.contains("chat access") ||
+        msg.contains("chat permission") || msg.contains("not authorized for chat")
+}
+
+priv fn bsky_chat_scope_message() -> str {
+    "Bluesky rejected direct-message access (missing chat scope). Create an app password with 'Allow access to your direct messages' enabled in Bluesky settings and store it with ekg secret set ACCOUNT --stdin."
+}
+
+priv fn bsky_chat_check_did_doc(doc: std.json.Value, did: str) fails { Invalid } {
+    if doc.is_null() { return }
+    if !doc.is_object() {
+        fail Invalid { reason: "Bluesky returned a malformed account document." }
+    }
+    let declared = get(doc, "id")
+    if !declared.is_empty() && declared != did {
+        fail Invalid { reason: "Bluesky returned an account document for a different DID." }
+    }
+}
+
+priv fn bsky_chat_authenticate(cfg: Settings, project: str, a: Account, t: i64) -> BskyChatSession
+    needs { Transport, sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    let root = bsky_chat_pds_root(a)?
+    if a.secret.is_empty() {
+        fail Invalid { reason: "Store a Bluesky app password with direct-message access using ekg secret set ${a.id} --stdin." }
+    }
+    let login_res = Transport.send(json_post("$root/xrpc/com.atproto.server.createSession", [],
+        """
+            {"identifier":${j(a.actor)},"password":${j(a.secret)}}
+            """))
+    if login_res.status == 401 {
+        deactivate_key(cfg, project, a, t)?
+        fail Invalid { reason: reconnect_hint(a) }
+    }
+    if !accepted(login_res) {
+        if login_res.status == 429 {
+            fail Invalid { reason: "Bluesky rate limited authentication. Wait and try again." }
+        }
+        fail Invalid { reason: "Bluesky session failed (HTTP ${login_res.status}). Check the account handle and app password." }
+    }
+    let login = response_data(login_res)
+    let did = get(login, "did").trim()
+    let jwt = get(login, "accessJwt").trim()
+    if !bsky_valid_did(did) || jwt.is_empty() || jwt.len() > 16384 || !no_lines(jwt) || jwt.contains(" ") {
+        fail Invalid { reason: "Bluesky returned an invalid session response. Check the account and app password." }
+    }
+    if field(login, "active").as_bool() == .Some(false) {
+        fail Invalid { reason: "This Bluesky account is inactive or suspended." }
+    }
+    bsky_chat_check_did_doc(field(login, "didDoc"), did)?
+
+    // Confirm active session, DID and handle directly against the configured PDS.
+    let session_res = Transport.send(Outgoing {
+        address: "$root/xrpc/com.atproto.server.getSession",
+        headers: bearer(jwt),
+        timeout_ms: 12000,
+    })
+    if session_res.status == 401 {
+        deactivate_key(cfg, project, a, t)?
+        fail Invalid { reason: reconnect_hint(a) }
+    }
+    if !accepted(session_res) {
+        if session_res.status == 429 {
+            fail Invalid { reason: "Bluesky rate limited session verification. Wait and try again." }
+        }
+        fail Invalid { reason: "Could not verify the Bluesky session (HTTP ${session_res.status})." }
+    }
+    let session = response_data(session_res)
+    let verified_did = get(session, "did").trim()
+    let handle = get(session, "handle").trim()
+    if verified_did != did || field(session, "active").as_bool() == .Some(false) ||
+       handle.is_empty() || !can_address(handle) {
+        fail Invalid { reason: "Bluesky session identity verification failed. Check the account handle and DID." }
+    }
+    bsky_chat_check_did_doc(field(session, "didDoc"), did)?
+
+    let expected_actor = a.actor.trim()
+    let actor_matches = if expected_actor.starts_with("did:") {
+        expected_actor == did
+    } else {
+        lower(expected_actor) == lower(handle)
+    }
+    if !actor_matches {
+        fail Invalid { reason: "Authenticated Bluesky account does not match the configured actor. Private conversation access was blocked." }
+    }
+    if bsky_chat_jwt_lacks_scope(jwt) {
+        fail Invalid { reason: bsky_chat_scope_message() }
+    }
+    BskyChatSession { root, did, handle, jwt }
+}
+
+priv fn bsky_chat_headers(jwt: str) -> Vec<str> {
+    let headers = bearer(jwt)
+    headers.push("atproto-proxy: $BSKY_CHAT_PROXY")
+    headers
+}
+
+priv fn bsky_chat_get(session: BskyChatSession, path_and_query: str) -> Reply needs { Transport } {
+    Transport.send(Outgoing {
+        address: "${session.root}$path_and_query",
+        headers: bsky_chat_headers(session.jwt),
+        timeout_ms: 15000,
+    })
+}
+
+priv fn bsky_chat_list_convos_req(session: BskyChatSession, cursor: str) -> Reply needs { Transport } fails { Invalid } {
+    let path = "/xrpc/chat.bsky.convo.listConvos?limit=50"
+    if !cursor.is_empty() {
+        if !opaque_cursor_ok(cursor) {
+            fail Invalid { reason: "Invalid Bluesky chat conversation cursor." }
+        }
+        path.push("&cursor=${url(cursor)}")
+    }
+    bsky_chat_get(session, path)
+}
+
+priv fn bsky_chat_get_messages_req(session: BskyChatSession, convo_id: str, cursor: str) -> Reply needs { Transport } fails { Invalid } {
+    if !bsky_chat_valid_convo_id(convo_id) {
+        fail Invalid { reason: "Invalid Bluesky conversation identifier." }
+    }
+    let path = "/xrpc/chat.bsky.convo.getMessages?convoId=${url(convo_id)}&limit=50"
+    if !cursor.is_empty() {
+        if !opaque_cursor_ok(cursor) {
+            fail Invalid { reason: "Invalid Bluesky chat message cursor." }
+        }
+        path.push("&cursor=${url(cursor)}")
+    }
+    bsky_chat_get(session, path)
+}
+
+priv fn bsky_chat_get_log_req(session: BskyChatSession, cursor: str) -> Reply needs { Transport } fails { Invalid } {
+    let path = "/xrpc/chat.bsky.convo.getLog"
+    if !cursor.is_empty() {
+        if !opaque_cursor_ok(cursor) {
+            fail Invalid { reason: "Invalid Bluesky chat log cursor." }
+        }
+        path.push("?cursor=${url(cursor)}")
+    }
+    bsky_chat_get(session, path)
+}
+
+priv fn bsky_chat_decode_member(v: std.json.Value) -> Option<BskyChatMemberInput> {
+    if !v.is_object() { return .None }
+    let did = get(v, "did").trim()
+    if !bsky_valid_did(did) { return .None }
+    let handle = bsky_chat_clean_text(get(v, "handle"), 256)
+    let display_name = bsky_chat_clean_text(get(v, "displayName"), 256)
+    let chat_disabled = field(v, "chatDisabled").as_bool() ?? false
+    .Some(BskyChatMemberInput { did, handle, display_name, chat_disabled })
+}
+
+priv fn bsky_chat_decode_members(arr: std.json.Value) -> Vec<BskyChatMemberInput> {
+    let out: Vec<BskyChatMemberInput> = []
+    for item in items(arr) {
+        if out.len() >= 25 { break }
+        if bsky_chat_decode_member(item) is .Some(m) {
+            let dup = for existing in out { if existing.did == m.did { break true } } else { false }
+            if !dup { out.push(m) }
+        }
+    }
+    out
+}
+
+priv fn bsky_chat_decode_message(v: std.json.Value) -> Option<BskyChatMessageInput> {
+    if !v.is_object() { return .None }
+    let kind = get(v, "$$type").trim()
+    if kind.ends_with("#systemMessageView") || kind == "chat.bsky.convo.defs#systemMessageView" {
+        return .None
+    }
+    let message_id = get(v, "id").trim()
+    if !bsky_chat_valid_msg_id(message_id) { return .None }
+    let rev = bsky_chat_clean_text(get(v, "rev"), 128)
+    let sender_did = get(field(v, "sender"), "did").trim()
+    if !sender_did.is_empty() && !bsky_valid_did(sender_did) { sender_did = "" }
+    let sent_at_ms = provider_time(get(v, "sentAt"))
+    let deleted = kind == "chat.bsky.convo.defs#deletedMessageView" || kind.ends_with("#deletedMessageView") ||
+        (v.get_view("text").is_none() && !kind.ends_with("#messageView"))
+    let body = if deleted { "" } else { bsky_chat_clean_text(get(v, "text"), BSKY_CHAT_MAX_TEXT) }
+    .Some(BskyChatMessageInput { message_id, rev, sender_did, body, deleted, sent_at_ms })
+}
+
+priv fn bsky_chat_decode_convo_page(data: std.json.Value) -> BskyChatConvoPage {
+    let list = field(data, "convos")
+    if !list.is_array() { return BskyChatConvoPage { valid: false } }
+    let page = BskyChatConvoPage { valid: true, cursor: get(data, "cursor").trim() }
+    for item in items(list) {
+        if page.convos.len() >= 100 { break }
+        if !item.is_object() { continue }
+        let kind_type = get(field(item, "kind"), "$$type").trim()
+        if kind_type == "chat.bsky.convo.defs#groupConvo" || kind_type.ends_with("#groupConvo") {
+            page.skipped_groups += 1
+            continue
+        }
+        let convo_id = get(item, "id").trim()
+        if !bsky_chat_valid_convo_id(convo_id) { continue }
+        let rev = bsky_chat_clean_text(get(item, "rev"), 128)
+        let raw_status = lower(get(item, "status").trim())
+        let status = if raw_status == "request" || raw_status == "accepted" { raw_status } else { "accepted" }
+        let muted = field(item, "muted").as_bool() ?? false
+        let unread_count = std.num.clamp<i64>(integer(item, "unreadCount", 0), 0, 1_000_000)
+        let members = bsky_chat_decode_members(field(item, "members"))
+        let last_message = bsky_chat_decode_message(field(item, "lastMessage"))
+        page.convos.push(BskyChatConvoInput {
+            convo_id, rev, status, muted, unread_count, members, last_message,
+        })
+    }
+    page
+}
+
+priv fn bsky_chat_decode_message_page(data: std.json.Value) -> BskyChatMessagePage {
+    let list = field(data, "messages")
+    if !list.is_array() { return BskyChatMessagePage { valid: false } }
+    let page = BskyChatMessagePage {
+        valid: true,
+        cursor: get(data, "cursor").trim(),
+        related_profiles: bsky_chat_decode_members(field(data, "relatedProfiles")),
+    }
+    for item in items(list) {
+        if page.messages.len() >= 200 { break }
+        if bsky_chat_decode_message(item) is .Some(msg) {
+            page.messages.push(msg)
+        }
+    }
+    page
+}
+
+priv fn bsky_chat_decode_log_page(data: std.json.Value) -> BskyChatLogPage {
+    let list = field(data, "logs")
+    if !list.is_array() { return BskyChatLogPage { valid: false } }
+    let page = BskyChatLogPage { valid: true, cursor: get(data, "cursor").trim() }
+    for item in items(list) {
+        if page.events.len() >= 500 { break }
+        if !item.is_object() { continue }
+        let raw_type = get(item, "$$type").trim()
+        let kind = match raw_type {
+            "chat.bsky.convo.defs#logCreateMessage" => "create_message"
+            "chat.bsky.convo.defs#logDeleteMessage" => "delete_message"
+            "chat.bsky.convo.defs#logLeaveConvo" => "leave_convo"
+            "chat.bsky.convo.defs#logMuteConvo" => "mute_convo"
+            "chat.bsky.convo.defs#logUnmuteConvo" => "unmute_convo"
+            "chat.bsky.convo.defs#logAcceptConvo" => "accept_convo"
+            "chat.bsky.convo.defs#logReadConvo" | "chat.bsky.convo.defs#logReadMessage" => "read_convo"
+            "chat.bsky.convo.defs#logBeginConvo" => "begin_convo"
+            _ => continue
+        }
+        let convo_id = get(item, "convoId").trim()
+        if !bsky_chat_valid_convo_id(convo_id) { continue }
+        let rev = bsky_chat_clean_text(get(item, "rev"), 128)
+        let msg = bsky_chat_decode_message(field(item, "message"))
+        let related = bsky_chat_decode_members(field(item, "relatedProfiles"))
+        page.events.push(BskyChatLogEvent { kind, rev, convo_id, message: msg, related_profiles: related })
+    }
+    page
+}

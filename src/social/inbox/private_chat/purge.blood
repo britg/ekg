@@ -1,0 +1,324 @@
+namespace ekg
+
+// Owner-only, previewable, confirmed, idempotent local erasure for private
+// Bluesky direct conversations, messages, participants, cursors and pinned
+// chat identity state. Never contacts Bluesky.
+
+priv struct BskyChatPurgeSnapshot {
+    project: str,
+    account: str,
+    connected: bool,
+    opted_in: bool,
+    known: bool,
+    already_clean: bool,
+    blocked: bool,
+    blockers: Vec<str>,
+    warnings: Vec<str>,
+    remove: BskyChatPurgeCounts,
+    state_fingerprint: str,
+}
+
+priv fn bsky_chat_counts_clean(c: BskyChatPurgeCounts) -> bool {
+    c.accounts == 0 && c.convos == 0 && c.members == 0 && c.messages == 0 &&
+        c.deleted_messages == 0 && c.expired_messages == 0
+}
+
+priv fn bsky_chat_counts_in_tx(tx: sql.Tx, project: str, account_id: str) -> BskyChatPurgeCounts
+    needs { sql.Db } fails { sql.Error } {
+    let accounts = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM bsky_chat_accounts WHERE project=$project AND account=$account_id
+        """)?
+    let convos = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM bsky_chat_convos WHERE project=$project AND account=$account_id
+        """)?
+    let members = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM bsky_chat_members WHERE project=$project AND account=$account_id
+        """)?
+    let messages = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM bsky_chat_messages WHERE project=$project AND account=$account_id AND deleted=0 AND expired=0
+        """)?
+    let deleted_messages = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM bsky_chat_messages WHERE project=$project AND account=$account_id AND deleted=1
+        """)?
+    let expired_messages = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM bsky_chat_messages WHERE project=$project AND account=$account_id AND expired=1 AND deleted=0
+        """)?
+    BskyChatPurgeCounts { accounts, convos, members, messages, deleted_messages, expired_messages }
+}
+
+priv fn bsky_chat_active_sync_in_tx(tx: sql.Tx, project: str, account_id: str, t: i64) -> bool
+    needs { sql.Db } fails { sql.Error } {
+    let n = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM bsky_chat_accounts
+        WHERE project=$project AND account=$account_id AND claim_token<>'' AND claim_until_ms>$t
+        """)?
+    n > 0
+}
+
+priv fn bsky_chat_erase_in_tx(tx: sql.Tx, project: str, account_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM bsky_chat_messages WHERE project=$project AND account=$account_id")?
+    let _ = tx.exec(sql"DELETE FROM bsky_chat_members WHERE project=$project AND account=$account_id")?
+    let _ = tx.exec(sql"DELETE FROM bsky_chat_convos WHERE project=$project AND account=$account_id")?
+    let _ = tx.exec(sql"DELETE FROM bsky_chat_accounts WHERE project=$project AND account=$account_id")?
+}
+
+priv fn bsky_chat_purge_snapshot_in_tx(
+    tx: sql.Tx,
+    cfg: Settings,
+    project: str,
+    account_id: str,
+    t: i64,
+) -> BskyChatPurgeSnapshot needs { sql.Db } fails { sql.Error } {
+    let host_acct = account(cfg, project, account_id)
+    let conn = tx.query_opt<Connection>(sql"""
+        SELECT * FROM connections WHERE id=$account_id AND project=$project
+        """)?
+    let connected = (host_acct is .Some(a) && !a.managed) || (conn is .Some(c) && c.enabled == 1)
+    let chat_row = tx.query_opt<BskyChatAccountRow>(sql"""
+        SELECT * FROM bsky_chat_accounts WHERE project=$project AND account=$account_id
+        """)?
+    let opted_in = if chat_row is .Some(r) { r.opted_in != 0 } else { false }
+    let active_sync = bsky_chat_active_sync_in_tx(tx, project, account_id, t)?
+    let counts = bsky_chat_counts_in_tx(tx, project, account_id)?
+    let already_clean = bsky_chat_counts_clean(counts)
+    let prior_runs = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM bsky_chat_purge_runs WHERE project=$project AND account=$account_id
+        """)?
+    let known = !already_clean || prior_runs > 0 || host_acct.is_some() || conn.is_some()
+
+    let blockers: Vec<str> = []
+    if connected && opted_in {
+        blockers.push("Private Bluesky direct-message access is still enabled for '$account_id'. Disable it with inbox_private_access (action=disable, confirm=true) or disconnect the account first.")
+    }
+    if active_sync {
+        blockers.push("A private Bluesky conversation sync is currently running for '$account_id'. Wait for it to finish before erasing.")
+    }
+
+    let warnings: Vec<str> = []
+    if !already_clean {
+        warnings.push("Erasing private Bluesky direct conversations removes all locally cached messages, participants, cursors and pinned chat DID state for '$account_id'. Remote Bluesky conversations are untouched.")
+    }
+
+    let convo_stats = tx.query_one<BskyChatIdStats>(sql"""
+        SELECT count(*) AS total, coalesce(max(id),0) AS max_id, coalesce(sum(id),0) AS sum_id
+        FROM bsky_chat_convos WHERE project=$project AND account=$account_id
+        """)?
+    let msg_stats = tx.query_one<BskyChatIdStats>(sql"""
+        SELECT count(*) AS total, coalesce(max(id),0) AS max_id, coalesce(sum(id),0) AS sum_id
+        FROM bsky_chat_messages WHERE project=$project AND account=$account_id
+        """)?
+    let verified_fp = if chat_row is .Some(r) {
+        content_digest(launch_tuple(["${r.opted_in}", r.verified_did, r.account_binding, "${r.updated_ms}"]))
+    } else { "none" }
+    let state_fingerprint = content_digest(launch_tuple([
+        "bsky-chat-purge-fp-v1",
+        if connected { "1" } else { "0" },
+        if opted_in { "1" } else { "0" },
+        if active_sync { "1" } else { "0" },
+        verified_fp,
+        "${counts.accounts}:${counts.convos}:${counts.members}:${counts.messages}:${counts.deleted_messages}:${counts.expired_messages}",
+        "${convo_stats.total}:${convo_stats.max_id}:${convo_stats.sum_id}",
+        "${msg_stats.total}:${msg_stats.max_id}:${msg_stats.sum_id}",
+    ]))
+
+    BskyChatPurgeSnapshot {
+        project: project.clone(),
+        account: account_id.clone(),
+        connected,
+        opted_in,
+        known,
+        already_clean,
+        blocked: !blockers.is_empty(),
+        blockers,
+        warnings,
+        remove: counts,
+        state_fingerprint,
+    }
+}
+
+priv fn bsky_chat_purge_review_token(issued: i64, cfg: Settings, snap: BskyChatPurgeSnapshot) -> str {
+    if snap.blocked { return "" }
+    let digest = content_digest(launch_tuple([
+        "bsky-chat-purge-v1",
+        cfg.owner_key.clone(),
+        "$issued",
+        snap.project.clone(),
+        snap.account.clone(),
+        snap.state_fingerprint.clone(),
+    ]))
+    "$issued.$digest"
+}
+
+priv fn bsky_chat_purge_token_issued(token: str, t: i64) -> i64 fails { Invalid } {
+    if token.is_empty() || token.len() > 96 || !no_lines(token) {
+        fail Invalid { reason: "Invalid review_token. Run inbox_private_purge_preview again before confirming." }
+    }
+    let parts = token.split(".")
+    if parts.len() != 2 || parts[0].is_empty() || !digits(parts[0]) || !scheduled_edit_hex64(parts[1]) {
+        fail Invalid { reason: "Invalid review_token. Run inbox_private_purge_preview again before confirming." }
+    }
+    let issued = std.num.parse_i64(parts[0]) ?? 0
+    if issued < 1 || issued > t {
+        fail Invalid { reason: "Invalid review_token timestamp. Run inbox_private_purge_preview again before confirming." }
+    }
+    if t - issued >= BSKY_CHAT_PURGE_TTL_MS {
+        fail Invalid { reason: "Preview expired after ten minutes. Run inbox_private_purge_preview again before confirming." }
+    }
+    issued
+}
+
+priv fn bsky_chat_purge_preview(
+    cfg: Settings,
+    project: str,
+    v: std.json.Value,
+    t: i64,
+    scope: ToolScope,
+) -> BskyChatPurgePreview needs { sql.Db } fails { sql.Error, Invalid } {
+    bsky_chat_require_owner(scope, "Previewing private Bluesky conversation erasure")?
+    if cfg.demo { fail Invalid { reason: "Private Bluesky direct conversations are disabled in the demo." } }
+    let account_id = get(v, "account").trim()
+    if !slug(account_id) { fail Invalid { reason: "Choose an account slug in this project." } }
+    let snap = sql.tx_with(.ReadOnly, { mut tx =>
+        bsky_chat_purge_snapshot_in_tx(tx, cfg, project, account_id, t)?
+    })?
+    if !snap.known {
+        fail Invalid { reason: "No private Bluesky conversation data or account found for '$account_id' in project '$project'." }
+    }
+    let review_token = if snap.blocked { "" } else { bsky_chat_purge_review_token(t, cfg, snap) }
+    let expires_ms: i64 = if review_token.is_empty() { 0 } else { t + BSKY_CHAT_PURGE_TTL_MS }
+    let effect = if snap.blocked {
+        "Erasure is blocked until the reported condition(s) are resolved. Run a fresh preview afterward."
+    } else if snap.already_clean {
+        "No local private Bluesky conversations, messages, participants or cursors remain for '$account_id'. Confirming is a safe idempotent no-op."
+    } else {
+        "Erase all locally cached private Bluesky conversations, messages, deleted/expired placeholders, participants, sync cursors and pinned chat DID state for '$account_id'."
+    }
+    let kept = "Public inbox items, authored posts, delivery receipts, unrelated accounts, other projects and remote Bluesky conversations remain untouched."
+    BskyChatPurgePreview {
+        project: snap.project,
+        account: snap.account,
+        connected: snap.connected,
+        opted_in: snap.opted_in,
+        already_clean: snap.already_clean,
+        blocked: snap.blocked,
+        blockers: snap.blockers,
+        warnings: snap.warnings,
+        remove: snap.remove,
+        review_token,
+        review_expires_ms: expires_ms,
+        review_expires_at: if expires_ms > 0 { stamp(expires_ms) } else { "" },
+        effect,
+        kept,
+    }
+}
+
+priv fn bsky_chat_purge_apply_tx(
+    mut tx: sql.Tx,
+    cfg: Settings,
+    project: str,
+    account_id: str,
+    supplied: str,
+    issued: i64,
+    t: i64,
+) -> BskyChatPurgeResult needs { sql.Db } fails { sql.Error, Invalid } {
+    let token_hash = content_digest(supplied)
+    let snap = bsky_chat_purge_snapshot_in_tx(tx, cfg, project, account_id, t)?
+    if !snap.known {
+        fail Invalid { reason: "No private Bluesky conversation data or account found for '$account_id' in project '$project'." }
+    }
+    let prior = tx.query_opt<BskyChatPurgeRunRow>(sql"""
+        SELECT completed_ms, summary_json FROM bsky_chat_purge_runs
+        WHERE project=$project AND account=$account_id AND token_hash=$token_hash
+        """)?
+    if prior is .Some(run) {
+        if !snap.blocked && snap.already_clean {
+            let rec = std.json.decode<BskyChatPurgeRunRecord>(run.summary_json) ?? BskyChatPurgeRunRecord {
+                already_clean: true,
+                removed: BskyChatPurgeCounts {},
+                warnings: snap.warnings.clone(),
+            }
+            return BskyChatPurgeResult {
+                project: snap.project,
+                account: snap.account,
+                already_clean: true,
+                idempotent_replay: true,
+                completed_ms: run.completed_ms,
+                completed_at: if run.completed_ms > 0 { stamp(run.completed_ms) } else { "" },
+                removed: rec.removed,
+                warnings: snap.warnings,
+                note: "Private Bluesky conversation erasure for this exact confirmation was already completed. No further changes were made.",
+            }
+        }
+        fail Invalid { reason: "Account or private conversation state changed after this review_token was applied. Run inbox_private_purge_preview again." }
+    }
+    if snap.blocked {
+        fail Invalid { reason: "Cannot erase private Bluesky conversations: ${std.text.join(snap.blockers, " ")}" }
+    }
+    let expected = bsky_chat_purge_review_token(issued, cfg, snap)
+    if expected.is_empty() || !std.crypto.ct_eq(supplied, expected) {
+        fail Invalid { reason: "Preview is stale or private conversation state changed. Run inbox_private_purge_preview again before confirming." }
+    }
+    let removed = snap.remove
+    if !snap.already_clean {
+        bsky_chat_erase_in_tx(tx, project, account_id)?
+    }
+    let record = BskyChatPurgeRunRecord {
+        already_clean: snap.already_clean,
+        removed,
+        warnings: snap.warnings.clone(),
+    }
+    let summary_json = std.json.encode(record)
+    let _ = tx.exec(sql"""
+        INSERT OR REPLACE INTO bsky_chat_purge_runs(project, account, token_hash, completed_ms, summary_json)
+        VALUES($project, $account_id, $token_hash, $t, $summary_json)
+        """)?
+    let note = if snap.already_clean {
+        "No local private Bluesky conversation records remained for '$account_id'."
+    } else {
+        "Erased all locally cached private Bluesky conversations, messages, participants, cursors and chat identity state for '$account_id'. Remote Bluesky conversations were untouched."
+    }
+    BskyChatPurgeResult {
+        project: snap.project,
+        account: snap.account,
+        already_clean: snap.already_clean,
+        idempotent_replay: false,
+        completed_ms: t,
+        completed_at: stamp(t),
+        removed,
+        warnings: snap.warnings,
+        note,
+    }
+}
+
+priv fn bsky_chat_purge_execute(
+    cfg: Settings,
+    project: str,
+    v: std.json.Value,
+    t: i64,
+    scope: ToolScope,
+) -> BskyChatPurgeResult needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    bsky_chat_require_owner(scope, "Erasing private Bluesky conversations")?
+    if cfg.demo { fail Invalid { reason: "Private Bluesky direct conversations are disabled in the demo." } }
+    if !(field(v, "confirm").as_bool() is .Some(true)) {
+        fail Invalid { reason: "Preview erasure with inbox_private_purge_preview and set confirm=true after approval." }
+    }
+    let account_id = get(v, "account").trim()
+    if !slug(account_id) { fail Invalid { reason: "Choose an account slug in this project." } }
+    let supplied = get(v, "review_token").trim()
+    let issued = bsky_chat_purge_token_issued(supplied, t)?
+
+    if !cfg.home.is_empty() {
+        ensure_secret_dir(cfg.home)?
+        return std.sys.Fs.with_lock(credential_lock(cfg.home, account_id), .Exclusive) {
+            sql.tx_write({ mut tx =>
+                bsky_chat_purge_apply_tx(mut tx, cfg, project, account_id, supplied, issued, t)?
+            })?
+        } catch {
+            std.sys.IoError { .. } => fail Invalid { reason: "Could not lock account state for private erasure. Try again shortly." }
+            e => fail e
+        }
+    }
+    sql.tx_write({ mut tx =>
+        bsky_chat_purge_apply_tx(mut tx, cfg, project, account_id, supplied, issued, t)?
+    })?
+}

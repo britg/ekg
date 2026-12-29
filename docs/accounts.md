@@ -20,7 +20,7 @@ ekg accounts sync --project shop --account repo
 ekg social --project shop --range 24h
 ```
 
-Check `ekg integrations` for private networks. Register the account first. Pipe credentials from a secret manager into `ekg secret set ACCOUNT --stdin` on the collector host. They are stored in owner-only files and omitted from the database and tool responses. Use `ekg accounts remove --account ACCOUNT` to disconnect and `ekg secret remove ACCOUNT` to erase the local credential.
+Check `ekg integrations` for private networks. Register the account first. Pipe credentials from a secret manager into `ekg secret set ACCOUNT --stdin` on the collector host. They are stored in owner-only files and omitted from the database and tool responses. For opt-in owner-only Bluesky direct conversations, create a Bluesky app password with **Allow access to your direct messages** enabled and see [Manage your inbox](inbox.md#read-private-bluesky-direct-conversations). Use `ekg accounts remove --account ACCOUNT` to disconnect and `ekg secret remove ACCOUNT` to erase the local credential.
 
 ## Connect in the browser
 
