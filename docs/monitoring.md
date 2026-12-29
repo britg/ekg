@@ -92,6 +92,21 @@ Choose 7, 28 or 30 days within retention. Each minute ekg estimates the remainin
 
 The [multiwindow burn-rate approach](https://sre.google/workbook/alerting-on-slos/) checks both a long and a short interval. At 30 days, 14.4× over 1h and 5m or 6× over 6h and 30m is critical. A 3× burn over 24h and 2h or an exhausted rolling budget raises a warning. Thresholds scale with the period and are bounded between 1× and 90% of the maximum possible burn. Each pair needs a recent sample and at least 100 observations in the long interval by default (`--min-events`). Missing traffic alone cannot clear an incident.
 
+### Tune a reliability target in place
+
+To adjust a saved objective’s target, scope, latency threshold, rolling window, minimum observations or name without breaking its dashboard URL (`/slos?project=...&id=N`), status-page `slo_id` reference or incident history, run a read-only preview first and then confirm with the returned revision and review token:
+
+```sh
+ekg slo edit-preview --project shop --id 1 --target-pct 99.5 --threshold-ms 400 --window-days 28
+ekg slo edit --project shop --id 1 --revision 1 --target-pct 99.5 --threshold-ms 400 --window-days 28 \
+  --review-token TOKEN --confirm
+```
+
+- **No writes during preview:** `ekg slo edit-preview` (MCP `ekg_slo_edit_preview`, or **Edit objective → Preview edit** on `/slos`) shows old vs. proposed terms, current observation impact, burn-window changes, future alert effects and any linked status-page impact without modifying state.
+- **Owner-only, revision-checked apply:** `ekg slo edit` (MCP `ekg_slo_edit`) requires owner access, `--confirm`, the current `--revision` and the unexpired `--review-token` (valid for 10 minutes). Outdated revisions, changed arguments or reader keys are rejected.
+- **Preserved identity and state:** Editing keeps the numeric objective ID, paused state (`paused` objectives stay paused and do not alert until resumed) and linked status-page components.
+- **Interpretable incident history:** Past and open SLO incidents keep a snapshot of the objective revision active when they opened, so `ekg incident report` and `/alerts?id=N` continue to evaluate historical SLI, failing examples and search links under those opening terms while noting any subsequent revision.
+
 Use `ekg alerts add --project shop --account ops --priority critical --confirm` to restrict an alert route. Other choices are `warning`, `general` for monitors and rules, and `all` (the default). Recovery goes to the routes that received the opening or escalation.
 
 ## Publish a status page
