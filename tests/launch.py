@@ -2,6 +2,7 @@
 import gzip
 import json
 import os
+import re
 import select
 import shutil
 import signal
@@ -248,6 +249,13 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
                            {"Authorization": f"Bearer {reader_key}", "Content-Type": "application/json"})[0] == 401
 
         assert {"ekg_inbox", "ekg_inbox_suggestions", "ekg_inbox_suggestion_preview"}.isdisjoint(listed)
+        prompts = {p["name"]: p for p in mcp_call("prompts/list")["result"]["prompts"]}
+        for name in ("status", "announce", "digest"):
+            prompt = mcp_call("prompts/get", {"name": name, "arguments": {"project": "shop"}})["result"]
+            assert prompt["description"] == prompts[name]["description"]
+            tools = set(re.findall(r"\bekg_\w+", prompt["messages"][0]["content"]["text"]))
+            assert tools and tools <= listed
+        assert not mcp_tool("ekg_status_get", {"project": "shop"})["visible"]
         activity = mcp_tool("ekg_inbox_feeds", {"project": "shop"})["public_activity"]
         assert activity["total"] == 0 and not activity["private_direct_messages_included"]
 
