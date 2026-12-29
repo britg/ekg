@@ -46,7 +46,7 @@ Inspect `ekg posts --project shop` and `ekg post receipts --project shop --id 1`
 
 ### Destination binding and upgrades
 
-Every draft, queued post, launch, thread, follow-up comment and inbox reply records the approved destination identity (account slug, network, host or webhook endpoint, channel, API version, managed/host mode and verified provider identity) and rechecks it before delivery, retry and async polling. Routine credential renewal or token rotation for the same identity continues normally.
+Every draft, queued post, launch, thread, follow-up comment and inbox reply records the approved destination identity (account slug, network, host or webhook endpoint, channel, API version, managed/host mode and verified provider identity) and rechecks it before delivery, retry and async polling. Routine credential renewal or token rotation for the same verified identity continues normally, while unverified manual token swaps require live identity proof or a fresh review.
 
 If an account is replaced or work was queued before destination binding (such as a cold upgrade from v0.15.0):
 

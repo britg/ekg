@@ -162,6 +162,36 @@ priv fn post_remote_identity(a: Account) -> str {
     ""
 }
 
+priv fn account_has_live_identity_proof(a: Account) -> bool {
+    if !post_remote_identity(a).is_empty() { return true }
+    match a.network {
+        "mastodon" | "x" | "youtube" | "bluesky" | "wordpress" => !a.actor.trim().is_empty()
+        "threads" => {
+            let act = a.actor.trim()
+            digits(act) && act != "0"
+        }
+        "google-business" => gbp_is_bound(a)
+        "reddit" => reddit_approved_profile(a) && !a.channel.is_empty()
+        _ => false
+    }
+}
+
+priv fn binding_secret_in_tx(tx: sql.Tx) -> str needs { sql.Db } fails { sql.Error } {
+    tx.scalar_opt<str>(sql"SELECT secret FROM binding_secrets WHERE scope='post_binding'")? ?? ""
+}
+
+priv fn manual_credential_mac(key: str, a: Account) -> str {
+    if account_has_live_identity_proof(a) { return "" }
+    let cred = if a.managed && a.renewable && !a.grant_identity.is_empty() {
+        "grant:${a.grant_identity}"
+    } else if a.secret.is_empty() {
+        "none"
+    } else {
+        "secret:${a.secret}"
+    }
+    content_digest(launch_tuple(["cred-mac-v1", key.clone(), a.id.clone(), a.network.clone(), cred]))
+}
+
 priv fn post_binding_digest(a: Account) -> str {
     let mg = if a.managed { "1" } else { "0" }
     content_digest(launch_tuple([
@@ -172,31 +202,65 @@ priv fn post_binding_digest(a: Account) -> str {
     ]))
 }
 
-priv fn post_binding_value(a: Account) -> str {
-    "$POST_BINDING_V2_PREFIX${post_binding_digest(a)}"
+priv fn post_binding_value_with_key(key: str, a: Account) -> str {
+    let mg = if a.managed { "1" } else { "0" }
+    let cmac = manual_credential_mac(key, a)
+    let digest = content_digest(launch_tuple([
+        "post-bind-v2",
+        launch_binding(a),
+        post_remote_identity(a),
+        mg,
+        cmac,
+    ]))
+    "$POST_BINDING_V2_PREFIX$digest"
 }
 
-priv fn launch_binding_pins_remote(a: Account) -> bool {
-    let remote = post_remote_identity(a)
-    if remote.is_empty() { return true }
-    if a.network == "telegram" { return false }
-    if a.network == "linkedin" { return a.actor == "urn:li:person:$remote" }
-    !a.actor.is_empty() && a.actor == remote
+priv fn gbp_pre_subject_account(a: Account) -> Account {
+    Account { subject_id: "", ..a.clone() }
 }
 
-priv fn post_binding_matches_stored(a: Account, stored: str) -> PostBindingMatch {
+priv fn launch_binding_matches(a: Account, stored: str) -> bool {
+    if stored == launch_binding(a) || stored == post_binding_digest(a) { return true }
+    if a.network == "google-business" && gbp_is_bound(a) && !a.subject_id.is_empty() {
+        let pre = gbp_pre_subject_account(a)
+        if stored == gbp_binding_for_subject(a, "") || stored == post_binding_digest(pre) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn gbp_media_allows_pre_subject(a: Account, media_json: str) -> bool {
+    if media_json.is_empty() { return true }
+    let .Ok(m) = (try std.json.decode<Attachments>(media_json)) else { return false }
+    let Some(opts) = m.google_business else { return true }
+    if !opts.subject_id.is_empty() { return false }
+    if !opts.account_name.is_empty() && opts.account_name != a.actor { return false }
+    if !opts.location_name.is_empty() && opts.location_name != a.channel { return false }
+    true
+}
+
+priv fn post_binding_matches_stored(key: str, a: Account, stored: str, media_json: str = "") -> PostBindingMatch {
     if stored.starts_with(POST_BINDING_V2_PREFIX) {
-        if stored == post_binding_value(a) { return .Verified }
+        if stored == post_binding_value_with_key(key, a) { return .Verified }
+        if a.network == "google-business" && gbp_is_bound(a) && !a.subject_id.is_empty() {
+            let pre = gbp_pre_subject_account(a)
+            if stored == post_binding_value_with_key(key, pre) && gbp_media_allows_pre_subject(a, media_json) {
+                return .Verified
+            }
+        }
         return .Mismatch
     }
-    if stored != launch_binding(a) { return .Mismatch }
-    if launch_binding_pins_remote(a) { .Verified } else { .Unverifiable }
+    if !launch_binding_matches(a, stored) { return .Mismatch }
+    // Legacy v1 bindings do not record managed mode, remote identity or manual credential state.
+    .Unverifiable
 }
 
 priv fn record_post_binding(tx: sql.Tx, post_id: i64, a: Account) needs { sql.Db } fails { sql.Error } {
+    let key = binding_secret_in_tx(tx)?
     let _ = tx.exec(sql"""
         INSERT OR REPLACE INTO post_bindings(post_id,network,account_binding)
-        VALUES($post_id,${a.network},${post_binding_value(a)})
+        VALUES($post_id,${a.network},${post_binding_value_with_key(key, a)})
         """)?
 }
 
@@ -228,20 +292,19 @@ priv enum PostBindingMatch {
     Unverifiable,
 }
 
-priv fn classify_post_binding(a: Account, ev: PostBindingEvidence) -> PostBindingMatch {
+priv fn classify_post_binding(key: str, a: Account, ev: PostBindingEvidence) -> PostBindingMatch {
     let expected_launch = launch_binding(a)
     let has_verified = false
     if !ev.pb_network.is_empty() || !ev.pb_binding.is_empty() {
         if ev.pb_network != a.network { return .Mismatch }
-        match post_binding_matches_stored(a, ev.pb_binding) {
+        match post_binding_matches_stored(key, a, ev.pb_binding, ev.media) {
             .Mismatch => return .Mismatch
             .Verified => has_verified = true
             .Unverifiable => {}
         }
     }
     if !ev.launch_network.is_empty() || !ev.launch_binding.is_empty() {
-        if ev.launch_network != a.network || ev.launch_binding != expected_launch { return .Mismatch }
-        if ev.pb_binding.is_empty() && launch_binding_pins_remote(a) { has_verified = true }
+        if ev.launch_network != a.network || !launch_binding_matches(a, ev.launch_binding) { return .Mismatch }
     }
     if !ev.thread_network.is_empty() && ev.thread_network != a.network { return .Mismatch }
     if !ev.suggestion_network.is_empty() || !ev.suggestion_binding.is_empty() || !ev.suggestion_state.is_empty() {
@@ -249,9 +312,10 @@ priv fn classify_post_binding(a: Account, ev: PostBindingEvidence) -> PostBindin
         if !ev.suggestion_platform.is_empty() && ev.suggestion_platform != post_platform(a) { return .Mismatch }
         if !ev.suggestion_binding.is_empty() {
             if ev.suggestion_binding != inbox_suggestion_account_binding(a, a.subject_id) { return .Mismatch }
-            if ev.pb_binding.is_empty() { has_verified = true }
         }
-        if !ev.suggestion_owner_binding.is_empty() {
+        // Approved suggestions keep their durable post_bindings + suggestion_binding across
+        // ephemeral inbox_author_salts resets during same-owner credential renewal.
+        if !ev.suggestion_owner_binding.is_empty() && !(ev.suggestion_state == "approved" && has_verified) {
             if ev.salt_value.is_empty() || ev.salt_self_key.is_empty() ||
                ev.salt_binding != expected_launch ||
                inbox_suggestion_owner_binding(ev.salt_value, ev.salt_self_key) != ev.suggestion_owner_binding {
@@ -259,7 +323,6 @@ priv fn classify_post_binding(a: Account, ev: PostBindingEvidence) -> PostBindin
             }
         }
     }
-    if ev.upload_post_import > 0 && a.network != "upload-post" { return .Mismatch }
     if ev.remote_id.starts_with("tiktok:") && a.network != "tiktok" { return .Mismatch }
     if ev.remote_id.starts_with("youtube:") && a.network != "youtube" { return .Mismatch }
     if (ev.remote_id.starts_with("fb-reel:") || ev.remote_id.starts_with("fb-reel-upload:")) && a.network != "facebook" { return .Mismatch }
@@ -275,7 +338,6 @@ priv fn classify_post_binding(a: Account, ev: PostBindingEvidence) -> PostBindin
         if (try std.json.decode<Attachments>(ev.media)) is .Ok(m) {
             if m.repost is .Some(job) {
                 if job.network != a.network || job.binding != live_binding(a) { return .Mismatch }
-                if ev.pb_binding.is_empty() { has_verified = true }
             }
             if !m.inbox_network.is_empty() && m.inbox_network != a.network { return .Mismatch }
             if !m.inbox_platform.is_empty() && m.inbox_platform != post_platform(a) { return .Mismatch }
@@ -284,6 +346,8 @@ priv fn classify_post_binding(a: Account, ev: PostBindingEvidence) -> PostBindin
             if m.youtube.is_some() && a.network != "youtube" { return .Mismatch }
             if m.bluesky_card.is_some() && a.network != "bluesky" { return .Mismatch }
             if m.instagram.is_some() && a.network != "instagram" { return .Mismatch }
+            if m.google_business.is_some() && a.network != "google-business" { return .Mismatch }
+            if m.reddit.is_some() && a.network != "reddit" { return .Mismatch }
             if (m.root_uri.starts_with("at://") || !m.root_cid.is_empty() || !m.parent_cid.is_empty()) && a.network != "bluesky" { return .Mismatch }
             if m.reply_to.starts_with("at://") && a.network != "bluesky" { return .Mismatch }
             if m.reply_to.starts_with("urn:li:") && a.network != "linkedin" { return .Mismatch }
@@ -293,6 +357,7 @@ priv fn classify_post_binding(a: Account, ev: PostBindingEvidence) -> PostBindin
 }
 
 priv fn post_binding_match(tx: sql.Tx, post_id: i64, a: Account) -> PostBindingMatch needs { sql.Db } fails { sql.Error } {
+    let key = binding_secret_in_tx(tx)?
     let ev = tx.query_opt<PostBindingEvidence>(sql"""
         SELECT p.id AS post_id,
             coalesce(pb.network, '') AS pb_network,
@@ -320,7 +385,7 @@ priv fn post_binding_match(tx: sql.Tx, post_id: i64, a: Account) -> PostBindingM
         LEFT JOIN upload_post_imports upi ON upi.post_id = p.id
         WHERE p.id = $post_id
         """)?
-    if ev is .Some(row) { classify_post_binding(a, row) } else { .Unverifiable }
+    if ev is .Some(row) { classify_post_binding(key, a, row) } else { .Unverifiable }
 }
 
 priv fn managed_connection_matches(tx: sql.Tx, project: str, a: Account) -> bool needs { sql.Db } fails { sql.Error } {
@@ -333,7 +398,7 @@ priv fn managed_connection_matches(tx: sql.Tx, project: str, a: Account) -> bool
     c.base == a.base && c.version == a.version
 }
 
-priv fn managed_credential_matches_disk(cfg: Settings, a: Account) -> bool needs { std.sys.Fs } {
+priv fn managed_credential_matches_disk(cfg: Settings, a: Account, binding_key: str) -> bool needs { std.sys.Fs } {
     if !a.managed || cfg.demo || cfg.home.is_empty() { return true }
     let raw = read_secret(secret_path(cfg.home, a.id)) ?? ""
     let fresh = Account {
@@ -343,7 +408,7 @@ priv fn managed_credential_matches_disk(cfg: Settings, a: Account) -> bool needs
     }
     load_credential(mut fresh, raw)
     if fresh.secret.is_empty() && !a.secret.is_empty() { return false }
-    post_binding_value(fresh) == post_binding_value(a)
+    post_binding_value_with_key(binding_key, fresh) == post_binding_value_with_key(binding_key, a)
 }
 
 priv fn post_binding_error(target: str, state: PostBindingMatch, in_progress: bool) -> str {
@@ -371,6 +436,13 @@ priv struct InboxTargetRow {
 priv struct OriginBindingRow {
     network: str,
     binding: str,
+}
+
+@derive(sql.Row)
+priv struct OriginReceiptRow {
+    network: str,
+    binding: str,
+    remote_id: str,
 }
 
 priv fn verify_inbox_reply_target(
@@ -420,34 +492,69 @@ priv fn verify_parent_origin_binding(
 ) -> Option<str> needs { sql.Db } fails { sql.Error } {
     let expected_live = live_binding(a)
     if m.thread_id > 0 && m.thread_position > 1 {
-        let origins = tx.query_as<OriginBindingRow>(sql"""
-            SELECT o.network, o.binding
+        let earlier = tx.query_as<Post>(sql"""
+            SELECT p.*
             FROM thread_parts tp
-            JOIN post_origins o ON o.post_id = tp.post_id
+            JOIN posts p ON p.id = tp.post_id
             WHERE tp.thread_id = ${m.thread_id} AND tp.position < ${m.thread_position}
+            ORDER BY tp.position
             """)?
-        for o in origins {
-            if o.network != a.network || o.binding != expected_live {
-                return .Some("Approved destination changed for ${a.id} after earlier thread parts were published. Reconnect the original account before continuing.")
+        if earlier.len() != (m.thread_position - 1).to_u64() {
+            return .Some("Earlier thread parts could not be verified for ${a.id}. Reconnect the original account or start a new thread.")
+        }
+        for ep in earlier {
+            if ep.state == "simulated" { continue }
+            if ep.state != "sent" || ep.target != a.id || ep.remote_id.is_empty() {
+                return .Some("Earlier thread part #${ep.id} does not have a confirmed delivery on ${a.id}.")
+            }
+            if post_binding_match(tx, ep.id, a)? != .Verified {
+                return .Some("Approved destination changed or could not be verified for ${a.id} on earlier thread part #${ep.id}. Reconnect the original account before continuing.")
+            }
+            let origin = tx.query_opt<OriginReceiptRow>(sql"""
+                SELECT network, binding, remote_id FROM post_origins WHERE post_id=${ep.id}
+                """)?
+            if origin is .Some(o) {
+                if o.network != a.network || o.binding != expected_live || o.remote_id != ep.remote_id {
+                    return .Some("Approved destination changed for ${a.id} after earlier thread parts were published. Reconnect the original account before continuing.")
+                }
+            } else {
+                let rec = tx.query_opt<OriginReceiptRow>(sql"""
+                    SELECT network, binding, remote_id FROM reconciled_origins WHERE post_id=${ep.id}
+                    """)?
+                let .Some(ro) = rec else {
+                    return .Some("Original destination provenance for earlier thread part #${ep.id} could not be verified. Reconnect the original account or start a new thread.")
+                }
+                if ro.network != a.network || ro.binding != expected_live || ro.remote_id != ep.remote_id {
+                    return .Some("Approved destination changed for ${a.id} after earlier thread parts were reconciled. Reconnect the original account before continuing.")
+                }
             }
         }
     }
     let dedupe = tx.scalar_opt<str>(sql"SELECT coalesce(dedupe,'') FROM posts WHERE project=$project AND id=$post_id")? ?? ""
     if dedupe.starts_with("comment-") {
         let parent_id = std.num.parse_i64(dedupe[8..dedupe.len()]) ?? 0
-        if parent_id > 0 {
-            let origin = tx.query_opt<OriginBindingRow>(sql"""
-                SELECT network, binding FROM post_origins WHERE post_id=$parent_id
-                """)?
-            if origin is .Some(o) && (o.network != a.network || o.binding != expected_live) {
-                return .Some("Approved destination changed for ${a.id} after the parent post was delivered. Reconnect the original account before sending the follow-up comment.")
-            }
-            let parent_pb = tx.query_opt<OriginBindingRow>(sql"""
-                SELECT network, account_binding AS binding FROM post_bindings WHERE post_id=$parent_id
-                """)?
-            if parent_pb is .Some(pb) && (pb.network != a.network || post_binding_matches_stored(a, pb.binding) == .Mismatch) {
-                return .Some("Approved destination changed for ${a.id} after the parent post was approved. Reconnect the original account before sending the follow-up comment.")
-            }
+        if parent_id <= 0 {
+            return .Some("Parent post provenance could not be verified for this follow-up comment.")
+        }
+        let parent_row = tx.query_opt<Post>(sql"SELECT * FROM posts WHERE project=$project AND id=$parent_id")?
+        let .Some(parent) = parent_row else {
+            return .Some("Parent post #$parent_id is missing. Follow-up comment cannot be sent.")
+        }
+        if parent.state == "simulated" { return .None }
+        if parent.state != "sent" || parent.target != a.id || parent.remote_id.is_empty() {
+            return .Some("Parent post #$parent_id does not have a confirmed delivery on ${a.id}.")
+        }
+        if post_binding_match(tx, parent_id, a)? != .Verified {
+            return .Some("Approved destination changed or could not be verified for ${a.id} after the parent post was approved. Reconnect the original account before sending the follow-up comment.")
+        }
+        let origin = tx.query_opt<OriginReceiptRow>(sql"""
+            SELECT network, binding, remote_id FROM post_origins WHERE post_id=$parent_id
+            """)?
+        let .Some(o) = origin else {
+            return .Some("Original delivery provenance for parent post #$parent_id could not be verified. Follow-up comment cannot be sent.")
+        }
+        if o.network != a.network || o.binding != expected_live || o.remote_id != parent.remote_id {
+            return .Some("Approved destination changed for ${a.id} after the parent post was delivered. Reconnect the original account before sending the follow-up comment.")
         }
     }
     .None
