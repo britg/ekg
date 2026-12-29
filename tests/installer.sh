@@ -42,6 +42,8 @@ cmp ./ekg "$EKG_INSTALL_DIR/ekg"
 echo 'no checksum' > "$FIXTURE_DIR/SHA256SUMS"
 if sh site/install.sh; then echo 'Installed without a checksum' >&2; exit 1; fi
 cmp ./ekg "$EKG_INSTALL_DIR/ekg"
+origin=''
+if [ -f .site-origin ]; then origin=$(cat .site-origin); fi
 # Generate the landing page from the freshly installed binary, away from any existing dist.
 (
     cd "$tmp"
@@ -49,7 +51,34 @@ cmp ./ekg "$EKG_INSTALL_DIR/ekg"
     HOME="$tmp" "$EKG_INSTALL_DIR/ekg" skill > installed-skill.md
     cmp installed-skill.md dist/SKILL.md
     first_prompt=$(grep -m 1 'data-bw-copy=' dist/index.html)
-    printf '%s\n' "$first_prompt" | grep -qF 'data-bw-copy="Set up ekg for my project using https://ekg.sh/SKILL.md'
+    repo=https://github.com/britg/ekg
+    if [ -n "$origin" ]; then
+        skill="$origin/SKILL.md"
+        installer="$origin/install.sh"
+        providers="$origin/integrations"
+        mcp="$origin/mcp"
+        grep -qF "Sitemap: $origin/sitemap.xml" dist/robots.txt
+        grep -qF "<loc>$origin/demo/trace</loc>" dist/sitemap.xml
+    else
+        skill=https://raw.githubusercontent.com/britg/ekg/main/skills/ekg/SKILL.md
+        installer="$repo/releases/latest/download/install.sh"
+        providers="$repo/blob/main/docs/accounts.md"
+        mcp="$repo/blob/main/docs/setup.md#connect-an-agent"
+        test ! -e dist/sitemap.xml
+        ! grep -qF 'Sitemap:' dist/robots.txt
+    fi
+    printf '%s\n' "$first_prompt" | grep -qF "data-bw-copy=\"Set up ekg for my project using $skill"
+    grep -qF "use the setup guide at $skill" dist/demo/trace.html
+    for page in dist/index.html dist/docs.html; do
+        grep -qF "data-bw-copy=\"curl -fsSL $installer | sh" "$page"
+    done
+    grep -qF "[install.sh]($installer)" installed-skill.md
+    grep -qF "[provider details]($providers)" installed-skill.md
+    grep -qF "[tool reference]($mcp)" installed-skill.md
+    grep -qF "rel=\"canonical\" href=\"$origin/\"" dist/index.html
+    grep -qF "rel=\"canonical\" href=\"$origin/demo/trace\"" dist/demo/trace.html
+    grep -qF "property=\"og:image\" content=\"$origin/mech.webp\"" dist/docs.html
+    grep -qF "[OpenAPI 3.1]($origin/openapi.json)" dist/llms.txt
     grep -qF 'mcp --profile setup' dist/mcp.html
     grep -qF 'ekg_setup_status' dist/mcp.html
     grep -qF 'href="/install.sh"' dist/docs.html

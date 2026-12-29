@@ -30,7 +30,7 @@ To publish, [connect a real account](accounts.md#connect-in-the-browser) in your
 
 ## Schedule a launch
 
-Use the [provider guide](https://ekg.sh/integrations) to connect an account with publishing access. Preview the local time, destination and final copy before sending. The commands below do not publish.
+Use the [provider guide](accounts.md#connect-in-the-browser) to connect an account with publishing access. Preview the local time, destination and final copy before sending. The commands below do not publish.
 
 ```sh
 ekg slots add --project shop --account studio --days mon,wed,fri --local-time 09:30 --timezone America/Chicago
@@ -41,7 +41,7 @@ ekg post draft --project shop --to studio --text 'Now live' --campaign v2
 
 A queue slot is a time window for one post. The next available time is reserved separately for each destination when you enqueue. A weekly slot skips missing hours and selects the first occurrence of a repeated hour. To choose a specific repeated hour, use an RFC 3339 timestamp with its UTC offset. Editing an unsent post in Calendar returns it to drafts.
 
-Bring a file into the private media library with `ekg media add FILE --project shop`. Use the resulting `asset:…` reference in `--media`. Attachments support PNG, JPEG, WebP, GIF, MP4, WebM, QuickTime and PDF with network-specific limits. A local file can be up to 256 MiB. Remote clients send chunks up to 4 MiB using the [OpenAPI media endpoints](https://ekg.sh/openapi.json). Some destinations fetch files over HTTPS. Those need a public `EKG_ORIGIN`. The generated file URL expires after two hours.
+Bring a file into the private media library with `ekg media add FILE --project shop`. Use the resulting `asset:…` reference in `--media`. Attachments support PNG, JPEG, WebP, GIF, MP4, WebM, QuickTime and PDF with network-specific limits. A local file can be up to 256 MiB. Remote clients send chunks up to 4 MiB using the media endpoints listed in `/openapi.json` on the collector. Some destinations fetch files over HTTPS. Those need a public `EKG_ORIGIN`. The generated file URL expires after two hours.
 
 Inspect `ekg posts --project shop` and `ekg post receipts --project shop --id 1`. A confirmed failure can be edited independently and returned to drafts. If an outcome is uncertain, inspect the destination yourself. Use `ekg post reconcile --help` to record a verified result. Marking it sent never resends the post or its first comment. Confirmed absence permits a separate retry.
 
