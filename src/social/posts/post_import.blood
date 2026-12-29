@@ -116,6 +116,14 @@ priv fn store_import(mut tx:sql.Tx,project:str,a:Account,post:ImportedPost,t:i64
     let id=if existing is .Some(saved) {
         if saved.active==0 || saved.status== -1 || saved.network!=a.network || saved.platform!=platform { return }
         if post.published_ms>0 { save_publication(mut tx,saved.id,post.published_ms,"provider")? }
+        if (saved.title.is_empty() && !post.title.is_empty()) || (saved.url.is_empty() && !post.url.is_empty()) {
+            let _=tx.exec(sql"""
+                UPDATE tracked_posts SET
+                    title=CASE WHEN title='' THEN ${post.title} ELSE title END,
+                    url=CASE WHEN url='' THEN ${post.url} ELSE url END
+                WHERE id=${saved.id}
+                """)?
+        }
         if saved.success_ms>=measured { return }
         // Avoid duplicating readings for overlapping pages or retries within the same import run.
         if (saved.success_ms>0 && saved.success_ms>=run_started_ms) || (saved.checked_ms>0 && saved.checked_ms>=run_started_ms) { return }
@@ -309,6 +317,7 @@ priv fn handle_import_failure(project:str,a:Account,lease:str,res:Reply,resuming
             return true
         }
         let wait=if a.network=="x" { x_retry_wait_ms(res,t,5*MINUTE) }
+                 else if a.network=="threads" { threads_retry_wait_ms(res,5*MINUTE) }
                  else if res.retry_after>0 { res.retry_after*1000 }
                  else { 5*MINUTE }
         let until_ms=t+wait
@@ -344,14 +353,16 @@ priv fn handle_import_failure(project:str,a:Account,lease:str,res:Reply,resuming
         result.stop_detail=detail
         return true
     }
-    let detail=if a.network=="x" { x_api_error(res,false) } else { sync_error(res,false) }
+    let detail=if a.network=="x" { x_api_error(res,false) }
+               else if a.network=="threads" { threads_api_error(res,false,false) }
+               else { sync_error(res,false) }
     if result.pages_fetched==0 {
         if !resuming {
             let _=sql"DELETE FROM post_import_runs WHERE project=$project AND account=${a.id} AND claim_token=$lease".exec()?
         }
         fail Invalid {reason:detail}
     }
-    let stop=if a.network=="x" && (res.status==402 || res.status==403) { "access_denied" } else { "provider_error" }
+    let stop=if (a.network=="x" && (res.status==402 || res.status==403)) || (a.network=="threads" && res.status==403) { "access_denied" } else { "provider_error" }
     let _=sql"""
         UPDATE post_import_runs SET stop_reason=$stop,stop_detail=$detail,updated_ms=$t
         WHERE project=$project AND account=${a.id} AND claim_token=$lease
@@ -373,7 +384,7 @@ priv fn run_import_pages(cfg:Settings,project:str,a:Account,origin:str,binding:s
     let seen=claim.seen.clone()
     let active_token=claim.active_token.clone()
     let scope=current.scope.clone()
-    if a.network=="mastodon" || a.network=="youtube" || a.network=="x" {
+    if a.network=="mastodon" || a.network=="youtube" || a.network=="x" || a.network=="threads" {
         let .Some(check_a)=active_import_account(cfg,project,a,origin,binding)? else {
             let _=sql"DELETE FROM post_import_runs WHERE project=$project AND account=${a.id} AND claim_token=${claim.lease}".exec()?
             fail Invalid {reason:"Account credential or configuration changed during import. Start a fresh import."}
@@ -411,6 +422,28 @@ priv fn run_import_pages(cfg:Settings,project:str,a:Account,origin:str,binding:s
             }
             if !scope.is_empty() && id!=scope {
                 let msg="X account identity changed since the import cursor was saved. Start a fresh import."
+                clear_import_cursor(project,check_a,claim.lease,ImportStop {reason:"identity_changed",detail:msg.clone()},page_t)?
+                fail Invalid {reason:msg}
+            }
+            scope=id
+        } else if check_a.network=="threads" {
+            let me=read_authorized(cfg,project,check_a,page_t) { authorized => Transport.send(threads_me_request(authorized)) }?
+            if !accepted(me) {
+                let _=handle_import_failure(project,check_a,claim.lease,me,resuming,active_token,mut result,page_t)?
+                return result
+            }
+            let id=threads_verify_owner(check_a,response_data(me)) catch {
+                Invalid {reason} => {
+                    if resuming {
+                        clear_import_cursor(project,check_a,claim.lease,ImportStop {reason:"identity_changed",detail:reason.clone()},page_t)?
+                    } else {
+                        let _=sql"DELETE FROM post_import_runs WHERE project=$project AND account=${check_a.id} AND claim_token=${claim.lease}".exec()?
+                    }
+                    fail Invalid {reason}
+                }
+            }
+            if !scope.is_empty() && id!=scope {
+                let msg="Threads account identity changed since the import cursor was saved. Start a fresh import."
                 clear_import_cursor(project,check_a,claim.lease,ImportStop {reason:"identity_changed",detail:msg.clone()},page_t)?
                 fail Invalid {reason:msg}
             }
@@ -502,7 +535,9 @@ priv fn run_import_pages(cfg:Settings,project:str,a:Account,origin:str,binding:s
         if next_info.cursor is .Some(nc) {
             let encoded=std.json.encode(nc)
             let digest=content_digest(encoded)
-            if rows.is_empty() {
+            // Threads may filter an entire page of posts. A validated next
+            // cursor can still lead to visible posts on a later page.
+            if rows.is_empty() && page_a.network!="threads" {
                 stop_reason="exhausted"
                 stop_detail="Provider returned an empty page."
             } else if seen.contains(digest) || encoded==std.json.encode(current) {
@@ -589,7 +624,12 @@ priv fn import_posts(cfg:Settings,project:str,v:std.json.Value,size:i64,t:i64) -
     if cfg.demo { fail Invalid {reason:"Post import is disabled in the demo"} }
     let account_id=get(v,"account")
     let a=account(connected(cfg,project)?,project,account_id) ?? fail Invalid {reason:"Choose a connected profile"}
-    if !can_import(a) { fail Invalid {reason:"Check can_import in ekg_accounts_list or use ekg_post_track for an individual post"} }
+    if !can_import(a) {
+        if a.network=="threads" && post_source(a) && threads_expected_owner(a).is_none() {
+            fail Invalid {reason:"Threads post imports require a verified numeric Threads user ID. Set actor to the numeric Threads user ID or reconnect with browser sign-in."}
+        }
+        fail Invalid {reason:"Check can_import in ekg_accounts_list or use ekg_post_track for an individual post"}
+    }
     if a.expired { fail Invalid {reason:reconnect_hint(a)} }
     if needs_secret(a) && a.secret.is_empty() { fail Invalid {reason:"Store the credential on the collector host before importing"} }
     let origin=import_origin(a)?

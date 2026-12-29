@@ -62,7 +62,16 @@ priv fn step_matches(step:ProductStep) -> sql.Query {
 priv fn identity_sql(key:str) -> sql.Query fails { Invalid } {
     match key {
         "session" => sql"session_id"
-        "user" => sql"coalesce(json_extract(attrs,'$$.\"user.id\"'),json_extract(attrs,'$$.user_id'),'')"
+        "user" => sql"""
+            CASE WHEN json_valid(attrs)=0 OR json_type(attrs,'$$."ekg.identity.masked"') IS NOT NULL THEN ''
+                 WHEN json_type(attrs,'$$."user.id"') IS NOT NULL AND json_type(attrs,'$$."user.id"') NOT IN ('text','integer') THEN ''
+                 WHEN json_type(attrs,'$$.user_id') IS NOT NULL AND json_type(attrs,'$$.user_id') NOT IN ('text','integer') THEN ''
+                 WHEN json_type(attrs,'$$."user.id"') IS NOT NULL AND json_type(attrs,'$$.user_id') IS NOT NULL
+                      AND CAST(json_extract(attrs,'$$."user.id"') AS TEXT)<>CAST(json_extract(attrs,'$$.user_id') AS TEXT) THEN ''
+                 WHEN json_type(attrs,'$$."user.id"') IN ('text','integer') THEN CAST(json_extract(attrs,'$$."user.id"') AS TEXT)
+                 WHEN json_type(attrs,'$$.user_id') IN ('text','integer') THEN CAST(json_extract(attrs,'$$.user_id') AS TEXT)
+                 ELSE '' END
+            """
         "visitor" => sql"coalesce(json_extract(attrs,'$$.\"visitor.id\"'),json_extract(attrs,'$$.visitor_id'),'')"
         "group" => sql"coalesce(json_extract(attrs,'$$.\"group.id\"'),json_extract(attrs,'$$.group_id'),'')"
         _ => fail Invalid {reason:"Choose key_by session, visitor, user or group. Each event needs the selected ID."}
@@ -96,12 +105,13 @@ priv struct JourneyQuery {
 
 @derive(sql.Row)
 priv struct ProductMark {
-    id:i64,subject:str,at_ms:i64,matched:i64,problem:i64,candidate:i64,label:str,action:str,trace_id:str,
+    id:i64,subject:str,session_id:str,at_ms:i64,matched:i64,problem:i64,candidate:i64,
+    masked_user:i64,inferred:i64,label:str,action:str,trace_id:str,
 }
 
 // Test step predicates in SQLite so raw attributes and large log bodies stay off the analysis heap.
 // A signal can match several conditions but can advance a person by at most one step.
-priv fn product_marks(project:str,w:Window,q:JourneyQuery) -> Vec<ProductMark> needs { sql.Db } fails { sql.Error,Invalid } {
+priv fn product_marks_query(project:str,w:Window,q:JourneyQuery) -> sql.Query fails { Invalid } {
     let identity=identity_sql(q.key_by)?
     let dimension=dimension_sql(q.dimension)?
     let code=sql"0"
@@ -125,31 +135,42 @@ priv fn product_marks(project:str,w:Window,q:JourneyQuery) -> Vec<ProductMark> n
     }
     let actions=if q.include_actions { sql"kind IN ('event','pageview','click')" } else { sql"0" }
     let problem=if q.include_errors { sql"level IN ('error','fatal')" } else { sql"0" }
-    let candidates=sql"""
+    let masked=if q.key_by=="user" {
+        sql"""
+            CASE WHEN json_valid(attrs)=0
+                 OR json_type(attrs,'$$."ekg.identity.masked"') IS NOT NULL
+                 OR json_type(attrs,'$$."user.id"') IS NOT NULL
+                 OR json_type(attrs,'$$.user_id') IS NOT NULL
+                 THEN 1 ELSE 0 END
+            """
+    } else { sql"0" }
+    sql"""
         WITH marks AS (
-            SELECT id,at_ms,kind,CAST(($identity) AS TEXT) AS subject,($code) AS matched,
+            SELECT id,at_ms,kind,session_id,CAST(($identity) AS TEXT) AS subject,($code) AS matched,
                 CASE WHEN $problem THEN 1 ELSE 0 END AS problem,($label) AS label,($action) AS action,
                 CASE WHEN kind='span' AND parent_id<>'' AND level IN ('error','fatal') THEN 1 ELSE 0 END AS candidate,
+                ($masked) AS masked_user,
+                0 AS inferred,
                 CASE WHEN $problem THEN trace_id ELSE '' END AS trace_id
             FROM signals s
             WHERE project=$project AND at_ms>=${w.start} AND at_ms<${w.end}
                 AND (kind IN ('event','pageview','click') OR level IN ('error','fatal'))
         )
-        SELECT id,subject,at_ms,matched,problem,candidate,label,action,trace_id FROM marks
+        SELECT id,subject,session_id,at_ms,matched,problem,candidate,masked_user,inferred,label,action,trace_id FROM marks
         WHERE matched<>0 OR problem=1 OR $actions
         ORDER BY subject,at_ms,id LIMIT 100001
         """
-    let (rows,edges)=sql.tx_with(.ReadOnly,{mut tx =>
-        let rows=tx.query_as<ProductMark>(candidates)?
-        let edges=if q.key_by=="session" && rows.len()<=100000 && rows.any({r => r.subject.is_empty() && r.candidate==1}) {
-            filtered_edges(tx,project,w,sql"""
-                s.project=$project AND s.at_ms>=${w.start} AND s.at_ms<${w.end}
-                AND s.level IN ('error','fatal') AND s.session_id=''
-                """)?
-        } else {BrowserEdges {}}
-        (rows,edges)
-    })?
-    if rows.len()>100000 { fail Invalid {reason:"Over 100,000 relevant events. Narrow the time range to keep journeys complete."} }
+}
+
+priv fn product_marks_in_tx(tx:sql.Tx,project:str,w:Window,q:JourneyQuery,candidates:sql.Query) -> Vec<ProductMark>
+    needs { sql.Db } fails { sql.Error } {
+    let rows=tx.query_as<ProductMark>(candidates)?
+    let edges=if q.key_by=="session" && rows.len()<=100000 && rows.any({r => r.subject.is_empty() && r.candidate==1}) {
+        filtered_edges(tx,project,w,sql"""
+            s.project=$project AND s.at_ms>=${w.start} AND s.at_ms<${w.end}
+            AND s.level IN ('error','fatal') AND s.session_id=''
+            """)?
+    } else {BrowserEdges {}}
     if !edges.by_span.is_empty() {
         let changed=false
         for r in mut rows {
@@ -167,6 +188,15 @@ priv fn product_marks(project:str,w:Window,q:JourneyQuery) -> Vec<ProductMark> n
             }
         }
     }
+    rows
+}
+
+priv fn product_marks(project:str,w:Window,q:JourneyQuery) -> Vec<ProductMark> needs { sql.Db } fails { sql.Error,Invalid } {
+    let candidates=product_marks_query(project,w,q)?
+    let rows=sql.tx_with(.ReadOnly,{mut tx =>
+        product_marks_in_tx(tx,project,w,q,candidates)?
+    })?
+    if rows.len()>100000 { fail Invalid {reason:"Over 100,000 relevant events. Narrow the time range to keep journeys complete."} }
     rows
 }
 
