@@ -160,7 +160,9 @@ Use `ekg issue detail --project shop --id ID` to inspect recent occurrences, exc
 
 Error notifications are opt-in. Create an alert route with `--topics incidents,errors` and inspect `ekg error-policy get --project shop`. Once the destination is approved, set the policy with `ekg error-policy set --project shop --enabled --environments production --services 'api*' --route-ids ID --daily-cap 20 --confirm`. Choose the actual route ID, service pattern and environment. The policy can filter first occurrences and regressions separately. Raw stacks stay out of notification payloads.
 
-A reader can investigate application errors and open their traces. Failed posts and replies appear only in the owner's error reports. If a group includes private delivery failures or a member with no retained evidence, readers see the remaining application errors separately. Use an owner connection to preview triage or change how errors are grouped.
+A reader can investigate application errors and open their traces. Failed posts and replies appear only in the owner's error reports. If a group includes private delivery failures or a member with no retained evidence, readers see the remaining application errors separately. A snooze or verification for that mixed group stays private. The reader’s incident report and release check still count the visible application errors.
+
+Use an owner connection to preview triage or edit groups. The `observe` profile can edit application groups only. Use `all` to work on a group that includes a delivery failure.
 
 ## Combine related errors
 
