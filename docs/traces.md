@@ -80,7 +80,7 @@ Machine-readable exit statuses from the CLI (and `exit_code` in JSON from CLI, H
 | `2` | *(error)* | Invalid or conflicting arguments, unauthorized key or collector/storage error. |
 | `3` | `inconclusive` | Missing signals, wrong environment, partial rollout below `--min-rollout-pct`, insufficient traffic or a truncated scan. |
 
-Ignored and active snoozed error groups are reported under `suppressions` and excluded from `max_new_issues` / `max_regressed_issues` unless `--include-suppressed` is set. Active maintenance silences are listed for context without overriding threshold failures. Pass `--require-baseline false` (or `--min-baseline-requests 0`) only for absolute-threshold checks without explicit baseline selection or delta thresholds; conflicting baseline directives exit `2`.
+Ignored and active snoozed error groups are reported under `suppressions` and excluded from `max_new_issues` / `max_regressed_issues` unless `--include-suppressed` is set. Active maintenance silences are listed for context without overriding threshold failures. Pass `--require-baseline false` (or `--min-baseline-requests 0`) for absolute-threshold checks. Both skip the baseline scan and delta checks, report `baseline.mode` as `disabled`, and keep rollout, candidate coverage and error group checks active. Combining either with explicit baseline selection or delta thresholds exits `2`.
 
 When `coverage.truncated` is true, the check can report a failure or an inconclusive result. It cannot pass. Shorten the window if it contains more than 65,536 records or 50 error groups. Choose a baseline version if more than 16 versions compete. The response shows up to 10 groups (`error_groups_truncated` alone reflects the display cap and does not fail or invalidate the verdict).
 
