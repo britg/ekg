@@ -28,7 +28,7 @@ priv struct YtDecodedPage {
     head_id: str = "",
     head_created_ms: i64 = 0,
     next_token: str = "",
-    expand_threads: Vec<(str, str)> = [],
+    expand_threads: Vec<(str, str, i64)> = [],
     valid: bool = true,
 }
 
@@ -121,7 +121,7 @@ priv fn yt_channel_decode_threads(data: std.json.Value, default_mod: str) -> YtD
         }
         let total_replies = integer(snippet, "totalReplyCount", 0)
         if default_mod == "published" && total_replies > replies.len().to_i64() && youtube_valid_top_comment_id(thread_id) {
-            out.expand_threads.push((thread_id, top_video))
+            out.expand_threads.push((thread_id, top_video, total_replies))
         }
     }
     out.rows = page.rows
@@ -148,16 +148,33 @@ priv fn yt_channel_decode_replies(data: std.json.Value, thread_id: str, video_id
     out
 }
 
-priv fn yt_channel_enqueue_reply_expansions(mut queue: Vec<YtReplyExpandEntry>, pairs: Vec<(str, str)>) {
+priv fn yt_channel_enqueue_reply_expansions(
+    tx: sql.Tx,
+    project: str,
+    account_id: str,
+    mut queue: Vec<YtReplyExpandEntry>,
+    expanded: Vec<YtReplyExpandedEntry>,
+    pairs: Vec<(str, str, i64)>,
+) needs { sql.Db } fails { sql.Error } {
     for pair in pairs {
-        let (tid, vid) = pair
+        let (tid, vid, total_replies) = pair
         if tid.is_empty() || queue.len() >= YT_CHANNEL_MAX_REPLY_QUEUE { break }
-        let exists = for e in queue {
-            if e.thread_id == tid { break true }
+        if yt_channel_reply_already_expanded(expanded, tid, total_replies) { continue }
+        let found = for i in 0..queue.len() {
+            if queue[i].thread_id == tid {
+                if total_replies > queue[i].total_replies {
+                    queue[i].total_replies = total_replies
+                }
+                break true
+            }
         } else { false }
-        if !exists {
-            queue.push(YtReplyExpandEntry { thread_id: tid.clone(), video_id: vid.clone() })
-        }
+        if found { continue }
+        let stored = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM inbox_items
+            WHERE project=$project AND account=$account_id AND parent_id=$tid AND state<>'expired'
+            """)?
+        if stored >= total_replies { continue }
+        queue.push(YtReplyExpandEntry { thread_id: tid.clone(), video_id: vid.clone(), total_replies })
     }
 }
 
@@ -389,6 +406,9 @@ priv fn yt_channel_sync(
             row.held_pending_head_id = ""
             row.held_pending_head_created_ms = 0
             row.reply_queue = "[]"
+            row.sync_phase = ""
+            row.held_pending = 0
+            row.reply_expanded = "[]"
             row.cred_digest = cred.clone()
         }
         row.claim_token = token_lease.clone()
@@ -504,6 +524,9 @@ priv fn yt_channel_run_sync(
                 state.held_pending_head_id = ""
                 state.held_pending_head_created_ms = 0
                 state.reply_queue = "[]"
+                state.sync_phase = ""
+                state.held_pending = 0
+                state.reply_expanded = "[]"
                 state.quota_used_total += quota_used
                 state.last_status = verify_res.status
                 state.last_error = reason.clone()
@@ -513,6 +536,63 @@ priv fn yt_channel_run_sync(
                 yt_channel_save_row(tx, state)?
             })?
             fail Invalid { reason }
+        }
+    }
+
+    let want_pub = mode == "all" || mode == "published"
+    let want_held = (mode == "all" || mode == "held_for_review") && state.include_held != 0 && !auth_acct.read_only
+    let pub_seen = decode_seen_cursors(state.pub_seen_cursors)
+    let held_seen = decode_seen_cursors(state.held_seen_cursors)
+    let reply_queue = yt_channel_decode_reply_queue(state.reply_queue)
+    let reply_expanded = yt_channel_decode_reply_expanded(state.reply_expanded)
+
+    let pub_done = !want_pub
+    let held_done = !want_held
+    if mode == "all" {
+        let has_saved_work = !state.sync_phase.is_empty()
+            || !state.pub_cursor.is_empty()
+            || !reply_queue.is_empty()
+            || !state.held_cursor.is_empty()
+            || state.held_pending != 0
+        if !has_saved_work {
+            state.held_pending = if want_held { 1 } else { 0 }
+            state.sync_phase = if want_pub { "published" } else if want_held { "held" } else { "" }
+        } else if state.sync_phase == "published" || !state.pub_cursor.is_empty() {
+            state.sync_phase = "published"
+            pub_done = false
+            if want_held { state.held_pending = 1; held_done = false } else { state.held_pending = 0; held_done = true }
+        } else if state.sync_phase == "replies" || !reply_queue.is_empty() {
+            state.sync_phase = "replies"
+            pub_done = true
+            if want_held { state.held_pending = 1; held_done = false } else { state.held_pending = 0; held_done = true }
+        } else {
+            pub_done = true
+            if want_held {
+                state.sync_phase = "held"
+                state.held_pending = 1
+                held_done = false
+            } else {
+                state.sync_phase = ""
+                state.held_pending = 0
+                held_done = true
+            }
+        }
+    } else if mode == "published" {
+        if !reply_queue.is_empty() && state.pub_cursor.is_empty() && state.sync_phase == "replies" {
+            pub_done = true
+        } else {
+            pub_done = false
+            state.sync_phase = "published"
+        }
+        held_done = true
+    } else {
+        pub_done = true
+        held_done = !want_held
+        if want_held {
+            state.held_pending = 1
+            if state.pub_cursor.is_empty() && reply_queue.is_empty() {
+                state.sync_phase = "held"
+            }
         }
     }
 
@@ -530,25 +610,14 @@ priv fn yt_channel_run_sync(
         yt_channel_save_row(tx, state)?
     })?
 
-    let want_pub = mode == "all" || mode == "published"
-    let want_held = (mode == "all" || mode == "held_for_review") && state.include_held != 0 && !auth_acct.read_only
-    let pub_done = !want_pub
-    let held_done = !want_held
-    let pub_seen = decode_seen_cursors(state.pub_seen_cursors)
-    let held_seen = decode_seen_cursors(state.held_seen_cursors)
-    let reply_queue = yt_channel_decode_reply_queue(state.reply_queue)
-
     while pages_fetched < max_pages && quota_used < quota_budget && sync_error.is_empty() {
         let step_t = std.num.max<i64>(t, now())
         let cutoff = yt_channel_retention_cutoff(step_t, cfg.retention)
 
-        // Prioritize resuming any paused checkpoint before starting a fresh pass:
-        // 1) paused published cursor, 2) pending reply expansion queue,
-        // 3) paused heldForReview cursor, 4) fresh published pass, 5) fresh held pass.
-        let pick: i64 = if !pub_done && !state.pub_cursor.is_empty() { 1 }
+        // Follow persisted phase order cleanly:
+        // 1) published pages, 2) reply expansion queue, 3) heldForReview pages.
+        let pick: i64 = if !pub_done { 1 }
                    else if want_pub && !reply_queue.is_empty() { 2 }
-                   else if !held_done && !state.held_cursor.is_empty() { 3 }
-                   else if !pub_done { 1 }
                    else if !held_done { 3 }
                    else { 0 }
         if pick == 1 {
@@ -613,7 +682,6 @@ priv fn yt_channel_run_sync(
                 stop_pub = true
             }
 
-            yt_channel_enqueue_reply_expansions(mut reply_queue, decoded.expand_threads)
             sql.tx_write({ mut tx =>
                 if !yt_channel_verify_claim(tx, project, account_id, lease, after_t)? {
                     fail Invalid { reason: "YouTube channel sync lease expired during sync." }
@@ -627,6 +695,7 @@ priv fn yt_channel_run_sync(
                 held_received += hr
                 held_added += ha
                 duplicates_merged += dm
+                yt_channel_enqueue_reply_expansions(tx, project, account_id, mut reply_queue, reply_expanded, decoded.expand_threads)?
                 if state.pub_pending_head_id.is_empty() && !decoded.head_id.is_empty() {
                     state.pub_pending_head_id = decoded.head_id.clone()
                     state.pub_pending_head_created_ms = decoded.head_created_ms
@@ -642,12 +711,17 @@ priv fn yt_channel_run_sync(
                     state.pub_pending_head_created_ms = 0
                     state.pub_walk_backfill = 0
                     if state.pub_live_since_ms == 0 { state.pub_live_since_ms = after_t }
+                    state.sync_phase = if !reply_queue.is_empty() { "replies" }
+                        else if state.held_pending != 0 && state.include_held != 0 && !auth_acct.read_only { "held" }
+                        else { "" }
                 } else {
                     pub_seen.push(next_tok.clone())
                     state.pub_cursor = next_tok.clone()
                     state.pub_seen_cursors = encode_seen_cursors(pub_seen)
+                    state.sync_phase = "published"
                 }
                 state.reply_queue = yt_channel_encode_reply_queue(reply_queue)
+                state.reply_expanded = yt_channel_encode_reply_expanded(reply_expanded)
                 state.success_ms = after_t
                 state.claim_until_ms = after_t + YT_CHANNEL_CLAIM_TTL
                 state.updated_ms = after_t
@@ -691,7 +765,14 @@ priv fn yt_channel_run_sync(
                 }
                 sync_error = msg.clone()
                 quota_exhausted = q_ex
-                if stale { reply_queue = reply_queue.slice(0, last_idx) }
+                if stale {
+                    reply_queue = reply_queue.slice(0, last_idx)
+                    if reply_queue.is_empty() && state.sync_phase == "replies" {
+                        state.sync_phase = if !state.pub_cursor.is_empty() { "published" }
+                            else if state.held_pending != 0 && state.include_held != 0 && !auth_acct.read_only { "held" }
+                            else { "" }
+                    }
+                }
                 if q_ex { state.quota_exhausted_until_ms = after_t + wait_ms }
                 if rate_lim {
                     sql.tx_write({ mut tx =>
@@ -710,6 +791,7 @@ priv fn yt_channel_run_sync(
                 entry.seen_cursors.len() >= 20
             if done_thread {
                 reply_queue = reply_queue.slice(0, last_idx)
+                reply_expanded = yt_channel_record_reply_expanded(reply_expanded, entry.thread_id, entry.total_replies)
             } else {
                 entry.seen_cursors.push(next_tok.clone())
                 entry.page_token = next_tok
@@ -731,6 +813,11 @@ priv fn yt_channel_run_sync(
                 duplicates_merged += dm
                 replies_expanded += pr + hr
                 state.reply_queue = yt_channel_encode_reply_queue(reply_queue)
+                state.reply_expanded = yt_channel_encode_reply_expanded(reply_expanded)
+                state.sync_phase = if !reply_queue.is_empty() { "replies" }
+                    else if !state.pub_cursor.is_empty() { "published" }
+                    else if state.held_pending != 0 && state.include_held != 0 && !auth_acct.read_only { "held" }
+                    else { "" }
                 state.success_ms = after_t
                 state.claim_until_ms = after_t + YT_CHANNEL_CLAIM_TTL
                 state.updated_ms = after_t
@@ -831,10 +918,18 @@ priv fn yt_channel_run_sync(
                     state.held_seen_cursors = "[]"
                     state.held_pending_head_id = ""
                     state.held_pending_head_created_ms = 0
+                    state.held_pending = 0
+                    state.sync_phase = if !state.pub_cursor.is_empty() { "published" }
+                        else if !reply_queue.is_empty() { "replies" }
+                        else { "" }
                 } else {
                     held_seen.push(next_tok.clone())
                     state.held_cursor = next_tok.clone()
                     state.held_seen_cursors = encode_seen_cursors(held_seen)
+                    state.held_pending = 1
+                    if state.pub_cursor.is_empty() && reply_queue.is_empty() {
+                        state.sync_phase = "held"
+                    }
                 }
                 state.success_ms = after_t
                 state.claim_until_ms = after_t + YT_CHANNEL_CLAIM_TTL
@@ -850,9 +945,11 @@ priv fn yt_channel_run_sync(
     }
 
     let end_t = std.num.max<i64>(t, now())
-    let (pub_more, held_more, pending_replies) = yt_channel_row_resumable(state)
-    let budget_paused = sync_error.is_empty() && (!pub_done || !held_done || pending_replies > 0)
-    let resumable = pub_more || held_more || pending_replies > 0 || budget_paused || quota_exhausted
+    state.reply_queue = yt_channel_encode_reply_queue(reply_queue)
+    state.reply_expanded = yt_channel_encode_reply_expanded(reply_expanded)
+    let (pub_more, held_more_raw, pending_replies) = yt_channel_row_resumable(state)
+    let held_more = held_more_raw && !auth_acct.read_only
+    let resumable = pub_more || held_more || pending_replies > 0 || quota_exhausted
     let continuation = if quota_exhausted { "quota_exhausted" }
                        else if !sync_error.is_empty() { if resumable { "paused" } else { "error" } }
                        else if resumable { "paused" }
@@ -867,7 +964,6 @@ priv fn yt_channel_run_sync(
 
     sql.tx_write({ mut tx =>
         if !yt_channel_verify_claim(tx, project, account_id, lease, end_t)? { return }
-        state.reply_queue = yt_channel_encode_reply_queue(reply_queue)
         state.quota_used_total += quota_used
         state.last_status = last_http
         state.last_error = sync_error.clone()
@@ -899,8 +995,8 @@ priv fn yt_channel_run_sync(
         duplicates_merged,
         replies_expanded,
         resumable,
-        published_resumable: pub_more || !pub_done,
-        held_resumable: held_more || !held_done,
+        published_resumable: pub_more,
+        held_resumable: held_more,
         replies_pending: pending_replies,
         continuation,
         warning: sync_warning,
