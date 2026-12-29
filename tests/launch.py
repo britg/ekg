@@ -1,15 +1,18 @@
-"""Send a real trace, ask a reader agent about it, then deliver a reviewed post locally."""
+"""Send a real trace, follow a published launch through browser events to a failed trace, and check reader limits."""
 import gzip
 import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
 
 
 class Destination(BaseHTTPRequestHandler):
@@ -18,11 +21,17 @@ class Destination(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
-        self.wfile.write(b'{"id":"receipt-1"}')
+        self.wfile.write(json.dumps({"id": f"receipt-{len(self.server.received)}"}).encode())
 
 
 def interrupted(signum, frame):
     raise SystemExit(128 + signum)
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return str(sock.getsockname()[1])
 
 
 signal.signal(signal.SIGTERM, interrupted)
@@ -35,11 +44,20 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
     site.timeout = 15
     destination = {"id": "news", "network": "webhook", "base": f"http://127.0.0.1:{site.server_port}"}
     env = dict(PATH=os.environ["PATH"], HOME=home, EKG_HOME=home, EKG_PROJECT="shop",
-               EKG_LISTEN="127.0.0.1", EKG_PORT=os.getenv("EKG_TEST_PORT", "19675"),
+               EKG_LISTEN="127.0.0.1", EKG_PORT=os.getenv("EKG_TEST_PORT") or free_port(),
                EKG_ACCOUNTS=json.dumps([destination]))
+    base = f"http://127.0.0.1:{env['EKG_PORT']}"
+    opener = build_opener(ProxyHandler({}))
 
     def run(*args, stdin=None):
         return subprocess.check_output([binary, *args], env=env, input=stdin, text=True, timeout=20).strip()
+
+    def http_status(path, data=None, headers=None, client=opener):
+        try:
+            with client.open(Request(f"{base}{path}", data, headers or {}), timeout=5) as response:
+                return response.status, response.read().decode()
+        except HTTPError as err:
+            return err.code, err.read().decode()
 
     try:
         run("up", "--json")
@@ -89,11 +107,9 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         span = {"traceId": "abc12345" * 4, "spanId": "def67890" * 2, "kind": 2, "name": "GET /shop",
                 "startTimeUnixNano": str(now - 10_000_000), "endTimeUnixNano": str(now)}
         payload = {"resourceSpans": [{"scopeSpans": [{"spans": [span]}]}]}
-        headers = {"Authorization": "Bearer " + run("key", "ingest"), "Content-Type": "application/json"}
-        headers["Content-Encoding"] = "gzip"
-        request = Request(f"http://127.0.0.1:{env['EKG_PORT']}/v1/traces/", gzip.compress(json.dumps(payload).encode()), headers)
-        with build_opener(ProxyHandler({})).open(request, timeout=5) as response:
-            assert response.status == 200
+        ingest_headers = {"Authorization": "Bearer " + run("key", "ingest"),
+                          "Content-Type": "application/json", "Content-Encoding": "gzip"}
+        assert http_status("/v1/traces/", gzip.compress(json.dumps(payload).encode()), ingest_headers)[0] == 200
 
         messages = [
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18",
@@ -131,7 +147,138 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
             time.sleep(0.1)
         assert receipt["remote_id"] == "receipt-1" and receipt["attempts"] == 1
         assert receipt["sent_ms"] >= int(due)
-        print("OTLP trace, read-only MCP diagnosis and scheduled delivery verified")
+
+        run("browser", "add", "--code", "storefront", "--origin", "https://shop.example")
+        tracing = json.loads(run("browser", "tracing", "--code", "storefront", "--mode", "trace",
+                                 "--revision", "0", "--trace-paths", "/api", "--confirm"))
+        launch = json.loads(run("launch", "draft", "--targets", "news", "--campaign", "spring-launch",
+                                "--destination-url", "https://shop.example/launch", "--text", "Try spring checkout"))
+        code = launch["items"][0]["code"]
+        run("launch", "schedule", "--id", str(launch["id"]), "--delivery", "now",
+            "--review-token", launch["review_token"], "--confirm")
+        site.handle_request()
+        assert len(site.received) == 2 and "Try spring checkout" in site.received[1]["text"] and code in site.received[1]["text"]
+        deadline = time.monotonic() + 5
+        while True:
+            delivered = json.loads(run("launch", "get", "--id", str(launch["id"])))["items"][0]
+            if delivered["state"] == "sent" and delivered["sent_ms"] > 0 or time.monotonic() >= deadline:
+                break
+            time.sleep(0.1)
+        assert delivered["state"] == "sent" and delivered["receipt"]["remote_id"] == "receipt-2"
+        time.sleep(0.02)
+
+        fail_trace, browser_span, backend_span = "fe012345" * 4, "ba987654" * 2, "ce112233" * 2
+        ctrl_trace, ctrl_span = "99887766" * 4, "1122aabb" * 2
+        tags = {"campaign": "spring-launch", "ekg_link": code, "utm_source": "news", "utm_medium": "social"}
+        browser_batch = {"events": [
+            {"kind": "pageview", "session": "11111111" * 4, "path": "/launch", **tags},
+            {"kind": "event", "session": "11111111" * 4, "name": "signup", "path": "/launch", **tags},
+            {"kind": "pageview", "session": "22222222" * 4, "path": "/launch", **tags},
+            {"kind": "request", "session": "22222222" * 4, "path": "/launch", "method": "POST",
+             "target": "/api/checkout", "transport": "fetch", "outcome": "http_error", "status": 500,
+             "duration_ms": 42, "trace_id": fail_trace, "span_id": browser_span, "propagated": True,
+             "network_revision": tracing["revision"], **tags},
+            {"kind": "pageview", "session": "33333333" * 4, "path": "/about", "campaign": "other-campaign"},
+            {"kind": "event", "session": "33333333" * 4, "name": "signup", "path": "/about", "campaign": "other-campaign"},
+        ]}
+        assert http_status("/b/storefront/events", json.dumps(browser_batch).encode(),
+                           {"Origin": "https://shop.example", "Content-Type": "text/plain"})[0] == 204
+
+        now_ns = time.time_ns()
+        start_ns = max(now_ns - 10_000_000, (delivered["sent_ms"] + 1) * 1_000_000)
+        end_ns = max(now_ns, start_ns + 5_000_000)
+
+        def failed_resource_span(service, trace_id, span_id, name, message, parent_id=""):
+            span_body = {"traceId": trace_id, "spanId": span_id, "kind": 2, "name": name,
+                         "startTimeUnixNano": str(start_ns), "endTimeUnixNano": str(end_ns),
+                         "status": {"code": 2, "message": message},
+                         "attributes": [{"key": "http.response.status_code", "value": {"intValue": "500"}}]}
+            if parent_id:
+                span_body["parentSpanId"] = parent_id
+            return {"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": service}}]},
+                    "scopeSpans": [{"spans": [span_body]}]}
+
+        otlp_failures = {"resourceSpans": [
+            failed_resource_span("checkout-api", fail_trace, backend_span, "POST /api/checkout",
+                                 "payment gateway timeout", browser_span),
+            failed_resource_span("billing-control", ctrl_trace, ctrl_span, "POST /api/unrelated",
+                                 "unrelated control failure"),
+        ]}
+        assert http_status("/v1/traces/", gzip.compress(json.dumps(otlp_failures).encode()), ingest_headers)[0] == 200
+
+        reader_key = run("key", "reader")
+        mcp_headers = {"Authorization": f"Bearer {reader_key}", "Content-Type": "application/json",
+                       "Mcp-Protocol-Version": "2025-06-18"}
+
+        def mcp_call(method, params=None):
+            msg = {"jsonrpc": "2.0", "id": 1, "method": method}
+            if params is not None:
+                msg["params"] = params
+            status, body = http_status("/mcp", json.dumps(msg).encode(), mcp_headers)
+            assert status == 200
+            return json.loads(body)
+
+        def mcp_tool(name, arguments):
+            return json.loads(mcp_call("tools/call", {"name": name, "arguments": arguments})["result"]["content"][0]["text"])
+
+        assert http_status("/mcp", b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
+                           {"Content-Type": "application/json"})[0] == 401
+        listed = {t["name"] for t in mcp_call("tools/list")["result"]["tools"]}
+        assert {"ekg_link_outcomes", "ekg_inspect_span", "ekg_trace"} <= listed
+        assert not ({"ekg_post_enqueue", "ekg_launch_schedule", "ekg_record_signal"} & listed)
+        denied = mcp_call("tools/call", {"name": "ekg_post_enqueue",
+                                         "arguments": {"project": "shop", "targets": ["news"], "text": "nope"}})
+        assert "error" in denied and "result" not in denied
+        assert http_status("/api/posts", b'{"targets":["news"],"text":"nope"}',
+                           {"Authorization": f"Bearer {reader_key}", "Content-Type": "application/json"})[0] == 401
+
+        outcomes = mcp_tool("ekg_link_outcomes", {"project": "shop", "campaign": "spring-launch", "goal": "signup"})
+        assert outcomes["coverage"]["browser_sessions"] == 3 and outcomes["coverage"]["browser_goal_events"] == 2
+        outcome, = outcomes["items"]
+        assert outcome["code"] == code and outcome["post_id"] == delivered["post_id"] and outcome["launch_id"] == launch["id"]
+        assert outcome["site"] == "storefront" and outcome["sessions"] == 2 and outcome["pageviews"] == 2
+        assert outcome["goal_events"] == 1 and outcome["goal_sessions"] == 1
+        assert outcome["conversion_supported"] and outcome["conversion_pct"] == 50.0
+        assert outcome["requests"] == 1 and outcome["request_errors"] == 1
+        assert outcome["linked_requests"] == 1 and outcome["linked_failures"] == 1
+        assert outcome["affected_sessions"] == 1 and outcome["affected_without_goal"] == 1
+        assert outcome["error_trace"]["trace_id"] == fail_trace and outcome["error_trace"]["span_id"] == backend_span
+        assert outcome["error_trace"]["source"] == "checkout-api"
+        assert all(token not in json.dumps(outcome) for token in (ctrl_trace, "billing-control", "other-campaign"))
+
+        followup = next(step for step in outcomes["next"] if step["tool"] == "ekg_inspect_span")
+        inspected = mcp_tool(followup["tool"], followup["arguments"])
+        assert inspected["trace_id"] == fail_trace and inspected["span_id"] == backend_span
+        assert inspected["parent_id"] == browser_span and inspected["source"] == "checkout-api"
+        assert inspected["name"] == "POST /api/checkout" and inspected["otel_status"] == "error"
+        assert inspected["status_message"] == "payment gateway timeout"
+        dash_path = inspected["dashboard_path"].split("#", 1)[0]
+        assert dash_path.startswith("/trace?") and fail_trace in dash_path and backend_span in dash_path
+
+        control = mcp_tool("ekg_trace", {"project": "shop", "trace_id": ctrl_trace})
+        assert control["count"] == 1 and control["items"][0]["source"] == "billing-control"
+
+        campaigns_path = "/campaigns?project=shop&campaign=spring-launch&goal=signup"
+        for private_path in (campaigns_path, dash_path):
+            assert http_status(private_path)[0] == 401
+            assert http_status(private_path, headers={"Authorization": f"Bearer {reader_key}"})[0] == 401
+        assert http_status("/login", urlencode({"token": reader_key}).encode(),
+                           {"Content-Type": "application/x-www-form-urlencoded"})[0] == 401
+        owner_client = build_opener(ProxyHandler({}), HTTPCookieProcessor())
+        login = urlencode({"token": run("key", "owner")}).encode()
+        assert http_status("/login", login, {"Content-Type": "application/x-www-form-urlencoded"}, owner_client)[0] == 200
+        status, campaigns_html = http_status(campaigns_path, client=owner_client)
+        outcomes_section, other_campaigns = campaigns_html.split("All campaigns in this project", 1)
+        assert status == 200 and all(s in outcomes_section for s in (
+            code, "1 of 2 reached signup", "50%", "1 failed", "1 linked", "checkout-api", fail_trace, backend_span))
+        assert all(s not in outcomes_section for s in (ctrl_trace, "billing-control", "other-campaign"))
+        assert "other-campaign" in other_campaigns and ctrl_trace not in campaigns_html
+        status, trace_html = http_status(dash_path, client=owner_client)
+        assert status == 200 and all(s in trace_html for s in (
+            "POST /api/checkout", "checkout-api", "payment gateway timeout", backend_span))
+        assert all(s not in trace_html for s in (ctrl_trace, "billing-control"))
+        assert json.loads(run("posts"))["count"] == 2
+        print("OTLP trace, launch campaign, reader HTTP MCP, private dashboard and scheduled delivery verified")
     finally:
         subprocess.run([binary, "down", "--json"], env=env, timeout=20,
                        stdout=subprocess.DEVNULL, check=sys.exc_info()[0] is None)
