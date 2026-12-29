@@ -18,6 +18,60 @@ namespace ekg
 //   protections inside one write transaction, and transitions the single
 //   underlying draft post to queued for existing safe worker delivery.
 
+priv fn inbox_suggestion_account_binding(a: Account, oauth_subject: str) -> str {
+    content_digest(launch_tuple([
+        "inbox-suggestion-acct-v1",
+        a.id.clone(),
+        a.network.clone(),
+        post_platform(a),
+        a.actor.clone(),
+        a.channel.clone(),
+        a.base.clone(),
+        a.version.clone(),
+        oauth_subject.clone(),
+    ]))
+}
+
+priv fn inbox_suggestion_owner_binding(salt: str, self_key: str) -> str {
+    if salt.is_empty() || self_key.is_empty() { return "" }
+    content_digest(launch_tuple([
+        "inbox-suggestion-owner-v1",
+        salt.clone(),
+        self_key.clone(),
+    ]))
+}
+
+priv fn inbox_suggestion_account_matches(snap: InboxSuggestionSnapshot, a: Account) -> (bool, str) {
+    let r = snap.row
+    if a.network != r.network || post_platform(a) != r.platform {
+        return (false, "Account ${r.account} changed network or platform since this draft was staged.")
+    }
+    if r.account_binding.is_empty() || r.owner_binding.is_empty() {
+        return (false, "Original account identity binding is missing for this draft. Dismiss it instead of sending.")
+    }
+    if inbox_rule_account_identity_conflict(a) {
+        return (false, "Connected account credentials conflict with the configured profile identity for ${r.account}.")
+    }
+    if inbox_suggestion_account_binding(a, a.subject_id) != r.account_binding {
+        return (false, "Account ${r.account} changed destination identity (server, actor, channel or OAuth subject) since this draft was staged. Dismiss this draft instead of sending to a different account.")
+    }
+    if !snap.owner.verified {
+        let msg = if !snap.owner.warning.is_empty() {
+            snap.owner.warning.clone()
+        } else {
+            "Account owner identity for ${r.account} is missing, unverified or conflicting."
+        }
+        return (false, msg)
+    }
+    let .Some(s) = snap.salt else {
+        return (false, "Stored owner identity for ${r.account} is missing. Dismiss this draft instead of sending.")
+    }
+    if inbox_suggestion_owner_binding(s.salt, s.self_key) != r.owner_binding {
+        return (false, "Verified owner identity for ${r.account} changed or was reset since this draft was staged. Dismiss this draft instead of sending to a different account.")
+    }
+    (true, "")
+}
+
 priv fn inbox_suggestion_parse_id(v: std.json.Value) -> i64 fails { Invalid } {
     let id = integer(v, "id", 0)
     if id <= 0 {
@@ -60,6 +114,7 @@ priv fn inbox_suggestion_load_in_tx(
             s.inbox_id, s.remote_id, s.post_id,
             s.matched_keywords_json, s.suggested_text, s.state,
             s.created_ms, s.updated_ms,
+            s.account_binding, s.owner_binding,
             p.target AS post_target,
             p.body AS post_body,
             p.media AS post_media,
@@ -110,6 +165,11 @@ priv fn inbox_suggestion_load_in_tx(
     }
     let media = std.json.decode<Attachments>(row.post_media) ?? Attachments {}
     let (connected_acct, _meta_acct, disabled) = inbox_rule_load_account(tx, cfg, project, row.account)?
+    let salt = tx.query_opt<InboxAuthorSalt>(sql"""
+        SELECT salt, self_key, binding FROM inbox_author_salts
+        WHERE project=$project AND account=${row.account}
+        """)?
+    let owner = inbox_rule_owner_evidence(project, connected_acct, salt)
     let receipts = tx.query_as<DeliveryReceipt>(sql"""
         SELECT * FROM delivery_receipts
         WHERE project=$project AND post_id=${row.post_id}
@@ -131,6 +191,29 @@ priv fn inbox_suggestion_load_in_tx(
               )
         )
         """)? != 0
+    let usable_self_key = if salt is .Some(s) && !s.salt.is_empty() && !s.self_key.is_empty() &&
+        !row.owner_binding.is_empty() &&
+        inbox_suggestion_owner_binding(s.salt, s.self_key) == row.owner_binding &&
+        (connected_acct.is_none() || owner.verified) {
+        s.self_key.clone()
+    } else { "" }
+    let native_owner_reply = if !usable_self_key.is_empty() && (!row.remote_id.is_empty() || !reply_to.is_empty()) {
+        tx.scalar<i64>(sql"""
+            SELECT EXISTS(
+                SELECT 1 FROM inbox_items i
+                JOIN inbox_item_authors a
+                  ON a.inbox_id=i.id AND a.project=i.project AND a.account=i.account
+                WHERE i.project=$project AND i.account=${row.account} AND i.state<>'expired'
+                  AND i.id<>${row.inbox_id}
+                  AND (${row.post_remote_id}='' OR i.remote_id<>${row.post_remote_id})
+                  AND a.identity_kind='provider_id' AND a.author_key=$usable_self_key
+                  AND (
+                    (${row.remote_id}<>'' AND i.parent_id=${row.remote_id})
+                    OR ($reply_to<>'' AND i.parent_id=$reply_to)
+                  )
+            )
+            """)? != 0
+    } else { false }
     let queue_paused = queue_pause_in(tx, project, row.account)?.is_some()
     InboxSuggestionSnapshot {
         row,
@@ -138,8 +221,11 @@ priv fn inbox_suggestion_load_in_tx(
         media,
         connected_acct,
         disabled,
+        salt,
+        owner,
         receipts,
         other_active_reply: other_active,
+        native_owner_reply,
         queue_paused,
     }
 }
@@ -213,6 +299,9 @@ priv fn inbox_suggestion_review_token(
         p.media.clone(),
         p.campaign.clone(),
         scheduled_edit_account_binding(cfg, a),
+        r.account_binding.clone(),
+        r.owner_binding.clone(),
+        if snap.native_owner_reply { "1" } else { "0" },
         "${r.inbox_id}",
         r.remote_id.clone(),
         r.comment_root_id.clone(),
@@ -234,8 +323,9 @@ priv fn inbox_suggestion_blocker_label(code: str) -> str {
         "has_delivery_receipts" => "reply already has delivery receipts"
         "comment_expired" => "source comment is missing or expired"
         "duplicate_reply_exists" => "another reply to this comment is already queued, sent or uncertain"
+        "owner_already_replied" => "owner already replied to this comment"
         "account_disconnected" => "destination account is disconnected or disabled"
-        "account_changed" => "destination account network or platform changed"
+        "account_changed" => "destination account identity is missing, changed or conflicting"
         "account_cannot_reply" => "destination account cannot publish replies"
         "invalid_reply_target" => "reply target metadata is invalid"
         "reply_text_invalid" => "reply text does not meet destination requirements"
@@ -297,6 +387,10 @@ priv fn inbox_suggestion_evaluate(
         inbox_rule_push_unique(mut blockers, "duplicate_reply_exists")
         warnings.push("Another reply to this comment is already queued, sent or uncertain. Check ekg_posts_list and ekg_post_receipts before sending.")
     }
+    if snap.native_owner_reply {
+        inbox_rule_push_unique(mut blockers, "owner_already_replied")
+        warnings.push("A native reply from this account to this comment was synced since staging. Dismiss this draft instead of sending a second reply.")
+    }
     if due_ms > 0 && due_ms + MINUTE < t {
         inbox_rule_push_unique(mut blockers, "past_schedule_time")
         warnings.push("Schedule a future time or omit scheduled_at for immediate delivery.")
@@ -339,9 +433,21 @@ priv fn inbox_suggestion_evaluate(
         return (blockers, warnings, characters, suggested_limit)
     }
 
-    if a.network != r.network || post_platform(a) != r.platform {
+    let (identity_ok, identity_warning) = inbox_suggestion_account_matches(snap, a)
+    if !identity_ok {
         inbox_rule_push_unique(mut blockers, "account_changed")
-        warnings.push("Account ${r.account} changed network or platform since this draft was staged.")
+        if !identity_warning.is_empty() && !warnings.contains(identity_warning) {
+            warnings.push(identity_warning)
+        }
+    }
+    if !cfg.demo {
+        require_google_connection(tx, project, a, 0) catch {
+            Invalid { reason } => {
+                inbox_rule_push_unique(mut blockers, "account_disconnected")
+                if !warnings.contains(reason) { warnings.push(reason) }
+            }
+            _ => ?
+        }
     }
     let expired = inbox_rule_token_expired(a, t)
     let unauthorized = a.sync.status == 401 || a.sync.status == 403
@@ -386,14 +492,15 @@ priv fn inbox_suggestion_evaluate(
             due_ms,
             draft: false,
         }
+        let check_cfg = Settings { accounts: [a.clone()], ..cfg.clone() }
         if (try validate_inbox_copy(a, probe)) is .Err(Invalid { reason }) {
             inbox_rule_push_unique(mut blockers, "reply_text_invalid")
             if !warnings.contains(reason) { warnings.push(reason) }
-        } else if (try validate_draft(cfg, project, probe)) is .Err(Invalid { reason }) {
+        } else if (try validate_draft(check_cfg, project, probe)) is .Err(Invalid { reason }) {
             inbox_rule_push_unique(mut blockers, "reply_text_invalid")
             if !warnings.contains(reason) { warnings.push(reason) }
         } else {
-            file_preflight(tx, cfg, project, probe, true) catch {
+            file_preflight(tx, check_cfg, project, probe, true) catch {
                 Invalid { reason } => {
                     inbox_rule_push_unique(mut blockers, "reply_text_invalid")
                     if !warnings.contains(reason) { warnings.push(reason) }
@@ -426,7 +533,7 @@ priv fn inbox_suggestion_build_preview(
     let expires_ms: i64 = if can_approve && !review_token.is_empty() {
         issued + INBOX_SUGGESTION_PREVIEW_TTL_MS
     } else { 0 }
-    let actor = if snap.connected_acct is .Some(a) {
+    let actor = if snap.connected_acct is .Some(a) && inbox_suggestion_account_matches(snap, a).0 {
         first(a.subject_handle, a.actor)
     } else { "" }
     let p = snap.post
@@ -525,7 +632,7 @@ priv fn inbox_suggestion_edit(
                          else { std.text.join(check.warnings, " ") }
             fail Invalid { reason }
         }
-        if snap.connected_acct is .Some(a) && a.network == r.network && post_platform(a) == r.platform {
+        if snap.connected_acct is .Some(a) && inbox_suggestion_account_matches(snap, a).0 {
             let probe = Draft {
                 text: check.text.clone(),
                 targets: [p.target.clone()],
@@ -718,4 +825,25 @@ priv fn inbox_suggestion_guard_post_edit(tx: sql.Tx, project: str, post_id: i64)
     if sug.state == "pending" {
         fail Invalid { reason: "Post #$post_id is a pending suggested reply (#${sug.id}). Edit it from the inbox with ekg_inbox_suggestion_edit so previews stay synchronized." }
     }
+}
+
+priv fn inbox_suggestion_calendar_guards(project: str, post_ids: Vec<i64>) -> Vec<InboxSuggestionCalendarRow>
+    needs { sql.Db } fails { sql.Error } {
+    if post_ids.is_empty() { return [] }
+    sql"""
+        SELECT
+            s.post_id, s.id, s.state, s.inbox_id,
+            CASE WHEN i.id IS NOT NULL AND i.state<>'expired' THEN 1 ELSE 0 END AS comment_present
+        FROM inbox_reply_suggestions s
+        LEFT JOIN inbox_items i ON i.id=s.inbox_id AND i.project=s.project
+        WHERE s.project=$project AND s.state IN ('pending','dismissed')
+          AND s.post_id IN ${sql.list<i64>(post_ids)}
+        """.query_as<InboxSuggestionCalendarRow>()?
+}
+
+priv fn inbox_suggestion_calendar_guard(rows: Vec<InboxSuggestionCalendarRow>, post_id: i64) -> Option<InboxSuggestionCalendarRow> {
+    for row in rows {
+        if row.post_id == post_id { return .Some(row.clone()) }
+    }
+    .None
 }
