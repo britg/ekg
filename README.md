@@ -55,4 +55,4 @@ Start with `ekg diagnose --project shop --range 24h` or ask your agent “Does m
 
 The default branch may be ahead of the latest release. Run `ekg tools` or `ekg skill` to see what your installation supports. This is early software. Keep [backups](deploy/README.md), filter sensitive fields before export and review the destination and copy before sending a post.
 
-[Source guide](https://github.com/britg/ekg/blob/main/src/README.md) · [Contributing](https://github.com/britg/ekg/blob/main/CONTRIBUTING.md) · [Project board](https://github.com/users/britg/projects/1) · [Builds](https://github.com/britg/ekg/actions/workflows/build.yml) · [MIT](LICENSE) · [Third-party notices](licenses/)
+[Source guide](https://github.com/britg/ekg/blob/main/src/README.md) · [Contributing](https://github.com/britg/ekg/blob/main/CONTRIBUTING.md) · [Project board](https://github.com/users/britg/projects/1) · [Local builds and releases](deploy/RELEASING.md) · [MIT](LICENSE) · [Third-party notices](licenses/)

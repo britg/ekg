@@ -1,4 +1,4 @@
-"""Export committed HEAD to a new directory for an explicitly configured build."""
+"""Export a committed revision to a new directory for an explicitly configured build."""
 
 import argparse
 import os
@@ -27,6 +27,7 @@ def replace_once(path, before, after):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
+    parser.add_argument("--revision", default="HEAD")
     args = parser.parse_args()
     site = origin("EKG_SITE_ORIGIN")
     connect = origin("EKG_CONNECT_ORIGIN")
@@ -35,7 +36,7 @@ def main():
     dest = args.destination.resolve()
     if dest.is_relative_to(root) or dest.exists():
         parser.error("Choose a new directory outside the checkout")
-    archive = subprocess.check_output(["git", "archive", "--format=tar", "HEAD"], cwd=root)
+    archive = subprocess.check_output(["git", "archive", "--format=tar", args.revision], cwd=root)
     dest.mkdir(mode=0o700)
     subprocess.run(["tar", "xf", "-"], cwd=dest, input=archive, check=True)
 
