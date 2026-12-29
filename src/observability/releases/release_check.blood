@@ -1,0 +1,631 @@
+namespace ekg
+
+priv fn release_check_push_reason(mut reasons: Vec<str>, code: str) {
+    if !reasons.contains(code) { reasons.push(code.clone()) }
+}
+
+priv fn release_check_join(items: Vec<str>) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 { out.push(", ") }
+        out.push(items[i])
+    }
+    out
+}
+
+priv fn release_check_examples(project: str, w: Window, scan: ReleaseCheckCandidateScan, issues: Vec<ReleaseCheckIssue>) -> Vec<ReleaseCheckExample> {
+    let out: Vec<ReleaseCheckExample> = []
+    let seen = std.Set.new<str>()
+    for item in issues {
+        if out.len() >= RELEASE_CHECK_MAX_EXAMPLES { break }
+        if item.sample_trace_id.is_empty() || seen.contains(item.sample_trace_id) { continue }
+        seen.insert(item.sample_trace_id.clone())
+        let reason = if item.new_in_release { "new_error" } else if item.regressed { "regressed_error" } else { "error_group" }
+        out.push(ReleaseCheckExample {
+            reason,
+            trace_id: item.sample_trace_id.clone(),
+            span_id: item.sample_span_id.clone(),
+            operation: item.name.clone(),
+            at_ms: item.last_ms,
+            level: "error",
+            issue_key: item.issue_key.clone(),
+            trace_path: item.trace_path.clone(),
+        })
+    }
+    if out.len() < RELEASE_CHECK_MAX_EXAMPLES && !scan.latest_failure.trace_id.is_empty() {
+        let tid = lower(scan.latest_failure.trace_id)
+        if valid_id(tid, 32) && !seen.contains(tid) {
+            seen.insert(tid.clone())
+            let sid = lower(scan.latest_failure.span_id)
+            out.push(ReleaseCheckExample {
+                reason: "failed_request",
+                trace_id: tid.clone(),
+                span_id: if valid_id(sid, 16) { sid } else { "" },
+                operation: scan.latest_failure.operation.clone(),
+                at_ms: scan.latest_failure.at_ms,
+                duration_ms: .Some(scan.latest_failure.value),
+                level: scan.latest_failure.level.clone(),
+                trace_path: release_check_issue_trace_path(project, w, tid),
+            })
+        }
+    }
+    if out.len() < RELEASE_CHECK_MAX_EXAMPLES && !scan.slowest.trace_id.is_empty() {
+        let tid = lower(scan.slowest.trace_id)
+        if valid_id(tid, 32) && !seen.contains(tid) {
+            seen.insert(tid.clone())
+            let sid = lower(scan.slowest.span_id)
+            out.push(ReleaseCheckExample {
+                reason: "slowest_request",
+                trace_id: tid.clone(),
+                span_id: if valid_id(sid, 16) { sid } else { "" },
+                operation: scan.slowest.operation.clone(),
+                at_ms: scan.slowest.at_ms,
+                duration_ms: .Some(scan.slowest.value),
+                level: scan.slowest.level.clone(),
+                trace_path: release_check_issue_trace_path(project, w, tid),
+            })
+        }
+    }
+    out
+}
+
+priv fn release_check_live_range(w: Window, t: i64, explicit_window: bool) -> Option<str> {
+    if explicit_window && (w.end < t - MINUTE || w.end > t + MINUTE) { return .None }
+    if w.end < t - 5 * MINUTE || w.end > t + 5 * MINUTE { return .None }
+    let span = std.num.max<i64>(1, t - w.start)
+    if span <= 15 * MINUTE { .Some("15m") }
+    else if span <= HOUR { .Some("1h") }
+    else if span <= 6 * HOUR { .Some("6h") }
+    else if span <= DAY { .Some("24h") }
+    else if span <= 7 * DAY { .Some("7d") }
+    else if span <= 30 * DAY { .Some("30d") }
+    else { .None }
+}
+
+priv fn release_check_handoff(mut report: ReleaseCheck, scope: ToolScope, t: i64, explicit_window: bool) {
+    let w = report.candidate_window
+    let b = dashboard_link("releases", report.project)
+    link_window(mut b, w)
+    link_ident(mut b, "source", report.source)
+    link_ident(mut b, "environment", report.environment, 128)
+    link_ident(mut b, "version", report.version)
+    let h = link_finish(b)
+    report.dashboard_path = h.dashboard_path
+    report.dashboard_note = h.dashboard_note
+
+    let plan = NextCalls {
+        scope: scope.clone(),
+        project: report.project.clone(),
+        range: "",
+        window: .Some(w),
+        ops: operations(),
+    }
+    let issues_offered: i64 = 0
+    for item in report.error_groups {
+        if item.issue_key.is_empty() { continue }
+        let a = std.json.object()
+        a.push("issue_key", quoted(item.issue_key))
+        a.push("from_ms", std.json.Value.from_i64(w.start))
+        a.push("to_ms", std.json.Value.from_i64(w.end))
+        offer(mut plan, "issue_detail", "Inspect error group in ${report.source} ${report.version}.", a.finish())
+        issues_offered += 1
+        if issues_offered >= 2 { break }
+    }
+    let traces_offered: i64 = 0
+    for ex in report.examples {
+        if !valid_id(ex.trace_id, 32) { continue }
+        if !ex.span_id.is_empty() && valid_id(ex.span_id, 16) && traces_offered == 0 {
+            let sp = std.json.object()
+            sp.push("trace_id", quoted(ex.trace_id))
+            sp.push("span_id", quoted(ex.span_id))
+            offer(mut plan, "inspect_span", "Inspect the ${ex.reason} span from ${report.source} ${report.version}.", sp.finish())
+        }
+        offer(mut plan, "trace", "Inspect a ${ex.reason} trace from ${report.source} ${report.version}.", audit_arg("trace_id", ex.trace_id))
+        traces_offered += 1
+        if traces_offered >= 2 { break }
+    }
+    let has_cand = report.candidate.signals > 0 || report.candidate.issues > 0
+    if release_check_live_range(w, t, explicit_window) is .Some(rng) {
+        if has_cand {
+            let rr = std.json.object()
+            rr.push("source", quoted(report.source))
+            rr.push("version", quoted(report.version))
+            rr.push("environment", quoted(report.environment))
+            rr.push("range", quoted(rng))
+            offer(mut plan, "release_report", "Inspect rollout buckets and affected sessions for ${report.source} ${report.version}.", rr.finish())
+        } else {
+            let rel = std.json.object()
+            rel.push("source", quoted(report.source))
+            rel.push("range", quoted(rng))
+            offer(mut plan, "releases", "List observed versions and environments for ${report.source}.", rel.finish())
+            let fresh = std.json.object()
+            fresh.push("source", quoted(report.source))
+            offer(mut plan, "ingest_freshness", "Check collector freshness and OTLP receipts for ${report.source}.", fresh.finish())
+        }
+    } else {
+        let sig = std.json.object()
+        sig.push("source", quoted(report.source))
+        if has_cand {
+            sig.push("version", quoted(report.version))
+            sig.push("environment", quoted(report.environment))
+        }
+        sig.push("from_ms", std.json.Value.from_i64(w.start))
+        sig.push("to_ms", std.json.Value.from_i64(w.end - 1))
+        let why = if has_cand {
+            "Inspect retained signals for ${report.source} ${report.version} in the exact candidate window."
+        } else {
+            "Inspect retained signals for ${report.source} in the exact candidate window."
+        }
+        offer(mut plan, "search_signals", why, sig.finish())
+    }
+    let diag = std.json.object()
+    diag.push("source", quoted(report.source))
+    diag.push("from_ms", std.json.Value.from_i64(w.start))
+    diag.push("to_ms", std.json.Value.from_i64(w.end))
+    offer(mut plan, "diagnose_service", "Compare ${report.source} endpoints and dependencies in the candidate window.", diag.finish())
+    report.next = plan.calls
+}
+
+priv fn release_check(project: str, v: std.json.Value, t: i64, scope: ToolScope = ToolScope {})
+    -> ReleaseCheck needs { sql.Db } fails { sql.Error, Invalid } {
+    let spec = parse_release_check_spec(v, t)?
+    let snap = release_check_snapshot(project, spec, t)?
+
+    let cand = snap.candidate_scan.metrics.clone()
+    cand.issues = snap.total_issues
+    cand.active_issues = snap.active_issues
+    cand.new_issues = snap.new_issues
+    cand.active_new_issues = snap.active_new_issues
+    cand.regressed_issues = snap.regressed_issues
+    cand.active_regressed_issues = snap.active_regressed_issues
+
+    let base = snap.baseline.clone()
+    let delta = ReleaseCheckDelta {}
+    if base.available {
+        delta.request_delta = .Some(cand.requests - base.requests)
+        if cand.error_pct is .Some(cr) {
+            if base.error_pct is .Some(br) { delta.error_delta_pp = .Some(cr - br) }
+        }
+        if cand.p95_ms is .Some(cp) {
+            if base.p95_ms is .Some(bp) {
+                delta.p95_delta_ms = .Some(cp - bp)
+                if bp > 0.0 { delta.p95_delta_pct = .Some(100.0 * (cp - bp) / bp) }
+            }
+        }
+    }
+
+    let svc_reqs = snap.candidate_scan.service_requests
+    let share: Option<f64> = if svc_reqs > 0 { .Some(percentage(cand.requests, svc_reqs)) } else { .None }
+    let rollout_state = if cand.requests > 0 {
+        if snap.candidate_scan.other_version_requests > 0 || snap.candidate_scan.untagged_requests > 0 { "partial" } else { "full" }
+    } else if svc_reqs > 0 { "not_observed" } else { "none" }
+    let rollout = ReleaseCheckRollout {
+        state: rollout_state.clone(),
+        partial: rollout_state == "partial",
+        service_requests: svc_reqs,
+        candidate_requests: cand.requests,
+        other_version_requests: snap.candidate_scan.other_version_requests,
+        untagged_requests: snap.candidate_scan.untagged_requests,
+        request_share_pct: share,
+    }
+
+    let signal_state = if cand.requests > 0 { "present" }
+        else if cand.signals > 0 || cand.issues > 0 { "no_requests" }
+        else if snap.candidate_scan.wrong_env_signals > 0 { "wrong_environment" }
+        else if svc_reqs > 0 { "other_versions_only" }
+        else { "missing_signals" }
+
+    let baseline_needed = spec.require_baseline
+    let missing_baseline = baseline_needed && !base.available
+    let insufficient_baseline = baseline_needed && base.available && !base.sufficient
+    let insufficient_traffic = cand.requests > 0 && cand.requests < spec.min_requests
+
+    let coverage = ReleaseCheckCoverage {
+        signal_state: signal_state.clone(),
+        insufficient_traffic,
+        missing_baseline,
+        insufficient_baseline,
+        wrong_environment_signals: snap.candidate_scan.wrong_env_signals,
+        wrong_environment_requests: snap.candidate_scan.wrong_env_requests,
+        other_environments: snap.candidate_scan.other_envs.clone(),
+        span_stream_status: snap.span_stream_status.clone(),
+        span_backlog: snap.span_backlog,
+        project_otlp_rejected_records: snap.receipts.rejected_records,
+        project_otlp_rejected_fields: snap.receipts.rejected_fields,
+        project_otlp_filtered_records: snap.receipts.filtered_records,
+        project_otlp_partial_batches: snap.receipts.partial_batches,
+        active_drop_rules: snap.active_drop_rules,
+        candidate_truncated: snap.candidate_scan.truncated,
+        baseline_truncated: snap.baseline_truncated,
+        baseline_versions_truncated: snap.versions_truncated,
+        issue_scan_truncated: snap.issue_scan_truncated,
+        truncated: snap.candidate_scan.truncated || snap.baseline_truncated || snap.versions_truncated || snap.issue_scan_truncated,
+    }
+
+    let suppressions = ReleaseCheckSuppressions {
+        include_suppressed: spec.include_suppressed,
+        suppressed_issues: snap.suppressed_issues,
+        suppressed_new_issues: snap.suppressed_new_issues,
+        suppressed_regressed_issues: snap.suppressed_regressed_issues,
+        active_silences: snap.silences.clone(),
+    }
+
+    let thresholds = ReleaseCheckThresholds {
+        min_requests: spec.min_requests,
+        min_baseline_requests: spec.min_baseline_requests,
+        require_baseline: baseline_needed,
+        min_rollout_pct: spec.min_rollout_pct,
+        max_error_pct: spec.max_error_pct,
+        max_error_delta_pp: spec.max_error_delta_pp,
+        max_p95_ms: spec.max_p95_ms,
+        max_p95_delta_pct: spec.max_p95_delta_pct,
+        p95_delta_floor_ms: spec.p95_delta_floor_ms,
+        max_new_issues: spec.max_new_issues,
+        max_regressed_issues: spec.max_regressed_issues,
+    }
+
+    let checks: Vec<ReleaseCheckGate> = []
+    let fail_reasons: Vec<str> = []
+    let inc_reasons: Vec<str> = []
+    let notes: Vec<str> = []
+
+    // 1. Signal presence & candidate traffic sufficiency.
+    if signal_state != "present" {
+        let detail = match signal_state {
+            "wrong_environment" => "No ${spec.source} ${spec.version} signals in ${spec.environment}; observed ${counted(coverage.wrong_environment_signals, "signal")} in other environments."
+            "other_versions_only" => "No ${spec.source} ${spec.version} signals in ${spec.environment}; ${counted(svc_reqs, "request")} arrived on other or untagged versions."
+            "no_requests" => if cand.signals > 0 {
+                "Observed ${counted(cand.signals, "signal")} for ${spec.source} ${spec.version} in ${spec.environment} without request entry spans."
+            } else {
+                "Observed ${counted(cand.issues, "error group")} for ${spec.source} ${spec.version} in ${spec.environment} earlier than the scan limit without scanned request entry spans."
+            }
+            _ => "No signals observed for ${spec.source} ${spec.version} in ${spec.environment} during the candidate window."
+        }
+        checks.push(ReleaseCheckGate {
+            name: "candidate_signals", category: "evidence", status: "inconclusive",
+            observed: .Some(cand.requests.to_f64()), threshold: .Some(spec.min_requests.to_f64()), detail,
+        })
+        release_check_push_reason(mut inc_reasons, signal_state)
+    } else if insufficient_traffic {
+        checks.push(ReleaseCheckGate {
+            name: "candidate_traffic", category: "evidence", status: "inconclusive",
+            observed: .Some(cand.requests.to_f64()), threshold: .Some(spec.min_requests.to_f64()),
+            detail: "${counted(cand.requests, "candidate request")} observed, below minimum ${spec.min_requests}.",
+        })
+        release_check_push_reason(mut inc_reasons, "insufficient_traffic")
+    } else {
+        checks.push(ReleaseCheckGate {
+            name: "candidate_traffic", category: "evidence", status: "pass",
+            observed: .Some(cand.requests.to_f64()), threshold: .Some(spec.min_requests.to_f64()),
+            detail: "${counted(cand.requests, "candidate request")} observed (minimum ${spec.min_requests}).",
+        })
+    }
+
+    // 2. Rollout share check.
+    if spec.min_rollout_pct > 0.0 {
+        if share is .Some(pct) && cand.requests > 0 {
+            if pct < spec.min_rollout_pct {
+                checks.push(ReleaseCheckGate {
+                    name: "rollout_share", category: "evidence", status: "inconclusive",
+                    observed: .Some(pct), threshold: .Some(spec.min_rollout_pct),
+                    detail: "Candidate accounts for ${number(pct)}% of ${spec.source} requests in ${spec.environment} (minimum ${number(spec.min_rollout_pct)}%).",
+                })
+                release_check_push_reason(mut inc_reasons, "partial_rollout")
+            } else {
+                checks.push(ReleaseCheckGate {
+                    name: "rollout_share", category: "evidence", status: "pass",
+                    observed: .Some(pct), threshold: .Some(spec.min_rollout_pct),
+                    detail: "Candidate accounts for ${number(pct)}% of ${spec.source} requests in ${spec.environment}.",
+                })
+            }
+        } else {
+            checks.push(ReleaseCheckGate {
+                name: "rollout_share", category: "evidence", status: "inconclusive",
+                observed: .None, threshold: .Some(spec.min_rollout_pct),
+                detail: "Rollout share unavailable without candidate requests.",
+            })
+        }
+    }
+
+    // 3. Baseline sufficiency check.
+    if baseline_needed {
+        if missing_baseline {
+            checks.push(ReleaseCheckGate {
+                name: "baseline_traffic", category: "evidence", status: "inconclusive",
+                observed: .Some(0.0), threshold: .Some(spec.min_baseline_requests.to_f64()),
+                detail: if spec.baseline_version.is_empty() {
+                    "No baseline requests observed for ${spec.source} in ${spec.environment}."
+                } else {
+                    "No baseline requests observed for ${spec.source} ${spec.baseline_version} in ${spec.environment}."
+                },
+            })
+            release_check_push_reason(mut inc_reasons, "missing_baseline")
+        } else if insufficient_baseline {
+            checks.push(ReleaseCheckGate {
+                name: "baseline_traffic", category: "evidence", status: "inconclusive",
+                observed: .Some(base.requests.to_f64()), threshold: .Some(spec.min_baseline_requests.to_f64()),
+                detail: "${counted(base.requests, "baseline request")} observed, below minimum ${spec.min_baseline_requests}.",
+            })
+            release_check_push_reason(mut inc_reasons, "insufficient_baseline")
+        } else {
+            checks.push(ReleaseCheckGate {
+                name: "baseline_traffic", category: "evidence", status: "pass",
+                observed: .Some(base.requests.to_f64()), threshold: .Some(spec.min_baseline_requests.to_f64()),
+                detail: "${counted(base.requests, "baseline request")} observed via ${base.mode}.",
+            })
+        }
+    }
+
+    // 4. Error group gates (evaluated even on low traffic because new/regressed causes are concrete failures).
+    let counted_new = if spec.include_suppressed { cand.new_issues } else { cand.active_new_issues }
+    let counted_reg = if spec.include_suppressed { cand.regressed_issues } else { cand.active_regressed_issues }
+    if counted_new > spec.max_new_issues {
+        checks.push(ReleaseCheckGate {
+            name: "new_error_groups", category: "threshold", status: "fail",
+            observed: .Some(counted_new.to_f64()), threshold: .Some(spec.max_new_issues.to_f64()),
+            detail: "${counted(counted_new, "new error group")} observed (maximum ${spec.max_new_issues}).",
+        })
+        release_check_push_reason(mut fail_reasons, "new_error_groups")
+    } else {
+        checks.push(ReleaseCheckGate {
+            name: "new_error_groups", category: "threshold", status: "pass",
+            observed: .Some(counted_new.to_f64()), threshold: .Some(spec.max_new_issues.to_f64()),
+            detail: "${counted(counted_new, "new error group")} observed (maximum ${spec.max_new_issues}).",
+        })
+    }
+    if counted_reg > spec.max_regressed_issues {
+        checks.push(ReleaseCheckGate {
+            name: "regressed_error_groups", category: "threshold", status: "fail",
+            observed: .Some(counted_reg.to_f64()), threshold: .Some(spec.max_regressed_issues.to_f64()),
+            detail: "${counted(counted_reg, "regressed error group")} observed (maximum ${spec.max_regressed_issues}).",
+        })
+        release_check_push_reason(mut fail_reasons, "regressed_error_groups")
+    } else {
+        checks.push(ReleaseCheckGate {
+            name: "regressed_error_groups", category: "threshold", status: "pass",
+            observed: .Some(counted_reg.to_f64()), threshold: .Some(spec.max_regressed_issues.to_f64()),
+            detail: "${counted(counted_reg, "regressed error group")} observed (maximum ${spec.max_regressed_issues}).",
+        })
+    }
+
+    // 5. Rate and latency thresholds (require sufficient candidate traffic).
+    let cand_ready = cand.requests >= spec.min_requests
+    let base_ready = baseline_needed && base.available && base.sufficient
+    if cand_ready {
+        if cand.error_pct is .Some(rate) {
+            if rate > spec.max_error_pct {
+                checks.push(ReleaseCheckGate {
+                    name: "max_error_pct", category: "threshold", status: "fail",
+                    observed: .Some(rate), threshold: .Some(spec.max_error_pct),
+                    detail: "Candidate error rate ${number(rate)}% exceeds ${number(spec.max_error_pct)}%.",
+                })
+                release_check_push_reason(mut fail_reasons, "error_rate_exceeded")
+            } else {
+                checks.push(ReleaseCheckGate {
+                    name: "max_error_pct", category: "threshold", status: "pass",
+                    observed: .Some(rate), threshold: .Some(spec.max_error_pct),
+                    detail: "Candidate error rate ${number(rate)}% within ${number(spec.max_error_pct)}%.",
+                })
+            }
+        }
+        if spec.max_p95_ms is .Some(limit_ms) {
+            if cand.p95_ms is .Some(p95) {
+                if p95 > limit_ms {
+                    checks.push(ReleaseCheckGate {
+                        name: "max_p95_ms", category: "threshold", status: "fail",
+                        observed: .Some(p95), threshold: .Some(limit_ms),
+                        detail: "Candidate p95 ${number(p95)} ms exceeds ${number(limit_ms)} ms.",
+                    })
+                    release_check_push_reason(mut fail_reasons, "p95_exceeded")
+                } else {
+                    checks.push(ReleaseCheckGate {
+                        name: "max_p95_ms", category: "threshold", status: "pass",
+                        observed: .Some(p95), threshold: .Some(limit_ms),
+                        detail: "Candidate p95 ${number(p95)} ms within ${number(limit_ms)} ms.",
+                    })
+                }
+            }
+        }
+        if base_ready {
+            if delta.error_delta_pp is .Some(dpp) {
+                if dpp > spec.max_error_delta_pp {
+                    checks.push(ReleaseCheckGate {
+                        name: "error_rate_regression", category: "threshold", status: "fail",
+                        observed: .Some(dpp), threshold: .Some(spec.max_error_delta_pp),
+                        detail: "Error rate increased by ${number(dpp)} pp over baseline (maximum ${number(spec.max_error_delta_pp)} pp).",
+                    })
+                    release_check_push_reason(mut fail_reasons, "error_rate_regression")
+                } else {
+                    checks.push(ReleaseCheckGate {
+                        name: "error_rate_regression", category: "threshold", status: "pass",
+                        observed: .Some(dpp), threshold: .Some(spec.max_error_delta_pp),
+                        detail: "Error rate delta ${number(dpp)} pp within ${number(spec.max_error_delta_pp)} pp.",
+                    })
+                }
+            }
+            if cand.p95_ms is .Some(cp) {
+                if base.p95_ms is .Some(bp) {
+                    if bp > 0.0 {
+                        let dpct = delta.p95_delta_pct ?? 0.0
+                        let dms = delta.p95_delta_ms ?? (cp - bp)
+                        if dpct > spec.max_p95_delta_pct && dms >= spec.p95_delta_floor_ms {
+                            checks.push(ReleaseCheckGate {
+                                name: "p95_regression", category: "threshold", status: "fail",
+                                observed: .Some(dpct), threshold: .Some(spec.max_p95_delta_pct),
+                                detail: "p95 latency increased by ${number(dpct)}% (${number(dms)} ms) over baseline (maximum ${number(spec.max_p95_delta_pct)}%).",
+                            })
+                            release_check_push_reason(mut fail_reasons, "p95_regression")
+                        } else {
+                            checks.push(ReleaseCheckGate {
+                                name: "p95_regression", category: "threshold", status: "pass",
+                                observed: .Some(dpct), threshold: .Some(spec.max_p95_delta_pct),
+                                detail: "p95 latency delta ${number(dpct)}% (${number(dms)} ms) within threshold.",
+                            })
+                        }
+                    } else if cp > 0.0 && cp >= spec.p95_delta_floor_ms {
+                        checks.push(ReleaseCheckGate {
+                            name: "p95_regression", category: "threshold", status: "fail",
+                            observed: .None, threshold: .Some(spec.max_p95_delta_pct),
+                            detail: "p95 latency increased from 0 ms baseline to ${number(cp)} ms (percentage delta is undefined over a 0 ms baseline).",
+                        })
+                        release_check_push_reason(mut fail_reasons, "p95_regression")
+                    } else if cp > 0.0 {
+                        checks.push(ReleaseCheckGate {
+                            name: "p95_regression", category: "threshold", status: "pass",
+                            observed: .None, threshold: .Some(spec.max_p95_delta_pct),
+                            detail: "Baseline p95 is 0 ms and candidate p95 ${number(cp)} ms is below the ${number(spec.p95_delta_floor_ms)} ms delta floor.",
+                        })
+                    } else {
+                        checks.push(ReleaseCheckGate {
+                            name: "p95_regression", category: "threshold", status: "pass",
+                            observed: .Some(0.0), threshold: .Some(spec.max_p95_delta_pct),
+                            detail: "Baseline and candidate p95 are both 0 ms.",
+                        })
+                    }
+                }
+            }
+        } else {
+            let reason = if baseline_needed { "Skipped without a sufficient baseline sample." } else { "Baseline comparison disabled." }
+            checks.push(ReleaseCheckGate {
+                name: "error_rate_regression", category: "threshold", status: "skipped",
+                threshold: .Some(spec.max_error_delta_pp),
+                detail: reason.clone(),
+            })
+            checks.push(ReleaseCheckGate {
+                name: "p95_regression", category: "threshold", status: "skipped",
+                threshold: .Some(spec.max_p95_delta_pct),
+                detail: reason.clone(),
+            })
+        }
+    } else {
+        checks.push(ReleaseCheckGate {
+            name: "max_error_pct", category: "threshold", status: "skipped",
+            observed: cand.error_pct, threshold: .Some(spec.max_error_pct),
+            detail: "Skipped until candidate reaches ${spec.min_requests} requests.",
+        })
+        if spec.max_p95_ms is .Some(limit_ms) {
+            checks.push(ReleaseCheckGate {
+                name: "max_p95_ms", category: "threshold", status: "skipped",
+                observed: cand.p95_ms, threshold: .Some(limit_ms),
+                detail: "Skipped until candidate reaches ${spec.min_requests} requests.",
+            })
+        }
+        checks.push(ReleaseCheckGate {
+            name: "error_rate_regression", category: "threshold", status: "skipped",
+            observed: delta.error_delta_pp, threshold: .Some(spec.max_error_delta_pp),
+            detail: if baseline_needed { "Skipped until candidate reaches ${spec.min_requests} requests." } else { "Baseline comparison disabled." },
+        })
+        checks.push(ReleaseCheckGate {
+            name: "p95_regression", category: "threshold", status: "skipped",
+            observed: delta.p95_delta_pct, threshold: .Some(spec.max_p95_delta_pct),
+            detail: if baseline_needed { "Skipped until candidate reaches ${spec.min_requests} requests." } else { "Baseline comparison disabled." },
+        })
+    }
+
+    // Notes for rollout, suppressions, collector completeness and truncation.
+    if rollout.partial {
+        if share is .Some(pct) {
+            notes.push("Partial rollout: ${spec.version} handled ${number(pct)}% of ${spec.source} requests in ${spec.environment} (${rollout.other_version_requests} other version, ${rollout.untagged_requests} untagged).")
+        }
+    }
+    if base.mode == "concurrent_version" {
+        notes.push("Baseline ${base.version} was measured concurrently in the candidate window because no baseline requests arrived in the preceding window.")
+    } else if base.mode == "preceding_unversioned" {
+        notes.push("Baseline used unversioned ${spec.source} requests in ${spec.environment} from the preceding window.")
+    }
+    if coverage.wrong_environment_signals > 0 {
+        notes.push("Excluded ${counted(coverage.wrong_environment_signals, "signal")} for ${spec.source} ${spec.version} tagged with other environments.")
+    }
+    if coverage.span_stream_status == "clock_skew" {
+        notes.push("Span timestamps for ${spec.source} are ahead of collector time. Check sender clocks.")
+    } else if coverage.span_backlog {
+        notes.push("Span batches for ${spec.source} are arriving with older event timestamps.")
+    } else if coverage.span_stream_status == "stalled" && cand.requests == 0 {
+        notes.push("Span stream for ${spec.source} appears stalled.")
+    }
+    if coverage.project_otlp_rejected_records > 0 || coverage.project_otlp_rejected_fields > 0 {
+        notes.push("Project OTLP receipts recorded ${coverage.project_otlp_rejected_records} rejected records and ${coverage.project_otlp_rejected_fields} rejected fields during this window.")
+    }
+    if coverage.active_drop_rules > 0 {
+        notes.push("${counted(coverage.active_drop_rules, "active drop rule")} applies to ${spec.source}; dropped telemetry is not counted.")
+    }
+    if suppressions.suppressed_issues > 0 && !spec.include_suppressed {
+        notes.push("${counted(suppressions.suppressed_issues, "ignored or snoozed error group")} excluded from issue gates; pass include_suppressed=true to gate on them.")
+    }
+    if !suppressions.active_silences.is_empty() {
+        notes.push("${counted(suppressions.active_silences.len().to_i64(), "maintenance silence")} overlapped this window. Silences mute notifications only and do not override release check failures.")
+    }
+    if snap.error_groups_truncated && !coverage.issue_scan_truncated {
+        notes.push("Showing top $RELEASE_CHECK_MAX_ISSUES of ${counted(cand.issues, "evaluated error group")} (display cap only; all ${cand.issues} groups were evaluated against thresholds).")
+    }
+    if coverage.truncated {
+        if coverage.candidate_truncated || coverage.baseline_truncated {
+            notes.push("More than $RELEASE_CHECK_MAX_SCAN_ROWS records matched a scan. Narrow the candidate or baseline window.")
+        }
+        if coverage.baseline_versions_truncated {
+            notes.push("More than $RELEASE_CHECK_MAX_BASELINE_VERSIONS baseline versions matched. Choose a baseline version.")
+        }
+        if coverage.issue_scan_truncated {
+            notes.push("More than $RELEASE_CHECK_ISSUE_SCAN_LIMIT error groups matched. Shorten the candidate window.")
+        }
+        release_check_push_reason(mut inc_reasons, "incomplete_scan")
+        checks.push(ReleaseCheckGate {
+            name: "scan_coverage", category: "evidence", status: "inconclusive",
+            detail: "Incomplete evidence cannot establish that this release passed.",
+        })
+    }
+
+    let empty_reasons: Vec<str> = []
+    let (status, exit_code, reasons) = if !fail_reasons.is_empty() {
+        ("fail", 1i64, fail_reasons)
+    } else if !inc_reasons.is_empty() {
+        ("inconclusive", 3i64, inc_reasons)
+    } else {
+        ("pass", 0i64, empty_reasons)
+    }
+
+    let summary = if status == "pass" {
+        let rate_str = if cand.error_pct is .Some(r) { "${number(r)}% errors" } else { "no error rate" }
+        let p95_str = if cand.p95_ms is .Some(p) { ", p95 ${number(p)} ms" } else { "" }
+        let base_str = if base.available {
+            let bv = if base.version.is_empty() { "unversioned baseline" } else { "baseline ${base.version}" }
+            " vs $bv"
+        } else { "" }
+        "Pass: ${spec.source} ${spec.version} in ${spec.environment} met all thresholds (${counted(cand.requests, "request")}, $rate_str$p95_str$base_str)."
+    } else if status == "fail" {
+        "Fail: ${spec.source} ${spec.version} in ${spec.environment} breached release thresholds (${release_check_join(reasons)})."
+    } else {
+        "Inconclusive: ${spec.source} ${spec.version} in ${spec.environment} lacks sufficient evidence (${release_check_join(reasons)})."
+    }
+
+    let examples = release_check_examples(project, spec.candidate_window, snap.candidate_scan, snap.error_groups)
+    let passed = status == "pass"
+    let explicit_window = spec.explicit_candidate_window
+    let report = ReleaseCheck {
+        project: project.clone(),
+        source: spec.source,
+        environment: spec.environment,
+        version: spec.version,
+        status,
+        passed,
+        exit_code,
+        summary,
+        reasons,
+        candidate_window: spec.candidate_window,
+        baseline_window: snap.baseline_window,
+        candidate: cand,
+        baseline: base,
+        delta,
+        rollout,
+        coverage,
+        suppressions,
+        thresholds,
+        checks,
+        error_groups: snap.error_groups,
+        error_groups_truncated: snap.error_groups_truncated,
+        examples,
+        notes,
+    }
+    release_check_handoff(mut report, scope, t, explicit_window)
+    report
+}
