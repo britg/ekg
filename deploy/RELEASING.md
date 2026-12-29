@@ -24,7 +24,7 @@ Leave `EKG_BROWSER_ORIGIN` and `EKG_BROWSER_CODE` unset to build the site withou
 - `EKG_BROWSER_ORIGIN` is the collector’s bare HTTPS DNS origin. The exported site permits scripts and event posts to that exact origin.
 - `EKG_BROWSER_CODE` is the public site code from registration. Use 1–23 ASCII letters, digits, underscores, dots or dashes, excluding `.` and `..`. Never supply an access key.
 
-Check that a fresh visit and **Decline** make no requests to the collector. Choose **Allow** and confirm a page view with `ekg browser report --project PROJECT --code "$EKG_BROWSER_CODE"`. Visitors can change their choice in the footer. Do Not Track and Global Privacy Control take precedence.
+Check that a fresh visit and **Decline** on the Privacy page make no requests to the collector. Choose **Allow** there and confirm a page view with `ekg browser report --project PROJECT --code "$EKG_BROWSER_CODE"`. Visitors can change their choice under **Privacy → Site analytics**. Do Not Track and Global Privacy Control take precedence.
 
 ## Package a release
 
