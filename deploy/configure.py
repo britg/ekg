@@ -1,0 +1,58 @@
+"""Export committed HEAD to a new directory for an explicitly configured build."""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+
+
+def origin(name):
+    value = os.environ.get(name, "")
+    label = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
+    if len(value) > len("https://") + 253 or not re.fullmatch(
+        rf"https://(?:{label}\.)+[a-zA-Z]{{2,63}}", value
+    ):
+        raise SystemExit(f"{name} must be https:// followed by a DNS hostname only")
+    return value.lower()
+
+
+def replace_once(path, before, after):
+    text = path.read_text(encoding="utf-8")
+    if text.count(before) != 1:
+        raise SystemExit(f"Expected one configuration point in {path.name}")
+    path.write_text(text.replace(before, after), encoding="utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("destination", type=Path)
+    args = parser.parse_args()
+    site = origin("EKG_SITE_ORIGIN")
+    connect = origin("EKG_CONNECT_ORIGIN")
+
+    root = Path(__file__).resolve().parents[1]
+    dest = args.destination.resolve()
+    if dest.is_relative_to(root) or dest.exists():
+        parser.error("Choose a new directory outside the checkout")
+    archive = subprocess.check_output(["git", "archive", "--format=tar", "HEAD"], cwd=root)
+    dest.mkdir(mode=0o700)
+    subprocess.run(["tar", "xf", "-"], cwd=dest, input=archive, check=True)
+
+    replace_once(dest / "src/site/site.blood", "priv const SITE: str = REPO",
+                 f'priv const SITE: str = "{site}"')
+    pairing = dest / "src/social/oauth/pairing.blood"
+    if pairing.exists():
+        replace_once(pairing, 'priv const CONNECT_ORIGIN:str=""',
+                     f'priv const CONNECT_ORIGIN:str="{connect}"')
+
+    repo = "https://github.com/britg/ekg"
+    skill = dest / "skills/ekg/SKILL.md"
+    replace_once(skill, f"{repo}/releases/latest/download/install.sh", f"{site}/install.sh")
+    replace_once(skill, f"{repo}/blob/main/docs/accounts.md", f"{site}/integrations")
+    replace_once(skill, f"{repo}/blob/main/docs/setup.md#connect-an-agent", f"{site}/mcp")
+    (dest / ".site-origin").write_text(site + "\n", encoding="ascii")
+
+
+if __name__ == "__main__":
+    main()

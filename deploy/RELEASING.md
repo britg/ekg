@@ -4,6 +4,31 @@
 
 After publishing, [verify the public setup prompt](agent-setup.md) in a clean directory. Check the installed skill, both MCP transports, a real request, a public audience baseline and a second setup run with the same credentials.
 
+## Configure release builds
+
+A normal checkout uses the repository docs, raw setup skill and GitHub release installer. No operator settings are needed. The manual workflow on `main` uses the **release** GitHub Actions environment. Restrict that environment to reviewed releases from `main` and add these environment secrets there.
+
+- `EKG_SITE_ORIGIN` supplies the public documentation, setup and installer links.
+- `EKG_CONNECT_ORIGIN` supplies the hosted connection endpoint for builds with account pairing.
+
+Both must be `https://` followed by a DNS hostname only. Omit credentials, ports, paths, trailing slashes, queries and fragments. The resulting URLs are public in the artifacts. Never put credentials in either value. Pull requests build the source defaults and rehearse configuration with reserved test names, without the release environment.
+
+For a local release or website build, export the same two variables from your private environment. Run this from the merged checkout with [build prerequisites](../docs/setup.md#build-from-source) and Python 3.9+. The script extracts `git archive HEAD` into a new directory outside the checkout. Uncommitted edits are excluded. Use a fresh export whenever a setting or revision changes.
+
+```sh
+set -eu
+build=$(mktemp -d)
+python3 deploy/configure.py "$build/source"
+(
+  cd "$build/source"
+  make check test
+  make site-assets && ./ekg site
+  diff -u skills/ekg/SKILL.md dist/SKILL.md
+)
+```
+
+Keep `$build` in this shell for the publishing steps. Remove the temporary directory when finished. For a local rehearsal with no operator settings, put Blood on PATH and run `sh tests/configured.sh` from a clean checkout.
+
 ## Pin the release revision
 
 Start with a clean checkout of the merged release commit. Compare the version in [`src/runtime/common.blood`](https://github.com/britg/ekg/blob/main/src/runtime/common.blood), `package.blood` and `site/install.sh`.
@@ -27,6 +52,9 @@ set -eu
 test "$(uname -s)/$(uname -m)" = Darwin/arm64
 test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
 test -z "$(git status --porcelain)"
+build=$(mktemp -d)
+python3 deploy/configure.py "$build/source"
+cd "$build/source"
 export BLOOD_CPU=generic BLOOD_CC=/usr/bin/clang MACOSX_DEPLOYMENT_TARGET=15.0
 blood --version
 blood pkg fetch
@@ -74,20 +102,17 @@ Build each supported platform with `docker buildx build --platform linux/amd64 -
 
 ## Publish the website
 
-The GitHub repository stays at `britg/ekg`. Production is the `ekg` project in Vercel's `tavernpunk` team. From a clean checkout of the merged commit, generate and deploy only the static site.
+Generate the configured site at the verified release revision using [Configure release builds](#configure-release-builds). Publish only `$build/source/dist` to a static host with clean URLs and the headers in [vercel.json](https://github.com/britg/ekg/blob/main/site/vercel.json). For Vercel, set `VERCEL_SCOPE` and `VERCEL_PROJECT` privately and verify the destination before publishing.
 
 ```sh
 (
   set -eu
-  make build site-assets
-  ./ekg site
-  diff -u skills/ekg/SKILL.md dist/SKILL.md
-  cd dist
-  vercel link --yes --scope tavernpunk --project ekg
-  vercel deploy --prod --yes --scope tavernpunk
-  curl -fsS https://ekg.sh/SKILL.md | diff -u SKILL.md -
-  curl -fsS https://ekg.sh/install.sh | diff -u install.sh -
+  cd "$build/source/dist"
+  vercel link --yes --scope "$VERCEL_SCOPE" --project "$VERCEL_PROJECT"
+  vercel deploy --prod --yes --scope "$VERCEL_SCOPE"
+  curl -fsS "$EKG_SITE_ORIGIN/SKILL.md" | diff -u SKILL.md -
+  curl -fsS "$EKG_SITE_ORIGIN/install.sh" | diff -u install.sh -
 )
 ```
 
-Check the [homepage](https://ekg.sh/), [demo](https://ekg.sh/demo) and the setup prompt. Preserve existing Vercel aliases for older installers and agent instructions.
+Check the homepage, `/demo`, setup prompt and canonical links at the configured origin. Preserve existing aliases for older installers and agent instructions.

@@ -18,10 +18,10 @@ The default branch can include changes ahead of the latest release. Run `ekg too
 
 For an always-on Linux collector, either generate a reviewable loopback user service plan with `ekg deploy plan` ([standalone Linux service guide](../deploy/README.md#standalone-linux-service)) or [run the prebuilt release with Docker](../deploy/README.md#docker-from-a-release). Both keep loopback as the default and support optional HTTPS and OTLP/gRPC.
 
-The [installer](https://ekg.sh/install.sh) puts one binary in `~/.local/bin` and verifies its archive against the release checksums. It works on Apple silicon (macOS 15+) and 64-bit Linux (x86-64 and arm64, built on Ubuntu 24.04). Use the system libcurl, CA certificates and time zone data.
+The [installer](https://github.com/britg/ekg/releases/latest/download/install.sh) puts one binary in `~/.local/bin` and verifies its archive against the release checksums. It works on Apple silicon (macOS 15+) and 64-bit Linux (x86-64 and arm64, built on Ubuntu 24.04). Use the system libcurl, CA certificates and time zone data.
 
 ```sh
-curl -fsSL https://ekg.sh/install.sh | sh
+curl -fsSL https://github.com/britg/ekg/releases/latest/download/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 ekg version
 export EKG_PROJECT=shop
@@ -51,7 +51,7 @@ ekg up --json
 ekg doctor --json
 ```
 
-`make test` builds the binary and runs end-to-end journeys with temporary homes and a loopback delivery destination. The journeys use curl, sha256sum or shasum, tar and Python 3.9+ (standard library only). They require no social accounts or API keys. To build without running them, use `make build`.
+`make test` builds the binary and runs end-to-end journeys with temporary homes and a loopback delivery destination. The journeys use curl, sha256sum or shasum, tar and Python 3.9+ (standard library only). They require no social accounts or API keys. To build without running them, use `make build`. Source builds use the repository guides and the GitHub release installer. Run `make site` to generate the [static site and read-only tour](https://github.com/britg/ekg/blob/main/site/README.md) locally.
 
 ## Open the dashboard
 
@@ -150,8 +150,6 @@ ekg --collector https://ekg.example.com --token-file "$HOME/.config/ekg/owner.ke
 - `remote_unreachable` or `busy`: confirm the collector is running and reachable over HTTPS, wait briefly before retrying safe reads, and check receipts before retrying writes.
 
 ## Try the demo
-
-[Explore a fictional Uncommon Rares playtest in your browser](https://ekg.sh/demo). Follow a release through the publishing queue, [compare Steam referrals](https://ekg.sh/demo/impact), then open an [audience reply](https://ekg.sh/demo/inbox) and inspect a [nearby failed trace](https://ekg.sh/demo/trace). The public tour uses fixed sample data and is read-only.
 
 Run `ekg demo` before starting a collector, or use `EKG_PORT=7332 ekg demo` to run it alongside your collector. The demo binds to loopback and starts fresh in memory. Follow a launch from its release marker to an error group and trace, open a funnel for a campaign, compare return cohorts, or preview a post and save a draft. All deliveries are simulated.
 
