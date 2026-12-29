@@ -13,7 +13,7 @@ check:
 	$(BLOOD) check
 	$(BLOOD) lint
 
-JOURNEYS := launch lifecycle installer reports status heartbeats error_groups accounts
+JOURNEYS := launch lifecycle installer reports status heartbeats error_groups accounts connect_modes
 WORKERS := $(if $(EKG_TEST_PORT),1,3)
 .PHONY: ci release draft quick $(addprefix journey-,$(JOURNEYS))
 
@@ -48,7 +48,7 @@ $(addprefix journey-,$(JOURNEYS)):
 	@set -eu; home=$$(mktemp -d); trap 'rm -rf "$$home"' EXIT; trap 'exit 1' HUP INT TERM; \
 	name="$(patsubst journey-%,%,$@)"; \
 	port=$${EKG_TEST_PORT:-$$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')}; \
-	if [ "$$name" = launch ]; then set -- python3 tests/launch.py; else set -- sh "tests/$$name.sh"; fi; \
+	if [ -f "tests/$$name.py" ]; then set -- python3 "tests/$$name.py"; else set -- sh "tests/$$name.sh"; fi; \
 	env -i PATH="$$PATH" HOME="$$home" TMPDIR="$$home" EKG_TEST_PORT="$$port" EKG_TEST_ARCHIVE="$${EKG_TEST_ARCHIVE:-}" "$$@"
 
 demo: dev

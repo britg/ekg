@@ -15,7 +15,7 @@ Start with the [source guide](src/README.md). Put Blood files in the folder for 
 
 ## Local feedback
 
-- Check the file you changed with `blood check path/to/file.blood`. With rsync installed, run `make quick ONLY=launch` for one journey or `make quick` for the full development suite. Other choices are `lifecycle`, `installer`, `reports`, `status`, `heartbeats` and `error_groups`. Each journey runs on disposable local state. Set `EKG_TEST_PORT` for a fixed port and serial execution.
+- Check the file you changed with `blood check path/to/file.blood`. With rsync installed, run `make quick ONLY=launch` for one journey or `make quick` for the full development suite. Other choices are `lifecycle`, `installer`, `reports`, `status`, `heartbeats`, `error_groups`, `accounts` and `connect_modes`. Each journey runs on disposable local state. Set `EKG_TEST_PORT` for a fixed port and serial execution.
 - Before opening a PR, commit the change and run `make ci`. It runs `make check test` on a clean export. Include the printed SHA, platform, results and relevant limitations in the PR. Recheck after changing the commit. If the base moved, check the combined tree for conflicts and rerun affected journeys.
 - For the optional [connection service](connect/README.md), run its HTTP tests when it changes. For [packaging](deploy/RELEASING.md), rehearse the affected targets locally. Each agent should work in a separate checkout. Only one Connect test run can own the fixed backend ports at a time.
 - Inspect unfamiliar changes before running them locally. Use an isolated environment without credentials for untrusted contributions.
