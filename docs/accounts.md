@@ -6,6 +6,7 @@ Watch a public profile, authorize publishing, renew credentials or disconnect an
 
 - [Watch an audience](#watch-an-audience)
 - [Connect in the browser](#connect-in-the-browser)
+- [Review Reddit posts](#review-reddit-posts)
 - [Existing OAuth credentials](#existing-oauth-credentials)
 - [Disconnect Google and remove imported data](#disconnect-google-and-remove-imported-data)
 
@@ -41,9 +42,33 @@ Open `connect_url` as the owner. Check the requested permissions. Start with rea
 - For LinkedIn members, Threads and Instagram Login, leave `--actor` unset to verify the destination in your browser. For example, run `ekg accounts add --project shop --account author --network linkedin` and `ekg oauth --project shop --account author`. The first confirmed provider ID stays bound to the profile even after you erase a credential. Choose a fresh account name for a different identity.
 - For [TikTok Login Kit](https://developers.tiktok.com/doc/login-kit-web/), supply `client_key` and `client_secret` through private client registration. Use a desktop client for loopback or a web client for HTTPS. Choose `--channel inbox --sync-minutes 0` for a handoff to the creator, or `--channel direct` for a separate Direct Post profile. Enable the required publishing product. Request profile stats and video reads only when needed.
 - For [Pinterest](https://developers.pinterest.com/docs/getting-started/set-up-authentication-and-authorization/), register an app with the exact HTTPS or loopback callback. Use `client_id` and `client_secret`. For a sandbox client use `--version sandbox` at profile creation. After authorization run `ekg pinterest boards --project shop --account pins`. Check the public board and bind its ID using `ekg pinterest bind --project shop --account pins --board-id ID --confirm`. The board stays bound to this profile. Create a separate profile to publish elsewhere.
+- [Reddit](#review-reddit-posts) requires your own approved OAuth client. Each profile publishes to one community, with an explicit review for every submission.
 - For [Google Business Profile](https://developers.google.com/my-business/content/policies), use your own approved Google Cloud project for owner-only personal automation (never an indirect third-party proxy). Enable the Account Management, Business Information, Verifications and Local Posts APIs and sign in with `business.manage`; the OAuth subject stays bound to the authenticated personal account even when binding or reconnecting to a location group. Run `ekg google-business locations --project shop --account gbp` to inspect authorized locations, location-level owner standing (`locations.admins.list`), Voice of Merchant eligibility and limitations, then permanently bind one eligible location with `ekg google-business bind --project shop --account gbp --location-account accounts/ID --location locations/ID --confirm`. Preview each `STANDARD` update (up to 1,500 characters, optional HTTPS call-to-action or `CALL`, optional single HTTPS photo) with `ekg post preview` and pass its exact `review_token` whenever queueing, publishing, rescheduling or retrying. Live provider verification is tracked separately under #112.
 - For a remote collector, set `EKG_ORIGIN` to its HTTPS origin and preserve the Host header at the reverse proxy. Keep callback query strings out of access logs. The default loopback link works in a browser on the collector machine.
 - The browser request and review each expire after ten minutes. Discarding an authorization leaves the old credential in place locally. Revoke unwanted grants at the provider. `ekg secret remove ACCOUNT --kind client` removes the client registration from this collector. The active access credential is separate.
+
+## Review Reddit posts
+
+Reddit starts disabled. Only enable it for a client approved under Reddit’s [Responsible Builder Policy](https://support.reddithelp.com/hc/en-us/articles/42728983564564-Responsible-Builder-Policy). Use the account owner’s consent for each submission. No scraping, automated engagement or mass posting.
+
+1. Run `ekg accounts add --project shop --account rd --network reddit --version approved`. Register the exact HTTPS or loopback callback. Pipe a private JSON object with `client_id`, `client_secret` and `"approved_client": true` to `ekg secret set rd --kind client --stdin` on the collector.
+2. Run `ekg oauth --project shop --account rd`. Verify the username before connecting. Reads need `identity mysubreddits read`. Publishing adds `submit flair`. Browser approval permanently pins the Reddit user ID. Optional `--actor` accepts a username, `u/username` or `t2_` followed by the account ID. A bare value always means a username.
+3. Choose a community and read its rules, requirements and flair choices. Replace `NAME` with the community you checked.
+
+```sh
+ekg reddit communities --project shop --account rd
+ekg reddit community --project shop --account rd --subreddit NAME
+ekg reddit bind --project shop --account rd --subreddit NAME --confirm
+```
+
+Save a private draft, then review it with its returned ID. For a link post, replace `--text` and its value with `--link` and an HTTPS URL.
+
+```sh
+ekg post draft --project shop --to rd --title 'Release notes' --text 'What we shipped this week'
+ekg post reddit-review --project shop --id ID
+```
+
+For a future delivery, pass the same `--scheduled-at` timestamp with an explicit UTC offset to both review and submit. Check the account, community, rules, title, content, flair and timing with the owner. If any of these change before approval, repeat the review. Only after approval, run `ekg post reddit-submit --project shop --id ID --review-token TOKEN --confirm` within ten minutes. If delivery is `uncertain`, inspect Reddit for the receipt before considering another submission. [Live verification in an approved private community](https://github.com/britg/ekg/issues/111) is pending.
 
 ## Existing OAuth credentials
 
