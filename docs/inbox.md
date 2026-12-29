@@ -69,7 +69,7 @@ List saved rules with `ekg inbox rules` and inspect drafts with `ekg inbox sugge
 
 ## Review a suggested reply
 
-Open **Inbox** or run `ekg inbox suggestions --project shop`. Pick the suggestion ID, which can differ from the comment and post IDs. A suggestion stays private until approval. Approval queues a reply on the source thread. People who can see that thread may see the reply.
+Open **Inbox** or run `ekg inbox suggestions --project shop`. Use `--state reviewed` for approved and dismissed replies, even when the pending queue is full. Pick the suggestion ID, which can differ from the comment and post IDs. A suggestion stays private until approval. Approval queues a reply on the source thread. People who can see that thread may see the reply.
 
 ```sh
 ekg inbox suggestion-preview --project shop --id 1
