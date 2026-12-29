@@ -1,6 +1,7 @@
 namespace ekg
 
 priv const MAX_COMPARE_OBJECTIVES:i64 = 5
+priv const MAX_HINT_ATTR_KEYS:u64 = 5
 
 @derive(std.Json)
 priv struct ObjectiveWindow {
@@ -60,6 +61,17 @@ priv struct ObjectiveSignalHint {
 }
 
 @derive(sql.Row)
+priv struct ObjectiveAttrHint {
+    source:str, kind:str, matched_name:str, is_root:i64, is_server:i64,
+    has_attr:i64, attr_text:str,
+    before_total:i64, after_total:i64, after_errors:i64, after_max_ms:f64,
+}
+
+priv struct AttrHintGroup {
+    key:str, rows:Vec<ObjectiveAttrHint>,
+}
+
+@derive(sql.Row)
 priv struct CompareSloSlice {
     day:i64, band:i64, total:i64, good:i64, first_ms:i64, last_ms:i64,
     before_total:i64, before_good:i64, after_total:i64, after_good:i64,
@@ -71,7 +83,7 @@ priv struct SelectedSloTotals {
 }
 
 priv struct RankedObjective {
-    objective:Objective, tier:i64, relevance:str, open_incident:bool,
+    objective:Objective, tier:i64, open_incident:bool,
     after_bad_hint:i64, total_hint:i64,
 }
 
@@ -110,7 +122,7 @@ priv fn objective_check_state(cfg:Settings,s:Objective,live_status:str,t:i64) ->
         else { "current" }
     let differs=s.active==1 && s.status!=live_status
     let note=match state {
-        "paused" => "This objective is paused. Live counts are shown for reference, and background alerts are off."
+        "paused" => "This objective is paused. Historical observations are preserved for reference; burn alerts and SLO incidents are off."
         "restore_hold" => "Background objective checks are held in paused restore mode. Live burn is calculated from retained signals; SLO incidents are not updating automatically."
         "jobs_paused" => "Background objective checks are paused by EKG_PAUSE_JOBS. Live burn is calculated from retained signals; SLO incidents are not updating automatically."
         "pending" => "Background objective evaluation has not run yet. Live burn is calculated from retained signals; SLO incidents may lag."
@@ -122,20 +134,39 @@ priv fn objective_check_state(cfg:Settings,s:Objective,live_status:str,t:i64) ->
     ObjectiveCheckState {state,checked_ms:s.checked_ms,next_ms:s.next_ms,cached_status:s.status.clone(),status_differs:differs,note}
 }
 
+priv fn incident_overlaps_window(i:Incident,w:Window) -> bool {
+    if i.opened_ms>=w.end { return false }
+    if i.closed_ms==0 { return true }
+    if i.opened_ms==i.closed_ms { return i.opened_ms>=w.start }
+    i.closed_ms>w.start
+}
+
 priv fn match_objective_incident(list:Vec<Incident>,s:Objective,before_w:Window,after_w:Window,t:i64) -> Option<ObjectiveIncident> {
     let target="SLO · ${s.name}"
+    let best:Option<ObjectiveIncident> = .None
+    let best_rank:i64 = 99
     for i in list {
         if i.name!=target { continue }
         let open=i.closed_ms==0
-        if !open && (i.opened_ms>t || i.closed_ms<before_w.start) { continue }
-        let state=if i.closed_ms>0 { "resolved" } else if i.ack_ms>0 { "acknowledged" } else { "open" }
-        let overlaps=i.opened_ms<after_w.end && (i.closed_ms==0 || i.closed_ms>=after_w.start)
-        return .Some(ObjectiveIncident {
-            id:i.id,name:i.name.clone(),priority:i.priority.clone(),state,detail:i.detail.clone(),
-            opened_ms:i.opened_ms,closed_ms:i.closed_ms,ack_ms:i.ack_ms,overlaps_after_window:overlaps,
-        })
+        if !open && (i.opened_ms>t || (i.closed_ms<=before_w.start && !(i.opened_ms==i.closed_ms && i.opened_ms==before_w.start))) { continue }
+        let overlaps=incident_overlaps_window(i,after_w)
+        let rank=if open && overlaps { 0i64 }
+            else if open { 1i64 }
+            else if overlaps { 2i64 }
+            else { 3i64 }
+        let better=if best is .Some(cur) {
+            rank<best_rank || (rank==best_rank && (i.opened_ms>cur.opened_ms || (i.opened_ms==cur.opened_ms && i.id>cur.id)))
+        } else { true }
+        if better {
+            let state=if i.closed_ms>0 { "resolved" } else if i.ack_ms>0 { "acknowledged" } else { "open" }
+            best_rank=rank
+            best=.Some(ObjectiveIncident {
+                id:i.id,name:i.name.clone(),priority:i.priority.clone(),state,detail:i.detail.clone(),
+                opened_ms:i.opened_ms,closed_ms:i.closed_ms,ack_ms:i.ack_ms,overlaps_after_window:overlaps,
+            })
+        }
     }
-    .None
+    best
 }
 
 // Single bounded scan across the comparison window for all objective sources.
@@ -161,7 +192,66 @@ priv fn objective_window_hints(tx:sql.Tx,project:str,before_w:Window,after_w:Win
         """)?
 }
 
-priv fn objective_hint_totals(s:Objective,hints:Vec<ObjectiveSignalHint>) -> (i64,i64,i64) {
+priv fn objective_attr_hints(tx:sql.Tx,project:str,before_w:Window,after_w:Window,key:str) -> Vec<ObjectiveAttrHint>
+    needs {sql.Db} fails {sql.Error} {
+    let path="$$.\"$key\""
+    tx.query_as<ObjectiveAttrHint>(sql"""
+        SELECT source, kind,
+            CASE WHEN name IN (SELECT DISTINCT signal_name FROM objectives WHERE project=$project AND attr_key=$key AND signal_name<>'')
+                 THEN name ELSE '' END AS matched_name,
+            CASE WHEN kind='span' AND parent_id='' THEN 1 ELSE 0 END AS is_root,
+            CASE WHEN kind='span' AND json_extract(attrs,'$$."otel.span.kind"') IN (2,'2','SPAN_KIND_SERVER','server')
+                 THEN 1 ELSE 0 END AS is_server,
+            CASE WHEN json_type(attrs,$path) IS NOT NULL THEN 1 ELSE 0 END AS has_attr,
+            CASE WHEN json_type(attrs,$path) IS NULL THEN ''
+                 ELSE coalesce(CASE json_type(attrs,$path) WHEN 'true' THEN 'true' WHEN 'false' THEN 'false'
+                      ELSE cast(json_extract(attrs,$path) AS TEXT) END, '') END AS attr_text,
+            count(*) FILTER (WHERE at_ms<${after_w.start}) AS before_total,
+            count(*) FILTER (WHERE at_ms>=${after_w.start}) AS after_total,
+            count(*) FILTER (WHERE at_ms>=${after_w.start} AND level IN ('error','fatal')) AS after_errors,
+            coalesce(max(value) FILTER (WHERE at_ms>=${after_w.start}), -1.0) AS after_max_ms
+        FROM signals
+        WHERE project=$project AND at_ms>=${before_w.start} AND at_ms<${after_w.end}
+          AND kind IN ('span','check')
+          AND source IN (SELECT DISTINCT source FROM objectives WHERE project=$project AND attr_key=$key)
+        GROUP BY 1,2,3,4,5,6,7
+        """)?
+}
+
+priv fn objective_attr_hint_totals(s:Objective,rows:Vec<ObjectiveAttrHint>) -> (i64,i64,i64) {
+    let want_kind=if s.metric=="uptime" { "check" } else { "span" }
+    let before_total:i64=0
+    let after_total:i64=0
+    let after_bad:i64=0
+    for h in rows {
+        if h.source!=s.source || h.kind!=want_kind { continue }
+        if !s.signal_name.is_empty() && h.matched_name!=s.signal_name { continue }
+        if s.metric!="uptime" {
+            if s.span_scope=="server" && h.is_server==0 { continue }
+            if s.span_scope!="server" && h.is_root==0 { continue }
+        }
+        if h.has_attr==0 { continue }
+        if !s.attr_val.is_empty() && h.attr_text!=s.attr_val { continue }
+        before_total+=h.before_total
+        after_total+=h.after_total
+        if s.metric=="latency" {
+            if h.after_max_ms>s.threshold_ms && h.after_total>0 { after_bad+=1 }
+        } else {
+            after_bad+=h.after_errors
+        }
+    }
+    (before_total,after_total,after_bad)
+}
+
+priv fn objective_hint_totals(s:Objective,hints:Vec<ObjectiveSignalHint>,attr_groups:Vec<AttrHintGroup>) -> (i64,i64,i64,bool) {
+    if !s.attr_key.is_empty() {
+        for g in attr_groups {
+            if g.key==s.attr_key {
+                let (b,a,bad)=objective_attr_hint_totals(s,g.rows)
+                return (b,a,bad,true)
+            }
+        }
+    }
     let want_kind=if s.metric=="uptime" { "check" } else { "span" }
     let before_total:i64=0
     let after_total:i64=0
@@ -181,7 +271,50 @@ priv fn objective_hint_totals(s:Objective,hints:Vec<ObjectiveSignalHint>) -> (i6
             after_bad+=h.after_errors
         }
     }
-    (before_total,after_total,after_bad)
+    (before_total,after_total,after_bad,s.attr_key.is_empty())
+}
+
+priv fn objective_matches_deploy(s:Objective,mark:ChangeMarker,deploy_env:str) -> bool {
+    if mark.kind!="deploy" || mark.source.is_empty() || s.source!=mark.source { return false }
+    if deploy_env!="(unspecified)" && (s.attr_key=="deployment.environment.name" || s.attr_key=="deployment.environment") && !s.attr_val.is_empty() {
+        return s.attr_val==deploy_env
+    }
+    true
+}
+
+priv fn objective_matches_shift(s:Objective,services:Vec<ServiceShift>) -> bool {
+    for svc in services {
+        if svc.source!=s.source { continue }
+        if !(svc.error_rate_up || svc.latency_up || svc.throughput_drop) { continue }
+        if (s.attr_key=="deployment.environment.name" || s.attr_key=="deployment.environment") && !s.attr_val.is_empty() {
+            if svc.environment!=s.attr_val { continue }
+        }
+        return true
+    }
+    false
+}
+
+priv fn live_objective_relevance(s:Objective,mark:ChangeMarker,deploy_env:str,
+    linked_sources:std.Set<str>,services:Vec<ServiceShift>,
+    before:ObjectiveWindow,after:ObjectiveWindow,rolling:RollingObjectiveState,
+    incident:Option<ObjectiveIncident>) -> str {
+    let is_deploy=objective_matches_deploy(s,mark,deploy_env)
+    let is_linked=linked_sources.contains(s.source) && (s.attr_key.is_empty() || before.total+after.total>0 || rolling.bad>0)
+    if s.active==0 {
+        if is_deploy { return "deploy_source" }
+        if is_linked { return "linked_failure" }
+        if incident.is_some() { return "recent_incident" }
+        return "paused_objective"
+    }
+    if is_deploy { return "deploy_source" }
+    if is_linked { return "linked_failure" }
+    if after.bad>0 { return "after_misses" }
+    if incident is .Some(inc) && inc.state!="resolved" { return "open_incident" }
+    if rolling.active_burn.is_some() || names("critical warning").contains(rolling.status) { return "burning" }
+    if before.total+after.total>0 && objective_matches_shift(s,services) { return "service_shift" }
+    if before.total+after.total>0 { return "active_in_window" }
+    if incident.is_some() { return "recent_incident" }
+    "project_objective"
 }
 
 priv fn evaluate_compare_slices(tx:sql.Tx,s:Objective,rolling_w:Window,before_w:Window,after_w:Window)
@@ -281,13 +414,23 @@ priv fn objective_next_calls(scope:ToolScope,ops:Vec<Operation>,project:str,s:Ob
     id_args.push("id",std.json.Value.from_i64(s.id))
     offer(mut plan,"slo_get","Inspect the full ${s.days}d rolling budget, daily history and burn windows for ${s.name}.",id_args.finish())
     if after.bad>0 {
-        let what=if s.metric=="uptime" { "failed checks" } else { "failed requests" }
-        offer(mut plan,"search_signals","Inspect $what for ${s.name} inside the selected after window.",objective_search_args(s,after.window))
+        let why=if s.metric=="latency" {
+            "Inspect requests with duration >= ${number(s.threshold_ms)} ms for ${s.name} inside the selected after window (approximate: min_ms is inclusive and also includes passing ${number(s.threshold_ms)} ms observations; exact misses are > ${number(s.threshold_ms)} ms and listed in examples)."
+        } else {
+            let what=if s.metric=="uptime" { "failed checks" } else { "failed requests" }
+            "Inspect $what for ${s.name} inside the selected after window."
+        }
+        offer(mut plan,"search_signals",why,objective_search_args(s,after.window))
     } else if rolling.bad>0 {
         let target_w=if rolling.active_burn is .Some(pair) { Window {start:pair.long.at_ms,end:rolling.window.end} } else { rolling.window }
-        let what=if s.metric=="uptime" { "failed checks" } else { "failed requests" }
         let label=if rolling.active_burn.is_some() { "firing burn window" } else { "rolling objective window" }
-        offer(mut plan,"search_signals","Inspect $what for ${s.name} in the $label.",objective_search_args(s,target_w))
+        let why=if s.metric=="latency" {
+            "Inspect requests with duration >= ${number(s.threshold_ms)} ms for ${s.name} in the $label (approximate: min_ms is inclusive and also includes passing ${number(s.threshold_ms)} ms observations; exact misses are > ${number(s.threshold_ms)} ms and listed in examples)."
+        } else {
+            let what=if s.metric=="uptime" { "failed checks" } else { "failed requests" }
+            "Inspect $what for ${s.name} in the $label."
+        }
+        offer(mut plan,"search_signals",why,objective_search_args(s,target_w))
     }
     for ex in examples {
         if ex.trace_id.is_empty() { continue }
@@ -315,16 +458,16 @@ priv fn objective_next_calls(scope:ToolScope,ops:Vec<Operation>,project:str,s:Ob
 }
 
 priv fn live_objective_order(a:ObjectiveComparison,b:ObjectiveComparison) -> std.Ordering {
+    if a.objective.active!=b.objective.active { return b.objective.active.cmp(a.objective.active) }
     let a_direct=if a.relevance=="deploy_source" || a.relevance=="linked_failure" { 0i64 } else { 1i64 }
     let b_direct=if b.relevance=="deploy_source" || b.relevance=="linked_failure" { 0i64 } else { 1i64 }
-    let a_hot=if a.rolling.active_burn.is_some() || a.selected_window.after.bad>0 || (a.incident is .Some(i) && i.state!="resolved") { 0i64 } else { 1i64 }
-    let b_hot=if b.rolling.active_burn.is_some() || b.selected_window.after.bad>0 || (b.incident is .Some(i) && i.state!="resolved") { 0i64 } else { 1i64 }
+    let a_hot=if a.objective.active==1 && (a.rolling.active_burn.is_some() || a.selected_window.after.bad>0 || (a.incident is .Some(i) && i.state!="resolved")) { 0i64 } else { 1i64 }
+    let b_hot=if b.objective.active==1 && (b.rolling.active_burn.is_some() || b.selected_window.after.bad>0 || (b.incident is .Some(i) && i.state!="resolved")) { 0i64 } else { 1i64 }
     if a_direct+a_hot!=b_direct+b_hot { return (a_direct+a_hot).cmp(b_direct+b_hot) }
     if a.selected_window.after.bad!=b.selected_window.after.bad { return b.selected_window.after.bad.cmp(a.selected_window.after.bad) }
     let a_rank=slo_status_rank(a.rolling.status)
     let b_rank=slo_status_rank(b.rolling.status)
     if a_rank!=b_rank { return a_rank.cmp(b_rank) }
-    if a.objective.active!=b.objective.active { return b.objective.active.cmp(a.objective.active) }
     if a.objective.name!=b.objective.name { return a.objective.name.cmp(b.objective.name) }
     a.objective.id.cmp(b.objective.id)
 }
@@ -343,60 +486,85 @@ priv fn compare_objectives(tx:sql.Tx,cfg:Settings,project:str,mark:ChangeMarker,
         ${incident_query()} WHERE i.project=$project AND i.name LIKE 'SLO · %'
         ORDER BY i.closed_ms=0 DESC,i.opened_ms DESC,i.id DESC LIMIT 200
         """)?
-    let hints=objective_window_hints(tx,project,before_w,after_w)?
+    let deploy_env=if mark.kind=="deploy" && mark.id>0 {
+        tx.scalar_opt<str>(sql"""
+            SELECT ${release_environment()} FROM signals WHERE project=$project AND id=${mark.id} AND kind='deploy'
+            """)? ?? "(unspecified)"
+    } else { "(unspecified)" }
     let linked_sources=std.Set.new<str>()
     if selected_links is .Some(links) {
         for item in links.items {
             if item.error_trace is .Some(hit) && !hit.source.is_empty() { linked_sources.insert(hit.source.clone()) }
         }
     }
-    let shifted_sources=std.Set.new<str>()
     let active_sources=std.Set.new<str>()
     for svc in services {
         if svc.requests_before+svc.requests_after>0 { active_sources.insert(svc.source.clone()) }
-        if svc.error_rate_up || svc.latency_up || svc.throughput_drop { shifted_sources.insert(svc.source.clone()) }
-    }
-    let ranked:Vec<RankedObjective> = []
-    for s in all {
-        let (before_h,after_h,after_bad_h)=objective_hint_totals(s,hints)
-        let inc=match_objective_incident(slo_incidents,s,before_w,after_w,t)
-        let has_open=inc is .Some(i) && i.state!="resolved"
-        let has_inc=inc.is_some()
-        let is_deploy=mark.kind=="deploy" && !mark.source.is_empty() && s.source==mark.source
-        let is_linked=linked_sources.contains(s.source)
-        let is_shifted=shifted_sources.contains(s.source)
-        let is_burning=names("critical warning").contains(s.status)
-        let (tier,relevance)=if is_deploy { (if after_bad_h>0 || has_open || is_burning { 0i64 } else { 1i64 }, "deploy_source") }
-            else if is_linked { (if after_bad_h>0 || has_open || is_burning { 0i64 } else { 1i64 }, "linked_failure") }
-            else if s.active==1 && (after_bad_h>0 || has_open || is_burning || is_shifted) {
-                (2i64, if after_bad_h>0 { "after_misses" } else if has_open { "open_incident" } else if is_burning { "burning" } else { "service_shift" })
-            } else if s.active==1 && (before_h+after_h>0 || active_sources.contains(s.source)) { (3i64, "active_in_window") }
-            else if s.active==1 { (4i64, "project_objective") }
-            else if has_inc { (4i64, "recent_incident") }
-            else { (5i64, "paused_objective") }
-        ranked.push(RankedObjective {objective:s.clone(),tier,relevance,open_incident:has_open,after_bad_hint:after_bad_h,total_hint:before_h+after_h})
-    }
-    ranked.sort_by { a,b =>
-        if a.tier!=b.tier { a.tier.cmp(b.tier) }
-        else if a.objective.active!=b.objective.active { b.objective.active.cmp(a.objective.active) }
-        else if a.open_incident!=b.open_incident { if a.open_incident { std.Ordering.Less } else { std.Ordering.Greater } }
-        else if a.after_bad_hint!=b.after_bad_hint { b.after_bad_hint.cmp(a.after_bad_hint) }
-        else if slo_status_rank(a.objective.status)!=slo_status_rank(b.objective.status) { slo_status_rank(a.objective.status).cmp(slo_status_rank(b.objective.status)) }
-        else if a.total_hint!=b.total_hint { b.total_hint.cmp(a.total_hint) }
-        else if a.objective.name!=b.objective.name { a.objective.name.cmp(b.objective.name) }
-        else { a.objective.id.cmp(b.objective.id) }
     }
     let max_items=std.num.min<i64>(limit,MAX_COMPARE_OBJECTIVES).to_u64()
-    if ranked.len()>max_items {
+    let selected_objectives:Vec<Objective> = []
+    if all.len()<=max_items {
+        selected_objectives=all
+    } else {
+        let attr_keys:Vec<str> = []
+        let seen_keys=std.Set.new<str>()
+        let need_unfiltered=false
+        for s in all {
+            if s.attr_key.is_empty() {
+                need_unfiltered=true
+                continue
+            }
+            if s.active==1 && !seen_keys.contains(s.attr_key) && attr_keys.len()<MAX_HINT_ATTR_KEYS {
+                seen_keys.insert(s.attr_key.clone())
+                attr_keys.push(s.attr_key.clone())
+            } else if !seen_keys.contains(s.attr_key) {
+                need_unfiltered=true
+            }
+        }
+        let hints:Vec<ObjectiveSignalHint> = if need_unfiltered { objective_window_hints(tx,project,before_w,after_w)? } else { [] }
+        let attr_groups:Vec<AttrHintGroup> = []
+        for key in attr_keys {
+            attr_groups.push(AttrHintGroup {key:key.clone(),rows:objective_attr_hints(tx,project,before_w,after_w,key)?})
+        }
+        let ranked:Vec<RankedObjective> = []
+        for s in all {
+            let (before_h,after_h,after_bad_h,exact_attr)=objective_hint_totals(s,hints,attr_groups)
+            let inc=match_objective_incident(slo_incidents,s,before_w,after_w,t)
+            let has_open=s.active==1 && (inc is .Some(i) && i.state!="resolved")
+            let has_inc=inc.is_some()
+            let is_deploy=objective_matches_deploy(s,mark,deploy_env)
+            let is_linked=linked_sources.contains(s.source) && (!exact_attr || before_h+after_h>0)
+            let is_shifted=objective_matches_shift(s,services) && (!exact_attr || before_h+after_h>0)
+            let is_burning=s.active==1 && names("critical warning").contains(s.status)
+            let tier=if s.active==0 {
+                if is_deploy || is_linked { 5i64 }
+                else if has_inc || after_bad_h>0 { 6i64 }
+                else { 7i64 }
+            } else if is_deploy { if after_bad_h>0 || has_open || is_burning { 0i64 } else { 1i64 } }
+            else if is_linked { if after_bad_h>0 || has_open || is_burning { 0i64 } else { 1i64 } }
+            else if after_bad_h>0 || has_open || is_burning || is_shifted { 2i64 }
+            else if before_h+after_h>0 || (!exact_attr && active_sources.contains(s.source)) { 3i64 }
+            else { 4i64 }
+            ranked.push(RankedObjective {objective:s.clone(),tier,open_incident:has_open,after_bad_hint:after_bad_h,total_hint:before_h+after_h})
+        }
+        ranked.sort_by { a,b =>
+            if a.objective.active!=b.objective.active { b.objective.active.cmp(a.objective.active) }
+            else if a.tier!=b.tier { a.tier.cmp(b.tier) }
+            else if a.open_incident!=b.open_incident { if a.open_incident { std.Ordering.Less } else { std.Ordering.Greater } }
+            else if a.after_bad_hint!=b.after_bad_hint { b.after_bad_hint.cmp(a.after_bad_hint) }
+            else if slo_status_rank(a.objective.status)!=slo_status_rank(b.objective.status) { slo_status_rank(a.objective.status).cmp(slo_status_rank(b.objective.status)) }
+            else if a.total_hint!=b.total_hint { b.total_hint.cmp(a.total_hint) }
+            else if a.objective.name!=b.objective.name { a.objective.name.cmp(b.objective.name) }
+            else { a.objective.id.cmp(b.objective.id) }
+        }
         truncated.push("objectives")
         notes.push("Showing $max_items of ${ranked.len()} project reliability objectives. Use ekg_slos_list to inspect the rest.")
-        ranked=ranked.slice(0,max_items)
+        for item in ranked.slice(0,max_items) { selected_objectives.push(item.objective.clone()) }
     }
     let ops=operations()
     let out:Vec<ObjectiveComparison> = []
     let stalled_any=false
-    for item in ranked {
-        let s=item.objective
+    for s in selected_objectives {
         let rolling_w=Window {start:t+1-s.days*DAY,end:t+1}
         let (budget,sel)=evaluate_compare_slices(tx,s,rolling_w,before_w,after_w)?
         let before=objective_window_stats(s,before_w,sel.before_total,sel.before_good)
@@ -405,7 +573,7 @@ priv fn compare_objectives(tx:sql.Tx,cfg:Settings,project:str,mark:ChangeMarker,
         let selected=SelectedObjectivePeriod {
             before:before.clone(),after:after.clone(),delta_sli_pp:difference(before.sli_pct,after.sli_pct),sample_state:sample_state.clone(),
         }
-        let active_burn=firing_burn_pair(budget.burns)
+        let active_burn:Option<BurnPair> = if s.active==0 { .None } else { firing_burn_pair(budget.burns) }
         let rolling=RollingObjectiveState {
             window:budget.window,days:s.days,status:budget.status.clone(),reason:budget.reason.clone(),
             total:budget.total,good:budget.good,bad:budget.bad,first_ms:budget.first_ms,last_ms:budget.last_ms,
@@ -415,6 +583,7 @@ priv fn compare_objectives(tx:sql.Tx,cfg:Settings,project:str,mark:ChangeMarker,
         let check=objective_check_state(cfg,s,rolling.status,t)
         if names("restore_hold jobs_paused pending stalled").contains(check.state) { stalled_any=true }
         let incident=match_objective_incident(slo_incidents,s,before_w,after_w,t)
+        let relevance=live_objective_relevance(s,mark,deploy_env,linked_sources,services,before,after,rolling,incident)
         let examples:Vec<ObjectiveExample> = if after.bad>0 {
             objective_failed_examples(tx,s,after_w,after_w)?
         } else if rolling.bad>0 {
@@ -438,12 +607,15 @@ priv fn compare_objectives(tx:sql.Tx,cfg:Settings,project:str,mark:ChangeMarker,
         if after.bad==0 && rolling.bad>0 {
             obj_notes.push("No misses were recorded in the selected after window; rolling ${s.days}d misses occurred outside this window.")
         }
+        if s.metric=="latency" && (after.bad>0 || rolling.bad>0) {
+            obj_notes.push("Duration links use inclusive min_ms >= ${number(s.threshold_ms)} ms (approximate: they also include passing observations equal to ${number(s.threshold_ms)} ms). Exact misses are strictly above ${number(s.threshold_ms)} ms and are listed in examples.")
+        }
         if rolling.window.end-after_w.end>MINUTE {
             obj_notes.push("Rolling ${s.days}d objective and burn windows end at ${date_time(rolling.window.end-1)} UTC, after the selected comparison window ended.")
         }
         let next=objective_next_calls(scope,ops,project,s,after,rolling,incident,examples)
         out.push(ObjectiveComparison {
-            objective:s.clone(),relevance:item.relevance.clone(),selected_window:selected,
+            objective:s.clone(),relevance,selected_window:selected,
             rolling,background_check:check,incident,examples,notes:obj_notes,next,
         })
     }
