@@ -2,6 +2,7 @@
 import gzip
 import json
 import os
+import select
 import shutil
 import signal
 import socket
@@ -43,7 +44,7 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
     site.received = []
     site.timeout = 15
     destination = {"id": "news", "network": "webhook", "base": f"http://127.0.0.1:{site.server_port}"}
-    env = dict(PATH=os.environ["PATH"], HOME=home, EKG_HOME=home, EKG_PROJECT="shop",
+    env = dict(PATH=os.environ["PATH"], HOME=home, EKG_HOME=os.path.join(home, "source"), EKG_PROJECT="shop",
                EKG_LISTEN="127.0.0.1", EKG_PORT=os.getenv("EKG_TEST_PORT") or free_port(),
                EKG_ACCOUNTS=json.dumps([destination]))
     base = f"http://127.0.0.1:{env['EKG_PORT']}"
@@ -279,6 +280,56 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         assert all(s not in trace_html for s in (ctrl_trace, "billing-control"))
         assert json.loads(run("posts"))["count"] == 2
         print("OTLP trace, launch campaign, reader HTTP MCP, private dashboard and scheduled delivery verified")
+
+        # Stop the collector, then create a due post that only the restored worker may deliver.
+        run("down", "--json")
+        post = ["--targets", "news", "--text", "Restored announcement"]
+        token = json.loads(run("post", "preview", *post))["items"][0]["review_token"]
+        queued = json.loads(run("post", "enqueue", *post, "--review-token", token,
+                                "--idempotency-key", "restore-check", "--confirm"))["items"][0]
+        assert queued["state"] == "queued"
+        backup, restored, accounts = (os.path.join(home, name) for name in ("backup", "restored", "accounts.json"))
+        with open(accounts, "w", encoding="utf-8") as handle:
+            json.dump([destination], handle)
+        saved = json.loads(run("backup", "create", "--to", backup, "--accounts-file", accounts, "--json"))
+        assert saved["summary"]["pending_posts"] == 1
+        assert json.loads(run("backup", "preflight", "--from", backup, "--json"))["ready"]
+        port = free_port()
+        while port == env["EKG_PORT"]:
+            port = free_port()
+        report = json.loads(run("backup", "restore", "--from", backup, "--to", restored, "--port", port, "--json"))
+        assert report["restore_hold"] and report["jobs_paused"]
+        del env["EKG_ACCOUNTS"]
+        env.update(EKG_HOME=restored, EKG_PORT=port, EKG_ACCOUNTS_FILE=os.path.join(restored, "restored-config", "accounts.json"))
+        assert subprocess.run([binary, "up", "--json"], env=dict(env, EKG_PAUSE_JOBS="0"),
+                              capture_output=True, timeout=20).returncode != 0
+        assert json.loads(run("up", "--json"))["jobs_paused"]
+        preview = json.loads(run("backup", "cutover", "--json"))
+        assert preview["hold_active"] and preview["pending_posts"] == 1
+        pending, = json.loads(run("posts", "--state", "queued"))["items"]
+        assert pending["id"] == queued["id"] and pending["attempts"] == 0
+        assert subprocess.run([binary, "backup", "cutover", "--confirm", "--json"], env=env,
+                              capture_output=True, timeout=20).returncode != 0
+        run("down", "--json")
+        assert not select.select([site], [], [], 0)[0]
+        assert json.loads(run("backup", "cutover", "--confirm", "--json"))["cutover_ready"]
+        env["EKG_PAUSE_JOBS"] = "0"
+        assert not json.loads(run("up", "--json"))["jobs_paused"]
+        site.handle_request()
+        assert len(site.received) == 3 and site.received[-1]["text"] == "Restored announcement"
+        deadline = time.monotonic() + 5
+        while True:
+            receipts = json.loads(run("post", "receipts", "--id", str(queued["id"])))["items"]
+            if receipts or time.monotonic() >= deadline:
+                break
+            time.sleep(0.1)
+        receipt, = receipts
+        assert receipt["remote_id"] == "receipt-3"
+        sent = next(p for p in json.loads(run("posts"))["items"] if p["id"] == queued["id"])
+        assert sent["state"] == "sent" and sent["attempts"] == 1
+        run("down", "--json")
+        assert not select.select([site], [], [], 0)[0]
+        print("Cold restore, paused rehearsal and one confirmed delivery verified")
     finally:
         subprocess.run([binary, "down", "--json"], env=env, timeout=20,
                        stdout=subprocess.DEVNULL, check=sys.exc_info()[0] is None)
