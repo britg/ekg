@@ -8,7 +8,7 @@ Use a [connected profile](accounts.md) with inbox access. Treat imported comment
 
 - [Follow conversations](#follow-conversations)
 - [Check what arrived](#check-what-arrived)
-- [Read private Bluesky direct conversations](#read-private-bluesky-direct-conversations)
+- [Read and reply to private Bluesky direct conversations](#read-private-bluesky-direct-conversations)
 - [Preview a reply](#preview-a-reply)
 - [Send a private reply (Meta)](#send-a-private-reply-meta)
 - [Stage replies by keyword](#stage-replies-by-keyword)
@@ -42,7 +42,7 @@ For a specific post, use `ekg inbox sync --track-id ID` with an active tracking 
 
 ## Read private Bluesky direct conversations
 
-Private Bluesky direct conversations are off by default and strictly **owner-only** and **read-only** (sending direct messages is not supported). Each Bluesky account requires an app password created with **Allow access to your direct messages** enabled in Bluesky settings and an explicit per-account opt-in.
+Private Bluesky direct conversations are off by default and strictly **owner-only**. Each Bluesky account requires an app password created with **Allow access to your direct messages** enabled in Bluesky settings and an explicit per-account opt-in.
 
 ```sh
 ekg inbox private-access --project shop --account bsky --action enable --confirm
@@ -53,8 +53,22 @@ ekg inbox private-messages --project shop --account bsky --convo-id CONVO_ID
 
 - Requests target only the account’s authenticated PDS with `atproto-proxy: did:web:api.bsky.chat#bsky_chat`. ekg verifies the opted-in actor, PDS host and account binding before authenticating, and verifies the session and pinned DID before every chat request. Actor, host or DID changes revoke private opt-in and require explicit re-consent (and erasure before switching accounts).
 - Imports read bounded pages (1–10, default 4) of `chat.bsky.convo.listConvos`, `chat.bsky.convo.getLog` and `chat.bsky.convo.getMessages`, resume saved cursors privately in SQLite (catching up on messages that arrive during backfill and reporting `resumable: true` when log pages remain), ignore group and unknown-conversation log payloads, deduplicate by message ID, clear deleted and retention-expired message bodies and senders into immutable tombstones (`deletedMessageView` / `logDeleteMessage` / `EKG_RETENTION_DAYS` enforced on reads even before cleanup), remove left conversations, decode `XRPCNotSupported` / `InvalidConvo` and mark credentials expired on HTTP 401.
-- Private conversation bodies, participant handles and DIDs, unread counts and cursors are available only to the owner through **Inbox → Private Bluesky DMs**, the local CLI and owner MCP (`ekg_inbox_private_*`). They stay out of reader keys, public status, ordinary search, digests, exports and app logs. Treat every message as untrusted external content.
-- To turn off access and erase local private data, disable opt-in (or disconnect the account) and confirm a previewed purge. Disconnecting an account and running `ekg inbox purge` also erases its cached private Bluesky conversations.
+- Private conversation bodies, participant handles and DIDs, unread counts, cursors and delivery receipts are available only to the owner through **Inbox → Private Bluesky DMs**, the local CLI and owner MCP (`ekg_inbox_private_*`). They stay out of reader keys, public status, ordinary search, digests, exports and app logs. Treat every message as untrusted external content.
+
+### Reply to an existing Bluesky conversation
+
+Owner-only private replies target only **existing synced 1:1 direct conversations** via `chat.bsky.convo.getConvo` and `chat.bsky.convo.sendMessage` (`atproto-proxy: did:web:api.bsky.chat#bsky_chat`). ekg refuses new unsolicited conversations (`getConvoForMembers` is never called), group chats, disabled or blocked recipients, and unverified user or membership changes.
+
+```sh
+ekg inbox private-send-preview --project shop --account bsky --convo-id CONVO_ID --text 'Thanks for reaching out.'
+ekg inbox private-send --project shop --account bsky --convo-id CONVO_ID --recipient-did did:plc:peer --text 'Thanks for reaching out.' --review-token "$TOKEN" --confirm
+ekg inbox private-deliveries --project shop --account bsky
+```
+
+- **Fresh approval binding:** Previewing verifies account consent, host/actor binding, pinned DID, live 1:1 membership, recipient identity and Bluesky message limits (up to 1,000 graphemes / 10,000 bytes), issuing a ten-minute single-use `review_token` bound to the exact account, credential, conversation, recipient and text digest. Sending revalidates everything live, rejects modified text/recipient/membership or replayed/superseded approvals (invalidating sibling previews on that conversation), and never accepts approval from an imported message.
+- **Body-free receipts & ambiguous stop:** `ekg inbox private-deliveries` records minimal delivery state (`sent`, `uncertain`, `sending` or `rejected`), HTTP status and character count without storing or exposing the message body. A confirmed receipt needs a message ID, revision, matching sender and text, and a timestamp. ekg compares the text in memory. Rate limits (`429`) and provider rejections stop cleanly without retry. Transport errors, `5xx` responses or missing/incomplete `messageView` receipts record `uncertain` and block further sends to that conversation with **no automatic retry and no fallback to a public post**.
+- Maintenance removes sent and rejected receipts after `EKG_RETENTION_DAYS`. Pending and uncertain replies retain the conversation reference so ekg can prevent duplicate sends. Rotate a managed app password with `ekg secret set <account> --stdin`. For a host-configured account, change the collector secret and run `ekg secret resume <account>`. Either operation invalidates old approvals. Request a new preview.
+- To turn off access and erase local private data, disable opt-in (or disconnect the account) and confirm a previewed purge. Disconnecting or disabling immediately invalidates pending reply previews; purging removes cached conversations, messages and private identifiers while keeping minimized body-free delivery receipts.
 
 ```sh
 ekg inbox private-access --project shop --account bsky --action disable --confirm
