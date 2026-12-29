@@ -1,0 +1,284 @@
+namespace ekg
+
+priv fn canonical_cost_field(raw: str) -> str {
+    let key = lower(raw.trim()).replace(" ", "_").replace("-", "_")
+    match key {
+        "date" | "cost_date" | "usage_date" | "bill_date" | "day" => "date"
+        "provider" | "vendor" => "provider"
+        "external_id" | "line_id" | "invoice_line_id" | "id" => "external_id"
+        "currency" | "currency_code" => "currency"
+        "kind" | "type" | "line_type" => "kind"
+        "amount" => "amount"
+        "amount_micros" | "micros" => "amount_micros"
+        "service" | "service_name" => "service"
+        "version" | "release" | "service_version" => "version"
+        "note" | "description" | "memo" => "note"
+        _ => ""
+    }
+}
+
+priv fn cost_supported_fields() -> str {
+    "date, provider, external_id, currency, kind, amount (or amount_micros), and optional service, version, note"
+}
+
+priv fn cost_reject_unknown_field_reason(raw_key: str) -> str {
+    let trimmed = raw_key.trim()
+    if exk_is_sensitive_kv_key(trimmed) {
+        return "Field '${short(trimmed, 40)}' looks like a secret, credential or personal data and is rejected."
+    }
+    "Unknown field '${short(trimmed, 40)}'. Supported fields: ${cost_supported_fields()}."
+}
+
+priv fn apply_cost_raw_field(mut row: CostRawRow, key: str, raw: str) {
+    match key {
+        "date" => row.date = raw.trim()
+        "provider" => row.provider = raw.trim()
+        "external_id" => row.external_id = raw.trim()
+        "currency" => row.currency = raw.trim()
+        "kind" => row.kind = raw.trim()
+        "amount" => {
+            let trimmed = raw.trim()
+            if !trimmed.is_empty() {
+                row.amount_raw = trimmed
+                row.has_amount = true
+            }
+        }
+        "amount_micros" => {
+            let trimmed = raw.trim()
+            if !trimmed.is_empty() {
+                row.micros_raw = trimmed
+                row.has_micros = true
+            }
+        }
+        "service" => row.service = raw.trim()
+        "version" => row.version = raw.trim()
+        "note" => row.note = raw.trim()
+        _ => ()
+    }
+}
+
+priv fn parse_csv_cost_statement(content: str) -> ParsedCostStatement fails { Invalid } {
+    let records = parse_csv_records(content)?
+    let header_idx: u64 = 0
+    let found_header = for i in 0..records.len() {
+        let rec = records[i]
+        let blank = !rec.had_quotes && rec.fields.len() == 1 && rec.fields[0].trim().is_empty()
+        if !blank {
+            header_idx = i
+            break true
+        }
+    } else { false }
+    if !found_header { fail Invalid { reason: "Statement CSV is empty." } }
+
+    let header_rec = records[header_idx]
+    let headers: Vec<str> = []
+    for raw_col in header_rec.fields {
+        let col = canonical_cost_field(raw_col)
+        if col.is_empty() {
+            fail Invalid { reason: "${cost_reject_unknown_field_reason(raw_col)} (line ${header_rec.line})" }
+        }
+        if headers.contains(col) {
+            fail Invalid { reason: "Duplicate CSV column '$col' on line ${header_rec.line}." }
+        }
+        headers.push(col)
+    }
+    for req in ["date", "provider", "external_id", "currency", "kind"] {
+        if !headers.contains(req) {
+            fail Invalid { reason: "CSV header must include a '$req' column." }
+        }
+    }
+    if !headers.contains("amount") && !headers.contains("amount_micros") {
+        fail Invalid { reason: "CSV header must include an 'amount' or 'amount_micros' column." }
+    }
+    if headers.contains("amount") && headers.contains("amount_micros") {
+        fail Invalid { reason: "CSV header must use 'amount' or 'amount_micros', not both." }
+    }
+
+    let rows: Vec<CostRawRow> = []
+    let row_index: i64 = 0
+    for i in (header_idx + 1)..records.len() {
+        let rec = records[i]
+        let blank = !rec.had_quotes && rec.fields.len() == 1 && rec.fields[0].trim().is_empty()
+        if blank { continue }
+        row_index += 1
+        if rows.len() >= COST_MAX_ROWS {
+            fail Invalid { reason: "Statement exceeds maximum of $COST_MAX_ROWS rows." }
+        }
+        let raw_row = CostRawRow { row: row_index, line: rec.line }
+        if rec.fields.len() != headers.len() {
+            raw_row.parse_errors.push(CostFieldError {
+                field: "row", code: "column_count_mismatch",
+                message: "Line ${rec.line} has ${rec.fields.len()} columns; header expects ${headers.len()}.",
+            })
+        }
+        let limit = std.num.min<u64>(rec.fields.len(), headers.len())
+        for c in 0..limit {
+            apply_cost_raw_field(mut raw_row, headers[c], rec.fields[c])
+        }
+        rows.push(raw_row)
+    }
+    if rows.is_empty() { fail Invalid { reason: "Statement contains no data rows." } }
+    ParsedCostStatement { format: "csv", rows }
+}
+
+priv fn parse_json_cost_row(row_index: i64, node: std.json.DocNode) -> CostRawRow {
+    let raw_row = CostRawRow { row: row_index }
+    if !node.is_object() {
+        raw_row.parse_errors.push(CostFieldError {
+            field: "row", code: "invalid_row",
+            message: "Each statement row must be a JSON object.",
+        })
+        return raw_row
+    }
+    let seen: Vec<str> = []
+    let it = node.fields()
+    while it.next(node) is .Some(entry) {
+        let orig_key = entry.key_str()
+        let canonical = canonical_cost_field(orig_key)
+        if canonical.is_empty() {
+            let code = if exk_is_sensitive_kv_key(orig_key) { "secret_rejected" } else { "unknown_field" }
+            raw_row.parse_errors.push(CostFieldError {
+                field: short(orig_key.trim(), 48), code,
+                message: cost_reject_unknown_field_reason(orig_key),
+            })
+            continue
+        }
+        if seen.contains(canonical) {
+            raw_row.parse_errors.push(CostFieldError {
+                field: canonical.clone(), code: "duplicate_field",
+                message: "Duplicate field '$canonical' in row $row_index.",
+            })
+            continue
+        }
+        seen.push(canonical.clone())
+        let val = entry.value
+        if val.is_null() { continue }
+        if canonical == "amount" || canonical == "amount_micros" {
+            if val.as_str() is .Some(s) {
+                if canonical == "amount" {
+                    raw_row.amount_raw = s.trim()
+                    raw_row.has_amount = true
+                } else {
+                    raw_row.micros_raw = s.trim()
+                    raw_row.has_micros = true
+                }
+            } else if val.is_number() {
+                // Use raw JSON token bytes so f64 rounding never occurs and scientific notation is caught verbatim.
+                let lexeme = (std.text.from_utf8_slice(val.raw_bytes()) ?? "").trim()
+                if canonical == "amount" {
+                    raw_row.amount_raw = lexeme
+                    raw_row.has_amount = true
+                } else {
+                    raw_row.micros_raw = lexeme
+                    raw_row.has_micros = true
+                }
+            } else {
+                raw_row.parse_errors.push(CostFieldError {
+                    field: canonical.clone(), code: "invalid_type",
+                    message: "Field '$canonical' must be a fixed decimal string or exact JSON number.",
+                })
+            }
+            continue
+        }
+        if val.as_str() is .Some(s) {
+            apply_cost_raw_field(mut raw_row, canonical, s)
+        } else {
+            raw_row.parse_errors.push(CostFieldError {
+                field: canonical.clone(), code: "invalid_type",
+                message: "Field '$canonical' must be a string.",
+            })
+        }
+    }
+    raw_row
+}
+
+priv fn parse_json_cost_statement(content: str) -> ParsedCostStatement fails { Invalid } {
+    let bytes = std.bytes.of_str(content)
+    let opts = std.json.ParseOptions { max_depth: 8, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(bytes.view_of(), opts) catch {
+        _ => fail Invalid { reason: "Malformed JSON statement content." }
+    }
+    let root = doc.root()
+    let label = ""
+    let rows: Vec<CostRawRow> = []
+
+    if root.is_array() {
+        if root.len() == 0 { fail Invalid { reason: "Statement contains no rows." } }
+        if root.len() > COST_MAX_ROWS {
+            fail Invalid { reason: "Statement exceeds maximum of $COST_MAX_ROWS rows." }
+        }
+        let it = root.elems()
+        let idx: i64 = 0
+        while it.next(root) is .Some(elem) {
+            idx += 1
+            rows.push(parse_json_cost_row(idx, elem))
+        }
+        return ParsedCostStatement { format: "json", label, rows }
+    }
+
+    if !root.is_object() {
+        fail Invalid { reason: "JSON statement must be an array of row objects or an object with a 'rows' array." }
+    }
+    let seen: Vec<str> = []
+    let has_rows = false
+    let it = root.fields()
+    while it.next(root) is .Some(entry) {
+        let key = entry.key_str()
+        if seen.contains(key) {
+            fail Invalid { reason: "Duplicate top-level JSON field '${short(key, 40)}'." }
+        }
+        seen.push(key.clone())
+        let val = entry.value
+        if key == "version" {
+            if !val.is_number() { fail Invalid { reason: "Statement version must be integer 1." } }
+            let raw = (std.text.from_utf8_slice(val.raw_bytes()) ?? "").trim()
+            if raw != "1" { fail Invalid { reason: "Unsupported statement schema version '$raw'. Use version 1." } }
+        } else if key == "label" {
+            if val.is_null() { continue }
+            let s = val.as_str() ?? fail Invalid { reason: "Statement label must be a string." }
+            label = validate_cost_label(s)?
+        } else if key == "rows" {
+            if !val.is_array() { fail Invalid { reason: "Statement 'rows' must be a JSON array of row objects." } }
+            has_rows = true
+            if val.len() == 0 { fail Invalid { reason: "Statement contains no rows." } }
+            if val.len() > COST_MAX_ROWS {
+                fail Invalid { reason: "Statement exceeds maximum of $COST_MAX_ROWS rows." }
+            }
+            let rit = val.elems()
+            let idx: i64 = 0
+            while rit.next(val) is .Some(elem) {
+                idx += 1
+                rows.push(parse_json_cost_row(idx, elem))
+            }
+        } else {
+            if exk_is_sensitive_kv_key(key) {
+                fail Invalid { reason: "Top-level field '${short(key, 40)}' looks like a secret or personal data and is rejected." }
+            }
+            fail Invalid { reason: "Unknown top-level statement JSON field '${short(key, 40)}'. Use version, label and rows." }
+        }
+    }
+    if !has_rows { fail Invalid { reason: "Statement JSON object must include a 'rows' array." } }
+    ParsedCostStatement { format: "json", label, rows }
+}
+
+priv fn parse_cost_statement(raw_content: str, format_arg: str) -> ParsedCostStatement fails { Invalid } {
+    if raw_content.len() > COST_MAX_BYTES {
+        fail Invalid { reason: "Statement exceeds maximum size of $COST_MAX_BYTES bytes." }
+    }
+    if raw_content.contains("\u{0}") {
+        fail Invalid { reason: "Statement content must not include NUL bytes." }
+    }
+    let clean = strip_utf8_bom(raw_content)
+    let trimmed = clean.trim()
+    if trimmed.is_empty() {
+        fail Invalid { reason: "Provide a non-empty CSV or JSON billing statement." }
+    }
+    let fmt = lower(first(format_arg.trim(), "auto"))
+    if fmt != "auto" && fmt != "csv" && fmt != "json" {
+        fail Invalid { reason: "Choose auto, csv or json for format." }
+    }
+    let use_json = if fmt == "json" { true }
+                   else if fmt == "csv" { false }
+                   else { trimmed.starts_with("{") || trimmed.starts_with("[") }
+    if use_json { parse_json_cost_statement(trimmed)? } else { parse_csv_cost_statement(clean)? }
+}

@@ -1,0 +1,599 @@
+namespace ekg
+
+priv struct CostImportInput {
+    content: str,
+    format: str = "auto",
+    label: str = "",
+    review_token: str = "",
+    confirm: bool = false,
+}
+
+priv struct PlannedCostRow {
+    normalized: NormalizedCostRow,
+    status: str, // "added" | "updated" | "unchanged"
+    existing_id: i64 = 0,
+    previous_revision: i64 = 0,
+    previous_amount_micros: Option<i64> = .None,
+    previous_amount: str = "",
+    previous_currency: str = "",
+    previous_kind: str = "",
+    changed_fields: Vec<str> = [],
+    existing_fingerprint: str = "",
+}
+
+priv struct CostPlan {
+    project: str,
+    format: str,
+    statement_label: str,
+    statement_digest: str,
+    current_costs_digest: str,
+    state_version: i64,
+    last_import_id: i64,
+    total_rows: u64,
+    valid_rows: u64,
+    invalid_rows: u64,
+    added_count: u64,
+    updated_count: u64,
+    unchanged_count: u64,
+    currency_totals: Vec<CostCurrencySummary>,
+    planned: Vec<PlannedCostRow>,
+    preview_items: Vec<CostRowPreview>,
+    items_truncated: bool,
+    row_errors: Vec<CostRowError>,
+    errors_truncated: bool,
+}
+
+priv fn read_cost_import_input(v: std.json.Value, apply: bool) -> CostImportInput fails { Invalid } {
+    let content = get(v, "content")
+    let format = first(get(v, "format").trim(), "auto")
+    let label = validate_cost_label(get(v, "label"))?
+    let review_token = get(v, "review_token").trim()
+    let confirm = field(v, "confirm").as_bool() ?? false
+    if apply {
+        if !confirm {
+            fail Invalid { reason: "Review the statement preview and set confirm=true with the returned review_token before importing." }
+        }
+        if review_token.is_empty() {
+            fail Invalid { reason: "Supply the exact review_token returned by ekg_costs_import_preview." }
+        }
+    }
+    CostImportInput { content, format, label, review_token, confirm }
+}
+
+priv fn cost_line_key(provider: str, external_id: str) -> str {
+    "${provider.len()}:$provider|${external_id.len()}:$external_id"
+}
+
+priv fn cost_row_canonical(r: NormalizedCostRow) -> str {
+    launch_tuple([
+        r.provider.clone(),
+        r.external_id.clone(),
+        r.cost_date.clone(),
+        r.currency.clone(),
+        r.kind.clone(),
+        "${r.amount_micros}",
+        r.service.clone(),
+        r.version.clone(),
+        r.note.clone(),
+    ])
+}
+
+priv fn cost_existing_fingerprint(existing: Option<CostLineRow>, provider: str, external_id: str) -> str {
+    if existing is .Some(row) {
+        return launch_tuple([
+            "exists",
+            row.provider.clone(),
+            row.external_id.clone(),
+            "${row.id}",
+            "${row.revision}",
+            row.cost_date.clone(),
+            row.currency.clone(),
+            row.kind.clone(),
+            "${row.amount_micros}",
+            row.service.clone(),
+            row.version.clone(),
+            row.note.clone(),
+        ])
+    }
+    launch_tuple(["absent", provider.clone(), external_id.clone()])
+}
+
+priv fn cost_diff_fields(existing: CostLineRow, next: NormalizedCostRow) -> Vec<str> {
+    let changed: Vec<str> = []
+    if existing.cost_date != next.cost_date { changed.push("date") }
+    if existing.currency != next.currency { changed.push("currency") }
+    if existing.kind != next.kind { changed.push("kind") }
+    if existing.amount_micros != next.amount_micros { changed.push("amount") }
+    if existing.service != next.service { changed.push("service") }
+    if existing.version != next.version { changed.push("version") }
+    if existing.note != next.note { changed.push("note") }
+    changed
+}
+
+priv fn validate_raw_cost_row(raw: CostRawRow) -> (Option<NormalizedCostRow>, Vec<CostFieldError>) {
+    let errors: Vec<CostFieldError> = []
+    for err in raw.parse_errors { errors.push(err.clone()) }
+
+    let cost_date = match parse_civil_date(raw.date) {
+        .Ok(d) => d
+        .Err(msg) => {
+            errors.push(CostFieldError { field: "date", code: "invalid_date", message: msg })
+            ""
+        }
+    }
+    let provider = match validate_cost_provider(raw.provider) {
+        .Ok(p) => p
+        .Err(msg) => {
+            let code = if msg.starts_with("Rejected value") { "secret_rejected" } else { "invalid_provider" }
+            errors.push(CostFieldError { field: "provider", code, message: msg })
+            ""
+        }
+    }
+    let external_id = match validate_cost_external_id(raw.external_id) {
+        .Ok(id) => id
+        .Err(msg) => {
+            let code = if msg.starts_with("Rejected value") { "secret_rejected" } else { "invalid_external_id" }
+            errors.push(CostFieldError { field: "external_id", code, message: msg })
+            ""
+        }
+    }
+    let currency = match parse_currency_code(raw.currency) {
+        .Ok(c) => c
+        .Err(msg) => {
+            errors.push(CostFieldError { field: "currency", code: "invalid_currency", message: msg })
+            ""
+        }
+    }
+    let kind = match parse_cost_kind(raw.kind) {
+        .Ok(k) => k
+        .Err(msg) => {
+            errors.push(CostFieldError { field: "kind", code: "invalid_kind", message: msg })
+            ""
+        }
+    }
+
+    let amount_micros: i64 = 0
+    let amount_ok = false
+    if raw.has_amount && raw.has_micros {
+        errors.push(CostFieldError {
+            field: "amount", code: "ambiguous_amount",
+            message: "Supply either amount or amount_micros, not both.",
+        })
+    } else if raw.has_amount {
+        match parse_cost_amount_micros(raw.amount_raw) {
+            .Ok(m) => { amount_micros = m; amount_ok = true }
+            .Err(msg) => errors.push(CostFieldError { field: "amount", code: "invalid_amount", message: msg })
+        }
+    } else if raw.has_micros {
+        match parse_cost_micros_int(raw.micros_raw) {
+            .Ok(m) => { amount_micros = m; amount_ok = true }
+            .Err(msg) => errors.push(CostFieldError { field: "amount_micros", code: "invalid_amount", message: msg })
+        }
+    } else {
+        errors.push(CostFieldError {
+            field: "amount", code: "missing_amount",
+            message: "Amount (or amount_micros) is required.",
+        })
+    }
+
+    if amount_ok && !kind.is_empty() {
+        if (kind == "charge" || kind == "fee") && amount_micros < 0 {
+            errors.push(CostFieldError {
+                field: "amount", code: "invalid_sign",
+                message: "A '$kind' row cannot be negative; use kind 'credit' or 'correction'.",
+            })
+        } else if kind == "credit" && amount_micros >= 0 {
+            errors.push(CostFieldError {
+                field: "amount", code: "invalid_sign",
+                message: "A 'credit' row must be strictly negative (e.g. -5.00).",
+            })
+        }
+    }
+
+    let service = match validate_cost_service(raw.service) {
+        .Ok(s) => s
+        .Err(msg) => {
+            let code = if msg.starts_with("Rejected value") { "secret_rejected" } else { "invalid_service" }
+            errors.push(CostFieldError { field: "service", code, message: msg })
+            ""
+        }
+    }
+    let version = match validate_cost_version(raw.version) {
+        .Ok(v) => v
+        .Err(msg) => {
+            let code = if msg.starts_with("Rejected value") { "secret_rejected" } else { "invalid_version" }
+            errors.push(CostFieldError { field: "version", code, message: msg })
+            ""
+        }
+    }
+    let note = match validate_cost_note(raw.note) {
+        .Ok(n) => n
+        .Err(msg) => {
+            let code = if msg.starts_with("Rejected value") { "secret_rejected" } else { "invalid_note" }
+            errors.push(CostFieldError { field: "note", code, message: msg })
+            ""
+        }
+    }
+
+    if !errors.is_empty() {
+        return (.None, errors)
+    }
+    (.Some(NormalizedCostRow {
+        row: raw.row,
+        line: raw.line,
+        cost_date,
+        provider,
+        external_id,
+        currency,
+        kind,
+        amount_micros,
+        service,
+        version,
+        note,
+    }), [])
+}
+
+priv fn add_currency_bucket(
+    mut buckets: std.Map<str, CostCurrencySummary>,
+    currency: str,
+    status: str,
+    kind: str,
+    amount_micros: i64,
+    delta_micros: i64,
+) fails { Invalid } {
+    let cur = buckets.lookup(currency) ?? CostCurrencySummary { currency: currency.clone() }
+    if !status.is_empty() {
+        cur.line_count += 1
+        if status == "added" { cur.added_count += 1 }
+        else if status == "updated" { cur.updated_count += 1 }
+        else if status == "unchanged" { cur.unchanged_count += 1 }
+        if kind == "charge" {
+            cur.charges_micros = cost_checked_add(cur.charges_micros, amount_micros) ?? fail Invalid { reason: "Currency total overflow." }
+        } else if kind == "fee" {
+            cur.fees_micros = cost_checked_add(cur.fees_micros, amount_micros) ?? fail Invalid { reason: "Currency total overflow." }
+        } else if kind == "credit" {
+            cur.credits_micros = cost_checked_add(cur.credits_micros, amount_micros) ?? fail Invalid { reason: "Currency total overflow." }
+        } else if kind == "correction" {
+            cur.corrections_micros = cost_checked_add(cur.corrections_micros, amount_micros) ?? fail Invalid { reason: "Currency total overflow." }
+        }
+        cur.statement_net_micros = cost_checked_add(cur.statement_net_micros, amount_micros) ?? fail Invalid { reason: "Currency total overflow." }
+    }
+    cur.delta_micros = cost_checked_add(cur.delta_micros, delta_micros) ?? fail Invalid { reason: "Currency delta overflow." }
+    buckets.insert(currency.clone(), cur)
+}
+
+priv fn finalize_currency_summaries(buckets: std.Map<str, CostCurrencySummary>) -> Vec<CostCurrencySummary> {
+    let keys: Vec<str> = []
+    for (k, _) in buckets.entries() { keys.push(k.clone()) }
+    keys.sort()
+    let out: Vec<CostCurrencySummary> = []
+    for k in keys {
+        let .Some(s) = buckets.lookup(k) else { continue }
+        s.charges_amount = format_micros(s.charges_micros)
+        s.fees_amount = format_micros(s.fees_micros)
+        s.credits_amount = format_micros(s.credits_micros)
+        s.corrections_amount = format_micros(s.corrections_micros)
+        s.statement_net_amount = format_micros(s.statement_net_micros)
+        s.delta_amount = format_micros(s.delta_micros)
+        out.push(s)
+    }
+    out
+}
+
+priv fn cost_project_state_in(tx: sql.Tx, project: str) -> CostProjectStateRow needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<CostProjectStateRow>(sql"""
+        SELECT state_version, last_import_id FROM cost_project_state WHERE project=$project
+        """)? ?? CostProjectStateRow { state_version: 0, last_import_id: 0 }
+}
+
+priv fn cost_review_token(issued: i64, cfg: Settings, plan: CostPlan) -> str {
+    let key = if cfg.demo { "demo" } else { cfg.owner_key.clone() }
+    let digest = content_digest(launch_tuple([
+        "cost-import-v1",
+        key,
+        "$issued",
+        plan.project.clone(),
+        plan.statement_label.clone(),
+        plan.statement_digest.clone(),
+        plan.current_costs_digest.clone(),
+    ]))
+    "$issued.$digest"
+}
+
+priv fn cost_parse_review_token(supplied: str) -> (i64, str) fails { Invalid } {
+    if supplied.is_empty() || supplied.len() > 96 || !no_lines(supplied) {
+        fail Invalid { reason: "Invalid review_token. Run ekg_costs_import_preview again before confirming." }
+    }
+    let parts = supplied.split(".")
+    if parts.len() != 2 || parts[0].is_empty() || !digits(parts[0]) || !scheduled_edit_hex64(parts[1]) {
+        fail Invalid { reason: "Invalid review_token. Run ekg_costs_import_preview again before confirming." }
+    }
+    let issued = std.num.parse_i64(parts[0]) ?? 0
+    if issued < 1 {
+        fail Invalid { reason: "Invalid review_token timestamp. Run ekg_costs_import_preview again before confirming." }
+    }
+    (issued, parts[1].clone())
+}
+
+priv fn plan_cost_import(
+    tx: sql.Tx,
+    project: str,
+    input: CostImportInput,
+) -> CostPlan needs { sql.Db } fails { sql.Error, Invalid } {
+    let parsed = parse_cost_statement(input.content, input.format)?
+    let statement_label = first(input.label, parsed.label)
+    let state = cost_project_state_in(tx, project)?
+
+    // Pass 1: validate every row independently and detect duplicates by (provider, external_id).
+    let seen_keys = std.Map.new<str, i64>()
+    let duplicate_keys = std.Map.new<str, bool>()
+    let row_norm: Vec<Option<NormalizedCostRow>> = []
+    let row_errs: Vec<Vec<CostFieldError>> = []
+
+    for raw in parsed.rows {
+        let (norm_opt, errs) = validate_raw_cost_row(raw)
+        let prov_norm = lower(raw.provider.trim())
+        let ext_norm = raw.external_id.trim()
+        if !prov_norm.is_empty() && !ext_norm.is_empty() {
+            let k = cost_line_key(prov_norm, ext_norm)
+            if seen_keys.lookup(k) is .Some(first_row) {
+                duplicate_keys.insert(k, true)
+                errs.push(CostFieldError {
+                    field: "external_id",
+                    code: "duplicate_line_id",
+                    message: "Duplicate (provider, external_id) already appeared on row $first_row.",
+                })
+            } else {
+                seen_keys.insert(k, raw.row)
+            }
+        }
+        if !errs.is_empty() {
+            row_norm.push(.None)
+        } else {
+            row_norm.push(norm_opt)
+        }
+        row_errs.push(errs)
+    }
+
+    // Also flag the earlier occurrence of any duplicated (provider, external_id) so the caller sees every conflicting row.
+    for i in 0..parsed.rows.len() {
+        let raw = parsed.rows[i]
+        let prov_norm = lower(raw.provider.trim())
+        let ext_norm = raw.external_id.trim()
+        if prov_norm.is_empty() || ext_norm.is_empty() { continue }
+        let k = cost_line_key(prov_norm, ext_norm)
+        if duplicate_keys.lookup(k) is .Some(true) {
+            if seen_keys.lookup(k) is .Some(first_row) && first_row == raw.row {
+                row_errs[i].push(CostFieldError {
+                    field: "external_id",
+                    code: "duplicate_line_id",
+                    message: "Duplicate (provider, external_id) appears more than once in this statement.",
+                })
+                row_norm[i] = .None
+            }
+        }
+    }
+
+    let valid_rows: u64 = 0
+    let invalid_rows: u64 = 0
+    let added_count: u64 = 0
+    let updated_count: u64 = 0
+    let unchanged_count: u64 = 0
+    let planned: Vec<PlannedCostRow> = []
+    let preview_items: Vec<CostRowPreview> = []
+    let items_truncated = false
+    let row_errors: Vec<CostRowError> = []
+    let errors_truncated = false
+    let buckets = std.Map.new<str, CostCurrencySummary>()
+
+    for i in 0..parsed.rows.len() {
+        let raw = parsed.rows[i]
+        if row_norm[i] is .Some(norm) {
+            valid_rows += 1
+            let existing = tx.query_opt<CostLineRow>(sql"""
+                SELECT * FROM cost_lines
+                WHERE project=$project AND provider=${norm.provider} AND external_id=${norm.external_id}
+                """)?
+            let existing_fp = cost_existing_fingerprint(existing, norm.provider, norm.external_id)
+            let status = "added"
+            let existing_id: i64 = 0
+            let prev_rev: i64 = 0
+            let prev_amt_opt: Option<i64> = .None
+            let prev_amt = ""
+            let prev_cur = ""
+            let prev_kind = ""
+            let changed: Vec<str> = []
+
+            if existing is .Some(prev) {
+                existing_id = prev.id
+                prev_rev = prev.revision
+                prev_amt_opt = .Some(prev.amount_micros)
+                prev_amt = format_micros(prev.amount_micros)
+                prev_cur = prev.currency.clone()
+                prev_kind = prev.kind.clone()
+                changed = cost_diff_fields(prev, norm)
+                if changed.is_empty() {
+                    status = "unchanged"
+                    unchanged_count += 1
+                    add_currency_bucket(mut buckets, norm.currency, status, norm.kind, norm.amount_micros, 0)?
+                } else {
+                    status = "updated"
+                    updated_count += 1
+                    if prev.currency == norm.currency {
+                        let delta = cost_checked_add(norm.amount_micros, -prev.amount_micros)
+                            ?? fail Invalid { reason: "Currency delta overflow." }
+                        add_currency_bucket(mut buckets, norm.currency, status, norm.kind, norm.amount_micros, delta)?
+                    } else {
+                        // Currency changed: remove old amount from previous currency and add new amount to new currency.
+                        add_currency_bucket(mut buckets, prev.currency, "", "", 0, -prev.amount_micros)?
+                        add_currency_bucket(mut buckets, norm.currency, status, norm.kind, norm.amount_micros, norm.amount_micros)?
+                    }
+                }
+            } else {
+                added_count += 1
+                add_currency_bucket(mut buckets, norm.currency, status, norm.kind, norm.amount_micros, norm.amount_micros)?
+            }
+
+            if preview_items.len() < COST_PREVIEW_MAX_ITEMS {
+                preview_items.push(CostRowPreview {
+                    row: norm.row,
+                    line: norm.line,
+                    status: status.clone(),
+                    date: norm.cost_date.clone(),
+                    provider: norm.provider.clone(),
+                    external_id: norm.external_id.clone(),
+                    currency: norm.currency.clone(),
+                    kind: norm.kind.clone(),
+                    amount_micros: norm.amount_micros,
+                    amount: format_micros(norm.amount_micros),
+                    service: norm.service.clone(),
+                    version: norm.version.clone(),
+                    note: norm.note.clone(),
+                    previous_revision: prev_rev,
+                    previous_amount_micros: prev_amt_opt,
+                    previous_amount: prev_amt.clone(),
+                    previous_currency: prev_cur.clone(),
+                    previous_kind: prev_kind.clone(),
+                    changed_fields: changed.clone(),
+                })
+            } else {
+                items_truncated = true
+            }
+
+            planned.push(PlannedCostRow {
+                normalized: norm.clone(),
+                status,
+                existing_id,
+                previous_revision: prev_rev,
+                previous_amount_micros: prev_amt_opt,
+                previous_amount: prev_amt,
+                previous_currency: prev_cur,
+                previous_kind: prev_kind,
+                changed_fields: changed,
+                existing_fingerprint: existing_fp,
+            })
+        } else {
+            invalid_rows += 1
+            let errs = row_errs[i].clone()
+            let safe_prov = if cost_has_secret(raw.provider) { "" } else { short(raw.provider.trim(), 64) }
+            let safe_ext = if cost_has_secret(raw.external_id) || cost_looks_like_path(raw.external_id) { "" } else { short(raw.external_id.trim(), 64) }
+            if row_errors.len() < COST_PREVIEW_MAX_ERRORS {
+                row_errors.push(CostRowError {
+                    row: raw.row,
+                    line: raw.line,
+                    provider: safe_prov.clone(),
+                    external_id: safe_ext.clone(),
+                    errors: errs.clone(),
+                })
+            } else {
+                errors_truncated = true
+            }
+            if preview_items.len() < COST_PREVIEW_MAX_ITEMS {
+                preview_items.push(CostRowPreview {
+                    row: raw.row,
+                    line: raw.line,
+                    status: "invalid",
+                    provider: safe_prov,
+                    external_id: safe_ext,
+                    errors: errs,
+                })
+            } else {
+                items_truncated = true
+            }
+        }
+    }
+
+    let statement_digest = ""
+    let current_costs_digest = ""
+    if invalid_rows == 0 && !planned.is_empty() {
+        let canonical_rows: Vec<str> = []
+        let state_parts: Vec<str> = [
+            "cost-state-v1",
+            project.clone(),
+            "${state.state_version}",
+            "${state.last_import_id}",
+        ]
+        // Sort deterministically by (provider, external_id) so normalized statement digest is order-independent.
+        let sorted = planned.clone()
+        sorted.sort_by { a, b =>
+            let cmp_p = a.normalized.provider.cmp(b.normalized.provider)
+            if cmp_p == .Equal { a.normalized.external_id.cmp(b.normalized.external_id) } else { cmp_p }
+        }
+        for p in sorted {
+            canonical_rows.push(cost_row_canonical(p.normalized))
+            state_parts.push(p.existing_fingerprint.clone())
+        }
+        statement_digest = content_digest(launch_tuple(canonical_rows))
+        current_costs_digest = content_digest(launch_tuple(state_parts))
+    }
+
+    CostPlan {
+        project: project.clone(),
+        format: parsed.format,
+        statement_label,
+        statement_digest,
+        current_costs_digest,
+        state_version: state.state_version,
+        last_import_id: state.last_import_id,
+        total_rows: parsed.rows.len(),
+        valid_rows,
+        invalid_rows,
+        added_count,
+        updated_count,
+        unchanged_count,
+        currency_totals: finalize_currency_summaries(buckets),
+        planned,
+        preview_items,
+        items_truncated,
+        row_errors,
+        errors_truncated,
+    }
+}
+
+priv fn preview_cost_import(
+    cfg: Settings,
+    project: str,
+    v: std.json.Value,
+    t: i64,
+    scope: ToolScope,
+) -> CostImportPreview needs { sql.Db } fails { sql.Error, Invalid } {
+    if scope.read_only {
+        fail Invalid { reason: "Previewing billing statement imports requires owner access." }
+    }
+    let input = read_cost_import_input(v, false)?
+    let plan = sql.tx({ mut tx => plan_cost_import(tx, project, input)? })?
+    let can_apply = plan.invalid_rows == 0 && plan.valid_rows > 0
+    let review_token = if can_apply {
+        cost_review_token(t, cfg, plan)
+    } else { "" }
+    let expires_at = if can_apply { stamp(t + COST_PREVIEW_TTL_MS) } else { "" }
+    let note = if !can_apply {
+        "Preview found ${plan.invalid_rows} invalid row(s) out of ${plan.total_rows}. Fix all reported errors and preview again. Nothing was saved."
+    } else if plan.added_count == 0 && plan.updated_count == 0 {
+        "Preview only (no writes). All ${plan.unchanged_count} row(s) match current stored costs; confirming will make no changes."
+    } else {
+        "Preview only (no writes). ${plan.added_count} addition(s), ${plan.updated_count} update(s), ${plan.unchanged_count} unchanged. Confirm with ekg_costs_import using this exact review_token and confirm=true within 10 minutes. Uploaded files are not retained."
+    }
+    CostImportPreview {
+        project: plan.project,
+        format: plan.format,
+        statement_label: plan.statement_label,
+        statement_digest: plan.statement_digest,
+        current_state_version: plan.state_version,
+        total_rows: plan.total_rows,
+        valid_rows: plan.valid_rows,
+        invalid_rows: plan.invalid_rows,
+        added_count: plan.added_count,
+        updated_count: plan.updated_count,
+        unchanged_count: plan.unchanged_count,
+        can_apply,
+        review_token,
+        expires_at,
+        currency_totals: plan.currency_totals,
+        items_truncated: plan.items_truncated,
+        items: plan.preview_items,
+        errors_truncated: plan.errors_truncated,
+        errors: plan.row_errors,
+        note,
+    }
+}
