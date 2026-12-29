@@ -63,7 +63,7 @@ All mixed requests succeeded. Eight of 32 simultaneous diagnoses returned HTTP 5
 
 ## When several reports overlap
 
-The collector gives a waiting report the next free read-only connection. This helps when you open a quiet project while two large reports are running. In this test the earlier collector put the third report behind the second even when the first connection became free.
+The collector gives a waiting report the next free read-only connection. If both readers stay busy for five seconds, the waiting report returns a storage error. A running report can take longer. This helps when you open a quiet project while two large reports are running. In this test the earlier collector put the third report behind the second even when the first connection became free.
 
 We repeated the 100,228-signal workload below six times per build, alternating [the previous collector](https://github.com/britg/ekg/commit/f38b117dfcb0681ea4881fe517478a64930da0d8) (A) and [the changed collector](https://github.com/britg/ekg/commit/a44d52c095acf058502dc220b94fab2f5fd501f5) (B) in order ABBAAB, then BAABBA. After ingestion and before overload, start two HTTP `ekg_pulse` calls for `honey` 180 ms apart. After another 40 ms, request Pulse for an empty project. Let all three finish. Repeat seven times per store.
 
