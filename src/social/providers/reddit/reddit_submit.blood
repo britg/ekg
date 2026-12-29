@@ -1,0 +1,924 @@
+namespace ekg
+
+priv const REDDIT_REVIEW: str = "Save a private draft and review it with ekg_post_reddit_review to inspect live community rules and flairs and bind exact account, subreddit, title, content and flair to approval before ekg_post_reddit_submit."
+priv const REDDIT_TITLE_MAX: u64 = 300
+priv const REDDIT_BODY_MAX: u64 = 40000
+
+@derive(std.Json)
+priv struct RedditOptions {
+    kind: str = "",
+    flair_id: str = "",
+    flair_text: str = "",
+    nsfw: bool = false,
+    spoiler: bool = false,
+    sendreplies: bool = true,
+    approved_actor: str = "",
+    approved_actor_id: str = "",
+    approved_subreddit: str = "",
+    approved_ms: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct RedditReview {
+    id: i64,
+    account: str,
+    actor: str,
+    actor_id: str,
+    subreddit: str,
+    kind: str,
+    title: str,
+    text: str,
+    link: str,
+    flair_id: str,
+    flair_text: str,
+    nsfw: bool,
+    spoiler: bool,
+    sendreplies: bool,
+    can_submit: bool,
+    due_ms: i64,
+    scheduled_at: str,
+    blockers: Vec<str> = [],
+    warnings: Vec<str> = [],
+    community: RedditCommunity,
+    rules_available: bool = false,
+    rules: Vec<RedditRule> = [],
+    requirements: RedditRequirements = RedditRequirements {},
+    flairs_available: bool = false,
+    flairs: Vec<RedditFlair> = [],
+    review_token: str = "",
+    expires_ms: i64 = 0,
+    notice: str = "",
+}
+
+priv fn reddit_clear_approval(opts: Option<RedditOptions>) -> Option<RedditOptions> {
+    let o = opts ?? return .None
+    .Some(RedditOptions {
+        kind: o.kind.clone(),
+        flair_id: o.flair_id.clone(),
+        flair_text: o.flair_text.clone(),
+        nsfw: o.nsfw,
+        spoiler: o.spoiler,
+        sendreplies: o.sendreplies,
+    })
+}
+
+priv fn reddit_submission_approved(a: Account, opts: Option<RedditOptions>) -> bool {
+    let o = opts ?? return false
+    if o.approved_ms <= 0 || o.approved_actor.is_empty() || o.approved_actor_id.is_empty() || o.approved_subreddit.is_empty() {
+        return false
+    }
+    let sr = reddit_normalize_subreddit(a.channel)
+    if sr.is_empty() || lower(sr) != lower(o.approved_subreddit) { return false }
+    if !a.actor.is_empty() && !reddit_actor_matches(a.actor, o.approved_actor_id, o.approved_actor) { return false }
+    if !a.subject_id.is_empty() && !reddit_id_matches(a.subject_id, o.approved_actor_id) { return false }
+    if !a.subject_handle.is_empty() && !reddit_handle_matches(a.subject_handle, o.approved_actor) { return false }
+    true
+}
+
+priv fn reddit_options_parse(v: std.json.Value) -> Option<RedditOptions> fails { Invalid } {
+    if v.is_null() { return .None }
+    let .Object { keys, values } = v else {
+        fail Invalid { reason: "Use an object for reddit options." }
+    }
+    let allowed = names("kind flair_id flair_text nsfw spoiler sendreplies")
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if !allowed.contains(key) || seen.contains(key) {
+            fail Invalid { reason: "Unknown or duplicate reddit option ($key)." }
+        }
+        if names("kind flair_id flair_text").contains(key) && !values[i].is_str() {
+            fail Invalid { reason: "Use a string for reddit.$key." }
+        }
+        if names("nsfw spoiler sendreplies").contains(key) && !values[i].is_bool() {
+            fail Invalid { reason: "Use a boolean for reddit.$key." }
+        }
+        seen.push(key.clone())
+    }
+    let kind = lower(get(v, "kind").trim())
+    if !kind.is_empty() && kind != "self" && kind != "link" {
+        fail Invalid { reason: "Use self (text) or link for reddit.kind." }
+    }
+    let flair_id = get(v, "flair_id").trim()
+    let flair_text = get(v, "flair_text").trim()
+    if flair_id.len() > 128 || !no_lines(flair_id) {
+        fail Invalid { reason: "Invalid Reddit flair_id." }
+    }
+    if std.text.grapheme_count(flair_text) > 64 || !no_lines(flair_text) {
+        fail Invalid { reason: "Reddit flair_text allows at most 64 single-line characters." }
+    }
+    .Some(RedditOptions {
+        kind,
+        flair_id,
+        flair_text,
+        nsfw: field(v, "nsfw").as_bool() ?? false,
+        spoiler: field(v, "spoiler").as_bool() ?? false,
+        sendreplies: field(v, "sendreplies").as_bool() ?? true,
+    })
+}
+
+priv fn reddit_effective_kind(text: str, m: Attachments) -> str fails { Invalid } {
+    let declared = if m.reddit is .Some(o) { lower(o.kind.trim()) } else { "" }
+    let has_link = !m.link.trim().is_empty()
+    let has_text = !text.trim().is_empty()
+    if declared == "link" {
+        if !has_link { fail Invalid { reason: "Reddit link submissions require an HTTPS link." } }
+        if has_text { fail Invalid { reason: "Reddit link submissions do not accept body text. Clear text or set reddit.kind to self." } }
+        return "link"
+    }
+    if declared == "self" {
+        if has_link { fail Invalid { reason: "Reddit text (self) submissions do not use the separate link field. Place any URL inside text or set reddit.kind to link." } }
+        return "self"
+    }
+    if has_link && has_text {
+        fail Invalid { reason: "Choose either a Reddit text post (body text without link) or a link post (HTTPS link without body text)." }
+    }
+    if has_link { "link" } else { "self" }
+}
+
+priv fn reddit_validate_post(a: Account, d: Draft) fails { Invalid } {
+    reddit_validate_profile(a)?
+    if !reddit_approved_profile(a) {
+        fail Invalid { reason: REDDIT_DISABLED_NOTE.clone() }
+    }
+    let _ = reddit_subreddit_channel(a.channel)?
+    let m = d.media
+    if !m.urls.is_empty() {
+        fail Invalid { reason: "Native Reddit supports reviewed text and link submissions only. Remove media attachments." }
+    }
+    if !m.reply_to.is_empty() {
+        fail Invalid { reason: "Native Reddit does not support automated comments or replies." }
+    }
+    if !m.first_comment.trim().is_empty() {
+        fail Invalid { reason: "First comment is disabled on Reddit to prevent automated commenting." }
+    }
+    if !m.visibility.is_empty() {
+        fail Invalid { reason: "Reddit visibility belongs to the target subreddit. Leave visibility empty." }
+    }
+    if !m.thumbnail.is_empty() || !m.media_type.is_empty() {
+        fail Invalid { reason: "Native Reddit supports text and link submissions without media_type or thumbnail." }
+    }
+    let title = m.title.trim()
+    let title_len = std.text.grapheme_count(title)
+    if title.is_empty() || title_len > REDDIT_TITLE_MAX || !no_lines(title) {
+        fail Invalid { reason: "Provide a single-line Reddit title of 1–300 characters." }
+    }
+    let kind = reddit_effective_kind(d.text, m)?
+    if kind == "self" {
+        if std.text.grapheme_count(d.text) > REDDIT_BODY_MAX {
+            fail Invalid { reason: "Reddit text posts allow at most 40,000 characters." }
+        }
+    } else {
+        let href = m.link.trim()
+        if !href.starts_with("https://") || !allowed_address(href) || href.len() > 2048 {
+            fail Invalid { reason: "Use an HTTPS URL up to 2,048 bytes for a Reddit link submission." }
+        }
+    }
+    if m.reddit is .Some(o) {
+        if !o.flair_text.is_empty() && o.flair_id.is_empty() {
+            fail Invalid { reason: "Provide flair_id from ekg_reddit_community when setting flair_text." }
+        }
+        if o.flair_id.len() > 128 || !no_lines(o.flair_id) {
+            fail Invalid { reason: "Invalid Reddit flair_id." }
+        }
+        if std.text.grapheme_count(o.flair_text) > 64 || !no_lines(o.flair_text) {
+            fail Invalid { reason: "Reddit flair_text allows at most 64 single-line characters." }
+        }
+    }
+}
+
+priv fn reddit_preview_summary(a: Account, d: Draft) -> str {
+    let sr = reddit_normalize_subreddit(a.channel)
+    let who = if !a.subject_handle.is_empty() { "u/${a.subject_handle}" }
+              else if lower(a.actor.trim()).starts_with("t2_") { a.actor.trim() }
+              else if !reddit_normalize_actor(a.actor).is_empty() { "u/${reddit_normalize_actor(a.actor)}" }
+              else { a.id.clone() }
+    let kind = reddit_effective_kind(d.text, d.media) ?? "self"
+    let flair = if d.media.reddit is .Some(o) && !o.flair_id.is_empty() {
+        if o.flair_text.is_empty() { o.flair_id.clone() } else { "${o.flair_text} (${o.flair_id})" }
+    } else { "none" }
+    "Reddit preview · account $who · r/$sr · kind $kind · flair $flair"
+}
+
+priv fn reddit_url_host(href: str) -> str {
+    let parts = href.split("/")
+    if parts.len() < 3 { return "" }
+    let host = lower(parts[2]).split(":")[0].clone()
+    if host.starts_with("www.") { host[4..host.len()].clone() } else { host }
+}
+
+priv fn reddit_domain_matches(host: str, domain: str) -> bool {
+    let d = lower(domain.trim())
+    if d.starts_with("www.") { d = d[4..d.len()].clone() }
+    !d.is_empty() && (host == d || host.ends_with(".$d"))
+}
+
+priv fn reddit_rules_binding(c: RedditCommunity, available: bool, rules: Vec<RedditRule>, reqs: RedditRequirements) -> str {
+    content_digest(launch_tuple([
+        c.subreddit_type.clone(), c.submission_type.clone(), std.json.encode(c.over18),
+        std.json.encode(available), std.json.encode(rules), std.json.encode(reqs),
+    ]))
+}
+
+priv struct RedditSubmissionSpec {
+    due_ms: i64,
+    rules_binding: str,
+    kind: str,
+    title: str,
+    text: str,
+    link: str,
+    flair_id: str,
+    flair_text: str,
+    nsfw: bool,
+    spoiler: bool,
+    sendreplies: bool,
+}
+
+priv struct RedditActorRef {
+    id: str,
+    name: str,
+    subreddit: str,
+}
+
+priv fn reddit_review_token(
+    issued: i64,
+    p: Post,
+    a: Account,
+    who: RedditActorRef,
+    spec: RedditSubmissionSpec,
+) -> str {
+    let flags = "${if spec.nsfw {"1"} else {"0"}}:${if spec.spoiler {"1"} else {"0"}}:${if spec.sendreplies {"1"} else {"0"}}"
+    let digest = content_digest(launch_tuple([
+        "reddit-review-v2",
+        "${spec.due_ms}",
+        spec.rules_binding.clone(),
+        "$issued",
+        p.project.clone(),
+        "${p.id}",
+        p.target.clone(),
+        "${p.created_ms}",
+        launch_binding(a),
+        reddit_normalize_actor_id(who.id),
+        lower(who.name),
+        lower(who.subreddit),
+        spec.kind.clone(),
+        spec.title.clone(),
+        spec.text.clone(),
+        spec.link.clone(),
+        spec.flair_id.clone(),
+        spec.flair_text.clone(),
+        flags,
+    ]))
+    "$issued.$digest"
+}
+
+priv fn reddit_resolve_review_choices(
+    base: Option<RedditOptions>,
+    v: std.json.Value,
+    flairs: Vec<RedditFlair>,
+) -> (str, str, bool, bool, bool) fails { Invalid } {
+    let orig = base ?? RedditOptions {}
+    let has_flair_id = v.get_view("flair_id").is_some()
+    let flair_id = if has_flair_id { get(v, "flair_id").trim() } else { orig.flair_id.trim() }
+    let flair_text = if v.get_view("flair_text").is_some() {
+        get(v, "flair_text").trim()
+    } else if has_flair_id && flair_id != orig.flair_id.trim() {
+        ""
+    } else {
+        orig.flair_text.trim()
+    }
+    if flair_id.len() > 128 || !no_lines(flair_id) {
+        fail Invalid { reason: "Invalid Reddit flair_id." }
+    }
+    if std.text.grapheme_count(flair_text) > 64 || !no_lines(flair_text) {
+        fail Invalid { reason: "Reddit flair_text allows at most 64 single-line characters." }
+    }
+    if flair_id.is_empty() {
+        if !flair_text.is_empty() {
+            fail Invalid { reason: "Select a flair_id from the community flairs when supplying flair_text." }
+        }
+    } else if flair_text.is_empty() {
+        for f in flairs {
+            if f.id == flair_id {
+                flair_text = f.text.clone()
+                break
+            }
+        }
+    }
+    let nsfw = if v.get_view("nsfw").is_some() { field(v, "nsfw").as_bool() ?? false } else { orig.nsfw }
+    let spoiler = if v.get_view("spoiler").is_some() { field(v, "spoiler").as_bool() ?? false } else { orig.spoiler }
+    let sendreplies = if v.get_view("sendreplies").is_some() { field(v, "sendreplies").as_bool() ?? true } else { orig.sendreplies }
+    (flair_id, flair_text, nsfw, spoiler, sendreplies)
+}
+
+priv fn reddit_evaluate_review(
+    info: RedditCommunityInfo,
+    spec: RedditSubmissionSpec,
+    mut blockers: Vec<str>,
+    mut warnings: Vec<str>,
+) {
+    let c = info.community
+    if !c.can_submit {
+        blockers.push("Account ${info.actor} is not permitted to submit to r/${c.name} (${c.subreddit_type}).")
+    }
+    if c.submission_type == "self" && spec.kind != "self" {
+        blockers.push("r/${c.name} allows text (self) posts only.")
+    }
+    if c.submission_type == "link" && spec.kind != "link" {
+        blockers.push("r/${c.name} allows link posts only.")
+    }
+    let r = info.requirements
+    let title_len = std.text.grapheme_count(spec.title).to_i64()
+    if r.title_min_length is .Some(min_t) && min_t > 0 && title_len < min_t {
+        blockers.push("Title is $title_len characters; r/${c.name} requires at least $min_t.")
+    }
+    if r.title_max_length is .Some(max_t) && max_t > 0 && title_len > max_t {
+        blockers.push("Title is $title_len characters; r/${c.name} allows at most $max_t.")
+    }
+    let low_title = lower(spec.title)
+    for banned in r.title_blacklisted_strings {
+        if low_title.contains(lower(banned)) {
+            blockers.push("Title contains a disallowed community phrase.")
+            break
+        }
+    }
+    if !r.title_required_strings.is_empty() {
+        let matched = for req_s in r.title_required_strings {
+            if low_title.contains(lower(req_s)) { break true }
+        } else { false }
+        if !matched {
+            blockers.push("Title must include one of the community's required title phrases.")
+        }
+    }
+    if spec.kind == "self" {
+        let body_len = std.text.grapheme_count(spec.text).to_i64()
+        if r.body_restriction_policy == "notAllowed" && !spec.text.trim().is_empty() {
+            blockers.push("r/${c.name} does not allow body text on submissions.")
+        }
+        if r.body_restriction_policy == "required" && spec.text.trim().is_empty() {
+            blockers.push("r/${c.name} requires body text on text submissions.")
+        }
+        if r.body_min_length is .Some(min_b) && min_b > 0 && body_len < min_b {
+            blockers.push("Body text is $body_len characters; r/${c.name} requires at least $min_b.")
+        }
+        if r.body_max_length is .Some(max_b) && max_b > 0 && body_len > max_b {
+            blockers.push("Body text is $body_len characters; r/${c.name} allows at most $max_b.")
+        }
+    } else {
+        let host = reddit_url_host(spec.link)
+        for bad in r.domain_blacklist {
+            if reddit_domain_matches(host, bad) {
+                blockers.push("Link domain ($host) is disallowed in r/${c.name}.")
+                break
+            }
+        }
+        if !r.domain_whitelist.is_empty() {
+            let ok_domain = for good in r.domain_whitelist {
+                if reddit_domain_matches(host, good) { break true }
+            } else { false }
+            if !ok_domain {
+                blockers.push("Link domain ($host) is not in r/${c.name}'s allowed domain list.")
+            }
+        }
+    }
+    if r.is_flair_required && spec.flair_id.is_empty() {
+        blockers.push("r/${c.name} requires a post flair. Select a flair_id and refresh the review.")
+    }
+    if !spec.flair_id.is_empty() && info.flairs_available {
+        let found: Option<RedditFlair> = .None
+        for f in info.flairs {
+            if f.id == spec.flair_id { found = .Some(f.clone()); break }
+        }
+        if found is .Some(fl) {
+            // Reddit link_flair_v2 allowable_content ("all", "text", "emoji") describes flair-text
+            // formatting, not whether a flair is restricted to self vs link submissions.
+            if !fl.text_editable && !spec.flair_text.is_empty() && spec.flair_text != fl.text {
+                blockers.push("Selected flair text is not editable; use '${fl.text}'.")
+            }
+        } else {
+            blockers.push("Selected flair_id (${spec.flair_id}) was not found among available flairs for r/${c.name}.")
+        }
+    } else if !spec.flair_id.is_empty() && !info.flairs_available {
+        warnings.push("Community flairs could not be verified live; Reddit will validate flair_id at submission time.")
+    }
+    for note in info.notes { warnings.push(note.clone()) }
+}
+
+priv fn review_reddit(cfg: Settings, project: str, id: i64, v: std.json.Value, t: i64, issued: i64)
+    -> RedditReview needs { Transport, sql.Db, std.sys.Fs } fails { Invalid, sql.Error } {
+    if cfg.demo { fail Invalid { reason: "Live Reddit review is disabled in the demo." } }
+    let p = sql"SELECT * FROM posts WHERE project=$project AND id=$id".query_opt<Post>()? ??
+        fail Invalid { reason: "Choose an existing Reddit draft." }
+    if !names("draft cancelled failed").contains(p.state) || !p.remote_id.is_empty() {
+        fail Invalid { reason: "Review a draft, cancelled or rejected Reddit post without a provider receipt. Cancel a pending schedule first." }
+    }
+    let a = reddit_ready_profile(cfg, project, p.target, t)?
+    let d = post_copy(p)?
+    d.media.reddit = reddit_clear_approval(d.media.reddit)
+    reddit_validate_post(a, d)?
+    let kind = reddit_effective_kind(d.text, d.media)?
+    let title = d.media.title.trim()
+    let link = d.media.link.trim()
+    let requested_due = local_schedule(get(v, "scheduled_at"), get(v, "timezone"))?
+    if requested_due != 0 && (requested_due <= t || requested_due > MAX_TIME) {
+        fail Invalid { reason: "Choose a future time or omit scheduled_at to submit now." }
+    }
+    let info = reddit_fetch_community_info(a, a.channel)?
+    let (flair_id, flair_text, nsfw, spoiler, sendreplies) = reddit_resolve_review_choices(d.media.reddit, v, info.flairs)?
+
+    let blockers: Vec<str> = []
+    let warnings: Vec<str> = []
+    if a.read_only {
+        blockers.push("This Reddit login is read-only. Reconnect with submit and flair scopes before submitting.")
+    }
+    if queue_is_paused(project, a.id)? {
+        warnings.push("Queue is paused for ${a.id}. Queued posts wait for an approved resume.")
+    }
+    let spec = RedditSubmissionSpec {
+        due_ms: requested_due,
+        rules_binding: reddit_rules_binding(info.community, info.rules_available, info.rules, info.requirements),
+        kind: kind.clone(),
+        title: title.clone(),
+        text: d.text.clone(),
+        link: link.clone(),
+        flair_id: flair_id.clone(),
+        flair_text: flair_text.clone(),
+        nsfw,
+        spoiler,
+        sendreplies,
+    }
+    reddit_evaluate_review(info, spec, mut blockers, mut warnings)
+    let can_submit = blockers.is_empty()
+    let actor_plain = reddit_normalize_actor(info.actor)
+    let who = RedditActorRef { id: info.actor_id.clone(), name: actor_plain, subreddit: info.community.name.clone() }
+    let token = if can_submit {
+        reddit_review_token(issued, p, a, who, spec)
+    } else { "" }
+    let expires_ms = if can_submit { issued + 10 * MINUTE } else { 0 }
+    RedditReview {
+        id,
+        account: a.id.clone(),
+        actor: info.actor.clone(),
+        actor_id: info.actor_id.clone(),
+        subreddit: info.community.display_name_prefixed.clone(),
+        kind,
+        title,
+        text: d.text.clone(),
+        link,
+        flair_id,
+        flair_text,
+        nsfw,
+        spoiler,
+        sendreplies,
+        can_submit,
+        due_ms: requested_due,
+        scheduled_at: if requested_due == 0 { "" } else { stamp(requested_due) },
+        blockers,
+        warnings,
+        community: info.community,
+        rules_available: info.rules_available,
+        rules: info.rules,
+        requirements: info.requirements,
+        flairs_available: info.flairs_available,
+        flairs: info.flairs,
+        review_token: token,
+        expires_ms,
+        notice: "Verify the exact account, subreddit, rules, title, content or link, flair and timing before approving ekg_post_reddit_submit. No post has been sent. Review expires in ten minutes.",
+    }
+}
+
+priv fn reddit_tx_account(tx: sql.Tx, cfg: Settings, project: str, target: str)
+    -> Account needs { sql.Db, std.sys.Fs } fails { Invalid, sql.Error } {
+    let snap = account(cfg, project, target) ?? fail Invalid { reason: "Reddit profile disconnected." }
+    let live = if snap.managed {
+        let conn = tx.query_opt<Connection>(sql"""
+            SELECT * FROM connections WHERE id=$target AND project=$project AND enabled=1
+            """)? ?? fail Invalid { reason: "Reddit profile disconnected." }
+        let secret = if cfg.home.is_empty() { "" } else { read_secret(secret_path(cfg.home, conn.id)) ?? "" }
+        let prof = Account {
+            id: conn.id.clone(),
+            network: conn.network.clone(),
+            project: project.clone(),
+            actor: conn.actor.clone(),
+            channel: conn.channel.clone(),
+            base: conn.base.clone(),
+            version: conn.version.clone(),
+            managed: true,
+            sync_minutes: conn.sync_minutes,
+        }
+        load_credential(mut prof, secret)
+        prof
+    } else {
+        snap.clone()
+    }
+    if tx.scalar<i64>(sql"""
+        SELECT count(*) FROM expired_credentials
+        WHERE project=$project AND account=${live.id} AND binding=${sync_binding(live)}
+        """)? > 0 {
+        live.expired = true
+    }
+    live
+}
+
+priv fn submit_reddit(cfg: Settings, project: str, id: i64, v: std.json.Value, t: i64)
+    -> Post needs { Transport, sql.Db, std.sys.Fs, std.sys.Clock } fails { Invalid, sql.Error } {
+    if !(field(v, "confirm").as_bool() ?? false) {
+        fail Invalid { reason: "Confirm explicit approval of the exact Reddit account, subreddit, title, content, flair and timing with confirm=true." }
+    }
+    let token = get(v, "review_token")
+    let issued = std.num.parse_i64(token.split(".")[0]) ?? 0
+    if issued < 1 || issued > t || t - issued >= 10 * MINUTE {
+        fail Invalid { reason: "Review this Reddit post again. Approval expires after ten minutes." }
+    }
+    let r = review_reddit(cfg, project, id, v, t, issued)?
+    if !r.can_submit {
+        fail Invalid { reason: std.text.join(r.blockers, " ") }
+    }
+    if r.review_token.is_empty() || !key_matches(r.review_token, token) {
+        fail Invalid { reason: "The Reddit account, community rules, content, flair, timing or settings changed since review. Run ekg_post_reddit_review again." }
+    }
+    let requested_due = r.due_ms
+    let sr_name = r.community.name.clone()
+    let actor_plain = reddit_normalize_actor(r.actor)
+    let actor_id = reddit_normalize_actor_id(r.actor_id)
+    if actor_plain.is_empty() || actor_id.is_empty() {
+        fail Invalid { reason: "Verified Reddit account identity is incomplete. Run ekg_post_reddit_review again." }
+    }
+    sql.tx_write({ mut tx =>
+        let commit_t = std.num.max<i64>(t, now())
+        if issued < 1 || issued > commit_t || commit_t - issued >= 10 * MINUTE {
+            fail Invalid { reason: "Review this Reddit post again. Approval expires after ten minutes." }
+        }
+        if requested_due != 0 && (requested_due <= commit_t || requested_due > MAX_TIME) {
+            fail Invalid { reason: "Choose a future time or omit scheduled_at to submit now." }
+        }
+        let final_due = if requested_due == 0 { commit_t } else { requested_due }
+        let p = tx.query_opt<Post>(sql"SELECT * FROM posts WHERE id=$id AND project=$project")?
+            ?? fail Invalid { reason: "Choose an existing Reddit draft." }
+        if !names("draft cancelled failed").contains(p.state) || !p.remote_id.is_empty() {
+            fail Invalid { reason: "This Reddit post is no longer in an approvable draft, cancelled or failed state. Refresh Calendar before trying again." }
+        }
+        if tx.scalar_opt<i64>(sql"SELECT until_ms FROM post_retry_limits WHERE post_id=$id")?.is_some() {
+            fail Invalid { reason: "Cancel this automatic retry to inspect the unconfirmed delivery first." }
+        }
+        let a = reddit_tx_account(tx, cfg, project, p.target)?
+        reddit_oauth_require_publish(a)?
+        if !a.renewable && a.expires_ms > 0 && a.expires_ms <= commit_t {
+            fail Invalid { reason: "This Reddit credential has expired. Reconnect the account." }
+        }
+        let live_sr = reddit_subreddit_channel(a.channel)?
+        if lower(live_sr) != lower(sr_name) {
+            fail Invalid { reason: "Reddit subreddit binding changed during review. Run ekg_post_reddit_review again." }
+        }
+        if (!a.actor.is_empty() && !reddit_actor_matches(a.actor, actor_id, actor_plain)) ||
+           (!a.subject_id.is_empty() && !reddit_id_matches(a.subject_id, actor_id)) ||
+           (!a.subject_handle.is_empty() && !reddit_handle_matches(a.subject_handle, actor_plain)) {
+            fail Invalid { reason: "Connected Reddit account identity changed during review. Run ekg_post_reddit_review again." }
+        }
+        let d = post_copy(p)?
+        d.media.reddit = reddit_clear_approval(d.media.reddit)
+        reddit_validate_post(a, d)?
+        let live_kind = reddit_effective_kind(d.text, d.media)?
+        let live_title = d.media.title.trim()
+        let live_link = d.media.link.trim()
+        let (live_flair_id, live_flair_text, live_nsfw, live_spoiler, live_sendreplies) =
+            reddit_resolve_review_choices(d.media.reddit, v, r.flairs)?
+        let who = RedditActorRef { id: actor_id.clone(), name: actor_plain.clone(), subreddit: sr_name.clone() }
+        let live_spec = RedditSubmissionSpec {
+            due_ms: requested_due,
+            rules_binding: reddit_rules_binding(r.community, r.rules_available, r.rules, r.requirements),
+            kind: live_kind.clone(),
+            title: live_title,
+            text: d.text.clone(),
+            link: live_link,
+            flair_id: live_flair_id.clone(),
+            flair_text: live_flair_text.clone(),
+            nsfw: live_nsfw,
+            spoiler: live_spoiler,
+            sendreplies: live_sendreplies,
+        }
+        let check_token = reddit_review_token(issued, p, a, who, live_spec)
+        if !key_matches(check_token, token) {
+            fail Invalid { reason: "Draft, flair choices or account changed during review. Check the current draft and review again." }
+        }
+        d.media.reddit = .Some(RedditOptions {
+            kind: live_kind,
+            flair_id: live_flair_id,
+            flair_text: live_flair_text,
+            nsfw: live_nsfw,
+            spoiler: live_spoiler,
+            sendreplies: live_sendreplies,
+            approved_actor: actor_plain.clone(),
+            approved_actor_id: actor_id.clone(),
+            approved_subreddit: sr_name.clone(),
+            approved_ms: commit_t,
+        })
+        let cfg_tx = cfg.clone()
+        let updated_accounts: Vec<Account> = []
+        for entry in cfg_tx.accounts {
+            if entry.id == a.id && (entry.project.is_empty() || entry.project == project) {
+                updated_accounts.push(a.clone())
+            } else {
+                updated_accounts.push(entry.clone())
+            }
+        }
+        cfg_tx.accounts = updated_accounts
+        file_preflight(tx, cfg_tx, project, d, true)?
+        check_launch_post(mut tx, cfg_tx, project, id, d, true)?
+        let raw = std.json.encode(d.media)
+        let queued = tx.returning_opt<Post>(sql"""
+            UPDATE posts SET state='queued',attempts=0,media=$raw,note='',next_ms=$final_due,due_ms=$final_due
+            WHERE id=$id AND project=$project
+              AND state IN ('draft','cancelled','failed') AND remote_id=''
+            RETURNING *
+            """)?
+        queued ?? fail Invalid { reason: "This Reddit post changed state before it could be queued. Refresh and review again." }
+    })?
+}
+
+priv fn reddit_rate_limit_wait(res: Reply, json_obj: std.json.Value) -> i64 {
+    let wait: i64 = 0
+    if json_obj.is_object() {
+        let rl = decimal(json_obj, "ratelimit", -1.0)
+        if rl > 0.0 && std.f64.is_finite(rl) {
+            if rl >= 86400.0 { return 86400 }
+            let rounded = rl.to_i64()
+            wait = if rl > rounded.to_f64() { rounded + 1 } else { rounded }
+        }
+    }
+    if res.retry_after > wait { wait = res.retry_after }
+    if res.ratelimit_reset_s > wait { wait = res.ratelimit_reset_s }
+    if wait <= 0 { 60 } else { std.num.clamp<i64>(wait, 1, 86400) }
+}
+
+priv fn reddit_safe_error_tag(raw: str) -> str {
+    let out = ""
+    let s = raw.trim()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 128 && (reddit_is_alnum(b) || b == '_' || b == '-') {
+            out.push_byte(b)
+            if out.len() >= 48 { break }
+        }
+    }
+    out
+}
+
+priv fn reddit_error_code_summary(code: str, subreddit: str) -> str {
+    let clean = lower(code.trim())
+    match clean {
+        "subreddit_noexist" | "bad_sr_name" => "Subreddit r/$subreddit does not exist (SUBREDDIT_NOEXIST)."
+        "subreddit_notallowed" | "forbidden" => "Account is not permitted to submit to r/$subreddit (SUBREDDIT_NOTALLOWED)."
+        "no_selfs" => "r/$subreddit does not allow text (self) submissions (NO_SELFS)."
+        "no_links" => "r/$subreddit does not allow link submissions (NO_LINKS)."
+        "already_sub" => "This link has already been submitted to r/$subreddit (ALREADY_SUB)."
+        "submit_validation_flair_required" | "flair_required" | "submit_validation_flair_text_required" =>
+            "r/$subreddit requires a post flair (FLAIR_REQUIRED)."
+        "submit_validation_title_requirement" => "Title failed r/$subreddit post requirements (SUBMIT_VALIDATION_TITLE_REQUIREMENT)."
+        "submit_validation_body_requirement" => "Body failed r/$subreddit post requirements (SUBMIT_VALIDATION_BODY_REQUIREMENT)."
+        "bad_url" | "domain_banned" | "submit_validation_domain_blacklisted" | "submit_validation_domain_not_whitelisted" =>
+            "Submitted URL was rejected by Reddit or r/$subreddit (${reddit_safe_error_tag(code)})."
+        "too_long" | "submit_validation_min_length" | "submit_validation_max_length" =>
+            "Submission failed Reddit's length limits (${reddit_safe_error_tag(code)})."
+        "bad_captcha" => "Reddit required a CAPTCHA challenge (BAD_CAPTCHA)."
+        "user_required" | "invalid_token" | "oauth_invalid_token" | "invalid_grant" =>
+            "Reddit rejected the authenticated user session (${reddit_safe_error_tag(code)})."
+        _ => {
+            let tag = reddit_safe_error_tag(code)
+            if tag.is_empty() { "Reddit rejected the submission." }
+            else { "Reddit rejected the submission ($tag)." }
+        }
+    }
+}
+
+priv fn reddit_errors_delivery(res: Reply, root: std.json.Value, errs: std.json.Value, subreddit: str) -> Option<Delivery> {
+    if !errs.is_array() { return .None }
+    let err_rows = items(errs)
+    if err_rows.is_empty() { return .None }
+    let codes: Vec<str> = []
+    let has_ratelimit = false
+    let auth_code = ""
+    for row in err_rows {
+        let code = if row.is_array() {
+            get_or_str(items(row).get(0) ?? .Null)
+        } else if row.is_str() {
+            row.as_str() ?? ""
+        } else { "" }
+        let clean = code.trim()
+        let low = lower(clean)
+        if low == "ratelimit" { has_ratelimit = true }
+        if names("user_required invalid_token oauth_invalid_token invalid_grant").contains(low) && auth_code.is_empty() {
+            auth_code = reddit_safe_error_tag(clean)
+        }
+        if !clean.is_empty() && !codes.contains(clean) { codes.push(clean) }
+    }
+    if !auth_code.is_empty() {
+        return .Some(Delivery {
+            state: "failed",
+            note: "Reddit rejected the user session ($auth_code). Reconnect the account.",
+            unauthorized: true,
+        })
+    }
+    if has_ratelimit {
+        let wait = reddit_rate_limit_wait(res, root)
+        return .Some(Delivery {
+            state: "retry",
+            note: "Reddit submission rate limited (RATELIMIT). Waiting ${wait}s before retrying.",
+            backoff_s: wait,
+        })
+    }
+    let primary = codes.get(0) ?? ""
+    .Some(failed(reddit_error_code_summary(primary, subreddit)))
+}
+
+priv fn reddit_submit_receipt(res: Reply, subreddit: str) -> Delivery {
+    if res.status == 401 {
+        return Delivery { state: "failed", note: "Reddit rejected authorization (HTTP 401). Reconnect the account.", unauthorized: true }
+    }
+    if res.status == 403 {
+        return failed("Reddit denied this submission (HTTP 403). Check approved client access, submit/flair scopes and r/$subreddit permissions.")
+    }
+    if res.status == 429 {
+        let wait = reddit_rate_limit_wait(res, .Null)
+        return Delivery { state: "retry", note: "Reddit API rate limit (HTTP 429). Waiting ${wait}s before retrying.", backoff_s: wait }
+    }
+    if res.status == 0 || res.status == 408 || res.status >= 500 {
+        let detail = if res.status == 0 { "transport error ${res.error}" } else { "HTTP ${res.status}" }
+        return Delivery {
+            state: "uncertain",
+            note: "Reddit submission outcome is ambiguous ($detail). Inspect r/$subreddit before reconciling; ekg will not blindly retry.",
+            ambiguous: true,
+        }
+    }
+    if res.status == 400 {
+        let body = std.json.Value.parse(res.body) ?? .Null
+        if body.is_object() {
+            let root = field(body, "json")
+            if root.is_object() {
+                if reddit_errors_delivery(res, root, field(root, "errors"), subreddit) is .Some(d) {
+                    return d
+                }
+            }
+            let top_raw = first(get(body, "error"), get(body, "reason")).trim()
+            let top_low = lower(top_raw)
+            if names("user_required invalid_token oauth_invalid_token invalid_grant").contains(top_low) {
+                let tag = first(reddit_safe_error_tag(top_raw), "USER_REQUIRED")
+                return Delivery { state: "failed", note: "Reddit rejected authorization ($tag). Reconnect the account.", unauthorized: true }
+            }
+            if top_low == "ratelimit" {
+                let wait = reddit_rate_limit_wait(res, body)
+                return Delivery { state: "retry", note: "Reddit submission rate limited (RATELIMIT). Waiting ${wait}s before retrying.", backoff_s: wait }
+            }
+            if !top_raw.is_empty() && !digits(top_raw) {
+                return failed(reddit_error_code_summary(top_raw, subreddit))
+            }
+        }
+        return failed("Reddit rejected the submission (HTTP 400).")
+    }
+    if !accepted(res) {
+        return failed("Reddit rejected the submission (HTTP ${res.status}).")
+    }
+    let body = std.json.Value.parse(res.body) ??
+        return Delivery {
+            state: "uncertain",
+            note: "Reddit returned HTTP ${res.status} with an unreadable body. Inspect r/$subreddit before reconciling; ekg will not blindly retry.",
+            ambiguous: true,
+        }
+    if !body.is_object() {
+        return Delivery {
+            state: "uncertain",
+            note: "Reddit returned HTTP ${res.status} without a JSON object. Inspect r/$subreddit before reconciling; ekg will not blindly retry.",
+            ambiguous: true,
+        }
+    }
+    if field(body, "success").as_bool() == .Some(false) {
+        return failed("Reddit reported success=false without publishing to r/$subreddit.")
+    }
+    let root = field(body, "json")
+    if !root.is_object() {
+        return Delivery {
+            state: "uncertain",
+            note: "Reddit returned HTTP ${res.status} without a json receipt object. Inspect r/$subreddit before reconciling; ekg will not blindly retry.",
+            ambiguous: true,
+        }
+    }
+    let errs = field(root, "errors")
+    if !errs.is_array() {
+        return Delivery {
+            state: "uncertain",
+            note: "Reddit returned HTTP ${res.status} without a valid errors array. Inspect r/$subreddit before reconciling; ekg will not blindly retry.",
+            ambiguous: true,
+        }
+    }
+    if reddit_errors_delivery(res, root, errs, subreddit) is .Some(d) {
+        return d
+    }
+    let data = field(root, "data")
+    let raw_id = first(get(data, "id"), get(data, "name"))
+    let id_part = reddit_thing_id_part(raw_id)
+    if id_part.is_empty() {
+        return Delivery {
+            state: "uncertain",
+            note: "Reddit returned HTTP ${res.status} with no errors and no post ID (silent failure). Inspect r/$subreddit before reconciling; ekg will not blindly retry.",
+            ambiguous: true,
+        }
+    }
+    let fullname = "t3_$id_part"
+    let raw_url = get(data, "url").trim()
+    let canonical = if reddit_official_post_url(raw_url) { raw_url } else { reddit_post_url(subreddit, id_part) }
+    let d = sent(fullname, canonical)
+    d.remote_channel = subreddit.clone()
+    d
+}
+
+priv fn get_or_str(v: std.json.Value) -> str {
+    v.as_str() ?? ""
+}
+
+priv fn publish_reddit(cfg: Settings, a: Account, p: Post, batch: MediaBatch)
+    -> Delivery needs { Transport } {
+    if cfg.demo { return Delivery { state: "simulated", note: "Demo · nothing sent" } }
+    reddit_oauth_require_publish(a) catch { Invalid { reason } => return failed(reason) }
+    if !p.remote_id.is_empty() {
+        return uncertain("Unexpected Reddit submission state. Inspect the subreddit before reconciling.", p.remote_id)
+    }
+    let m = batch.media
+    if !reddit_submission_approved(a, m.reddit) {
+        if m.reddit.is_none() { return failed(REDDIT_REVIEW.clone()) }
+        return failed("Reddit account or subreddit changed after approval. Review and approve this post again with ekg_post_reddit_review.")
+    }
+    let opts = m.reddit.clone() ?? return failed(REDDIT_REVIEW.clone())
+    let sr = reddit_subreddit_channel(a.channel) catch { Invalid { reason } => return failed(reason) }
+    let draft = Draft { targets: [a.id.clone()], text: p.body.clone(), media: m.clone(), draft: false }
+    reddit_validate_post(a, draft) catch { Invalid { reason } => return failed(reason) }
+    let kind = reddit_effective_kind(p.body, m) catch { Invalid { reason } => return failed(reason) }
+
+    // Pre-submit identity verification: confirm the active token still belongs to the reviewed actor.
+    let headers = reddit_headers(a, opts.approved_actor) catch { Invalid { reason } => return failed(reason) }
+    let me_res = Transport.send(Outgoing {
+        address: "${reddit_api_root(a)}/api/v1/me?raw_json=1",
+        headers: headers.clone(),
+        timeout_ms: 10000,
+    })
+    if !accepted(me_res) {
+        if me_res.status == 401 {
+            return Delivery { state: "failed", note: "Reddit rejected authorization before submit (HTTP 401). Reconnect the account.", unauthorized: true }
+        }
+        if me_res.status == 429 {
+            let wait = reddit_rate_limit_wait(me_res, .Null)
+            return Delivery { state: "retry", note: "Reddit rate limited identity check before submit (HTTP 429).", backoff_s: wait }
+        }
+        // Safe to retry on transient error BEFORE /api/submit is sent.
+        let rejected = rejection(me_res, true)
+        rejected.ambiguous = false
+        return rejected
+    }
+    let (me_id, me_name) = reddit_parse_me(response_data(me_res)) catch {
+        Invalid { reason } => return failed(reason)
+    }
+    if !reddit_id_matches(opts.approved_actor_id, me_id) ||
+       !reddit_handle_matches(opts.approved_actor, me_name) ||
+       (!a.actor.is_empty() && !reddit_actor_matches(a.actor, me_id, me_name)) ||
+       (!a.subject_id.is_empty() && !reddit_id_matches(a.subject_id, me_id)) ||
+       (!a.subject_handle.is_empty() && !reddit_handle_matches(a.subject_handle, me_name)) {
+        return failed("Connected Reddit account (u/$me_name, t2_$me_id) differs from the approved identity (u/${opts.approved_actor}, t2_${opts.approved_actor_id}). No post was submitted.")
+    }
+
+    let submit_headers = reddit_headers(a, me_name) catch { Invalid { reason } => return failed(reason) }
+    let fields: Vec<(str, str)> = [
+        ("api_type", "json"),
+        ("sr", sr.clone()),
+        ("kind", kind.clone()),
+        ("title", m.title.trim()),
+        ("nsfw", if opts.nsfw { "true" } else { "false" }),
+        ("spoiler", if opts.spoiler { "true" } else { "false" }),
+        ("sendreplies", if opts.sendreplies { "true" } else { "false" }),
+        ("resubmit", "false"),
+        ("validate_on_submit", "true"),
+    ]
+    if kind == "self" {
+        fields.push(("text", p.body.clone()))
+    } else {
+        fields.push(("url", m.link.trim()))
+    }
+    if !opts.flair_id.is_empty() {
+        fields.push(("flair_id", opts.flair_id.clone()))
+    }
+    if !opts.flair_text.is_empty() {
+        fields.push(("flair_text", opts.flair_text.clone()))
+    }
+    let req = form_post("${reddit_api_root(a)}/api/submit", submit_headers, fields)
+    req.timeout_ms = 30000
+    reddit_submit_receipt(Transport.send(req), sr)
+}
+
+priv fn reddit_integration() -> Integration {
+    Integration {
+        network: "reddit",
+        capabilities: ["publish"],
+        fields: [],
+        credential: "Opt-in for approved Reddit API clients only (Responsible Builder Policy). Browser OAuth or manual OAuth grant with approved_client: true. Read uses identity, mysubreddits and read; submitting adds submit and flair.",
+        documentation: REDDIT_API_DOCS.clone(),
+        setup: "Disabled by default without approved Reddit API access. Opt in with --version approved only when you hold your own Reddit-approved OAuth client (no scraping or shared credentials). Authorize your own account, list permitted communities with ekg_reddit_communities, bind one community with ekg_reddit_bind, inspect local rules and flairs with ekg_reddit_community, save a text or link draft, and approve the exact account, subreddit, title, content and flair with ekg_post_reddit_review and ekg_post_reddit_submit. No automated engagement or mass posting.",
+    }
+}
