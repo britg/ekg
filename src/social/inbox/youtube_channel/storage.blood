@@ -1,0 +1,356 @@
+namespace ekg
+
+// Persistence, explicit owner consent, verified-channel binding, quota-aware
+// checkpoint helpers and crash recovery for YouTube channel & held-comment
+// discovery.
+
+priv fn yt_channel_require_owner(scope: ToolScope, action_label: str) fails { Invalid } {
+    if scope.read_only {
+        fail Invalid { reason: "$action_label requires owner access." }
+    }
+}
+
+priv fn yt_channel_retention_days(retention_days: i64) -> i64 {
+    std.num.min<i64>(retention_days, 30)
+}
+
+priv fn yt_channel_retention_cutoff(t: i64, retention_days: i64) -> i64 {
+    t - DAY * yt_channel_retention_days(retention_days)
+}
+
+priv fn yt_channel_required_scopes(include_held: bool) -> Vec<str> {
+    if include_held {
+        ["https://www.googleapis.com/auth/youtube.force-ssl"]
+    } else {
+        ["https://www.googleapis.com/auth/youtube.readonly", "https://www.googleapis.com/auth/youtube.force-ssl"]
+    }
+}
+
+priv fn yt_channel_valid_uc_id(id: str) -> bool {
+    id.starts_with("UC") && id.len() >= 3 && youtube_valid_channel_id(id)
+}
+
+priv fn yt_channel_account_binding(project: str, a: Account) -> str {
+    let mg = if a.managed { "1" } else { "0" }
+    let ro = if a.read_only { "1" } else { "0" }
+    let raw_actor = a.actor.trim()
+    let actor_norm = if raw_actor.starts_with("@") { lower(raw_actor) } else { raw_actor }
+    content_digest(launch_tuple([
+        "yt-channel-bind-v1",
+        project.clone(),
+        a.id.clone(),
+        a.network.clone(),
+        actor_norm,
+        a.channel.clone(),
+        youtube_data_root(a),
+        a.subject_id.clone(),
+        mg,
+        ro,
+    ]))
+}
+
+priv fn yt_channel_cred_digest(a: Account) -> str {
+    inbox_cred_digest(a)
+}
+
+priv fn yt_channel_binding_changed(project: str, a: Account, row: YtChannelSyncRow) -> bool {
+    row.account_binding.is_empty() || !std.crypto.ct_eq(row.account_binding, yt_channel_account_binding(project, a))
+}
+
+priv fn yt_channel_pinned_conflict(a: Account, row: YtChannelSyncRow) -> bool {
+    if row.verified_channel_id.is_empty() { return false }
+    if !a.subject_id.is_empty() && a.subject_id != row.verified_channel_id { return true }
+    let actor = a.actor.trim()
+    if !actor.is_empty() && !actor.starts_with("@") && actor != row.verified_channel_id { return true }
+    false
+}
+
+priv fn yt_channel_decode_reply_queue(raw: str) -> Vec<YtReplyExpandEntry> {
+    std.json.decode<Vec<YtReplyExpandEntry>>(raw) ?? []
+}
+
+priv fn yt_channel_encode_reply_queue(queue: Vec<YtReplyExpandEntry>) -> str {
+    std.json.encode(queue)
+}
+
+priv fn yt_channel_row_resumable(row: YtChannelSyncRow) -> (bool, bool, i64) {
+    let pub_more = !row.pub_cursor.is_empty()
+    let held_more = row.include_held != 0 && !row.held_cursor.is_empty()
+    let pending_replies = yt_channel_decode_reply_queue(row.reply_queue).len().to_i64()
+    (pub_more, held_more, pending_replies)
+}
+
+priv fn yt_channel_active_sync_in_tx(tx: sql.Tx, project: str, account_id: str, t: i64) -> bool
+    needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"""
+        SELECT count(*) FROM youtube_channel_sync
+        WHERE project=$project AND account=$account_id
+          AND claim_token<>'' AND claim_until_ms>$t
+        """)? > 0
+}
+
+priv fn yt_channel_sync_account_count_in_tx(tx: sql.Tx, project: str, account_id: str) -> i64
+    needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"""
+        SELECT count(*) FROM youtube_channel_sync
+        WHERE project=$project AND account=$account_id
+        """)?
+}
+
+priv fn clear_yt_channel_cursors(tx: sql.Tx, account_id: str, project: str, t: i64)
+    needs { sql.Db } fails { sql.Error } {
+    let scope = sql"account=$account_id AND ($project='' OR project=$project)"
+    let _ = tx.exec(sql"""
+        UPDATE youtube_channel_sync SET
+            pub_cursor='', pub_seen_cursors='[]', pub_pending_head_id='', pub_pending_head_created_ms=0,
+            held_cursor='', held_seen_cursors='[]', held_pending_head_id='', held_pending_head_created_ms=0,
+            reply_queue='[]', quota_exhausted_until_ms=0,
+            claim_token='', claim_until_ms=0, updated_ms=$t
+        WHERE $scope
+        """)?
+}
+
+priv fn disable_yt_channel_for_account(tx: sql.Tx, project: str, account_id: str, t: i64)
+    needs { sql.Db } fails { sql.Error } {
+    let scope = sql"account=$account_id AND ($project='' OR project=$project)"
+    let _ = tx.exec(sql"""
+        UPDATE youtube_channel_sync SET
+            opted_in=0,
+            pub_cursor='', pub_seen_cursors='[]', pub_pending_head_id='', pub_pending_head_created_ms=0,
+            held_cursor='', held_seen_cursors='[]', held_pending_head_id='', held_pending_head_created_ms=0,
+            reply_queue='[]', claim_token='', claim_until_ms=0, updated_ms=$t
+        WHERE $scope
+        """)?
+}
+
+priv fn erase_yt_channel_sync_in_tx(tx: sql.Tx, project: str, account_id: str)
+    needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM youtube_channel_sync WHERE project=$project AND account=$account_id")?
+    let _ = tx.exec(sql"DELETE FROM youtube_channel_purge_runs WHERE project=$project AND account=$account_id")?
+}
+
+priv fn recover_yt_channel_syncs() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx =>
+        let _ = tx.exec(sql"""
+            UPDATE youtube_channel_sync SET
+                claim_token='', claim_until_ms=0,
+                last_warning=CASE
+                    WHEN pub_cursor<>'' OR held_cursor<>'' OR reply_queue<>'[]'
+                        THEN 'Interrupted mid-sync; saved YouTube channel checkpoints can resume on the next refresh.'
+                    ELSE last_warning
+                END
+            WHERE claim_token<>''
+            """)?
+    })?
+}
+
+priv fn yt_channel_save_row(tx: sql.Tx, row: YtChannelSyncRow) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        INSERT INTO youtube_channel_sync(
+            project, account, opted_in, opted_in_ms, include_held,
+            account_binding, cred_digest, verified_channel_id, verified_handle, identity_mismatch,
+            pub_cursor, pub_seen_cursors, pub_head_id, pub_head_created_ms,
+            pub_pending_head_id, pub_pending_head_created_ms, pub_walk_backfill, pub_live_since_ms,
+            held_cursor, held_seen_cursors, held_head_id, held_head_created_ms,
+            held_pending_head_id, held_pending_head_created_ms,
+            reply_queue, quota_used_total, quota_exhausted_until_ms,
+            checked_ms, success_ms, last_status, last_error, last_warning,
+            claim_token, claim_until_ms, updated_ms
+        ) VALUES(
+            ${row.project}, ${row.account}, ${row.opted_in}, ${row.opted_in_ms}, ${row.include_held},
+            ${row.account_binding}, ${row.cred_digest}, ${row.verified_channel_id}, ${row.verified_handle}, ${row.identity_mismatch},
+            ${row.pub_cursor}, ${row.pub_seen_cursors}, ${row.pub_head_id}, ${row.pub_head_created_ms},
+            ${row.pub_pending_head_id}, ${row.pub_pending_head_created_ms}, ${row.pub_walk_backfill}, ${row.pub_live_since_ms},
+            ${row.held_cursor}, ${row.held_seen_cursors}, ${row.held_head_id}, ${row.held_head_created_ms},
+            ${row.held_pending_head_id}, ${row.held_pending_head_created_ms},
+            ${row.reply_queue}, ${row.quota_used_total}, ${row.quota_exhausted_until_ms},
+            ${row.checked_ms}, ${row.success_ms}, ${row.last_status}, ${row.last_error}, ${row.last_warning},
+            ${row.claim_token}, ${row.claim_until_ms}, ${row.updated_ms}
+        )
+        ON CONFLICT(project, account) DO UPDATE SET
+            opted_in=excluded.opted_in, opted_in_ms=excluded.opted_in_ms, include_held=excluded.include_held,
+            account_binding=excluded.account_binding, cred_digest=excluded.cred_digest,
+            verified_channel_id=excluded.verified_channel_id, verified_handle=excluded.verified_handle,
+            identity_mismatch=excluded.identity_mismatch,
+            pub_cursor=excluded.pub_cursor, pub_seen_cursors=excluded.pub_seen_cursors,
+            pub_head_id=excluded.pub_head_id, pub_head_created_ms=excluded.pub_head_created_ms,
+            pub_pending_head_id=excluded.pub_pending_head_id, pub_pending_head_created_ms=excluded.pub_pending_head_created_ms,
+            pub_walk_backfill=excluded.pub_walk_backfill, pub_live_since_ms=excluded.pub_live_since_ms,
+            held_cursor=excluded.held_cursor, held_seen_cursors=excluded.held_seen_cursors,
+            held_head_id=excluded.held_head_id, held_head_created_ms=excluded.held_head_created_ms,
+            held_pending_head_id=excluded.held_pending_head_id, held_pending_head_created_ms=excluded.held_pending_head_created_ms,
+            reply_queue=excluded.reply_queue, quota_used_total=excluded.quota_used_total,
+            quota_exhausted_until_ms=excluded.quota_exhausted_until_ms,
+            checked_ms=excluded.checked_ms, success_ms=excluded.success_ms,
+            last_status=excluded.last_status, last_error=excluded.last_error, last_warning=excluded.last_warning,
+            claim_token=excluded.claim_token, claim_until_ms=excluded.claim_until_ms, updated_ms=excluded.updated_ms
+        """)?
+}
+
+priv fn yt_channel_access(
+    cfg: Settings,
+    project: str,
+    v: std.json.Value,
+    t: i64,
+    scope: ToolScope,
+) -> YtChannelAccessResult needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    yt_channel_require_owner(scope, "Changing YouTube channel comment sync opt-in")?
+    if cfg.demo { fail Invalid { reason: "YouTube channel comment discovery is disabled in the demo." } }
+    if !(field(v, "confirm").as_bool() is .Some(true)) {
+        fail Invalid { reason: "Explicit owner confirmation (confirm=true) is required to change YouTube channel comment sync access." }
+    }
+    let account_id = get(v, "account").trim()
+    if !slug(account_id) { fail Invalid { reason: "Choose a connected YouTube account slug in this project." } }
+    let action = lower(get(v, "action").trim())
+    if action != "enable" && action != "disable" {
+        fail Invalid { reason: "Choose action enable or disable." }
+    }
+    let retention = yt_channel_retention_days(cfg.retention)
+    let ready = connected(cfg, project)?
+    let existing = sql"""
+        SELECT * FROM youtube_channel_sync WHERE project=$project AND account=$account_id
+        """.query_opt<YtChannelSyncRow>()?
+
+    if action == "disable" {
+        let acct = account(ready, project, account_id)
+        if acct.is_none() && existing.is_none() {
+            fail Invalid { reason: "Unknown account '$account_id' in project '$project'." }
+        }
+        if acct is .Some(a) && a.network != "youtube" {
+            fail Invalid { reason: "YouTube channel comment discovery applies only to youtube accounts." }
+        }
+        let row = sql.tx_write({ mut tx =>
+            disable_yt_channel_for_account(tx, project, account_id, t)?
+            tx.query_opt<YtChannelSyncRow>(sql"""
+                SELECT * FROM youtube_channel_sync WHERE project=$project AND account=$account_id
+                """)?
+        })?
+        let actor = if acct is .Some(a) { a.actor.clone() } else { "" }
+        let pinned_id = if row is .Some(r) { r.verified_channel_id.clone() } else { "" }
+        let handle = if row is .Some(r) { r.verified_handle.clone() } else { "" }
+        let mismatch = if row is .Some(r) { r.identity_mismatch != 0 } else { false }
+        return YtChannelAccessResult {
+            project: project.clone(),
+            account: account_id.clone(),
+            network: "youtube",
+            actor,
+            opted_in: false,
+            include_held: false,
+            opted_in_ms: 0,
+            opted_in_at: "",
+            verified_channel_pinned: !pinned_id.is_empty(),
+            verified_channel_id: pinned_id,
+            verified_handle: handle,
+            identity_mismatch: mismatch,
+            required_scopes: yt_channel_required_scopes(false),
+            retention_days: retention,
+            note: "YouTube channel comment discovery is disabled for '$account_id' and active sync checkpoints were cleared. Cached comments remain subject to $retention-day retention until erased.",
+            next_step: "Run ekg youtube channel-purge-preview --account $account_id (or ekg_youtube_channel_purge_preview) to preview and erase local channel/held comment state.",
+        }
+    }
+
+    let a = account(ready, project, account_id) ?? fail Invalid { reason: "Connect the YouTube channel owner account first before opting in." }
+    if a.network != "youtube" {
+        fail Invalid { reason: "YouTube channel comment discovery requires a youtube account." }
+    }
+    if a.channel == "api-key" {
+        fail Invalid { reason: "YouTube channel and held-comment discovery requires OAuth 2.0 (youtube.force-ssl for held comments). API keys cannot verify channel ownership or read held comments." }
+    }
+    if a.expired {
+        fail Invalid { reason: reconnect_hint(a) }
+    }
+    if a.secret.is_empty() {
+        fail Invalid { reason: "Authorize this YouTube channel with OAuth 2.0 before opting into channel comment discovery." }
+    }
+    let want_held = match field(v, "include_held").as_bool() {
+        .Some(b) => b
+        .None => !a.read_only
+    }
+    if want_held && a.read_only {
+        fail Invalid { reason: "Held-for-review discovery requires an owner OAuth grant with https://www.googleapis.com/auth/youtube.force-ssl. Reconnect with full YouTube access or set include_held=false for published channel comments only." }
+    }
+    let binding = yt_channel_account_binding(project, a)
+    let cred = yt_channel_cred_digest(a)
+    let include_held_val: i64 = if want_held { 1 } else { 0 }
+
+    let saved = sql.tx_write({ mut tx =>
+        require_google_connection(tx, project, a, t)?
+        let cur = tx.query_opt<YtChannelSyncRow>(sql"""
+            SELECT * FROM youtube_channel_sync WHERE project=$project AND account=$account_id
+            """)?
+        if cur is .Some(prev) {
+            if !prev.claim_token.is_empty() && prev.claim_until_ms > t {
+                fail Invalid { reason: "A YouTube channel comment sync is currently running for '$account_id'. Wait for it to finish." }
+            }
+            if yt_channel_pinned_conflict(a, prev) {
+                fail Invalid { reason: "This account is pinned to a different verified YouTube channel (${prev.verified_channel_id}). Erase local channel data with youtube_channel_purge before switching channels." }
+            }
+            let next_mismatch: i64 = if prev.verified_channel_id.is_empty() { 0 } else { prev.identity_mismatch }
+            let bind_changed = yt_channel_binding_changed(project, a, prev)
+            let updated = prev.clone()
+            updated.opted_in = 1
+            updated.opted_in_ms = t
+            updated.include_held = include_held_val
+            updated.account_binding = binding.clone()
+            updated.cred_digest = cred.clone()
+            updated.identity_mismatch = next_mismatch
+            updated.last_error = ""
+            updated.last_warning = ""
+            updated.updated_ms = t
+            if bind_changed || !want_held {
+                updated.held_cursor = ""
+                updated.held_seen_cursors = "[]"
+                updated.held_pending_head_id = ""
+                updated.held_pending_head_created_ms = 0
+            }
+            if bind_changed {
+                updated.pub_cursor = ""
+                updated.pub_seen_cursors = "[]"
+                updated.pub_pending_head_id = ""
+                updated.pub_pending_head_created_ms = 0
+                updated.reply_queue = "[]"
+                updated.quota_exhausted_until_ms = 0
+            }
+            yt_channel_save_row(tx, updated)?
+        } else {
+            let fresh = YtChannelSyncRow {
+                project: project.clone(),
+                account: account_id.clone(),
+                opted_in: 1,
+                opted_in_ms: t,
+                include_held: include_held_val,
+                account_binding: binding.clone(),
+                cred_digest: cred.clone(),
+                updated_ms: t,
+            }
+            yt_channel_save_row(tx, fresh)?
+        }
+        tx.query_one<YtChannelSyncRow>(sql"""
+            SELECT * FROM youtube_channel_sync WHERE project=$project AND account=$account_id
+            """)?
+    })?
+
+    let scope_note = if want_held {
+        "Requires OAuth 2.0 with https://www.googleapis.com/auth/youtube.force-ssl (heldForReview includes suspected spam; likelySpam is deprecated). Held comments stay owner-only and excluded from public reply suggestions, replies, signals and reader tools."
+    } else {
+        "Published channel comments only (held-for-review discovery off). Re-enable with include_held=true and youtube.force-ssl to inspect held comments."
+    }
+    YtChannelAccessResult {
+        project: project.clone(),
+        account: account_id.clone(),
+        network: "youtube",
+        actor: a.actor.clone(),
+        opted_in: true,
+        include_held: want_held,
+        opted_in_ms: saved.opted_in_ms,
+        opted_in_at: stamp(saved.opted_in_ms),
+        verified_channel_pinned: !saved.verified_channel_id.is_empty(),
+        verified_channel_id: saved.verified_channel_id.clone(),
+        verified_handle: saved.verified_handle.clone(),
+        identity_mismatch: saved.identity_mismatch != 0,
+        required_scopes: yt_channel_required_scopes(want_held),
+        retention_days: retention,
+        note: "YouTube channel comment discovery is enabled for '$account_id' (owner-only, read-only discovery, no moderation changes). $scope_note Comments expire after $retention days.",
+        next_step: "Run ekg youtube channel-sync --account $account_id (or ekg_youtube_channel_sync) to import bounded channel pages.",
+    }
+}

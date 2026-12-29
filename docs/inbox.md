@@ -144,6 +144,24 @@ To approve the deletion, set `TOKEN` to the returned `review_token` and run the 
 ekg inbox purge --project shop --account studio --review-token "$TOKEN" --confirm
 ```
 
+## Read owned YouTube channel and held comments
+
+Channel owners can explicitly opt an OAuth-connected YouTube channel into bounded, quota-aware channel comment discovery across videos outside ekg and comments held for review. API keys are not supported.
+
+- **Required scopes**: `https://www.googleapis.com/auth/youtube.force-ssl` for held-for-review discovery (YouTube's `commentThreads.list` `heldForReview` includes suspected spam; `likelySpam` is deprecated). Read-only OAuth grants can opt into published channel comments only (`--include-held false`).
+- **Privacy and separation**: Held comments stay owner-only (denied to reader keys), never emit conversation signals or inbox alerts, and are excluded from active inbox views, public replies and suggested reply drafts. Moderation status changes are not supported here.
+- **Deduplication and checkpoints**: Uses `commentThreads.list` (`allThreadsRelatedToChannelId`, `order=time`) and `comments.list` (`parentId` reply expansion), carrying video, thread, reply and per-comment `moderation_state` without duplicating comments already imported for a tracked post. Interrupted pagination and quota exhaustion preserve checkpoints for later resume.
+- **Retention and deletion**: Imported YouTube comments expire after at most 30 days (or the collector's shorter retention window). Disable channel sync and erase cached channel/held comments locally with `ekg youtube channel-purge-preview` and `ekg youtube channel-purge`, or erase all data for a disconnected profile with `ekg inbox purge` or `ekg secret revoke`.
+
+```sh
+ekg youtube channel-access --project shop --account studio --action enable --confirm
+ekg youtube channel-sync --project shop --account studio --pages 4 --quota-budget 10
+ekg youtube channel-comments --project shop --account studio --moderation-state held_for_review
+ekg youtube channel-access --project shop --account studio --action disable --confirm
+ekg youtube channel-purge-preview --project shop --account studio
+ekg youtube channel-purge --project shop --account studio --review-token "$TOKEN" --confirm
+```
+
 ## Related guides
 
 - [Connect social accounts](accounts.md)
