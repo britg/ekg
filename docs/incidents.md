@@ -135,6 +135,8 @@ ekg alerts history --project shop --account ops --topic launches
 
 Reopening a launch cancels a pending summary. When the remaining work finishes, ekg queues a fresh summary. Delivery and launch webhooks include local destination names, `outcome` and `receipt_state`. Use `tool` with `arguments` on the read-only MCP connection to inspect a receipt, thread or launch.
 
+A launch webhook points to `ekg_launch_receipt`. Run `ekg launch receipt --project shop --id 12 --read-only` with the launch ID from the message. A receipt reports the current outcome and counts without exposing post copy, destination URLs or approval tokens. If a retry has reopened the launch, wait for the next completion notice. Only an owner can use `ekg_launch_get` to review the copy and schedule.
+
 Social webhooks include `topic`, `event`, `project`, `subject` (the source account or launch campaign), `created_ms`, `tool` and `url`. Depending on the topic they include local post, thread or inbox IDs, a count or an expiry time. Configure `EKG_ORIGIN` to include links. Post copy, reply text, author names, provider responses and credentials stay out of these notifications. Incident webhooks keep their existing `event` and `incident` fields.
 
 Inspect `ekg alerts history` for failed or uncertain deliveries. Webhooks receive a stable `Idempotency-Key` on retry. Check the destination before retrying a post when the outcome is uncertain.
