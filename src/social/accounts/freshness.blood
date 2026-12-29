@@ -59,13 +59,6 @@ priv struct AccountFreshness {
 }
 
 @derive(sql.Row)
-priv struct SocialSignalLatest {
-    account: str,
-    last_ms: i64,
-    metric_count: i64,
-}
-
-@derive(sql.Row)
 priv struct PendingSendRow {
     post_id: i64,
     account: str,
@@ -74,6 +67,8 @@ priv struct PendingSendRow {
     campaign: str,
     launch_id: i64,
     remote_id: str,
+    bound_network: str,
+    bound_key: str,
 }
 
 @derive(sql.Row)
@@ -81,34 +76,51 @@ priv struct UpcomingLaunchRow {
     launch_id: i64,
     campaign: str,
     account: str,
+    network: str,
+    account_binding: str,
     pending_posts: i64,
     draft_posts: i64,
     next_due_ms: i64,
 }
 
+priv fn effective_worker_project(cfg: Settings) -> str {
+    if !cfg.worker_project.is_empty() { cfg.worker_project.clone() } else { cfg.project.clone() }
+}
+
+priv fn auto_sync_eligible(cfg: Settings, project: str, a: Account) -> bool {
+    if cfg.demo || a.sync_minutes <= 0 || !sync_capable(a) { return false }
+    a.managed || first(a.project, effective_worker_project(cfg)) == project
+}
+
 priv fn with_collector_pause(cfg: Settings) -> Settings needs { sql.Db, std.sys.Fs } fails { sql.Error } {
-    if cfg.demo || cfg.jobs_paused || cfg.restore_hold || !cfg.instance.is_empty() { return cfg.clone() }
+    if cfg.demo || !cfg.instance.is_empty() { return cfg.clone() }
     if !collector_lock_held(cfg) { return cfg.clone() }
-    if collector_run()? is .Some(r) && r.paused == 1 && r.stop_requested == 0 {
+    if collector_run()? is .Some(r) && r.stop_requested == 0 {
         let active = cfg.clone()
-        active.jobs_paused = true
+        if r.paused == 1 && !active.restore_hold { active.jobs_paused = true }
+        if !r.project.is_empty() { active.worker_project = r.project.clone() }
         return active
     }
     cfg.clone()
 }
 
 priv fn sync_cooldown_ms(a: Account, t: i64) -> (i64, bool, bool) {
+    let own_deadline: i64 = 0
+    let own_active = false
+    let capped = false
     if a.sync.status == 429 {
-        let capped = a.network == "x" && a.sync.error.contains("monthly API read cap")
-        let deadline = if a.sync.manual_after_ms is .Some(m) { m } else { a.sync.next_ms }
-        return (deadline, deadline > t, capped)
-    }
-    if a.sync.status != -1 && a.sync.status != 200 {
+        capped = a.network == "x" && a.sync.error.contains("monthly API read cap")
+        own_deadline = if a.sync.manual_after_ms is .Some(m) { m } else { a.sync.next_ms }
+        own_active = own_deadline > t
+    } else if a.sync.status != -1 && a.sync.status != 200 {
         if a.sync.manual_after_ms is .Some(m) && m > 0 {
-            return (m, m > t, false)
+            own_deadline = m
+            own_active = m > t
         }
     }
-    (0, false, false)
+    let shared_active = a.hold_until_ms > t
+    let deadline = if shared_active { std.num.max<i64>(own_deadline, a.hold_until_ms) } else { own_deadline }
+    (deadline, own_active || shared_active, capped)
 }
 
 priv fn post_held_by_pause(state: str, remote_id: str) -> bool {
@@ -133,6 +145,8 @@ priv fn freshness_auto_label(f: AccountFreshness) -> str {
         "paused (EKG_PAUSE_JOBS)"
     } else if f.pause_reason == "manual_only" {
         "disabled (manual-only)"
+    } else if f.pause_reason == "not_scheduled_here" {
+        "disabled (manual in this project)"
     } else {
         "none"
     }
@@ -182,40 +196,46 @@ priv fn freshness_alert_line(f: AccountFreshness) -> str {
     "${f.account} · ${f.summary}"
 }
 
-priv fn build_account_freshness(cfg: Settings, a: Account, t: i64, signal_last_ms: i64, metric_count: i64,
+priv fn build_account_freshness(cfg: Settings, project: str, a: Account, t: i64,
     sends: Vec<PendingSendRow>, launches_for: Vec<UpcomingLaunchRow>, pause: Option<QueuePause>) -> AccountFreshness {
     let info = account_info(a)
     let end = grant_deadline(a)
-    let auth_blocked = info.token_state == "missing" || info.token_state == "expired" ||
-        info.token_state == "unauthorized" || (end > 0 && end <= t) || (!a.analytics && a.sync_minutes > 0)
-    let auto_enabled = a.sync_minutes > 0
-    let pause_reason = if cfg.restore_hold { "restore_hold" }
+    let missing_analytics = !a.analytics && a.sync_minutes > 0
+    let cred_blocked = info.token_state == "missing" || info.token_state == "expired" ||
+        info.token_state == "unauthorized" || (end > 0 && end <= t)
+    let auth_blocked = cred_blocked || missing_analytics
+    let worker_matches = a.managed || first(a.project, effective_worker_project(cfg)) == project
+    let auto_eligible = !cfg.demo && a.sync_minutes > 0 && worker_matches && sync_capable(a)
+    let pause_reason = if a.sync_minutes <= 0 { "manual_only" }
+        else if !worker_matches { "not_scheduled_here" }
+        else if cfg.restore_hold { "restore_hold" }
         else if cfg.jobs_paused { "jobs_paused" }
-        else if !auto_enabled { "manual_only" }
         else { "" }
     let auto_refresh_paused = !pause_reason.is_empty()
-    let auto_running = auto_enabled && !cfg.restore_hold && !cfg.jobs_paused
+    let auto_running = auto_eligible && !cfg.restore_hold && !cfg.jobs_paused
     let syncing = a.sync.status == -1 && a.sync.next_ms > t
     let interrupted = a.sync.status == -1 && a.sync.next_ms <= t && a.sync.checked_ms > 0
     let (cooldown_ms, provider_cooldown, usage_capped) = sync_cooldown_ms(a, t)
     let last_error = if interrupted { "Previous refresh did not finish." } else { info.sync_error.clone() }
     let failed_attempt = (!last_error.is_empty() || interrupted) && !auth_blocked
-    let last_good_val = std.num.max<i64>(a.sync.success_ms, signal_last_ms)
+    let last_good_val = a.sync.success_ms
     let last_good_ms = positive_time(last_good_val)
     let last_good_at = if last_good_val > 0 { stamp(last_good_val) } else { "" }
-    let last_good_metrics = if signal_last_ms > 0 && signal_last_ms >= a.sync.success_ms { metric_count } else { 0 }
+    let last_good_metrics = if last_good_val > 0 { a.sync.last_good_metrics } else { 0 }
     let last_attempt_ms = positive_time(a.sync.checked_ms)
     let last_attempt_at = if a.sync.checked_ms > 0 { stamp(a.sync.checked_ms) } else { "" }
-    let interval_ms = a.sync_minutes * MINUTE
+    let expected_interval = if auto_eligible { a.sync_minutes } else { 0 }
+    let interval_ms = expected_interval * MINUTE
     let grace_ms = if interval_ms > 0 { std.num.clamp<i64>(interval_ms / 4, 30 * 1000, 5 * MINUTE) } else { 0 }
     let overdue = auto_running && last_good_val > 0 && t > last_good_val + interval_ms + grace_ms
 
-    let state = if !info.can_sync && !(!a.analytics && a.sync_minutes > 0) { "unsupported" }
+    let state = if !info.can_sync && !missing_analytics { "unsupported" }
         else if auth_blocked { "auth_required" }
         else if syncing { "syncing" }
-        else if a.sync.status == 429 { "rate_limited" }
+        else if a.sync.status == 429 || (provider_cooldown && (a.hold_status == 429 || !failed_attempt)) { "rate_limited" }
         else if failed_attempt { "failed" }
-        else if auto_refresh_paused { if cfg.restore_hold || cfg.jobs_paused { "paused" } else { "manual_only" } }
+        else if !auto_eligible { "manual_only" }
+        else if auto_refresh_paused { "paused" }
         else if overdue { "stalled" }
         else if last_good_val == 0 { "waiting" }
         else { "fresh" }
@@ -236,9 +256,9 @@ priv fn build_account_freshness(cfg: Settings, a: Account, t: i64, signal_last_m
     let next_auto_refresh_ms: Option<i64> = if state == "unsupported" || state == "auth_required" || !auto_running {
         .None
     } else if a.sync.next_ms > 0 {
-        .Some(a.sync.next_ms)
+        .Some(if provider_cooldown { std.num.max<i64>(a.sync.next_ms, cooldown_ms) } else { a.sync.next_ms })
     } else {
-        .Some(t)
+        .Some(if provider_cooldown { std.num.max<i64>(t, cooldown_ms) } else { t })
     }
     let next_auto_refresh_at = if next_auto_refresh_ms is .Some(ms) { stamp(ms) } else { "" }
 
@@ -291,7 +311,7 @@ priv fn build_account_freshness(cfg: Settings, a: Account, t: i64, signal_last_m
 
     let result = AccountFreshness {
         account: a.id.clone(), network: a.network.clone(), actor: a.actor.clone(),
-        state: state.clone(), stalled, expected_interval_minutes: a.sync_minutes, missed_refreshes,
+        state: state.clone(), stalled, expected_interval_minutes: expected_interval, missed_refreshes,
         last_good_ms, last_good_at: last_good_at.clone(), last_good_metrics,
         last_attempt_ms, last_attempt_at, last_status: a.sync.status, last_error: last_error.clone(),
         auto_refresh_paused, pause_reason: pause_reason.clone(), provider_cooldown, usage_capped,
@@ -314,6 +334,8 @@ priv fn build_account_freshness(cfg: Settings, a: Account, t: i64, signal_last_m
         " Automatic refreshes are paused by EKG_PAUSE_JOBS."
     } else if pause_reason == "manual_only" {
         " Automatic refreshes are disabled (manual-only)."
+    } else if pause_reason == "not_scheduled_here" {
+        " Automatic refreshes run only in the collector's default project; this project uses manual sync."
     } else { "" }
     let last_good_phrase = if !last_good_at.is_empty() {
         "Last good measurement at $last_good_at."
@@ -355,9 +377,15 @@ priv fn build_account_freshness(cfg: Settings, a: Account, t: i64, signal_last_m
             "Automatic jobs are paused by EKG_PAUSE_JOBS. Review queued posts and receipts before resuming automatic jobs."
         }
     } else if state == "manual_only" {
-        result.summary = "Automatic refreshes are disabled (sync_minutes=0). $last_good_phrase$sends_suffix"
-        result.next_tool = "ekg_accounts_list"
-        result.next_action = "No automatic refresh is scheduled because sync_minutes is 0. Inspect account settings if scheduled refreshes are wanted."
+        if pause_reason == "not_scheduled_here" {
+            result.summary = "Automatic refreshes do not run for this shared host profile in this project (manual sync only). $last_good_phrase$sends_suffix"
+            result.next_tool = "ekg_accounts_list"
+            result.next_action = "No automatic refresh is scheduled in this project because shared host profiles auto-sync only in the collector's default project. Use manual sync if needed."
+        } else {
+            result.summary = "Automatic refreshes are disabled (sync_minutes=0). $last_good_phrase$sends_suffix"
+            result.next_tool = "ekg_accounts_list"
+            result.next_action = "No automatic refresh is scheduled because sync_minutes is 0. Inspect account settings if scheduled refreshes are wanted."
+        }
     } else if state == "syncing" {
         result.summary = "Refresh is currently running. $last_good_phrase$sends_suffix"
         result.next_tool = "ekg_accounts_list"
@@ -367,9 +395,17 @@ priv fn build_account_freshness(cfg: Settings, a: Account, t: i64, signal_last_m
         result.next_tool = "ekg_accounts_list"
         result.next_action = "Wait for the first scheduled refresh and inspect ekg_accounts_list.$auto_schedule"
     } else if state == "auth_required" {
-        result.summary = "Credential needs authorization or renewal (covered by existing grant alerts).$sends_suffix"
+        result.summary = if missing_analytics && !cred_blocked {
+            "Stored credential lacks analytics access. Reconnect to enable analytics refreshes.$sends_suffix"
+        } else {
+            "Credential needs authorization or renewal (covered by existing grant alerts).$sends_suffix"
+        }
         result.next_tool = if info.can_login { "ekg_oauth_setup" } else { "ekg_accounts_list" }
-        result.next_action = "Follow the existing credential alert for this account before expecting fresh readings."
+        result.next_action = if missing_analytics && !cred_blocked {
+            "Reconnect this account with analytics permissions before expecting fresh readings."
+        } else {
+            "Follow the existing credential alert for this account before expecting fresh readings."
+        }
     } else if state == "fresh" {
         result.summary = "Measurements are current. $last_good_phrase$sends_suffix"
     } else {
@@ -379,26 +415,21 @@ priv fn build_account_freshness(cfg: Settings, a: Account, t: i64, signal_last_m
 }
 
 priv fn account_freshness_list(cfg: Settings, project: str, t: i64) -> Vec<AccountFreshness> needs { sql.Db } fails { sql.Error } {
-    let signal_rows = sql"""
-        WITH latest AS (
-            SELECT source AS account, max(at_ms) AS last_ms
-            FROM signals WHERE project=$project AND kind='social'
-            GROUP BY source
-        )
-        SELECT l.account, l.last_ms, count(DISTINCT s.name) AS metric_count
-        FROM latest l JOIN signals s
-            ON s.project=$project AND s.kind='social' AND s.source=l.account AND s.at_ms=l.last_ms
-        GROUP BY l.account, l.last_ms
-        """.query_as<SocialSignalLatest>()?
     let send_rows = sql"""
         SELECT p.id AS post_id, p.target AS account, p.state, p.due_ms, p.campaign,
-            coalesce(li.launch_id, 0) AS launch_id, p.remote_id
-        FROM posts p LEFT JOIN launch_items li ON li.post_id = p.id
+            coalesce(li.launch_id, 0) AS launch_id, p.remote_id,
+            coalesce(li.network, pb.network, pt.network, '') AS bound_network,
+            coalesce(li.account_binding, pb.account_binding, '') AS bound_key
+        FROM posts p
+        LEFT JOIN launch_items li ON li.post_id = p.id
+        LEFT JOIN post_bindings pb ON pb.post_id = p.id
+        LEFT JOIN thread_parts tp ON tp.post_id = p.id
+        LEFT JOIN post_threads pt ON pt.id = tp.thread_id
         WHERE p.project=$project AND p.state IN ('queued','retry','processing','sending','waiting_parent','awaiting_creator')
         ORDER BY CASE WHEN p.due_ms > 0 THEN 0 ELSE 1 END, p.due_ms ASC, p.id ASC
         """.query_as<PendingSendRow>()?
     let launch_rows = sql"""
-        SELECT i.launch_id, l.campaign, p.target AS account,
+        SELECT i.launch_id, l.campaign, p.target AS account, i.network, i.account_binding,
             count(*) FILTER (WHERE p.state IN ('queued','retry','processing','sending','waiting_parent','awaiting_creator')) AS pending_posts,
             count(*) FILTER (WHERE p.state='draft') AS draft_posts,
             coalesce(min(p.due_ms) FILTER (WHERE p.state IN ('queued','retry','processing','sending','waiting_parent','awaiting_creator') AND p.due_ms>0), 0) AS next_due_ms
@@ -407,7 +438,7 @@ priv fn account_freshness_list(cfg: Settings, project: str, t: i64) -> Vec<Accou
         JOIN posts p ON p.id = i.post_id
         WHERE l.project=$project AND p.project=$project
           AND p.state IN ('draft','queued','retry','processing','sending','waiting_parent','awaiting_creator')
-        GROUP BY i.launch_id, l.campaign, p.target
+        GROUP BY i.launch_id, l.campaign, p.target, i.network, i.account_binding
         ORDER BY CASE WHEN pending_posts > 0 THEN 0 ELSE 1 END,
                  CASE WHEN next_due_ms > 0 THEN 0 ELSE 1 END,
                  next_due_ms ASC, i.launch_id DESC
@@ -416,24 +447,25 @@ priv fn account_freshness_list(cfg: Settings, project: str, t: i64) -> Vec<Accou
     let out: Vec<AccountFreshness> = []
     for a in cfg.accounts {
         if !a.project.is_empty() && a.project != project { continue }
-        let sig_ms: i64 = 0
-        let sig_count: i64 = 0
-        for r in signal_rows {
-            if r.account == a.id { sig_ms = r.last_ms; sig_count = r.metric_count; break }
-        }
+        let expected_launch_binding = launch_binding(a)
         let acct_sends: Vec<PendingSendRow> = []
         for s in send_rows {
-            if s.account == a.id { acct_sends.push(s.clone()) }
+            if s.account != a.id { continue }
+            if !s.bound_network.is_empty() && s.bound_network != a.network { continue }
+            if !s.bound_key.is_empty() && s.bound_key != expected_launch_binding { continue }
+            acct_sends.push(s.clone())
         }
         let acct_launches: Vec<UpcomingLaunchRow> = []
         for l in launch_rows {
-            if l.account == a.id { acct_launches.push(l.clone()) }
+            if l.account == a.id && l.network == a.network && l.account_binding == expected_launch_binding {
+                acct_launches.push(l.clone())
+            }
         }
         let acct_pause: Option<QueuePause> = .None
         for p in pauses {
             if p.account == a.id { acct_pause = .Some(p.clone()); break }
         }
-        out.push(build_account_freshness(cfg, a, t, sig_ms, sig_count, acct_sends, acct_launches, acct_pause))
+        out.push(build_account_freshness(cfg, project, a, t, acct_sends, acct_launches, acct_pause))
     }
     out
 }
@@ -443,7 +475,13 @@ priv fn accounts_list(cfg: Settings, project: str, t: i64) -> Vec<AccountInfo> n
     let fresh = account_freshness_list(cfg, project, t)?
     for item in mut rows {
         for f in fresh {
-            if f.account == item.id { item.freshness = .Some(f.clone()); break }
+            if f.account == item.id {
+                if f.next_auto_refresh_ms.is_none() && !f.provider_cooldown && f.state != "syncing" {
+                    item.next_sync_ms = 0
+                }
+                item.freshness = .Some(f.clone())
+                break
+            }
         }
     }
     rows
