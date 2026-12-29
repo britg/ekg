@@ -23,10 +23,13 @@ ekg patterns --project shop --range 1h
 ekg issues --project shop --range 24h
 ekg incidents --project shop
 ekg incidents --project shop --id 1
+ekg incidents report --project shop --id 1 --minutes 15
 ekg health --project shop
 ```
 
 Use `--id` (or `ekg_incidents_list` with `id` / `/alerts?project=shop&id=1`) to open one incident directly in its project, even when more than 200 newer incidents have been recorded. Without `--id`, the recent list stays bounded.
+
+Use `ekg incidents report --project shop --id 1` (or `GET /api/incidents/1/report?project=shop`, `POST /api/tools/ekg_incident_report`, or MCP `ekg_incident_report` in reader or owner sessions) to inspect a single-snapshot evidence report for one incident. The report uses an explicit bounded period around opening (`--minutes`, 1–1440 on each side, default 15) and an adjacent comparable baseline, reporting missing, partial, active and truncated windows. It shows the originating check and scope, affected services, failed request or trace examples, nearby deploys and overlapping delivered launches as observational timing evidence (never as proven cause), along with private dashboard links and scoped read-only follow-up calls. Ignored and snoozed error groups, private social drafts, message contents, monitor URLs/assertions and credentials stay out of the report.
 
 `ekg search --sort slowest` starts with root spans. Add `--span-scope project` for project entry spans or `--span-scope all` for downstream operations. The Errors view groups failures by source and cause, using exception type and application frames when available. Resolving a group hides it until a new failure occurs. Ignored groups stay quiet. Raw counts preserve every occurrence. Configure `EKG_ALERT_WEBHOOK` for incident notifications. For a customer-facing view, [publish a curated status page](monitoring.md#publish-a-status-page).
 
