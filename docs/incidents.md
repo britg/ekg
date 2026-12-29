@@ -22,8 +22,11 @@ ekg db repeats --project shop --min-calls 5
 ekg patterns --project shop --range 1h
 ekg issues --project shop --range 24h
 ekg incidents --project shop
+ekg incidents --project shop --id 1
 ekg health --project shop
 ```
+
+Use `--id` (or `ekg_incidents_list` with `id` / `/alerts?project=shop&id=1`) to open one incident directly in its project, even when more than 200 newer incidents have been recorded. Without `--id`, the recent list stays bounded.
 
 `ekg search --sort slowest` starts with root spans. Add `--span-scope project` for project entry spans or `--span-scope all` for downstream operations. The Errors view groups failures by source and cause, using exception type and application frames when available. Resolving a group hides it until a new failure occurs. Ignored groups stay quiet. Raw counts preserve every occurrence. Configure `EKG_ALERT_WEBHOOK` for incident notifications. For a customer-facing view, [publish a curated status page](monitoring.md#publish-a-status-page).
 
