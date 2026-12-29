@@ -30,10 +30,12 @@ for (const port of [3210,3211,18470]) {
   server.close();
 }
 const file = "convex/providers.ts";
-const url = "https://oauth2.googleapis.com/token";
-const source = readFileSync(file,"utf8");
-if (!source.includes(url)) throw new Error("Missing test provider route");
-writeFileSync(file, source.replace(url,"http://127.0.0.1:18470/token"));
+let source = readFileSync(file,"utf8");
+for (const url of ["https://oauth2.googleapis.com/token", "https://open.tiktokapis.com/v2/oauth/token/"]) {
+  if (!source.includes(url)) throw new Error("Missing test provider route");
+  source = source.replace(url, "http://127.0.0.1:18470/token");
+}
+writeFileSync(file, source);
 JS
 convex=node_modules/.bin/convex
 "$convex" dev --once --typecheck disable
@@ -45,6 +47,9 @@ PAIRING_KEY=$(openssl rand -base64 32)
 YOUTUBE_ENABLED=true
 YOUTUBE_CLIENT_ID=local-provider
 YOUTUBE_CLIENT_SECRET=local-secret
+TIKTOK_ENABLED=true
+TIKTOK_CLIENT_ID=local-tiktok
+TIKTOK_CLIENT_SECRET=local-secret
 ENV
 "$convex" env set --from-file .env.test >/dev/null
 "$convex" dev --typecheck disable >dev.log 2>&1 &

@@ -17,9 +17,17 @@ function post(path, data) {
   });
 }
 
-test("pair once, verify the collector, renew or deny without leaking tokens", async (t) => {
-  const provider = "youtube",
-    mode = "read",
+for (const provider of ["youtube", "tiktok"]) {
+  test(
+    provider +
+      " pair once, verify the collector, renew or deny without leaking tokens",
+    (t) => pair(t, provider),
+  );
+}
+
+async function pair(t, provider) {
+  const tiktok = provider === "tiktok";
+  const mode = "read",
     verifier = random(),
     binding = random();
   const challenge = digest(verifier, "base64url"),
@@ -36,9 +44,12 @@ test("pair once, verify the collector, renew or deny without leaking tokens", as
     for await (const data of req) body += data;
     const form = new URLSearchParams(body);
     const valid =
+      (!tiktok ||
+        (req.headers["content-type"] === "application/x-www-form-urlencoded" &&
+          form.get("client_key") === "local-tiktok")) &&
       form.get("client_secret") === "local-secret" &&
       ((form.get("code") === "authorization" &&
-        form.get("code_verifier") === verifier) ||
+        form.get("code_verifier") === (tiktok ? null : verifier)) ||
         form.get("refresh_token") === "renew");
     res.writeHead(valid ? 200 : 400, { "Content-Type": "application/json" });
     res.end(
@@ -46,8 +57,9 @@ test("pair once, verify the collector, renew or deny without leaking tokens", as
         access_token: "access",
         refresh_token: "renew",
         expires_in: 3600,
-        scope:
-          "https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/yt-analytics.readonly",
+        scope: tiktok
+          ? "user.info.basic,user.info.stats,video.list"
+          : "https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/yt-analytics.readonly",
       }),
     );
   });
@@ -75,8 +87,14 @@ test("pair once, verify the collector, renew or deny without leaking tokens", as
     assert.equal(wrong.headers.get("location"), base + "/failed");
     const response = await authorize(pin);
     const target = new URL(response.headers.get("location"));
-    assert.equal(target.hostname, "accounts.google.com");
-    assert.equal(target.searchParams.get("code_challenge"), challenge);
+    assert.equal(
+      target.hostname,
+      tiktok ? "www.tiktok.com" : "accounts.google.com",
+    );
+    assert.equal(
+      target.searchParams.get("code_challenge"),
+      tiktok ? null : challenge,
+    );
     const cookie = response.headers.get("set-cookie").split(";")[0];
     const query = new URLSearchParams({
       state: target.searchParams.get("state"),
@@ -119,4 +137,4 @@ test("pair once, verify the collector, renew or deny without leaking tokens", as
       assert.equal((await renewed.json()).access_token, "access");
     }
   }
-});
+}
