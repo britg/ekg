@@ -103,7 +103,7 @@ ekg costs imports --project shop --limit 10 --read-only
 
 ## Corrections, idempotency and provenance
 
-- **Idempotent repeats:** Applying the same confirmed import twice with its `review_token` (or re-previewing and confirming an unchanged statement) leaves stored cost lines, revisions and totals unchanged.
+- **Idempotent repeats** leave costs, revisions and totals unchanged. A retry with the original `review_token` returns its original import ID and timestamp. Confirming a fresh preview with zero changes creates no import and returns `import_id` and `imported_ms` of `0` with an empty `imported_at`.
 - **Line corrections:** Re-importing an existing `(provider, external_id)` with a changed amount, kind, date, currency, service, version or note updates the current line in place and increments its `revision` while appending the change to revision history.
 - **Atomic and stale-guarded:** Any invalid row blocks the entire statement (`can_apply: false`, no `review_token`). Intervening imports or concurrent writes invalidate stale review tokens so simultaneous imports cannot overwrite each other.
 - **Provenance without retaining files:** `ekg costs imports` records the normalized `statement_digest`, optional safe `statement_label`, format, timestamp, counts and per-currency summaries. Raw uploaded files and local file paths are never stored.
