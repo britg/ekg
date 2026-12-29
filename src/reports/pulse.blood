@@ -45,7 +45,11 @@ priv fn percentage(a: i64, b: i64) -> f64 {
 
 // A full Pulse reads the request counts from the same sample as its
 // percentiles. Standalone totals and comparisons need only the counts.
-priv fn totals(project: str, w: Window, count_requests: bool = true) -> Totals needs { sql.Db } fails { sql.Error } {
+priv fn totals(project: str, w: Window) -> Totals needs { sql.Db } fails { sql.Error } {
+    totals_sql(project, w).query_one<Totals>()?
+}
+
+priv fn totals_sql(project: str, w: Window, count_requests: bool = true) -> sql.Query {
     let prefix = if count_requests { sql"WITH ${local_server_children_cte_sql(project,w.start,w.end)}" } else { sql"" }
     let parents = if count_requests { sql"LEFT JOIN local_children lc ON lc.child_id=s.id" } else { sql"" }
     let counts = if count_requests {
@@ -80,12 +84,12 @@ priv fn totals(project: str, w: Window, count_requests: bool = true) -> Totals n
         count(*) FILTER (WHERE s.kind='post' AND s.name IN ('sent','simulated')) AS published
         FROM signals s $parents
         WHERE s.project=$project AND s.at_ms>=${w.start} AND s.at_ms<${w.end}
-        """.query_one<Totals>()?
+        """
 }
 
-priv fn chart(project: str, w: Window, slots: i64) -> Vec<Bucket> needs { sql.Db } fails { sql.Error } {
+priv fn chart(tx: sql.Tx, project: str, w: Window, slots: i64) -> Vec<Bucket> needs { sql.Db } fails { sql.Error } {
     let width = std.num.max<i64>(1, (w.end - w.start + slots - 1) / slots)
-    let values = sql"""
+    let values = tx.query_as<Bucket>(sql"""
         WITH ${local_server_children_cte_sql(project, w.start, w.end)}
         SELECT CAST((s.at_ms-${w.start})/$width AS INTEGER) AS slot,
         count(*) FILTER (WHERE ${project_entry_request_sql("s")}) AS requests,
@@ -100,7 +104,7 @@ priv fn chart(project: str, w: Window, slots: i64) -> Vec<Bucket> needs { sql.Db
         FROM signals s LEFT JOIN local_children lc ON lc.child_id=s.id
         WHERE s.project=$project AND s.at_ms>=${w.start} AND s.at_ms<${w.end}
         GROUP BY 1 ORDER BY 1
-        """.query_as<Bucket>()?
+        """)?
     let result: Vec<Bucket> = []
     let idx: u64 = 0
     for i in 0..slots.to_u64() {
@@ -143,8 +147,16 @@ priv fn pulse_latency(project:str,w:Window) -> PulseLatency needs {sql.Db} fails
 }
 
 priv fn pulse(project: str, w: Window, include_chart: bool = true) -> Pulse needs { sql.Db } fails { sql.Error } {
-    let c = totals(project, w, false)?
-    let groups:Vec<EnvironmentSample> = if c.spans>0 { request_sample(project,w)? } else { [] }
+    // A batch can commit between the totals, request sample and chart reads.
+    // Pin all three to the same snapshot so the counts reconcile during ingest.
+    sql.tx_with(.ReadOnly, {mut tx =>
+        pulse_snapshot(tx, project, w, include_chart)?
+    })?
+}
+
+priv fn pulse_snapshot(tx: sql.Tx, project: str, w: Window, include_chart: bool) -> Pulse needs { sql.Db } fails { sql.Error } {
+    let c = tx.query_one<Totals>(totals_sql(project, w, false))?
+    let groups:Vec<EnvironmentSample> = if c.spans>0 { request_sample(tx,project,w)? } else { [] }
     let latency=PulseLatency {p50:0.0,p95:0.0,p99:0.0}
     for g in groups {
         c.requests+=g.requests
@@ -154,8 +166,8 @@ priv fn pulse(project: str, w: Window, include_chart: bool = true) -> Pulse need
         latency.p95=g.p95 ?? latency.p95
         latency.p99=g.p99 ?? latency.p99
     }
-    let previous = totals(project, Window { start: w.start - (w.end - w.start), end: w.start })?
-    let incidents = sql"SELECT count(*) FROM incidents WHERE project=$project AND closed_ms=0".scalar<i64>()?
+    let previous = tx.query_one<Totals>(totals_sql(project, Window { start: w.start - (w.end - w.start), end: w.start }))?
+    let incidents = tx.scalar<i64>(sql"SELECT count(*) FROM incidents WHERE project=$project AND closed_ms=0")?
     let error_pct = percentage(c.failed, c.requests)
     let coverage=life_coverage(c,previous,groups)
     let degraded = coverage.environments.any({g => health_environment(g.environment) && g.failed>0 && g.error_pct>=5.0})
@@ -170,9 +182,9 @@ priv fn pulse(project: str, w: Window, include_chart: bool = true) -> Pulse need
                 else if c.requests+c.checks==0 { "observed" }
                 else if sparse_sample && c.checks<2 { "early" }
                 else { "healthy" }
-    let post_reads = sql"""
+    let post_reads = tx.scalar<i64>(sql"""
         SELECT count(*) FROM tracked_posts WHERE project=$project AND success_ms>0 AND success_ms>=${w.start} AND success_ms<${w.end}
-        """.scalar<i64>()?
+        """)?
     let audience = if coverage.local_activity_only { "local only" }
                    else if c.conversations>0 || c.activity_sessions>1 { "active" }
                    else if c.events + c.visitors + c.views + c.clicks > 0 { "observed" }
@@ -182,7 +194,7 @@ priv fn pulse(project: str, w: Window, include_chart: bool = true) -> Pulse need
     Pulse {
         project: project.clone(), window: w, state, audience, coverage, current: c.clone(), previous, error_pct,
         p50_ms: latency.p50, p95_ms: latency.p95, p99_ms: latency.p99, uptime_pct: uptime, open_incidents: incidents,
-        buckets: if include_chart { chart(project, w, 48)? } else { [] },
+        buckets: if include_chart { chart(tx, project, w, 48)? } else { [] },
     }
 }
 
