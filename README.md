@@ -4,20 +4,20 @@
 
 ## Give this to your agent
 
-> Set up ekg for my project using https://ekg-blood.vercel.app/SKILL.md. Inspect the repo, connect OpenTelemetry and verify a real trace. Help me connect social accounts using secure credential input. Keep sample posts as drafts. Show me whether my project has life.
+> Set up ekg for my project using https://ekg.sh/SKILL.md. Inspect the repo, connect OpenTelemetry and verify a real trace. Help me connect social accounts using secure credential input. Keep sample posts as drafts. Show me whether my project has life.
 
-[Read the skill](skills/ekg/SKILL.md) · [Connect MCP](docs/setup.md#connect-an-agent) · [Verify setup](deploy/agent-setup.md) · [Provider capabilities](https://ekg-blood.vercel.app/integrations)
+[Read the skill](skills/ekg/SKILL.md) · [Connect MCP](docs/setup.md#connect-an-agent) · [Verify setup](deploy/agent-setup.md) · [Provider capabilities](https://ekg.sh/integrations)
 
 ## Try the demo
 
-[Open the read-only demo](https://ekg-blood.vercel.app/demo). Follow a release from the [publishing queue](https://ekg-blood.vercel.app/demo/publishing) to [visits and signups](https://ekg-blood.vercel.app/demo/impact), an [audience reply](https://ekg-blood.vercel.app/demo/inbox) and a [failed trace](https://ekg-blood.vercel.app/demo/trace). Or run `ekg demo` locally with simulated deliveries.
+[Open the read-only demo](https://ekg.sh/demo). Follow a release from the [publishing queue](https://ekg.sh/demo/publishing) to [visits and signups](https://ekg.sh/demo/impact), an [audience reply](https://ekg.sh/demo/inbox) and a [failed trace](https://ekg.sh/demo/trace). Or run `ekg demo` locally with simulated deliveries.
 
 ## Install
 
-For Apple silicon on macOS 15+ and 64-bit Linux on x86-64 or arm64, the [installer](https://ekg-blood.vercel.app/install.sh) verifies the release archive and installs one binary. Replace `shop` with your project slug.
+For Apple silicon on macOS 15+ and 64-bit Linux on x86-64 or arm64, the [installer](https://ekg.sh/install.sh) verifies the release archive and installs one binary. Replace `shop` with your project slug.
 
 ```sh
-curl -fsSL https://ekg-blood.vercel.app/install.sh | sh
+curl -fsSL https://ekg.sh/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 export EKG_PROJECT=shop
 ekg init --json
@@ -55,4 +55,4 @@ Start with `ekg diagnose --project shop --range 24h` or ask your agent “Does m
 
 The default branch may be ahead of the latest release. Run `ekg tools` or `ekg skill` to see what your installation supports. This is early software. Keep [backups](deploy/README.md), filter sensitive fields before export and review the destination and copy before sending a post.
 
-[Website](https://ekg-blood.vercel.app) · [Source guide](https://github.com/britg/ekg/blob/main/src/README.md) · [Contributing](https://github.com/britg/ekg/blob/main/CONTRIBUTING.md) · [Project board](https://github.com/users/britg/projects/1) · [Builds](https://github.com/britg/ekg/actions/workflows/build.yml) · [MIT](LICENSE) · [Third-party notices](licenses/)
+[Website](https://ekg.sh) · [Source guide](https://github.com/britg/ekg/blob/main/src/README.md) · [Contributing](https://github.com/britg/ekg/blob/main/CONTRIBUTING.md) · [Project board](https://github.com/users/britg/projects/1) · [Builds](https://github.com/britg/ekg/actions/workflows/build.yml) · [MIT](LICENSE) · [Third-party notices](licenses/)

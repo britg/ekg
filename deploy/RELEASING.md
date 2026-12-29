@@ -71,3 +71,23 @@ Once the new assets are public, update the two URLs, SHA-256 pins and version la
 After merging the release Dockerfile, update the standalone guide with its immutable commit URL and the SHA-256 digest of the Dockerfile itself. Run the documented commands outside the checkout.
 
 Build each supported platform with `docker buildx build --platform linux/amd64 --load -t ekg:release-amd64 deploy/release` and the equivalent `arm64` command. Verify `ekg version`, then run the [local HTTPS rehearsal](README.md#local-https-rehearsal) with the release override and check a reader MCP request across a restart.
+
+## Publish the website
+
+The GitHub repository stays at `britg/ekg`. Production is the `ekg` project in Vercel's `tavernpunk` team. From a clean checkout of the merged commit, generate and deploy only the static site.
+
+```sh
+(
+  set -eu
+  make build site-assets
+  ./ekg site
+  diff -u skills/ekg/SKILL.md dist/SKILL.md
+  cd dist
+  vercel link --yes --scope tavernpunk --project ekg
+  vercel deploy --prod --yes --scope tavernpunk
+  curl -fsS https://ekg.sh/SKILL.md | diff -u SKILL.md -
+  curl -fsS https://ekg.sh/install.sh | diff -u install.sh -
+)
+```
+
+Check the [homepage](https://ekg.sh/), [demo](https://ekg.sh/demo) and the setup prompt. Preserve existing Vercel aliases for older installers and agent instructions.
