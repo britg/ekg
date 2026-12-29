@@ -44,6 +44,17 @@ Bring a file into the private media library with `ekg media add FILE --project s
 
 Inspect `ekg posts --project shop` and `ekg post receipts --project shop --id 1`. A confirmed failure can be edited independently and returned to drafts. If an outcome is uncertain, inspect the destination yourself. Use `ekg post reconcile --help` to record a verified result. Marking it sent never resends the post or its first comment. Confirmed absence permits a separate retry.
 
+### Destination binding and upgrades
+
+Every draft, queued post, launch, thread, follow-up comment and inbox reply records the approved destination identity (account slug, network, host or webhook endpoint, channel, API version, managed/host mode and verified provider identity) and rechecks it before delivery, retry and async polling. Routine credential renewal or token rotation for the same verified identity continues normally, while unverified manual token swaps require live identity proof or a fresh review.
+
+If an account is replaced or work was queued before destination binding (such as a cold upgrade from v0.15.0):
+
+- Unsent items stop in `failed` without calling either destination; in-progress uploads or ambiguous retries move to `uncertain` with their existing receipt preserved.
+- To restore delivery on the original destination, reconnect the original account and retry (`ekg post retry`).
+- To approve a standalone post or pre-upgrade draft for the current account, inspect the profile and copy, save it back to drafts with `ekg post edit --project shop --id ID` (or **Calendar → Edit → Save changes**), then explicitly schedule or publish it (`ekg post reschedule` or `ekg post publish`). For an unsent thread, review and save part 1 with `ekg thread edit` before calling `ekg thread publish`.
+- For `uncertain` items, inspect the destination first and record the verified outcome with `ekg post reconcile`. Launches require a new launch for a changed destination, and inbox replies or follow-up comments stay bound to their original account and non-expired source conversation.
+
 ## Customize a cross-post
 
 In **Compose → Customize by account**, choose different text, media, visibility or a first comment for each selected account. Use **Skip shared fields** to omit a shared value. The advanced JSON input accepts other accounts alongside those controls. Use just one method per account.
