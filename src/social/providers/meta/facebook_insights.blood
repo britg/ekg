@@ -1,0 +1,737 @@
+namespace ekg
+
+// Official Meta Graph API Page post lifetime insights:
+// - post_media_view (period=lifetime): plays and displays of the post's media/content.
+// - post_total_media_view_unique (period=lifetime): unique viewers (per-post people count; never sum across posts).
+// Reference: https://developers.facebook.com/docs/graph-api/reference/insights/
+//
+// Invariants:
+// - Verify the connected Page identity via /me?fields=id and post ownership (from.id and ID prefix)
+//   before recording engagement or requesting /{post-id}/insights.
+// - Keep basic engagement (reactions, comments, shares) whenever insights are denied, unsupported,
+//   delayed, rate-limited or temporarily unavailable.
+// - Never coerce missing, delayed, unsupported or denied metrics to zero.
+// - Preserve prior observed insight values and timestamps distinctly as stale when a newer sync
+//   cannot refresh them, without fabricating fresh rows in post_metrics.
+// - Ignore unrelated metrics (such as reactions or video-play counters on other media) and rows
+//   whose period is not lifetime or whose insight object ID does not match the verified post.
+
+priv const FACEBOOK_METRIC_VIEWS: str = "post_media_view"
+priv const FACEBOOK_METRIC_UNIQUE: str = "post_total_media_view_unique"
+priv const FACEBOOK_POST_FIELDS: str = "id,created_time,from,message,permalink_url,reactions.limit(0).summary(true),comments.limit(0).summary(true),shares"
+
+priv struct FacebookSyncOutcome {
+    res: Reply = Reply { status: 0 },
+    counters: Vec<Counter> = [],
+    published: i64 = 0,
+    save_pub: bool = false,
+    backfill_title: str = "",
+    backfill_url: str = "",
+    error: str = "",
+    stop_auto: bool = false,
+    cooldown_ms: i64 = 0,
+    insights: Option<InstagramInsights> = .None,
+}
+
+priv struct FacebookMetricSample {
+    name: str,
+    provider_metric: str,
+    unique_people: bool,
+    measured: Option<i64> = .None,
+    unsupported: bool = false,
+}
+
+priv fn facebook_expected_metrics() -> Vec<str> {
+    names("views unique_viewers")
+}
+
+priv fn facebook_expected_page_id(a: Account) -> Option<str> {
+    let subject = a.subject_id.trim()
+    let configured = a.actor.trim()
+    if !subject.is_empty() {
+        if !facebook_oauth_page_id(subject) || configured != subject { return .None }
+        return .Some(subject)
+    }
+    if facebook_oauth_page_id(configured) {
+        return .Some(configured)
+    }
+    .None
+}
+
+priv fn facebook_retry_wait_ms(res: Reply, fallback_ms: i64) -> i64 {
+    if res.retry_after > 0 {
+        return std.num.clamp<i64>(res.retry_after, 1, 86400) * 1000
+    }
+    fallback_ms
+}
+
+priv fn facebook_is_invalid_param(res: Reply) -> bool {
+    res.status == 400 && facebook_oauth_parse_error(res) is .Some(err) && err.code == 100
+}
+
+priv fn facebook_me_request(a: Account) -> Outgoing fails { Invalid } {
+    facebook_oauth_require_read(a)?
+    Outgoing {
+        address: "${graph_root(a)}/me?fields=id",
+        headers: ["Authorization: Bearer ${a.secret}", "Accept: application/json"],
+        timeout_ms: 10000,
+    }
+}
+
+priv fn facebook_post_node_request(a: Account, remote: str) -> Outgoing fails { Invalid } {
+    facebook_oauth_require_read(a)?
+    let id = post_identifier(a, remote)?
+    let extra = if id.contains("_") { "" } else { "&metadata=1" }
+    Outgoing {
+        address: "${graph_root(a)}/${url(id)}?fields=$FACEBOOK_POST_FIELDS$extra",
+        headers: ["Authorization: Bearer ${a.secret}", "Accept: application/json"],
+        timeout_ms: 10000,
+    }
+}
+
+priv fn facebook_insights_request(a: Account, canonical_id: str, metrics_csv: str) -> Outgoing fails { Invalid } {
+    facebook_oauth_require_read(a)?
+    let id = post_identifier(a, canonical_id)?
+    Outgoing {
+        address: "${graph_root(a)}/${url(id)}/insights?metric=$metrics_csv&period=lifetime",
+        headers: ["Authorization: Bearer ${a.secret}", "Accept: application/json"],
+        timeout_ms: 10000,
+    }
+}
+
+priv fn facebook_verify_page_owner(a: Account, data: std.json.Value) -> str fails { Invalid } {
+    let expected = facebook_expected_page_id(a) ?? fail Invalid {
+        reason: "Facebook Page post analytics require a verified numeric Page ID. Set actor to the exact numeric Page ID or reconnect with Facebook Login."
+    }
+    if !data.is_object() {
+        fail Invalid { reason: "Could not verify the connected Facebook Page identity." }
+    }
+    let id = facebook_oauth_extract_id(data)
+    if !facebook_oauth_page_id(id) {
+        fail Invalid { reason: "Could not verify the connected Facebook Page identity." }
+    }
+    if id != expected {
+        if !a.subject_id.is_empty() {
+            fail Invalid { reason: "Connected Facebook Page token does not match this account's verified Page ID. Reconnect this Page." }
+        }
+        fail Invalid { reason: "Connected Facebook Page token does not match the configured numeric Page ID." }
+    }
+    id
+}
+
+priv fn facebook_api_error(res: Reply, empty: bool, for_insights: bool) -> str {
+    let parsed = facebook_oauth_parse_error(res)
+    if res.status == 401 {
+        if parsed is .Some(err) {
+            if err.subcode == 463 {
+                return "Facebook Page authorization expired (HTTP 401). Reconnect this Page."
+            }
+            if err.subcode == 458 || err.subcode == 460 || err.subcode == 467 || err.subcode == 492 {
+                return "Facebook Page authorization was revoked or Page role access changed (HTTP 401). Reconnect this Page."
+            }
+        }
+        return "Facebook rejected the Page access token (HTTP 401). Reconnect this Page."
+    }
+    if res.status == 403 {
+        if for_insights {
+            return "Facebook denied Page post insights (HTTP 403). Grant read_insights and pages_read_engagement with Page ANALYZE access and reconnect. Basic engagement was kept; missing insights stay unknown rather than zero."
+        }
+        return "Facebook denied Page read access (HTTP 403). Verify pages_read_engagement, Page role tasks and Meta App Review status."
+    }
+    if res.status == 429 {
+        if for_insights {
+            return "Facebook rate limited Page post insights (HTTP 429). Wait for the account cooldown before retrying. Basic engagement was kept; missing insights stay unknown rather than zero."
+        }
+        return "Facebook rate limited this Page request (HTTP 429). Wait for the account cooldown before retrying."
+    }
+    if res.status == 404 {
+        return "Facebook Page post was not found or is no longer available."
+    }
+    if res.status == 0 {
+        return "Network error ${res.error}. Check connectivity and Meta Graph API availability."
+    }
+    if res.status == 408 || res.status >= 500 {
+        if for_insights {
+            return "Meta Graph API post insights are temporarily unavailable (HTTP ${res.status}). Basic engagement was kept; missing insights stay unknown rather than zero."
+        }
+        return "Meta Graph API is temporarily unavailable (HTTP ${res.status}). Retry shortly."
+    }
+    if !accepted(res) {
+        if parsed is .Some(err) && err.code == 100 {
+            if for_insights {
+                return "Facebook reported lifetime post_media_view or post_total_media_view_unique unsupported for this post (HTTP ${res.status}). Basic engagement was kept; missing insights stay unknown rather than zero."
+            }
+            return "Facebook rejected the Page request parameters (HTTP ${res.status}). Check the Page ID, post ID and permissions."
+        }
+        if for_insights {
+            return "Facebook post insights returned HTTP ${res.status}. Basic engagement was kept; missing insights stay unknown rather than zero."
+        }
+        return "Facebook Graph API returned HTTP ${res.status}. Check the Page ID, token and permissions."
+    }
+    if empty {
+        if for_insights {
+            return "Facebook returned no post_media_view or post_total_media_view_unique values yet (insights may be delayed or ineligible). Basic engagement was kept; missing values stay unknown rather than zero."
+        }
+        return "Facebook returned no supported post engagement counters. Verify pages_read_engagement and post availability."
+    }
+    ""
+}
+
+priv fn facebook_post_title(row: std.json.Value) -> str {
+    short(get(row, "message").replace("\u{0}", "").trim(), 240)
+}
+
+priv fn facebook_post_permalink(row: std.json.Value) -> str {
+    let href = get(row, "permalink_url").trim()
+    if href.len() <= 2048 && href.starts_with("https://") && allowed_address(href) { href } else { "" }
+}
+
+priv fn facebook_import_rows(data: std.json.Value) -> Vec<std.json.Value> fails { Invalid } {
+    if !data.is_object() {
+        fail Invalid { reason: "Facebook returned an unreadable published posts response." }
+    }
+    if field(data, "error").is_object() {
+        let probe = Reply { status: 400, body: data.encode() }
+        probe.status = facebook_oauth_classify_status(probe)
+        fail Invalid { reason: facebook_api_error(probe, true, false) }
+    }
+    let rows = field(data, "data")
+    if rows.is_array() { return items(rows) }
+    fail Invalid { reason: "Facebook did not return a published posts list. Check pages_read_engagement and Page access." }
+}
+
+priv fn facebook_read_import(a: Account, row: std.json.Value, t: i64, owner_id: str) -> Option<ImportedPost> {
+    if !row.is_object() || !facebook_oauth_page_id(owner_id) { return .None }
+    let id = post_identifier(a, get(row, "id")) ?? return .None
+    let parts = id.split("_")
+    if parts.len() == 2 && parts[0] != owner_id { return .None }
+    let from_id = facebook_oauth_extract_id(field(row, "from"))
+    if !from_id.is_empty() && from_id != owner_id { return .None }
+    if from_id.is_empty() && !(parts.len() == 2 && parts[0] == owner_id) { return .None }
+    let published = post_time("facebook", row)
+    if published > t { return .None }
+    let counters = row_counters(a, row)
+    .Some(ImportedPost {
+        remote_id: id,
+        title: facebook_post_title(row),
+        url: facebook_post_permalink(row),
+        published_ms: published,
+        captured_ms: t,
+        counters,
+    })
+}
+
+priv fn facebook_insight_row_matches_post(row: std.json.Value, canonical_id: str, page_id: str) -> bool {
+    let rid = get(row, "id").trim()
+    if rid.is_empty() { return true }
+    let marker = "/insights/"
+    let pos = rid.find(marker) ?? return false
+    let obj_id = rid[0..pos].clone()
+    meta_fb_object_matches(canonical_id, obj_id, page_id)
+}
+
+// Parse a single lifetime non-negative integer insight counter without ever coercing
+// missing, null, empty, breakdown-object or multi-value series responses to zero.
+priv fn facebook_parse_insight_value(row: std.json.Value, canonical_id: str, page_id: str) -> Option<i64> {
+    if !row.is_object() { return .None }
+    let period = lower(first(get(row, "period"), "lifetime").trim())
+    if period != "lifetime" { return .None }
+    if !facebook_insight_row_matches_post(row, canonical_id, page_id) { return .None }
+    let values_field = field(row, "values")
+    if values_field.is_array() {
+        let values = items(values_field)
+        if values.len() != 1 { return .None }
+        let raw = field(values[0], "value")
+        let n = raw.as_i64() ?? return .None
+        if n < 0 || n > 9_000_000_000_000_000 { return .None }
+        return .Some(n)
+    }
+    if !values_field.is_null() { return .None }
+    let total = field(row, "total_value")
+    if total.is_object() {
+        let n = field(total, "value").as_i64() ?? return .None
+        if n < 0 || n > 9_000_000_000_000_000 { return .None }
+        return .Some(n)
+    }
+    .None
+}
+
+priv fn facebook_apply_insight_reply(res: Reply, canonical_id: str, page_id: str, mut samples: Vec<FacebookMetricSample>) {
+    if !accepted(res) || facebook_oauth_parse_error(res).is_some() { return }
+    let data = response_data(res)
+    if !data.is_object() { return }
+    for row in items(field(data, "data")) {
+        let metric = get(row, "name").trim()
+        let parsed = facebook_parse_insight_value(row, canonical_id, page_id)
+        let .Some(n) = parsed else { continue }
+        for sample in mut samples {
+            if sample.provider_metric == metric && sample.measured.is_none() {
+                sample.measured = .Some(n)
+                break
+            }
+        }
+    }
+}
+
+priv fn facebook_prev_metric(track: Tracked, prev: Option<InstagramInsights>, name: str) -> (Option<i64>, Option<i64>)
+    needs { sql.Db } fails { sql.Error } {
+    if prev is .Some(info) {
+        for d in info.details {
+            if d.name == name && d.value is .Some(v) && d.observed_ms is .Some(obs) && obs > 0 {
+                return (.Some(v), .Some(obs))
+            }
+        }
+    }
+    let row = sql"""
+        SELECT at_ms, total FROM post_metrics
+        WHERE track_id=${track.id} AND name=$name
+        ORDER BY at_ms DESC LIMIT 1
+        """.query_opt<MetricPoint>()?
+    if row is .Some(pt) && pt.at_ms > 0 {
+        return (.Some(pt.total), .Some(pt.at_ms))
+    }
+    (.None, .None)
+}
+
+priv fn facebook_build_insights(
+    track: Tracked,
+    prev: Option<InstagramInsights>,
+    t: i64,
+    status: i64,
+    reason: str,
+    absent_state: str,
+    retry_after_ms: Option<i64>,
+    samples: Vec<FacebookMetricSample>,
+    note: str,
+) -> (InstagramInsights, Vec<Counter>) needs { sql.Db } fails { sql.Error } {
+    let available: Vec<str> = []
+    let missing: Vec<str> = []
+    let stale: Vec<str> = []
+    let details: Vec<InsightMetricStatus> = []
+    let counters: Vec<Counter> = []
+    for sample in samples {
+        if sample.measured is .Some(n) {
+            available.push(sample.name.clone())
+            add_counter(mut counters, sample.name, n)
+            details.push(InsightMetricStatus {
+                name: sample.name.clone(),
+                provider_metric: sample.provider_metric.clone(),
+                period: "lifetime",
+                state: "measured",
+                value: .Some(n),
+                observed_ms: .Some(t),
+                stale: false,
+                unique_people: sample.unique_people,
+                summable_across_posts: !sample.unique_people,
+            })
+        } else {
+            missing.push(sample.name.clone())
+            let (prev_val, prev_ms) = facebook_prev_metric(track, prev, sample.name)?
+            if prev_val is .Some(v) && prev_ms is .Some(obs) {
+                stale.push(sample.name.clone())
+                details.push(InsightMetricStatus {
+                    name: sample.name.clone(),
+                    provider_metric: sample.provider_metric.clone(),
+                    period: "lifetime",
+                    state: "stale",
+                    value: .Some(v),
+                    observed_ms: .Some(obs),
+                    stale: true,
+                    unique_people: sample.unique_people,
+                    summable_across_posts: !sample.unique_people,
+                })
+            } else {
+                let state = if sample.unsupported { "unsupported" } else { absent_state.clone() }
+                details.push(InsightMetricStatus {
+                    name: sample.name.clone(),
+                    provider_metric: sample.provider_metric.clone(),
+                    period: "lifetime",
+                    state,
+                    value: .None,
+                    observed_ms: .None,
+                    stale: false,
+                    unique_people: sample.unique_people,
+                    summable_across_posts: !sample.unique_people,
+                })
+            }
+        }
+    }
+    let final_note = note.clone()
+    if !stale.is_empty() && !final_note.contains("stale") {
+        if !final_note.is_empty() { final_note.push(" ") }
+        final_note.push("Previous readings for ${std.text.join(stale, ", ")} are stale.")
+    }
+    let info = InstagramInsights {
+        product: "PAGE_POST",
+        checked_ms: t,
+        status,
+        available,
+        missing,
+        stale,
+        reason: reason.clone(),
+        retry_after_ms,
+        details,
+        note: final_note,
+    }
+    (info, counters)
+}
+
+priv fn facebook_empty_samples() -> Vec<FacebookMetricSample> {
+    [
+        FacebookMetricSample { name: "views", provider_metric: FACEBOOK_METRIC_VIEWS.clone(), unique_people: false },
+        FacebookMetricSample { name: "unique_viewers", provider_metric: FACEBOOK_METRIC_UNIQUE.clone(), unique_people: true },
+    ]
+}
+
+priv fn facebook_error_insights(
+    track: Tracked,
+    prev: Option<InstagramInsights>,
+    t: i64,
+    status: i64,
+    reason: str,
+    absent_state: str,
+    retry_after_ms: Option<i64>,
+    note: str,
+) -> InstagramInsights needs { sql.Db } fails { sql.Error } {
+    let (info, _) = facebook_build_insights(
+        track, prev, t, status, reason, absent_state, retry_after_ms, facebook_empty_samples(), note,
+    )?
+    info
+}
+
+priv fn facebook_read_insights(
+    cfg: Settings,
+    project: str,
+    a: Account,
+    track: Tracked,
+    prev: Option<InstagramInsights>,
+    canonical_id: str,
+    page_id: str,
+    t: i64,
+) -> InstagramReading needs { sql.Db, std.sys.Fs, Transport } fails { sql.Error, Invalid } {
+    // Managed OAuth grants record affirmatively verified read_insights + Page ANALYZE/MANAGE task.
+    // Unverified manual tokens (subject_id empty) still attempt the official insights call and handle 403 gracefully.
+    if a.managed && !a.subject_id.is_empty() && !a.page_insights {
+        let note = "Facebook Page post insights require the read_insights permission and Page ANALYZE access. Reconnect this Page to grant read_insights. Basic engagement was kept; missing values stay unknown rather than zero."
+        let info = facebook_error_insights(track, prev, t, 403, "missing_permission", "missing_permission", .None, note)?
+        return InstagramReading { result: info }
+    }
+    let samples = facebook_empty_samples()
+    let combined_csv = "$FACEBOOK_METRIC_VIEWS,$FACEBOOK_METRIC_UNIQUE"
+    let res = read_authorized(cfg, project, a, t) { authorized =>
+        Transport.send(facebook_insights_request(authorized, canonical_id, combined_csv)?)
+    }?
+    let effective_status = res.status
+    let cooldown_ms: i64 = 0
+    let error_reason = ""
+    let absent_state = "absent"
+    let note = ""
+
+    if facebook_is_invalid_param(res) {
+        // Probe each metric separately so one unsupported metric never hides the other.
+        let unsupported_count: u64 = 0
+        for i in 0..samples.len() {
+            let metric_name = samples[i].provider_metric.clone()
+            let probe = read_authorized(cfg, project, a, t) { authorized =>
+                Transport.send(facebook_insights_request(authorized, canonical_id, metric_name)?)
+            }?
+            if probe.status == 401 || probe.status == 403 || probe.status == 429 {
+                effective_status = probe.status
+                if probe.status == 429 {
+                    cooldown_ms = facebook_retry_wait_ms(probe, 5 * MINUTE)
+                    error_reason = "rate_limited"
+                    absent_state = "rate_limited"
+                } else if probe.status == 403 {
+                    error_reason = "missing_permission"
+                    absent_state = "missing_permission"
+                } else {
+                    error_reason = "unauthorized"
+                    absent_state = "unauthorized"
+                }
+                note = facebook_api_error(probe, false, true)
+                break
+            } else if facebook_is_invalid_param(probe) {
+                samples[i].unsupported = true
+                unsupported_count += 1
+            } else if accepted(probe) && facebook_oauth_parse_error(probe).is_none() {
+                facebook_apply_insight_reply(probe, canonical_id, page_id, mut samples)
+            } else {
+                effective_status = probe.status
+                error_reason = "error"
+                absent_state = "error"
+                note = facebook_api_error(probe, false, true)
+            }
+        }
+        let measured_count: i64 = 0
+        for s in samples { if s.measured.is_some() { measured_count += 1 } }
+        if error_reason.is_empty() {
+            if measured_count == 2 {
+                effective_status = 200
+                error_reason = "ok"
+            } else if measured_count > 0 {
+                effective_status = 200
+                error_reason = "partial"
+                absent_state = "delayed"
+                note = "Some Facebook Page post insights were unsupported or unavailable for this post. Basic engagement was kept; missing values stay unknown rather than zero."
+            } else if unsupported_count == samples.len() {
+                effective_status = 400
+                error_reason = "unsupported"
+                absent_state = "unsupported"
+                note = "Facebook does not support either view metric for this post (HTTP 400). Basic engagement is still available."
+            } else if unsupported_count > 0 {
+                effective_status = 200
+                error_reason = "delayed"
+                absent_state = "delayed"
+                note = "Facebook does not support one view metric on this post. The other has no reading yet. Basic engagement is still available."
+            } else {
+                effective_status = 200
+                error_reason = "delayed"
+                absent_state = "delayed"
+                note = facebook_api_error(Reply { status: 200 }, true, true)
+            }
+        }
+    } else if res.status == 429 {
+        cooldown_ms = facebook_retry_wait_ms(res, 5 * MINUTE)
+        error_reason = "rate_limited"
+        absent_state = "rate_limited"
+        note = facebook_api_error(res, false, true)
+    } else if res.status == 403 {
+        error_reason = "missing_permission"
+        absent_state = "missing_permission"
+        note = facebook_api_error(res, false, true)
+    } else if res.status == 401 {
+        error_reason = "unauthorized"
+        absent_state = "unauthorized"
+        note = facebook_api_error(res, false, true)
+    } else if !accepted(res) || facebook_oauth_parse_error(res).is_some() {
+        error_reason = "error"
+        absent_state = "error"
+        note = facebook_api_error(res, false, true)
+    } else {
+        facebook_apply_insight_reply(res, canonical_id, page_id, mut samples)
+        let measured_count: i64 = 0
+        for s in samples { if s.measured.is_some() { measured_count += 1 } }
+        if measured_count == 2 {
+            error_reason = "ok"
+            note = "Lifetime post views (post_media_view) and unique viewers (post_total_media_view_unique) are distinct from reactions. Unique viewers are per-post counts and must not be summed across posts."
+        } else if measured_count > 0 {
+            error_reason = "partial"
+            absent_state = "absent"
+            note = "Only part of Facebook Page post insights was returned. Basic engagement was kept; missing values stay unknown rather than zero. Unique viewers are per-post counts and must not be summed across posts."
+        } else {
+            error_reason = "delayed"
+            absent_state = "delayed"
+            note = facebook_api_error(res, true, true)
+        }
+    }
+
+    let retry_after_ms: Option<i64> = if cooldown_ms > 0 { .Some(t + cooldown_ms) } else { .None }
+    let (info, counters) = facebook_build_insights(
+        track, prev, t, effective_status, error_reason, absent_state, retry_after_ms, samples, note,
+    )?
+    InstagramReading { result: info, counters, cooldown_ms }
+}
+
+priv fn save_facebook_insights(tx: sql.Tx, id: i64, info: InstagramInsights) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        INSERT INTO facebook_insights(track_id,checked_ms,summary) VALUES($id,${info.checked_ms},${std.json.encode(info)})
+        ON CONFLICT(track_id) DO UPDATE SET checked_ms=excluded.checked_ms,summary=excluded.summary
+        """)?
+}
+
+priv fn facebook_unfetched_insights(track: Tracked) -> InstagramInsights needs { sql.Db } fails { sql.Error } {
+    let (info, _) = facebook_build_insights(
+        track,
+        .None,
+        0,
+        0,
+        "not_checked",
+        "absent",
+        .None,
+        facebook_empty_samples(),
+        "Page post insights (post_media_view, post_total_media_view_unique) have not been fetched yet. Refresh the post to collect lifetime views and unique viewers; missing values stay unknown rather than zero.",
+    )?
+    info
+}
+
+priv fn facebook_insights_for(track: Tracked) -> Option<InstagramInsights> needs { sql.Db } fails { sql.Error } {
+    if track.network != "facebook" { return .None }
+    let raw = sql"SELECT summary FROM facebook_insights WHERE track_id=${track.id}".scalar_opt<str>()?
+    let .Some(encoded) = raw else {
+        return .Some(facebook_unfetched_insights(track)?)
+    }
+    let info = std.json.decode<InstagramInsights>(encoded) ?? return .Some(facebook_unfetched_insights(track)?)
+    let reference_ms = std.num.max<i64>(track.success_ms, info.checked_ms)
+    let became_stale = false
+    for detail in mut info.details {
+        if detail.observed_ms is .Some(obs) && obs > 0 && reference_ms > obs {
+            detail.stale = true
+            detail.state = "stale"
+            if !info.stale.contains(detail.name) { info.stale.push(detail.name.clone()) }
+            if !info.missing.contains(detail.name) { info.missing.push(detail.name.clone()) }
+            became_stale = true
+        }
+    }
+    if became_stale {
+        let kept_available: Vec<str> = []
+        for name in info.available {
+            if !info.stale.contains(name) { kept_available.push(name.clone()) }
+        }
+        info.available = kept_available
+        if info.available.is_empty() && (info.reason == "ok" || info.reason == "partial" || info.reason.is_empty()) {
+            info.reason = "stale"
+            info.note = "All saved view counts are stale. Refresh this post to update readings after the engagement sync at ${stamp(track.success_ms)}."
+        }
+    }
+    .Some(info)
+}
+
+priv fn facebook_state_label(state: str) -> str {
+    match state {
+        "missing_permission" => "missing read_insights permission"
+        "unsupported" => "unsupported for this post"
+        "delayed" => "delayed / not yet available"
+        "rate_limited" => "rate limited"
+        "unauthorized" => "authorization expired"
+        "error" => "provider error"
+        "stale" => "stale"
+        "absent" => "not reported"
+        _ => state.clone()
+    }
+}
+
+priv fn facebook_insight_note(info: InstagramInsights, t: i64) -> str {
+    let parts: Vec<str> = []
+    if info.checked_ms > 0 {
+        parts.push("Page post insights checked ${date_time(info.checked_ms)} UTC (${ago(t, info.checked_ms)})")
+    } else {
+        parts.push("Page post insights not yet checked")
+    }
+    for d in info.details {
+        let label = if d.name == "unique_viewers" { "unique viewers" } else { d.name.clone() }
+        if d.state == "measured" && d.value is .Some(v) {
+            let suffix = if d.unique_people { ", per-post — do not sum across posts" } else { "" }
+            let ts = if d.observed_ms is .Some(obs) { " at ${date_time(obs)} UTC" } else { "" }
+            parts.push("$label: $v (${d.provider_metric}$ts$suffix)")
+        } else if d.state == "stale" && d.value is .Some(v) {
+            let ts = if d.observed_ms is .Some(obs) { " from ${date_time(obs)} UTC" } else { "" }
+            let suffix = if d.unique_people { ", per-post" } else { "" }
+            parts.push("$label: $v (stale$ts$suffix)")
+        } else {
+            parts.push("$label: unavailable (${facebook_state_label(d.state)}, not zero)")
+        }
+    }
+    if info.retry_after_ms is .Some(until) && until > t {
+        parts.push("Retry after ${date_time(until)} UTC")
+    }
+    let note = if info.note.is_empty() { "" } else { " ${esc(info.note)}" }
+    "<p><small>${esc(std.text.join(parts, " · "))}$note</small></p>"
+}
+
+priv fn sync_facebook_post(cfg: Settings, project: str, a: Account, track: Tracked, t: i64) -> FacebookSyncOutcome
+    needs { sql.Db, std.sys.Fs, Transport } fails { sql.Error, Invalid } {
+    let prev_raw = sql"SELECT summary FROM facebook_insights WHERE track_id=${track.id}".scalar_opt<str>()?
+    let prev: Option<InstagramInsights> = if prev_raw is .Some(raw) {
+        if (try std.json.decode<InstagramInsights>(raw)) is .Ok(decoded) { .Some(decoded) } else { .None }
+    } else { .None }
+    if facebook_expected_page_id(a).is_none() {
+        let error = "Facebook Page post analytics require a verified numeric Page ID. Set actor to the exact numeric Page ID or reconnect with Facebook Login."
+        return FacebookSyncOutcome {
+            res: Reply { status: 403 }, error: error.clone(), stop_auto: true,
+            insights: .Some(facebook_error_insights(track, prev, t, 403, "identity_mismatch", "unauthorized", .None, error)?),
+        }
+    }
+    let me = read_authorized(cfg, project, a, t) { authorized => Transport.send(facebook_me_request(authorized)?) }?
+    if !accepted(me) || facebook_oauth_parse_error(me).is_some() {
+        let error = if me.status == 401 { reconnect_hint(a) } else { facebook_api_error(me, false, false) }
+        let wait = if me.status == 429 { facebook_retry_wait_ms(me, 5 * MINUTE) } else { 0 }
+        let reason = if me.status == 429 { "rate_limited" } else if me.status == 403 { "missing_permission" } else if me.status == 401 { "unauthorized" } else { "error" }
+        let retry_ms: Option<i64> = if wait > 0 { .Some(t + wait) } else { .None }
+        return FacebookSyncOutcome {
+            res: me.clone(), error: error.clone(), cooldown_ms: wait,
+            insights: .Some(facebook_error_insights(track, prev, t, me.status, reason, reason, retry_ms, error)?),
+        }
+    }
+    let page_id = facebook_verify_page_owner(a, response_data(me)) catch {
+        Invalid { reason } => {
+            return FacebookSyncOutcome {
+                res: Reply { status: 403 }, error: reason.clone(), stop_auto: true,
+                insights: .Some(facebook_error_insights(track, prev, t, 403, "identity_mismatch", "unauthorized", .None, reason)?),
+            }
+        }
+    }
+    let remote_parts = track.remote_id.split("_")
+    if remote_parts.len() == 2 && remote_parts[0] != page_id {
+        let error = "Refused refresh: Facebook post ID does not belong to the verified Page ($page_id)."
+        return FacebookSyncOutcome {
+            res: Reply { status: 403 }, error: error.clone(), stop_auto: true,
+            insights: .Some(facebook_error_insights(track, prev, t, 403, "identity_mismatch", "unauthorized", .None, error)?),
+        }
+    }
+    let post_res = read_authorized(cfg, project, a, t) { authorized =>
+        Transport.send(facebook_post_node_request(authorized, track.remote_id)?)
+    }?
+    if !accepted(post_res) || facebook_oauth_parse_error(post_res).is_some() {
+        let error = if post_res.status == 401 { reconnect_hint(a) } else { facebook_api_error(post_res, false, false) }
+        let wait = if post_res.status == 429 { facebook_retry_wait_ms(post_res, 5 * MINUTE) } else { 0 }
+        let reason = if post_res.status == 429 { "rate_limited" } else if post_res.status == 403 { "missing_permission" } else if post_res.status == 401 { "unauthorized" } else { "error" }
+        let retry_ms: Option<i64> = if wait > 0 { .Some(t + wait) } else { .None }
+        return FacebookSyncOutcome {
+            res: post_res.clone(), error: error.clone(), cooldown_ms: wait,
+            insights: .Some(facebook_error_insights(track, prev, t, post_res.status, reason, reason, retry_ms, error)?),
+        }
+    }
+    let post_data = response_data(post_res)
+    let returned_id = facebook_oauth_extract_id(post_data)
+    if !post_data.is_object() || !meta_fb_object_matches(track.remote_id, returned_id, page_id) {
+        let error = "Facebook returned a different post ID than requested."
+        return FacebookSyncOutcome {
+            res: Reply { status: 502 }, error: error.clone(),
+            insights: .Some(facebook_error_insights(track, prev, t, 502, "error", "error", .None, error)?),
+        }
+    }
+    let from_id = facebook_oauth_extract_id(field(post_data, "from"))
+    if !facebook_oauth_page_id(from_id) || from_id != page_id {
+        let error = "Refused refresh: Facebook post is not owned by the verified Page ($page_id)."
+        return FacebookSyncOutcome {
+            res: Reply { status: 403 }, error: error.clone(), stop_auto: true,
+            insights: .Some(facebook_error_insights(track, prev, t, 403, "identity_mismatch", "unauthorized", .None, error)?),
+        }
+    }
+    let counters = post_counters(a, post_data)
+    let published = publication_time(a, post_data)
+    let save_pub = published > 0 && published <= t
+    let backfill_title = facebook_post_title(post_data)
+    let backfill_url = facebook_post_permalink(post_data)
+
+    let canonical_id = if returned_id.contains("_") && returned_id.split("_")[0] == page_id {
+        returned_id.clone()
+    } else if track.remote_id.contains("_") && track.remote_id.split("_")[0] == page_id {
+        track.remote_id.clone()
+    } else {
+        returned_id.clone()
+    }
+
+    // If Meta explicitly reports a non-post Graph node type (e.g. standalone video or photo),
+    // do not substitute unrelated media plays for Page post lifetime views.
+    let node_type = lower(get(field(post_data, "metadata"), "type").trim())
+    if !node_type.is_empty() && node_type != "post" {
+        let note = "This Facebook object is not a Page post (type: $node_type). Lifetime post_media_view and post_total_media_view_unique apply to Page posts only; unrelated media plays are not substituted. Basic engagement was kept."
+        let info = facebook_error_insights(track, prev, t, 200, "unsupported", "unsupported", .None, note)?
+        let error = if counters.is_empty() { note } else { "" }
+        return FacebookSyncOutcome {
+            res: post_res, counters, published, save_pub, backfill_title, backfill_url,
+            error, insights: .Some(info),
+        }
+    }
+
+    let reading = facebook_read_insights(cfg, project, a, track, prev, canonical_id, page_id, t)?
+    for c in reading.counters { add_counter(mut counters, c.name, c.total) }
+    let error = if counters.is_empty() {
+        first(reading.result.note, facebook_api_error(post_res, true, false))
+    } else { "" }
+    FacebookSyncOutcome {
+        res: post_res, counters, published, save_pub, backfill_title, backfill_url,
+        error, cooldown_ms: reading.cooldown_ms, insights: .Some(reading.result),
+    }
+}
