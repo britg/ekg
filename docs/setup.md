@@ -8,6 +8,7 @@ Start the collector, register MCP, choose read access and check that your projec
 - [Build from source](#build-from-source)
 - [Open the dashboard](#open-the-dashboard)
 - [Connect an agent](#connect-an-agent)
+- [Use the CLI with a remote collector](#use-the-cli-with-a-remote-collector)
 - [Try the demo](#try-the-demo)
 
 ## Install
@@ -90,6 +91,43 @@ ekg tools --json
 ekg otel --stack node --project shop --source storefront --version v2 --environment development
 ekg call ekg_diagnose '{"project":"shop","range":"24h"}'
 ```
+
+## Use the CLI with a remote collector
+
+After moving the collector to a server behind HTTPS, you can run ordinary CLI investigations, discovery (`ekg tools`, `ekg find-tool`, `ekg openapi`, `ekg skill`), `ekg doctor` and `ekg call` from a laptop without a local database, local collector or shell access to the server.
+
+Point the CLI at the collector’s bare origin using `EKG_COLLECTOR` or the unambiguous global `--collector ORIGIN` option (separate from `--url` on monitors/links and `--origin` on browser sites). HTTPS is required outside loopback; plain `http://` is accepted only for `127.0.0.1`, `localhost` or `[::1]` with an explicit port. Origins with a path, trailing slash, query, fragment or userinfo are rejected, and HTTP redirects are never followed.
+
+Supply an explicit credential from a protected environment variable or an owner-only `0600` regular file (never in command arguments or prompts):
+
+- **Reader access (preferred):** `EKG_READ_TOKEN_FILE` or `EKG_READ_TOKEN`. Reader credentials allow read-only diagnosis, discovery and previews, and are preferred automatically over owner environment variables if both are set.
+- **Owner access (approved changes only):** `--token-file PATH` (explicit per-command override), `EKG_TOKEN_FILE` or `EKG_TOKEN`. Append `--read-only` to narrow an owner invocation back to read-only inspection.
+
+```sh
+export EKG_COLLECTOR=https://ekg.example.com
+export EKG_PROJECT=shop
+export EKG_READ_TOKEN_FILE="$HOME/.config/ekg/reader.key"   # chmod 600, regular file
+
+ekg doctor --json
+ekg tools --json
+ekg diagnose --range 24h
+ekg call ekg_diagnose '{"range":"24h"}'
+
+# Per-command override for an explicitly approved local draft on the server:
+ekg --collector https://ekg.example.com --token-file "$HOME/.config/ekg/owner.key" \
+  post draft --project shop --to studio --text 'Release notes draft'
+```
+
+**Account scope and state.** Keys belong to the collector instance; `--project`, `EKG_PROJECT` or the JSON `project` field selects the project on the server (or uses the server’s configured default when omitted). Remote CLI calls never create `~/.ekg`, local keys or a local SQLite database, and never fall back to local state after an error.
+
+**Local-only operations.** Host and storage operations (`init`, `up`, `down`, `start`, `serve`, `demo`, `env`, `key`, `secret`, `backup`, local stdio `mcp`, `sourcemaps add|remove`, `media add`, `site`, `probe` and `keygen`) fail closed with `local_only_command` when `EKG_COLLECTOR` or `--collector` is active. Run those directly on the collector host (or connect an MCP client to `https://ekg.example.com/mcp/<profile>` and upload media to `POST /api/media`).
+
+**Recovery.**
+
+- `invalid_collector` or `redirect_rejected`: use the final canonical bare origin (`https://ekg.example.com`) with no path, trailing slash, userinfo or redirect hop.
+- `unauthorized` or `invalid_credential`: verify the key matches the collector (`ekg key reader` or `ekg key owner` in a private terminal on the collector host) and that any token file is a non-symlink regular file with mode `0600`.
+- `tool_unavailable`: the active reader key or `--read-only` flag blocked a write or owner-only tool. Keep reader access for investigation and pass an explicit owner credential only for approved changes.
+- `remote_unreachable` or `busy`: confirm the collector is running and reachable over HTTPS, wait briefly before retrying safe reads, and check receipts before retrying writes.
 
 ## Try the demo
 
