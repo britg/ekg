@@ -99,7 +99,9 @@ Before approving a saved draft, check technical health and social readiness with
 ekg launch readiness --project shop --id ID --range 1h --source checkout
 ```
 
-`ekg launch readiness` (owner MCP `ekg_launch_readiness`) and the **Pre-launch readiness** panel in **Launches** report scoped service errors, availability, active and recently recovered incidents, remaining error budgets, destination credentials, held queues, stale feeds and reviewed delivery times while keeping health, uncertainty and freshness distinct. The check is strictly read-only: it never fetches the destination URL, calls live providers, changes the queue or mints a `review_token`.
+`ekg launch readiness` (owner MCP `ekg_launch_readiness`) and the **Pre-launch readiness** panel in **Launches** report scoped service errors, availability, active and recently recovered incidents, remaining error budgets, destination credentials, held queues, stale feeds, latest cached Threads publishing quota and reviewed delivery times while keeping health, uncertainty and freshness distinct. The check is strictly read-only: it never fetches the destination URL, calls live providers, changes the queue or mints a `review_token`.
+
+For Threads accounts, run `ekg creator-options --project shop --account ACCOUNT` (owner MCP `ekg_creator_options`, or **Publishing quota** in **Accounts**) before launching to verify `/me` and fetch `/{threads-user-id}/threads_publishing_limit` (`quota_usage`, `config`, `reply_quota_usage`, `reply_config`). The latest bound snapshot appears read-only in account setup (`ekg accounts` / **Accounts**), post and thread previews (`ekg post preview`, `ekg thread preview`, **Compose**) and launch review/readiness (`ekg launch get`, `ekg launch readiness`, **Launches**) without auto-refreshing, inventing a reset time or reusing evidence after account, host or credential changes. Post and reply counters stay separate, and multi-post plans compare cumulative planned and already-queued items against remaining capacity.
 
 Use `ekg launch get` to review the saved copies, warnings and delivery times. Choose the same delivery mode when you schedule the launch. A new mode, changed time, occupied opening or edit requires a fresh review.
 
@@ -199,6 +201,28 @@ ekg upload-post migrate --project shop --export-file schedule.json --history-fil
 - `ekg_upload_post_migrate_preview` (CLI `ekg upload-post preview`) maps destination accounts, source IDs, timestamps (preserving explicit UTC offsets and IANA timezones) and media references while reporting unsupported fields and past, already-sent, in-progress, duplicate or missing-account items.
 - `ekg_upload_post_migrate_drafts` (CLI `ekg upload-post migrate`) creates only private, unarmed drafts on explicit confirmation with the preview’s `review_token`. Replaying the same export preserves stable draft identities without duplicating jobs, downloading remote assets or leaking credentials.
 - Cancel each transferred Upload-Post job (`DELETE /api/uploadposts/schedule/<job_id>`) and re-check Upload-Post history before scheduling the matching ekg draft so nothing sends twice.
+
+### Bring recurring time slots across
+
+Export your profile’s [queue settings response](https://docs.upload-post.com/api/queue-system/) (`GET /api/uploadposts/queue/settings`) as JSON, then preview, verify local queue state and apply offline for one explicit destination:
+
+```sh
+# 1. Preview mapped weekdays (0=Mon..6=Sun), timezone, DST shifts, collisions and warnings
+ekg upload-post slots-preview --project shop --account studio --export-file queue-settings.json
+
+# 2. Verify existing windows and queue pause state before approving
+ekg slots list --project shop
+ekg queue list --project shop
+
+# 3. Apply the approved recurring slots with the preview's review_token
+ekg upload-post slots-import --project shop --account studio --export-file queue-settings.json \
+  --review-token TOKEN --confirm
+ekg slots next --project shop --account studio
+```
+
+- Upload-Post queue settings apply across a whole profile and the ordinary response omits a profile identity, so confirm the chosen `account` before applying (a mismatched `profile_username` on an Upload-Post bridge or malformed/ambiguous identity fields are blocked).
+- Unconfigured defaults (`configured: false`), automatic slots (`slots_mode: "auto"` or active/malformed `auto_*` metadata), multi-post capacity (`max_posts_per_slot > 1`), manual `full_slots` exceptions, DST-skipped or ambiguous active hours, overlapping existing windows, duplicate JSON keys and unrecognized rules are rejected before writing.
+- Owner-only MCP uses inline `export` JSON (`ekg_upload_post_slots_preview` in `drafts`, `social` or `all`; `ekg_upload_post_slots_import` in `social` or `all`) without reading server files. Confirming adds only approved non-overlapping slots, preserves existing windows, reservations, drafts and pause state, and replays idempotently only for the same destination identity.
 
 ## Schedule reviewed drafts together
 
