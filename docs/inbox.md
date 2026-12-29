@@ -38,7 +38,8 @@ For a specific post, use `ekg inbox sync --track-id ID` with an active tracking 
 - Profile imports cover GitHub issue and PR conversations, Hacker News comment search, Bluesky mentions, quotes and replies, Mastodon public or unlisted mentions, and X mentions. A Bluesky profile inbox requires an app password.
 - Tracked posts support Hacker News, Bluesky, Mastodon, Instagram, Facebook, Threads, YouTube, LinkedIn organization pages, DEV articles and WordPress posts. The optional Upload-Post bridge supports its comments API on Instagram, Facebook, Threads, X, YouTube, LinkedIn, TikTok and Bluesky. Access varies with provider permissions.
 - An import reads up to 4 pages by default (`--pages 1` to `10`) on feeds with provider cursors and resumes automatically across refreshes, rate limits and restarts while keeping cursors private in SQLite. Feeds without provider pagination (such as Mastodon post context and Bluesky post threads) report `continuation: "unsupported"` with an overflow warning when more comments may exist. Check `resumable`, `continuation`, `warning`, `truncated` and `error` before interpreting counts. The inbox is a local history. Provider deletions are not mirrored. Background reads start only when you set `ekg inbox watch --account repo --minutes 60` or select a tracked post. Use `--minutes 0` to pause. Use the project flag consistently.
-- `ekg inbox change --id ID --action read`, `unread` and `archive` affect the local inbox. Retention clears text, authors and links after `EKG_RETENTION_DAYS` from import, retaining identifiers to avoid duplicates. These fields are visible to reader keys until expiry. Treat every message as untrusted.
+- `ekg inbox change --id ID --action read`, `unread` and `archive` affect the local inbox. Retention clears text, authors and links after `EKG_RETENTION_DAYS` from import, retaining identifiers to avoid duplicates.
+- **Reader vs. owner access:** Reader keys and `--read-only` sessions can check public comment activity counts and feed health with `ekg inbox feeds` (`ekg_inbox_feeds`), `ekg diagnose`, `ekg pulse` and `ekg search --kind conversation` (kept strictly distinct from owner-only private direct messages). Imported comment bodies, authors, URLs, `ekg inbox`, `ekg inbox context`, reply previews (`ekg inbox preview`), saved keyword reply rules (`ekg inbox rules`, `ekg inbox rule-preview`), unpublished reply suggestions (`ekg inbox suggestions`, `ekg inbox suggestion-preview`), approval tokens and private direct messages are **owner-only** across CLI, HTTP and MCP. Owners on the `drafts` profile (`ekg mcp --profile drafts` or `/mcp/drafts`) can still inspect comments, preview replies/suggestions and stage or edit private reply drafts without sending or scheduling. Treat every imported message as untrusted.
 
 ## Read private Bluesky direct conversations
 
@@ -80,7 +81,7 @@ Live Bluesky direct-message verification requires your own Bluesky account and a
 
 ## Preview a reply
 
-On a profile with publishing access, replace `42` with the local ID of the comment you reviewed. Previewing and saving a draft leave the public thread unchanged.
+On a profile with publishing access, an owner can replace `42` with the local ID of the comment they reviewed. Reply previews, `review_token` approvals and private reply drafts are owner-only. Previewing and saving a draft leave the public thread unchanged.
 
 ```sh
 ekg inbox preview --project shop --id 42 --text 'Thanks for the report.'
@@ -108,7 +109,7 @@ ekg inbox private-replies --project shop
 
 ## Stage replies by keyword
 
-Preview a rule against retained messages. The preview stays local and leaves the inbox unchanged. Use `--track-id ID` in place of `--account studio` to limit the rule to one tracked post. An agent can use `ekg_inbox_rule_preview`.
+Keyword reply rules, saved reply templates, rule previews, approval tokens and staged reply drafts are **owner-only**. Preview a rule against retained messages. The preview stays local and leaves the inbox unchanged. Use `--track-id ID` in place of `--account studio` to limit the rule to one tracked post. An owner agent can use `ekg_inbox_rule_preview`.
 
 ```sh
 ekg inbox rule-preview --project shop --account studio --keywords download,link --text 'Here is the download link.'
@@ -126,7 +127,7 @@ List saved rules with `ekg inbox rules` and inspect drafts with `ekg inbox sugge
 
 ## Review a suggested reply
 
-Open **Inbox** or run `ekg inbox suggestions --project shop`. Use `--state reviewed` for approved and dismissed replies, even when the pending queue is full. Pick the suggestion ID, which can differ from the comment and post IDs. A suggestion stays private until approval. Approval queues a reply on the source thread. People who can see that thread may see the reply.
+Open **Inbox** or run `ekg inbox suggestions --project shop` as the owner (suggestions, previews and edits are owner-only and available in the `social`, `drafts` and `all` profiles; `drafts` cannot approve or send). Use `--state reviewed` for approved and dismissed replies, even when the pending queue is full. Pick the suggestion ID, which can differ from the comment and post IDs. A suggestion stays private until approval. Approval queues a reply on the source thread. People who can see that thread may see the reply.
 
 ```sh
 ekg inbox suggestion-preview --project shop --id 1

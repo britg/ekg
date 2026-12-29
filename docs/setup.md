@@ -81,10 +81,10 @@ For the next step, inspect `steps` (`collector`, `profile`, `trace`, `website`, 
 | `pulse` | Follow a delivered launch from clicks to a failed request and trace |
 | `observe` | Inspect and manage telemetry, AI usage, product journeys, releases, dashboards, SLOs, uptime and incidents |
 | `social` | Manage accounts, publishing, analytics, campaigns and the inbox |
-| `drafts` | Inspect and preview. The only writes are creating private drafts |
+| `drafts` | Inspect and preview. Owners can create and edit local private drafts (including inbox reply drafts and pending suggestions) without scheduling or sending |
 | `all` | The full catalog, the default on `/mcp` and stdio |
 
-`pulse`, `observe` and reader connections show launch summaries only after a delivery. They omit draft bodies, pre-launch readiness checks (`ekg_launch_readiness`), review tokens, reserved links and inbox conversations.
+`pulse`, `observe` and reader connections show launch summaries only after a delivery and public inbox feed health and comment activity counts (`ekg_inbox_feeds`, `ekg_diagnose`, `ekg_pulse`, `ekg_search_signals` with `kind=conversation`). They omit draft bodies, pre-launch readiness checks (`ekg_launch_readiness`), review tokens, reserved links, imported inbox conversations and context (`ekg_inbox`, `ekg_inbox_context`), saved keyword reply rules (`ekg_inbox_rules`, `ekg_inbox_rule_preview`), unpublished reply suggestions (`ekg_inbox_suggestions`, `ekg_inbox_suggestion_preview`), reply previews (`ekg_inbox_preview`) and private direct messages (`ekg_inbox_private_*`, `ekg_inbox_private_reply_*`).
 
 Reader sessions on `pulse`, `observe`, `social` and `all` also expose `ekg_incident_report` and the `incident` prompt (with optional `id` and `minutes`). Copy the prompt from `/alerts?project=shop&id=ID` to follow the same time window into traces and read-only checks.
 
