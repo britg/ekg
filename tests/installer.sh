@@ -55,7 +55,11 @@ cmp ./ekg "$EKG_INSTALL_DIR/ekg"
     grep -qF 'href="/install.sh"' dist/docs.html
     grep -qF 'https://github.com/britg/ekg/releases/latest' dist/docs.html
     grep -qF 'href="/demo/trace"' dist/demo.html
-    grep -qF 'POST /api/install' dist/demo/trace.html
+    grep -qF 'Uncommon Rares' dist/demo.html
+    grep -qF 'Fictional data' dist/demo.html
+    grep -qF 'steam_click' dist/demo/impact.html
+    grep -qF 'GET /api/market/preview' dist/demo/trace.html
+    grep -qF 'items:byId' dist/demo/trace.html
 )
 cmp skills/ekg/SKILL.md "$tmp/dist/SKILL.md"
 echo 'Installer and published setup verified'
