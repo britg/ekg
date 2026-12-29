@@ -1,6 +1,6 @@
 # Size a collector for launch day
 
-A dashboard can slow down while ingestion is still succeeding. Measure both on the machine and disk you intend to use. In the larger rehearsal below, ekg accepted 98,304 spans while a reader investigated the launch. Its last trace was readable in 20 ms, but a concurrent diagnosis took 910 ms. A burst of 32 simultaneous diagnoses produced eight HTTP 503 responses.
+A dashboard can slow down while ingestion is still succeeding. Measure both on the machine and disk you intend to use. In the larger rehearsal below, ekg accepted 98,304 spans while a reader investigated the launch. In a separate check, the writer that sent the highest numbered batch read its last trace in 20 ms and got a diagnosis in 910 ms. A burst of 32 simultaneous diagnoses produced eight HTTP 503 responses.
 
 ## What to measure on your host
 
@@ -11,7 +11,7 @@ A dashboard can slow down while ingestion is still succeeding. Measure both on t
 
 ## Two reference runs
 
-Both runs used one native process built with Blood 0.0.25 at [8a8b5dc](https://github.com/britg/ekg/commit/8a8b5dcccf9c77f912ca81daa6cba0d4fdefcc74) on macOS 27.0.1, an 18-core Apple M5 Max and 128 GiB RAM. This was a shared development machine with local storage. Clients ran on the same host over loopback with a fresh HTTP connection per call. The samples describe these short runs only. They exclude TLS, network latency and live social providers.
+Both runs used one native process built with Blood 0.0.25 at [8a8b5dc](https://github.com/britg/ekg/commit/8a8b5dcccf9c77f912ca81daa6cba0d4fdefcc74) from [PR #99](https://github.com/britg/ekg/pull/99) before the squash merge. The host ran macOS 27.0.1 with an 18-core Apple M5 Max and 128 GiB RAM. This was a shared development machine with local storage. Clients ran on the same host over loopback with a fresh HTTP connection per call. The samples describe these short runs only. They exclude TLS, network latency and live social providers.
 
 | Measure | Smaller run | Larger run |
 | --- | ---: | ---: |
@@ -27,7 +27,7 @@ Both runs used one native process built with Blood 0.0.25 at [8a8b5dc](https://g
 | Peak database and sidecars, starting at 1.1 MiB | 21.6 MiB | 76.9 MiB |
 | Database after clean shutdown | 16.0 MiB | 66.7 MiB |
 
-Client latency includes connection setup through the last response byte. It excludes JSON generation, compression and client-side parsing. Each cell gives successful request count followed by median, p95 and p99 in milliseconds using nearest ranks. For fewer than 100 requests p99 is the slowest observation.
+The table covers the concurrent client loops. It excludes the writer’s separate trace and diagnosis check. Client latency includes connection setup through the last response byte. It excludes JSON generation, compression and client-side parsing. Each cell gives successful request count followed by median, p95 and p99 in milliseconds using nearest ranks. For fewer than 100 requests p99 is the slowest observation.
 
 | Operation | Smaller run | Larger run |
 | --- | ---: | ---: |
@@ -41,13 +41,13 @@ No mixed-phase requests failed. The 48 and 96 intentional invalid spans were rep
 
 ## Reproduce the workload
 
-Use `ekg start` with `EKG_PROJECT=honey` on a fresh loopback port for each run. Sample `ps -o rss= -p PID` and the file sizes roughly every 100 ms. Sampling can miss short spikes. Create a tab-scoped browser site `honey-site` for `https://honey.example` with `per_minute=10000`. Seed four `ekg record --kind social --source repo --name stars --value N` readings with N from 1 to 4. Use the reader key for reports and the ingest key only for OTLP.
+For each run, use a clean environment with a new temporary `EKG_HOME`, `EKG_PROJECT=honey` and an unused loopback port. Run `ekg init` before configuring the fixture. Start `ekg start` after seeding it. Sample `ps -o rss= -p PID` and the file sizes roughly every 100 ms. Sampling can miss short spikes. Create a tab-scoped browser site `honey-site` for `https://honey.example` with `per_minute=10000`. Seed four `ekg record --kind social --source repo --name stars --value N` readings with N from 1 to 4. Use the reader key for reports and the ingest key only for OTLP.
 
-Start seven clients together, each waiting for its own response before sending again. The reference client used Python 3.15 standard-library HTTP and gzip level 1. Choose 64 or 128 rounds per writer.
+Start seven clients together, each waiting for its own response before sending again. The reference client used Python 3.15 standard-library HTTP and gzip level 1. Use 64 rounds per writer with 128 valid spans per trace batch for the smaller run, or 128 rounds with 256 spans for the larger run.
 
-- **Three trace writers** each send one `POST /v1/traces` per round. Use the batch shape below with unique hexadecimal IDs, service `shop`, 10 ms root server spans and current timestamps. Interleave batch numbers across the three writers starting at zero. Set `status.code=2` for every twentieth span starting at zero. Append an empty span to every fourth batch starting at zero.
-- **One browser writer** sends one `POST /b/honey-site/events` per round with the configured Origin. Put 15 events in `{"events":[…]}`, five new opaque sessions with two page views (`/hello`, `/shop`) each followed by one event. Use `signup` for three sessions and `checkout` for two. Set campaign `first` on each event.
-- **Three readers** request `POST /api/tools/ekg_social_series`, `POST /api/tools/ekg_pulse` and MCP `tools/call` with `ekg_diagnose` on `/mcp/pulse`, one operation per client. Pass `{"project":"honey"}` each time. Stop each reader after the same round count or once all writers finish. The writer of the highest numbered batch also reads its last trace with `ekg_trace` and calls diagnosis before finishing.
+- **Three trace writers** each send one `POST /v1/traces` per round. Use the batch shape below with unique hexadecimal IDs, service `shop`, 10 ms root server spans and current timestamps. Interleave batch numbers across the three writers starting at zero. Number spans across the whole run with `batch_number * spans_per_batch + index_in_batch`, starting both indices at zero. Set `status.code=2` when that number is divisible by 20. Append an empty span to every fourth batch starting at zero.
+- **One browser writer** sends one `POST /b/honey-site/events` per round with the configured Origin. Put 15 events in `{"events":[…]}`, five new sessions with unique 32-character lowercase hexadecimal IDs with two page views (`/hello`, `/shop`) each followed by one event. Use `signup` for three sessions and `checkout` for two. Use `{"kind":"pageview","session":"0000000000000000000000000000c34f","path":"/hello","campaign":"first"}` as the first page view. Keep the same session and campaign, change the path for the second view, then use `kind: "event"` and add `name` to a copy of the first view.
+- **Three readers** request `POST /api/tools/ekg_social_series`, `POST /api/tools/ekg_pulse` and MCP `tools/call` with `ekg_diagnose` on `/mcp/pulse`, one operation per client. Pass `{"project":"honey"}` each time. Stop each reader after the same round count or once all writers finish. The writer of the highest numbered batch also reads its last trace with `ekg_trace` and calls `ekg_diagnose` on `/mcp/pulse` before finishing.
 
 Check the totals and the last trace. Send a 15-event batch to a separate site configured for 10 signals per minute and expect HTTP 429. Then issue 32 concurrent diagnoses from a barrier. In each reference run 24 succeeded, eight returned 503, and the next trace, Pulse and diagnosis reads succeeded with unchanged counts. Actual scheduling will vary. Stop the collector before measuring the final database size.
 
