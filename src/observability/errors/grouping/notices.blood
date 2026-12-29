@@ -463,43 +463,47 @@ priv fn cancel_duplicate_notices_tx(tx: sql.Tx, project: str, to_cancel: Vec<i64
     suppressed
 }
 
-// Cancel pending or settled failed primary-keyed notices whose triggering signal
-// belongs to a member being detached by undo. Delivered (sent) and ambiguous
-// (uncertain) receipts stay intact, as do primary or remaining-member notices.
-priv fn cancel_uncombined_member_notices_tx(
+// Revalidate pending and settled failed primary-keyed notices against the
+// retained primary group, policy threshold and resolution epoch after undo.
+// Delivered (sent) and ambiguous (uncertain) receipts stay intact; still-valid
+// pending notices refresh their surviving signal, count and first-seen time.
+priv fn revalidate_primary_notices_on_undo_tx(
     tx: sql.Tx,
     project: str,
-    source: str,
     primary_key: str,
-    detaching_keys: Vec<str>,
+    t: i64,
 ) -> i64 needs { sql.Db } fails { sql.Error } {
     let cancelled: i64 = 0
     let fs_lo = "first_seen:$primary_key:"
     let fs_hi = "first_seen:$primary_key;"
     let rg_lo = "regression:$primary_key:"
     let rg_hi = "regression:$primary_key;"
-    let rows = tx.query_as<CombineNoticeRow>(sql"""
-        SELECT id,route_id,issue_id,transition,event_key,state FROM error_notices
+    let rows = tx.query_as<ErrorNoticeJob>(sql"""
+        SELECT * FROM error_notices
         WHERE project=$project AND event_key>=$fs_lo AND event_key<$fs_hi
           AND state IN ('pending','failed')
         UNION ALL
-        SELECT id,route_id,issue_id,transition,event_key,state FROM error_notices
+        SELECT * FROM error_notices
         WHERE project=$project AND event_key>=$rg_lo AND event_key<$rg_hi
           AND state IN ('pending','failed')
         ORDER BY id ASC
         """)?
-    for r in rows {
-        let .Some(ident) = parse_notice_event_key(r.event_key) else { continue }
+    for row in rows {
+        let .Some(ident) = parse_notice_event_key(row.event_key) else { continue }
         if ident.issue_key != primary_key { continue }
-        let raw_key = tx.scalar_opt<str>(sql"""
-            SELECT issue_key FROM signal_issues
-            WHERE project=$project AND source=$source AND id=${r.issue_id}
-            """)? ?? ""
-        if !raw_key.is_empty() && detaching_keys.contains(raw_key) {
+        let check = validate_error_notice_tx(tx, row, t)?
+        if !check.valid {
             cancelled += tx.exec(sql"""
                 UPDATE error_notices
                 SET state='cancelled',note='Combined error group undone'
-                WHERE id=${r.id} AND project=$project AND state IN ('pending','failed')
+                WHERE id=${row.id} AND project=$project AND state IN ('pending','failed')
+                """)?
+        } else if row.state == "pending" && check.refresh_payload {
+            let _ = tx.exec(sql"""
+                UPDATE error_notices
+                SET issue_id=${check.issue_id},occurrences=${check.occurrences},
+                    first_seen_ms=${check.first_seen_ms},level=${check.level},kind=${check.kind}
+                WHERE id=${row.id} AND project=$project AND state='pending'
                 """)?
         }
     }
@@ -510,6 +514,8 @@ priv fn cancel_uncombined_member_notices_tx(
 priv struct GroupSignalCount {
     cnt: i64,
     first_ms: i64,
+    latest_id: i64,
+    latest_ms: i64,
 }
 
 priv fn count_group_signals_tx(
@@ -531,9 +537,14 @@ priv fn count_group_signals_tx(
 ) -> GroupSignalCount needs { sql.Db } fails { sql.Error } {
     let total: i64 = 0
     let first_ms: i64 = 0
+    let latest_id: i64 = 0
+    let latest_ms: i64 = 0
     for k in keys {
         let row = tx.query_one<GroupSignalCount>(sql"""
-            SELECT count(*) AS cnt,coalesce(min(s.at_ms),0) AS first_ms
+            SELECT count(*) AS cnt,
+                   coalesce(min(s.at_ms),0) AS first_ms,
+                   coalesce(max(s.id),0) AS latest_id,
+                   coalesce(max(s.at_ms),0) AS latest_ms
             FROM signals s
             WHERE s.id IN (
                 SELECT id FROM signal_issues
@@ -547,11 +558,13 @@ priv fn count_group_signals_tx(
                    AND ($verify_env='' OR ${release_environment()}=$verify_env)))
             """)?
         total += row.cnt
-        if row.cnt > 0 && (first_ms == 0 || row.first_ms < first_ms) {
-            first_ms = row.first_ms
+        if row.cnt > 0 {
+            if first_ms == 0 || row.first_ms < first_ms { first_ms = row.first_ms }
+            if row.latest_id > latest_id { latest_id = row.latest_id }
+            if row.latest_ms > latest_ms { latest_ms = row.latest_ms }
         }
     }
-    GroupSignalCount { cnt: total, first_ms }
+    GroupSignalCount { cnt: total, first_ms, latest_id, latest_ms }
 }
 
 // Recompute primary notification counters and cap flags for remaining membership on undo
@@ -619,19 +632,24 @@ priv fn recompute_primary_notice_groups_tx(
         }
 
         if g.seen_count > 0 || g.first_capped != 0 {
+            let fs_min_ms = if g.first_seen_ms > 0 {
+                std.num.max<i64>(policy.activated_ms, g.first_seen_ms)
+            } else {
+                policy.activated_ms
+            }
             let det_fs = count_group_signals_tx(
                 tx, project, source, detaching_keys, g.env_key, policy.baseline_id, policy.cursor_id,
-                -1, policy.activated_ms, excl_reg, excl_through, excl_epoch, 0, "", ""
+                -1, fs_min_ms, excl_reg, excl_through, excl_epoch, 0, "", ""
             )?
             if det_fs.cnt > 0 {
                 let surv_fs = count_group_signals_tx(
                     tx, project, source, surviving_keys, g.env_key, policy.baseline_id, policy.cursor_id,
-                    -1, policy.activated_ms, excl_reg, excl_through, excl_epoch, 0, "", ""
+                    -1, fs_min_ms, excl_reg, excl_through, excl_epoch, 0, "", ""
                 )?
                 seen_count = if surv_fs.cnt == 0 && det_fs.cnt >= g.seen_count {
                     0
                 } else {
-                    std.num.max<i64>(surv_fs.cnt, g.seen_count - det_fs.cnt)
+                    std.num.min<i64>(g.seen_count, std.num.max<i64>(surv_fs.cnt, g.seen_count - det_fs.cnt))
                 }
                 first_seen_ms = if seen_count == 0 {
                     0
