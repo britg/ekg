@@ -217,6 +217,8 @@ Call `allowRecording()` only on a new affirmative choice. It can still return `f
 
 **Pause or end a session**
 
+Returning with Back or Forward requires a fresh `start({ consent: true })` on the restored page, even when the browser kept it in memory. A frozen page that resumes without navigation retains its existing choice.
+
 Use `window.ekg?.replay?.stop()` to pause until fresh consent. Both `stop()` and `optOut()` drop unsent frames and cancel pending uploads. Previously received frames remain until expiry or explicit removal. With `tab` storage, opt-out persists across page loads for the session. With in-memory storage, your consent UI must carry the choice across pages. Call `window.ekg?.reset()` on logout or account switch to clear consent and start a new session.
 
 `seq` orders frames. `page_seq` advances on navigation. Tab storage keeps the cursor in `sessionStorage` across reloads. Hidden tabs and paused capture can leave labeled gaps. A changed policy, a paused site or an exhausted quota can stop uploads. Reload after correcting the policy and obtain permission again.
