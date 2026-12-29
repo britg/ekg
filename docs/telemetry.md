@@ -8,6 +8,7 @@ Start the [collector](setup.md#install) and use the project from `ekg init`. If 
 
 - [Send the first signals](#send-the-first-signals)
 - [Use a gRPC exporter](#use-a-grpc-exporter)
+- [Tag CI pipeline and task spans](#tag-ci-pipeline-and-task-spans)
 - [Check what the exporter delivered](#check-what-the-exporter-delivered)
 - [Audit the setup](#audit-the-setup)
 - [Filter incoming data](#filter-incoming-data)
@@ -53,7 +54,20 @@ ekg otel --protocol grpc --project shop --stack python --source storefront
 
 Use the returned `local_setup` in a private shell. The gRPC endpoint accepts unary Export calls for traces, logs and metrics with `identity` or `gzip` compression (`grpc-accept-encoding: identity,gzip`) up to 4 MiB decoded. `deflate` and `zstd` are supported on OTLP/HTTP only; unsupported `grpc-encoding` values return non-retryable `UNIMPLEMENTED` with `grpc-accept-encoding: identity,gzip`. Omit `/v1` paths and use lowercase metadata keys. Direct HTTP/2 on the host is cleartext. For remote apps set `EKG_GRPC_ORIGIN` to your trusted HTTPS endpoint and keep the direct port on a private network. The [Compose overlay](../deploy/README.md#optional-otlp-over-grpc) handles TLS and routes HTTP and gRPC on one hostname.
 
-**How requests are counted** — a server span whose upstream parent is outside this project's stored trace counts once. Internal framework startup and Node DNS or socket client spans stay in the trace explorer. In the span explorer, use `span_scope=project` for request entries or `root` to inspect strict roots. The setup probe counts as traffic. It does not create a human session.
+**How requests are counted** — a server span whose upstream parent is outside this project's stored trace counts once. Internal framework startup, Node DNS or socket client spans, and CI pipeline or task spans stay in the trace explorer without counting toward application request health. In the span explorer, use `span_scope=project` for request entries or `span_scope=all` to inspect every span. The setup probe counts as traffic. It does not create a human session.
+
+## Tag CI pipeline and task spans
+
+OpenTelemetry [CI/CD span semantic conventions](https://opentelemetry.io/docs/specs/semconv/cicd/cicd-spans/) model a pipeline run as a `SERVER` span and each nested job or step as an `INTERNAL` task span. Tag both with their explicit result attributes so ekg separates CI runs from application request health while preserving the full trace, duration, task identity and build outcome for inspection:
+
+- **Pipeline run span (`SERVER`)** — set `cicd.pipeline.result` to a non-empty string such as `success`, `failure`, `error`, `timeout`, `cancellation` or `skip`. Include resource or run metadata such as `cicd.pipeline.name`, `cicd.pipeline.run.id`, `cicd.pipeline.run.url.full` and optional `cicd.pipeline.action.name` (`BUILD`, `RUN`, `SYNC`).
+- **Pipeline task span (`INTERNAL`)** — set `cicd.pipeline.task.run.result` to a non-empty outcome string alongside `cicd.pipeline.task.name`, `cicd.pipeline.task.run.id` and `cicd.pipeline.task.run.url.full`.
+
+Spans carrying a non-empty string `cicd.pipeline.result` or `cicd.pipeline.task.run.result` are excluded from pulse, diagnosis, service summaries, error groups and regressions, comparisons, digests, release checks, latency percentiles and request or latency SLOs—both for new OTLP data and retained traces after upgrade. Raw CI spans remain searchable (`ekg search --kind span --attr-key cicd.pipeline.result`) and inspectable in **Trace detail** and `ekg inspect span`.
+
+When a build calls an application, the service diagnosis summarizes the application spans. Open the full trace to see the build and its tasks alongside them. A period containing only builds provides no application baseline for a digest.
+
+An ordinary application request that carries deployment or build provenance (such as `cicd.pipeline.run.id`, `cicd.pipeline.name` or `vcs.ref.head.revision`) without `cicd.pipeline.result` or `cicd.pipeline.task.run.result` continues to count as application traffic.
 
 ## Check what the exporter delivered
 
