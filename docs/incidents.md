@@ -139,7 +139,7 @@ A launch webhook points to `ekg_launch_receipt`. Run `ekg launch receipt --proje
 
 Social webhooks include `topic`, `event`, `project`, `subject` (the source account or launch campaign), `created_ms`, `tool` and `url`. Depending on the topic they include local post, thread or inbox IDs, a count or an expiry time. Configure `EKG_ORIGIN` to include links. Post copy, reply text, author names, provider responses and credentials stay out of these notifications. Incident webhooks keep their existing `event` and `incident` fields.
 
-Inspect `ekg alerts history` for failed or uncertain deliveries. Webhooks receive a stable `Idempotency-Key` on retry. Check the destination before retrying a post when the outcome is uncertain.
+Inspect `ekg alerts history` for failed or uncertain deliveries. Webhooks receive a stable `Idempotency-Key` on retry. Check the destination before retrying a post when the outcome is uncertain. Listing or changing alert routes (`ekg alerts list`, `add`, `remove`) and inspecting `digest` delivery history require owner access.
 
 ## Investigate an error and notify a route
 

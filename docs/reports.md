@@ -28,13 +28,13 @@ ekg compares up to 25 recent launch deliveries. It highlights the post with the 
 
 ## Read or schedule a project digest
 
-Open **Project digests**, ask your agent to “summarize this week in ekg”, or run `ekg digest --project orbit`. This local preview works without a destination. Read the change in sessions, page views, goal completions, service errors, p95, uptime, AI costs, posts, tagged visits, conversations and audience counts. The last lines flag today's open incidents, delivery problems and setup warnings.
+Open **Project digests**, ask your agent to “summarize this week in ekg”, or run `ekg digest --project orbit` (or with `--read-only`). This local preview works without a destination for both reader and owner credentials. Read the change in sessions, page views, goal completions, service errors, p95, uptime, AI costs, posts, tagged visits, conversations and audience counts. The last lines flag today's open incidents, delivery problems and setup warnings.
 
 A daily report covers the preceding 24 hours and a weekly report covers seven days. ekg compares the preceding equal period only when retention covers both and each has signals. Audience deltas require paired accounts and units. The digest lists changes since the first reading separately. It accepts the native count unit or the metric name as the unit, and counts a profile once for each of followers, subscribers and stars. A campaign gain counts distinct tagged sessions. Treat missing data as unknown. The default goal is the exact event `signup`.
 
 To include Google Search totals, add `--search-account site` to the preview and approved schedule. The digest includes the last final date and aggregate figures only. Search terms, landing pages, property names and profile IDs stay local. Existing schedules omit search data until reviewed again.
 
-For recurring delivery, preview a writable Slack, Telegram, Discord or webhook account. Use `--route-id` in place of `--account` to tie the schedule to an existing alert route. Deleting that route will pause the schedule. Alert topics and silences are independent of scheduled reports.
+Destination previews, approval tokens, private routing (`ekg alerts list`), schedule management (`ekg digest list`, `schedule` and `change`) and digest delivery history (`ekg alerts history --topic digest`) require owner access. For recurring delivery as an owner, preview a writable Slack, Telegram, Discord or webhook account. Use `--route-id` in place of `--account` to tie the schedule to an existing alert route. Deleting that route will pause the schedule. Alert topics and silences are independent of scheduled reports.
 
 ```sh
 ekg digest preview --project orbit --account ops --cadence weekly --day mon \
