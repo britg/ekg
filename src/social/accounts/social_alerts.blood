@@ -1,25 +1,190 @@
 namespace ekg
 
-// Keep recipients independent from event sources. Only local ids and counts cross this boundary.
+// Keep recipients independent from event sources. Only local ids, states and counts cross this boundary.
 priv struct SocialNotice {
     project:str,topic:str,subject:str,transition:str,key:str,
     post_id:i64=0,thread_id:i64=0,inbox_id:i64=0,total:i64=1,deadline_ms:i64=0,
+    launch_id:i64=0,receipt_id:i64=0,receipt_state:str="",outcome:str="",
+    destination_ref:str="",detail:str="",
+}
+
+@derive(sql.Row)
+priv struct SocialNoticeRow {
+    id:i64,project:str,account:str,network:str,route_id:i64,event_key:str,
+    topic:str,subject:str,transition:str,
+    post_id:i64,thread_id:i64,inbox_id:i64,total:i64,deadline_ms:i64,
+    created_ms:i64,next_ms:i64,attempts:i64,state:str,note:str,
+    launch_id:i64,receipt_id:i64,receipt_state:str,outcome:str,destination_ref:str,detail:str,
+}
+
+@derive(std.Json)
+priv struct LaunchNoticeDetail {
+    targets:Vec<str> = [],
+    delivered:i64=0,
+    accepted:i64=0,
+    failed:i64=0,
+    uncertain:i64=0,
+    cancelled:i64=0,
+}
+
+priv fn social_row_delivery(r:SocialNoticeRow) -> AlertDelivery {
+    AlertDelivery {
+        id:r.id,project:r.project.clone(),account:r.account.clone(),network:r.network.clone(),
+        incident_id:0,transition:r.transition.clone(),created_ms:r.created_ms,next_ms:r.next_ms,
+        attempts:r.attempts,state:r.state.clone(),note:r.note.clone(),
+        topic:r.topic.clone(),subject:r.subject.clone(),post_id:r.post_id,thread_id:r.thread_id,
+        inbox_id:r.inbox_id,total:r.total,deadline_ms:r.deadline_ms,issue_id:0,
+        launch_id:r.launch_id,receipt_id:r.receipt_id,receipt_state:r.receipt_state.clone(),
+        outcome:r.outcome.clone(),destination_ref:r.destination_ref.clone(),
+    }
 }
 
 priv fn queue_social(tx:sql.Tx,event:SocialNotice,t:i64) needs {sql.Db} fails {sql.Error} {
     let _=tx.exec(sql"""
         INSERT OR IGNORE INTO social_notices(project,account,network,route_id,event_key,topic,subject,transition,
-            post_id,thread_id,inbox_id,total,deadline_ms,created_ms,next_ms)
+            post_id,thread_id,inbox_id,total,deadline_ms,created_ms,next_ms,
+            launch_id,receipt_id,receipt_state,outcome,destination_ref,detail)
         SELECT r.project,r.account,r.network,r.id,${event.key},s.topic,${event.subject},${event.transition},
-            ${event.post_id},${event.thread_id},${event.inbox_id},${event.total},${event.deadline_ms},$t,$t
+            ${event.post_id},${event.thread_id},${event.inbox_id},${event.total},${event.deadline_ms},$t,$t,
+            ${event.launch_id},${event.receipt_id},${event.receipt_state},${event.outcome},${event.destination_ref},${event.detail}
         FROM alert_routes r JOIN alert_topics s ON s.route_id=r.id
         WHERE r.project=${event.project} AND s.topic=${event.topic}
         AND (s.topic<>'auth' OR r.account<>${event.subject})
         """)?
 }
 
+priv fn safe_delivery_destination_ref(target:str,state:str,link:str) -> str {
+    if state=="sent" && public_campaign_host(link) && !link.contains("?") && !link.contains("#") {
+        return link.clone()
+    }
+    target.clone()
+}
+
+priv fn delivery_sent_outcome(remote_id:str,link:str,note:str) -> str {
+    if note==WEBHOOK_ACCEPTED_NOTE { return "accepted" }
+    if remote_id.is_empty() && link.is_empty() { return "accepted" }
+    if remote_id.starts_with("tiktok:") && link.is_empty() { return "accepted" }
+    if note.contains("moderation PROCESSING") { return "accepted" }
+    "delivered"
+}
+
+priv fn post_launch_id(tx:sql.Tx,post_id:i64) -> i64 needs {sql.Db} fails {sql.Error} {
+    tx.scalar_opt<i64>(sql"SELECT launch_id FROM launch_items WHERE post_id=$post_id")? ?? 0
+}
+
+priv fn notify_processing(tx:sql.Tx,p:Post,m:Attachments,t:i64) needs {sql.Db} fails {sql.Error} {
+    let launch_id=post_launch_id(tx,p.id)?
+    let prior_receipt=tx.scalar<i64>(sql"SELECT coalesce(max(id),0) FROM delivery_receipts WHERE post_id=${p.id}")?
+    queue_social(tx,SocialNotice {
+        project:p.project.clone(),topic:"deliveries",subject:p.target.clone(),
+        transition:"delivery_processing",key:"delivery-processing-${p.id}-after-$prior_receipt",
+        post_id:p.id,thread_id:m.thread_id,launch_id,receipt_id:0,
+        receipt_state:"processing",outcome:"processing",destination_ref:p.target.clone(),
+    },t)?
+}
+
+priv fn cancel_pending_launch_notices(tx:sql.Tx,project:str,post_id:i64) needs {sql.Db} fails {sql.Error} {
+    let launch_id=post_launch_id(tx,post_id)?
+    if launch_id<=0 { return }
+    let _=tx.exec(sql"""
+        UPDATE social_notices SET state='cancelled',note='Launch reopened before delivery'
+        WHERE project=$project AND topic='launches' AND launch_id=$launch_id AND state='pending'
+        """)?
+}
+
+priv fn maybe_notify_launch(tx:sql.Tx,project:str,post_id:i64,t:i64) needs {sql.Db} fails {sql.Error} {
+    let launch_id=post_launch_id(tx,post_id)?
+    if launch_id<=0 { return }
+    let launch=tx.query_opt<Launch>(sql"SELECT * FROM launches WHERE id=$launch_id AND project=$project")? ?? return
+    let posts=tx.query_as<Post>(sql"""
+        SELECT p.* FROM launch_items li JOIN posts p ON p.id=li.post_id
+        WHERE li.launch_id=$launch_id AND p.project=$project ORDER BY li.post_id
+        """)?
+    if posts.is_empty() { return }
+    let targets:Vec<str> = []
+    let delivered:i64=0
+    let accepted_n:i64=0
+    let failed_n:i64=0
+    let uncertain_n:i64=0
+    let cancelled_n:i64=0
+    for sp in posts {
+        if names("draft queued sending processing retry waiting_parent simulated").contains(sp.state) { return }
+        if sp.state=="awaiting_creator" && sp.next_ms>0 { return }
+        targets.push(sp.target.clone())
+        if sp.state=="sent" || sp.state=="unpublished" {
+            if delivery_sent_outcome(sp.remote_id,sp.url,sp.note)=="accepted" { accepted_n+=1 }
+            else { delivered+=1 }
+        } else if sp.state=="awaiting_creator" {
+            accepted_n+=1
+        } else if sp.state=="failed" {
+            failed_n+=1
+        } else if sp.state=="uncertain" {
+            uncertain_n+=1
+        } else if sp.state=="cancelled" {
+            cancelled_n+=1
+        } else {
+            return
+        }
+    }
+    let total=posts.len().to_i64()
+    let succeeded=delivered+accepted_n
+    if succeeded==0 && failed_n==0 && uncertain_n==0 { return }
+    let (outcome,transition)=if delivered==total { ("delivered","launch_delivered") }
+        else if succeeded==total { ("accepted","launch_accepted") }
+        else if succeeded>0 { ("partial","launch_partial") }
+        else if uncertain_n>0 { ("uncertain","launch_uncertain") }
+        else { ("failed","launch_failed") }
+    let key="launch-$launch_id-$outcome-d$delivered-a$accepted_n-f$failed_n-u$uncertain_n-c$cancelled_n"
+    let _=tx.exec(sql"""
+        UPDATE social_notices SET state='cancelled',note='Superseded by updated launch outcome'
+        WHERE project=$project AND topic='launches' AND launch_id=$launch_id AND state='pending' AND event_key<>$key
+        """)?
+    let destination_ref=std.text.join(targets,", ")
+    let detail=std.json.encode(LaunchNoticeDetail {
+        targets,delivered,accepted:accepted_n,failed:failed_n,uncertain:uncertain_n,cancelled:cancelled_n,
+    })
+    queue_social(tx,SocialNotice {
+        project:project.clone(),topic:"launches",subject:launch.campaign.clone(),
+        transition:transition.clone(),key,launch_id,total,
+        receipt_state:outcome.clone(),outcome:outcome.clone(),destination_ref,detail,
+    },t)?
+}
+
+priv fn notify_delivery_receipt(tx:sql.Tx,p:Post,m:Attachments,receipt:Delivery,t:i64,origin:str,id:i64)
+    needs {sql.Db} fails {sql.Error} {
+    if origin.starts_with("live_") || origin=="edit" { return }
+    if names("simulated retry draft").contains(receipt.state) { return }
+    let launch_id=post_launch_id(tx,p.id)?
+    if receipt.state=="sent" {
+        let outcome=delivery_sent_outcome(receipt.remote_id,receipt.link,receipt.note)
+        let transition=if outcome=="accepted" { "delivery_accepted" } else { "delivery_delivered" }
+        let dest_ref=safe_delivery_destination_ref(p.target,receipt.state,receipt.link)
+        queue_social(tx,SocialNotice {
+            project:p.project.clone(),topic:"deliveries",subject:p.target.clone(),
+            transition,key:"delivery-complete-${p.id}",post_id:p.id,thread_id:m.thread_id,
+            launch_id,receipt_id:id,receipt_state:"sent",outcome,destination_ref:dest_ref,
+        },t)?
+    } else if receipt.state=="awaiting_creator" {
+        queue_social(tx,SocialNotice {
+            project:p.project.clone(),topic:"deliveries",subject:p.target.clone(),
+            transition:"delivery_accepted",key:"delivery-awaiting-${p.id}",post_id:p.id,thread_id:m.thread_id,
+            launch_id,receipt_id:id,receipt_state:"awaiting_creator",outcome:"accepted",
+            destination_ref:p.target.clone(),
+        },t)?
+    } else if receipt.state=="uncertain" {
+        queue_social(tx,SocialNotice {
+            project:p.project.clone(),topic:"deliveries",subject:p.target.clone(),
+            transition:"delivery_uncertain",key:"delivery-uncertain-${p.id}-receipt-$id",post_id:p.id,thread_id:m.thread_id,
+            launch_id,receipt_id:id,receipt_state:"uncertain",outcome:"uncertain",
+            destination_ref:p.target.clone(),
+        },t)?
+    }
+    if launch_id>0 { maybe_notify_launch(tx,p.project,p.id,t)? }
+}
+
 priv fn notify_receipt(tx:sql.Tx,p:Post,m:Attachments,receipt:Delivery,t:i64,origin:str,id:i64)
     needs {sql.Db} fails {sql.Error} {
+    notify_delivery_receipt(tx,p,m,receipt,t,origin,id)?
     if origin=="edit" || origin=="operator" && receipt.state=="failed" {return}
     let subject=if origin=="live_thumbnail" {"thumbnail"} else if origin.starts_with("live_") {"change"} else {"post"}
     let event=if receipt.state=="failed" {"${subject}_failed"} else if receipt.state=="uncertain" {"${subject}_uncertain"}
@@ -57,6 +222,11 @@ priv fn grant_warnings(cfg:Settings,t:i64) needs {sql.Db,std.sys.Fs} fails {sql.
 priv fn social_action(d:AlertDelivery) -> str {
     if d.topic=="auth" {return "ekg_accounts_list"}
     if d.topic=="inbox" {return "ekg_inbox_context"}
+    if d.topic=="launches" {return "ekg_launch_get"}
+    if d.topic=="deliveries" {
+        if d.thread_id>0 {return "ekg_thread_get"}
+        return "ekg_post_receipts"
+    }
     if d.transition.starts_with("thumbnail_") || d.transition.starts_with("change_") {return "ekg_post_live_history"}
     if d.transition=="post_uncertain" {return "ekg_post_reconcile"}
     if d.thread_id>0 {return "ekg_thread_get"}
@@ -67,11 +237,43 @@ priv fn social_location(d:AlertDelivery) -> str {
     let project=url(d.project)
     if d.topic=="auth" {return "/accounts?project=$project"}
     if d.topic=="inbox" {return "/inbox?project=$project&context=${d.inbox_id}"}
+    if d.topic=="launches" {return "/launches?project=$project&id=${d.launch_id}"}
     if d.thread_id>0 {return "/threads?project=$project&id=${d.thread_id}"}
     "/calendar?project=$project&focus=${d.post_id}"
 }
 
-priv fn social_message(d:AlertDelivery) -> str {
+priv fn launch_summary_counts(info:LaunchNoticeDetail) -> str {
+    let parts:Vec<str> = []
+    if info.delivered>0 { parts.push("${info.delivered} delivered") }
+    if info.accepted>0 { parts.push("${info.accepted} accepted") }
+    if info.failed>0 { parts.push("${info.failed} failed") }
+    if info.uncertain>0 { parts.push("${info.uncertain} uncertain") }
+    if info.cancelled>0 { parts.push("${info.cancelled} cancelled") }
+    std.text.join(parts,", ")
+}
+
+priv fn social_message(row:SocialNoticeRow) -> str {
+    let d=social_row_delivery(row)
+    if row.topic=="launches" {
+        let info=std.json.decode<LaunchNoticeDetail>(row.detail) ?? LaunchNoticeDetail {}
+        let counts=launch_summary_counts(info)
+        let extra=if row.outcome=="uncertain" || info.uncertain>0 { " Verify uncertain destinations before retrying." } else { "" }
+        return "ekg · ${row.project} · launch #${row.launch_id} (${row.subject})\nLaunch #${row.launch_id} finished · ${row.outcome} ($counts of ${row.total}).$extra\n${social_action(d)}"
+    }
+    if row.topic=="deliveries" {
+        let ref_note=if !row.destination_ref.is_empty() && row.destination_ref!=row.subject { " (${row.destination_ref})" } else { "" }
+        let body=match row.transition {
+            "delivery_processing" => "Post #${row.post_id} is processing for ${row.subject}. Inspect receipts on the collector."
+            "delivery_accepted" => "Post #${row.post_id} was accepted by ${row.subject} (${row.receipt_state}). Inspect receipts on the collector."
+            "delivery_delivered" => "Post #${row.post_id} was delivered to ${row.subject}$ref_note. Inspect receipts on the collector."
+            "delivery_uncertain" => "Post #${row.post_id} has an uncertain delivery outcome for ${row.subject}. Inspect receipts and verify the destination before reconciling."
+            _ => "Post #${row.post_id} delivery update (${row.outcome})."
+        }
+        let scope=""
+        if row.launch_id>0 { scope.push(" · launch #${row.launch_id}") }
+        if row.thread_id>0 { scope.push(" · thread #${row.thread_id}") }
+        return "ekg · ${row.project} · ${row.subject}$scope\n$body\n${social_action(d)}"
+    }
     let body=match d.transition {
         "thumbnail_failed" => "Video #${d.post_id} was delivered. Its thumbnail failed. Review the image and channel permissions."
         "thumbnail_uncertain" => "Video #${d.post_id} was delivered. Verify its thumbnail on YouTube before making further changes."
@@ -89,12 +291,39 @@ priv fn social_message(d:AlertDelivery) -> str {
     "ekg · ${d.project} · ${d.subject}$thread\n$body\n${social_action(d)}"
 }
 
-priv fn social_payload(cfg:Settings,d:AlertDelivery) -> str {
+priv fn social_payload(cfg:Settings,row:SocialNoticeRow) -> str {
+    let d=social_row_delivery(row)
     let link=if cfg.origin.is_empty() {""} else {"${cfg.origin}${social_location(d)}"}
+    let tool=social_action(d)
+    if row.topic=="deliveries" {
+        let target_id=if row.thread_id>0 { row.thread_id } else { row.post_id }
+        let dest_ref=first(row.destination_ref,row.subject)
+        return """
+        {"event":${j(row.transition)},"topic":"deliveries","project":${j(row.project)},"subject":${j(row.subject)},
+         "destination":${j(row.subject)},"destination_ref":${j(dest_ref)},
+         "post_id":${row.post_id},"launch_id":${row.launch_id},"thread_id":${row.thread_id},
+         "receipt_id":${row.receipt_id},"receipt_state":${j(row.receipt_state)},"outcome":${j(row.outcome)},
+         "created_ms":${row.created_ms},"tool":${j(tool)},"arguments":{"project":${j(row.project)},"id":$target_id},"url":${j(link)}}
+        """
+    }
+    if row.topic=="launches" {
+        let info=std.json.decode<LaunchNoticeDetail>(row.detail) ?? LaunchNoticeDetail {}
+        let dest="launch-${row.launch_id}"
+        let dest_ref=first(row.destination_ref,dest)
+        return """
+        {"event":${j(row.transition)},"topic":"launches","project":${j(row.project)},"subject":${j(row.subject)},
+         "destination":${j(dest)},"destination_ref":${j(dest_ref)},"targets":${std.json.encode(info.targets)},
+         "launch_id":${row.launch_id},"campaign":${j(row.subject)},
+         "receipt_state":${j(row.receipt_state)},"outcome":${j(row.outcome)},
+         "total":${row.total},"delivered":${info.delivered},"accepted":${info.accepted},
+         "failed":${info.failed},"uncertain":${info.uncertain},"cancelled":${info.cancelled},
+         "created_ms":${row.created_ms},"tool":${j(tool)},"arguments":{"project":${j(row.project)},"id":${row.launch_id}},"url":${j(link)}}
+        """
+    }
     """
     {"event":${j(d.transition)},"topic":${j(d.topic)},"project":${j(d.project)},"subject":${j(d.subject)},
      "post_id":${d.post_id},"thread_id":${d.thread_id},"inbox_id":${d.inbox_id},"total":${d.total},
-     "deadline_ms":${d.deadline_ms},"created_ms":${d.created_ms},"tool":${j(social_action(d))},"url":${j(link)}}
+     "deadline_ms":${d.deadline_ms},"created_ms":${d.created_ms},"tool":${j(tool)},"url":${j(link)}}
     """
 }
 
@@ -102,9 +331,33 @@ priv fn social_delivery(cfg:Settings,t:i64) -> bool needs {sql.Db,Transport,std.
     let job=sql"""
         UPDATE social_notices SET state='sending',attempts=attempts+1,next_ms=$t
         WHERE id=(SELECT id FROM social_notices WHERE state='pending' AND next_ms<=$t ORDER BY next_ms,id LIMIT 1)
-        AND state='pending' RETURNING *,0 AS incident_id,0 AS issue_id
-        """.returning_opt<AlertDelivery>()?
-    let .Some(d)=job else {return false}
+        AND state='pending'
+        RETURNING id,project,account,network,route_id,event_key,topic,subject,transition,
+            post_id,thread_id,inbox_id,total,deadline_ms,created_ms,next_ms,attempts,state,note,
+            launch_id,receipt_id,receipt_state,outcome,destination_ref,detail
+        """.returning_opt<SocialNoticeRow>()?
+    let .Some(row)=job else {return false}
+    let subscribed=sql"""
+        SELECT count(*) FROM alert_routes r JOIN alert_topics s ON s.route_id=r.id
+        WHERE r.id=${row.route_id} AND r.project=${row.project} AND s.topic=${row.topic}
+        """.scalar<i64>()?
+    if subscribed==0 {
+        let _=sql"UPDATE social_notices SET state='cancelled',note='Alert route removed or unsubscribed' WHERE id=${row.id} AND state='sending'".exec()?
+        return true
+    }
+    if row.topic=="launches" && row.launch_id>0 {
+        let active=sql"""
+            SELECT count(*) FROM launch_items li JOIN posts p ON p.id=li.post_id
+            WHERE li.launch_id=${row.launch_id} AND p.project=${row.project}
+            AND (p.state IN ('draft','queued','sending','processing','retry','waiting_parent','simulated')
+                 OR (p.state='awaiting_creator' AND p.next_ms>0))
+            """.scalar<i64>()?
+        if active>0 {
+            let _=sql"UPDATE social_notices SET state='cancelled',note='Launch reopened before delivery' WHERE id=${row.id} AND state='sending'".exec()?
+            return true
+        }
+    }
+    let d=social_row_delivery(row)
     let ready=connected(cfg,d.project)?
     if d.topic=="auth" {
         let source=account(ready,d.project,d.subject)
@@ -117,7 +370,7 @@ priv fn social_delivery(cfg:Settings,t:i64) -> bool needs {sql.Db,Transport,std.
             return true
         }
     }
-    let result=send_alert(ready,d,social_message(d),social_location(d),social_payload(ready,d))
+    let result=send_alert(ready,d,social_message(row),social_location(d),social_payload(ready,row))
     finish_alert(ready,d,result,t)?
     true
 }
