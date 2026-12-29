@@ -177,10 +177,16 @@ Channel owners can explicitly opt an OAuth-connected YouTube channel into bounde
 ekg youtube channel-access --project shop --account studio --action enable --confirm
 ekg youtube channel-sync --project shop --account studio --pages 4 --quota-budget 10
 ekg youtube channel-comments --project shop --account studio --moderation-state held_for_review
+ekg youtube comment-moderate-preview --project shop --account studio --comment-id COMMENT_ID --status published
+ekg youtube comment-moderate --project shop --account studio --comment-id COMMENT_ID --status published --review-token "$MOD_TOKEN" --confirm
+ekg youtube comment-moderations --project shop --account studio
+ekg youtube comment-moderate-check --project shop --id RECEIPT_ID
 ekg youtube channel-access --project shop --account studio --action disable --confirm
 ekg youtube channel-purge-preview --project shop --account studio
 ekg youtube channel-purge --project shop --account studio --review-token "$TOKEN" --confirm
 ```
+
+- **Reviewed single-comment moderation**: Owners with `youtube.force-ssl` OAuth can preview and confirm publishing (`published`) or holding (`held_for_review`) one verified comment at a time via `comments.setModerationStatus` (no deleting, rejecting, batching or banning). Each preview binds the verified channel, comment, observed state and requested status to a short-lived single-use `review_token` and refetches live state before sending. Ambiguous network outcomes lock the comment until reconciled with `ekg youtube comment-moderate-check`. Audit receipts never store comment bodies and are minimized when local channel data is erased. Holding a published comment strips derived conversation signals and pending inbox alerts so held items stay out of all reader activity and statistics.
 
 ## Related guides
 
