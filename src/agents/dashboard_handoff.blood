@@ -1,0 +1,1191 @@
+namespace ekg
+
+@derive(std.Json)
+priv struct DashboardHandoff {
+    dashboard_path: str = "",
+    dashboard_note: str = "",
+}
+
+priv const HANDOFF_MAX_URL_BYTES: u64 = 4096
+
+priv fn handoff_window_valid(w: Window) -> bool {
+    w.start >= 0 && w.end > w.start && w.end <= MAX_TIME && (w.end - 1) - w.start < 30 * DAY
+}
+
+priv fn handoff_has_control(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f { return true }
+    }
+    false
+}
+
+priv fn handoff_contains_scheme(low: str) -> bool {
+    low.contains("://") || low.starts_with("javascript:") || low.starts_with("data:") ||
+        low.starts_with("vbscript:") || low.starts_with("file:") || low.starts_with("mailto:") ||
+        low.contains("javascript:") || low.contains("data:")
+}
+
+priv fn handoff_contains_project_param(low: str) -> bool {
+    low.contains("project=") || low.contains("project%3d")
+}
+
+priv fn handoff_looks_like_secret_key(s: str) -> bool {
+    let low = lower(s)
+    if low.starts_with("ekg_") || low.contains("ekg_session") || low.contains("ekg_token") { return true }
+    if s.len() == 64 && std.enc.is_lower_hex(low) { return true }
+    false
+}
+
+// Reject credentials, emails, URL schemes, path traversal, control characters,
+// and project-override attempts before any value enters a dashboard URL.
+priv fn handoff_text_safe(s: str, max_bytes: u64 = 256) -> bool {
+    if s.is_empty() { return true }
+    if s.len() > max_bytes || handoff_has_control(s) || !no_lines(s) { return false }
+    let low = lower(s)
+    if handoff_contains_scheme(low) || handoff_contains_project_param(low) ||
+       s.contains("//") || s.contains("..") || s.contains("\\") ||
+       handoff_looks_like_secret_key(s) { return false }
+    if !query_value_safe(s) { return false }
+    issue_redact_secrets_in_text(s) == s
+}
+
+// Structured identifiers (service, version, environment, goal, opaque IDs)
+// must never carry query delimiters, fragments, emails, credentials or schemes.
+priv fn handoff_ident_safe(s: str, max_bytes: u64 = 256) -> bool {
+    if !handoff_text_safe(s, max_bytes) { return false }
+    !s.contains("?") && !s.contains("&") && !s.contains("#") && !s.contains("@")
+}
+
+priv fn handoff_route_allowed(page: str) -> bool {
+    page.is_empty() || names(
+        "overview explore traces logs trace services releases issues handled-exceptions campaigns launches inbox ai compare digests web search-console sessions users audience performance calendar accounts collector alerts slos heartbeats audit setup dashboards"
+    ).contains(page)
+}
+
+priv fn handoff_fragment_allowed(fragment: str) -> bool {
+    if fragment.is_empty() { return true }
+    if names("outcomes requests inspect-span calls queue-pauses").contains(fragment) { return true }
+    if fragment.starts_with("post-") {
+        let rest = fragment[5..fragment.len()].clone()
+        return !rest.is_empty() && digits(rest)
+    }
+    false
+}
+
+priv struct DashboardLink {
+    route: str = "",
+    project: str = "",
+    params: Vec<(str, str)> = [],
+    seen: std.Set<str> = std.Set.new<str>(),
+    fragment: str = "",
+    unavailable: str = "",
+}
+
+priv fn dashboard_link(page: str, project: str) -> DashboardLink {
+    if !handoff_route_allowed(page) {
+        return DashboardLink { unavailable: "No private dashboard screen matches this report." }
+    }
+    if !slug(project) {
+        return DashboardLink { unavailable: "Dashboard handoff omitted because the project identifier is invalid." }
+    }
+    let route = if page == "overview" { "" } else { page.clone() }
+    let seen = std.Set.new<str>()
+    seen.insert("project")
+    DashboardLink { route, project: project.clone(), seen }
+}
+
+priv fn link_fail(mut b: DashboardLink, note: str) {
+    if b.unavailable.is_empty() { b.unavailable = note.clone() }
+}
+
+priv fn link_push(mut b: DashboardLink, key: str, value: str) {
+    if !b.unavailable.is_empty() { return }
+    if key.is_empty() || key == "project" || b.seen.contains(key) {
+        link_fail(mut b, "Dashboard handoff omitted because a filter parameter could not be encoded safely.")
+        return
+    }
+    b.seen.insert(key.clone())
+    b.params.push((key.clone(), value.clone()))
+}
+
+priv fn link_range(mut b: DashboardLink, range: str, fallback: str = "") {
+    let chosen = first(range, fallback)
+    if chosen.is_empty() { return }
+    if !names("15m 1h 6h 24h 7d 30d").contains(chosen) {
+        link_fail(mut b, "Dashboard handoff omitted because the time range is not supported by this screen.")
+        return
+    }
+    link_push(mut b, "range", chosen)
+}
+
+// Convert a half-open [start, end) window into the dashboard's inclusive from/to bounds.
+priv fn link_window(mut b: DashboardLink, w: Window) {
+    if !handoff_window_valid(w) {
+        link_fail(mut b, "Dashboard handoff omitted because fixed dashboard intervals support up to 30 days.")
+        return
+    }
+    link_push(mut b, "from", "${w.start}")
+    link_push(mut b, "to", "${w.end - 1}")
+}
+
+// Preserve already-inclusive [start_ms, end_ms] bounds (e.g. search_signals).
+priv fn link_inclusive_window(mut b: DashboardLink, start_ms: i64, end_ms: i64) {
+    if start_ms < 0 || end_ms < start_ms || end_ms >= MAX_TIME || end_ms - start_ms >= 30 * DAY {
+        link_fail(mut b, "Dashboard handoff omitted because fixed dashboard intervals support up to 30 days.")
+        return
+    }
+    link_push(mut b, "from", "$start_ms")
+    link_push(mut b, "to", "$end_ms")
+}
+
+priv fn link_int(mut b: DashboardLink, key: str, value: i64, min_val: i64 = 1) {
+    if value < min_val { return }
+    link_push(mut b, key, "$value")
+}
+
+priv fn link_slug(mut b: DashboardLink, key: str, value: str) {
+    if value.is_empty() { return }
+    if !slug(value) {
+        link_fail(mut b, "Dashboard handoff omitted because the $key filter is not a safe identifier.")
+        return
+    }
+    link_push(mut b, key, value)
+}
+
+priv fn link_hex(mut b: DashboardLink, key: str, value: str, length: u64) {
+    if value.is_empty() { return }
+    let normalized = lower(value)
+    let ok = if length == 64 { normalized.len() == 64 && std.enc.is_lower_hex(normalized) }
+             else { valid_id(normalized, length) }
+    if !ok {
+        link_fail(mut b, "Dashboard handoff omitted because $key is not a valid hex identifier.")
+        return
+    }
+    link_push(mut b, key, normalized)
+}
+
+priv fn link_enum(mut b: DashboardLink, key: str, value: str, allowed: str) {
+    if value.is_empty() { return }
+    if !names(allowed).contains(value) {
+        link_fail(mut b, "Dashboard handoff omitted because $key value is not supported on this screen.")
+        return
+    }
+    link_push(mut b, key, value)
+}
+
+priv fn link_ident(mut b: DashboardLink, key: str, value: str, max_bytes: u64 = 256) {
+    if value.is_empty() { return }
+    if !handoff_ident_safe(value, max_bytes) {
+        link_fail(mut b, "Dashboard handoff omitted because the $key filter contains sensitive or unrepresentable characters.")
+        return
+    }
+    link_push(mut b, key, value)
+}
+
+priv fn link_opaque(mut b: DashboardLink, key: str, value: str) {
+    if value.is_empty() { return }
+    if !opaque_id(value) || !handoff_ident_safe(value, 256) {
+        link_fail(mut b, "Dashboard handoff omitted because $key is sensitive or not a safe opaque identifier.")
+        return
+    }
+    link_push(mut b, key, value)
+}
+
+priv fn link_text(mut b: DashboardLink, key: str, value: str, max_bytes: u64 = 256) {
+    if value.is_empty() { return }
+    if !handoff_text_safe(value, max_bytes) {
+        link_fail(mut b, "Dashboard handoff omitted because the $key filter contains sensitive or unrepresentable content.")
+        return
+    }
+    link_push(mut b, key, value)
+}
+
+priv fn link_fragment(mut b: DashboardLink, fragment: str) {
+    if fragment.is_empty() { return }
+    if !handoff_fragment_allowed(fragment) {
+        link_fail(mut b, "Dashboard handoff omitted because the target anchor is unsupported.")
+        return
+    }
+    b.fragment = fragment.clone()
+}
+
+priv fn link_finish(b: DashboardLink) -> DashboardHandoff {
+    if !b.unavailable.is_empty() {
+        return DashboardHandoff { dashboard_path: "", dashboard_note: b.unavailable.clone() }
+    }
+    let out = "/${b.route}?project=${url(b.project)}"
+    for (k, v) in b.params {
+        out.push("&${url(k)}=${url(v)}")
+        if out.len() > HANDOFF_MAX_URL_BYTES {
+            return DashboardHandoff {
+                dashboard_path: "",
+                dashboard_note: "Dashboard handoff omitted because the filter URL exceeds the safe length limit.",
+            }
+        }
+    }
+    if !b.fragment.is_empty() {
+        out.push("#${b.fragment}")
+        if out.len() > HANDOFF_MAX_URL_BYTES {
+            return DashboardHandoff {
+                dashboard_path: "",
+                dashboard_note: "Dashboard handoff omitted because the filter URL exceeds the safe length limit.",
+            }
+        }
+    }
+    DashboardHandoff { dashboard_path: out, dashboard_note: "" }
+}
+
+priv fn arg_half_open_window(args: std.json.Value, fallback: Option<Window>) -> Option<Window> {
+    if args.get_view("from_ms").is_some() && args.get_view("to_ms").is_some() {
+        let start = integer(args, "from_ms", -1)
+        let end = integer(args, "to_ms", -1)
+        return .Some(Window { start, end })
+    }
+    if args.get_view("from_ms").is_some() || args.get_view("to_ms").is_some() {
+        return .Some(Window { start: -1, end: -1 })
+    }
+    fallback
+}
+
+priv fn apply_timed_args(mut b: DashboardLink, args: std.json.Value, fallback_window: Option<Window>, fallback_range: str) {
+    let range = first(get(args, "range"), fallback_range)
+    if !range.is_empty() { link_range(mut b, range) }
+    if arg_half_open_window(args, fallback_window) is .Some(w) { link_window(mut b, w) }
+}
+
+priv fn handoff_signal_search(project: str, args: std.json.Value, fallback_window: Option<Window>, fallback_range: str) -> DashboardHandoff {
+    let kind = get(args, "kind")
+    let page = match kind { "span" => "traces", "log" => "logs", _ => "explore" }
+    let b = dashboard_link(page, project)
+    let has_from = args.get_view("from_ms").is_some()
+    let has_to = args.get_view("to_ms").is_some()
+    if has_from != has_to {
+        link_fail(mut b, "Dashboard handoff omitted because signal search requires both from_ms and to_ms for a fixed interval.")
+        return link_finish(b)
+    }
+    let range = first(get(args, "range"), fallback_range)
+    if !range.is_empty() { link_range(mut b, range) }
+    if has_from {
+        let start = integer(args, "from_ms", -1)
+        let end = integer(args, "to_ms", -1)
+        link_inclusive_window(mut b, start, end)
+    } else if fallback_window is .Some(w) {
+        link_window(mut b, w)
+    } else if range.is_empty() {
+        link_fail(mut b, "Dashboard handoff omitted because an unbounded signal search cannot be represented as a rolling dashboard window.")
+        return link_finish(b)
+    }
+    if args.get_view("match_from_ms").is_some() || args.get_view("match_to_ms").is_some() {
+        let mf = integer(args, "match_from_ms", -1)
+        let mt = integer(args, "match_to_ms", -1)
+        if mf < 0 || mt < mf || mt >= MAX_TIME || mt - mf >= 30 * DAY {
+            link_fail(mut b, "Dashboard handoff omitted because match bounds exceed the supported 30-day interval.")
+        } else {
+            link_push(mut b, "match_from", "$mf")
+            link_push(mut b, "match_to", "$mt")
+        }
+    }
+    if page == "explore" && !kind.is_empty() {
+        link_enum(mut b, "kind", kind, "span log metric event pageview click deploy post social check conversation request")
+    }
+    link_ident(mut b, "source", get(args, "source"))
+    link_ident(mut b, "version", get(args, "version"))
+    link_ident(mut b, "environment", get(args, "environment"))
+    link_enum(mut b, "level", get(args, "level"), "debug info warn error fatal")
+    link_enum(mut b, "min_level", get(args, "min_level"), "debug info warn error fatal")
+    link_enum(mut b, "otel_status", get(args, "otel_status"), "unset ok error")
+    link_enum(mut b, "span_kind", get(args, "span_kind"), "internal server client producer consumer")
+    link_enum(mut b, "span_scope", get(args, "span_scope"), "all project root server entry")
+    link_enum(mut b, "sort", get(args, "sort"), "newest oldest slowest")
+    link_ident(mut b, "event_name", get(args, "event_name"))
+    link_text(mut b, "q", get(args, "q"))
+    link_text(mut b, "name", get(args, "name"))
+    link_hex(mut b, "issue_key", get(args, "issue_key"), 64)
+    link_hex(mut b, "trace_id", get(args, "trace_id"), 32)
+    link_opaque(mut b, "session_id", get(args, "session_id"))
+    link_ident(mut b, "campaign", get(args, "campaign"), 64)
+    link_ident(mut b, "group_label", get(args, "group_label"))
+    link_ident(mut b, "db_system", get(args, "db_system"))
+    let ak = get(args, "attr_key")
+    if !ak.is_empty() {
+        if sensitive(ak) {
+            link_fail(mut b, "Dashboard handoff omitted because the attribute key is sensitive.")
+        } else {
+            link_ident(mut b, "attr_key", ak)
+            link_text(mut b, "attr_val", get(args, "attr_val"))
+        }
+    }
+    if args.get_view("http_status").is_some() { link_ident(mut b, "http_status", get(args, "http_status"), 16) }
+    if args.get_view("min_status").is_some() { link_ident(mut b, "min_status", get(args, "min_status"), 16) }
+    if args.get_view("min_ms").is_some() { link_ident(mut b, "min_ms", get(args, "min_ms"), 32) }
+    if args.get_view("attribute_filters").is_some() || args.get_view("any_span").is_some() {
+        let selectors = try parse_selectors(args)
+        let peer = try parse_trace_condition(args)
+        if selectors is .Ok(s) && peer is .Ok(peer_opt) {
+            if !link_selectors_safe(s) {
+                link_fail(mut b, "Dashboard handoff omitted because a selector contains sensitive or unrepresentable values.")
+            } else if peer_opt is .Some(p) && (!link_selectors_safe(p.selectors) || !handoff_text_safe(p.name) || !handoff_ident_safe(p.source)) {
+                link_fail(mut b, "Dashboard handoff omitted because any_span contains sensitive or unrepresentable values.")
+            } else {
+                if args.get_view("attribute_filters") is .Some(af) && !af.is_null() {
+                    link_push(mut b, "attribute_filters", string(af.to_owned()))
+                }
+                if args.get_view("any_span") is .Some(sp) && !sp.is_null() {
+                    link_push(mut b, "any_span", string(sp.to_owned()))
+                }
+            }
+        } else {
+            link_fail(mut b, "Dashboard handoff omitted because advanced selectors could not be validated.")
+        }
+    }
+    link_finish(b)
+}
+
+priv fn handoff_ai(project: str, args: std.json.Value, fallback_window: Option<Window>, fallback_range: str, calls_anchor: bool) -> DashboardHandoff {
+    let b = dashboard_link("ai", project)
+    apply_timed_args(mut b, args, fallback_window, first(fallback_range, "24h"))
+    link_ident(mut b, "source", get(args, "source"))
+    link_ident(mut b, "provider", get(args, "provider"))
+    link_enum(mut b, "role", get(args, "role"), "model agent tool other")
+    link_ident(mut b, "model", get(args, "model"))
+    link_ident(mut b, "tool", get(args, "tool"))
+    link_ident(mut b, "agent", get(args, "agent"))
+    link_ident(mut b, "operation_name", get(args, "operation_name"))
+    link_opaque(mut b, "session_id", get(args, "session_id"))
+    link_opaque(mut b, "conversation_id", get(args, "conversation_id"))
+    link_opaque(mut b, "user_id", get(args, "user_id"))
+    link_hex(mut b, "trace_id", get(args, "trace_id"), 32)
+    link_enum(mut b, "group_by", get(args, "group_by"), "model provider service tool agent operation role session conversation user")
+    link_enum(mut b, "rank_by", get(args, "rank_by"), "tokens cost calls errors p95_ms")
+    if field(args, "only_errors").as_bool() == .Some(true) { link_push(mut b, "only_errors", "true") }
+    if calls_anchor {
+        link_int(mut b, "before", integer(args, "before", 0))
+        link_fragment(mut b, "calls")
+    }
+    link_finish(b)
+}
+
+priv fn handoff_link_outcomes(project: str, args: std.json.Value, fallback_window: Option<Window>, fallback_range: str) -> DashboardHandoff {
+    let b = dashboard_link("campaigns", project)
+    apply_timed_args(mut b, args, fallback_window, fallback_range)
+    link_ident(mut b, "goal", get(args, "goal"), 128)
+    link_slug(mut b, "site", get(args, "site"))
+    link_slug(mut b, "account", get(args, "account"))
+    link_slug(mut b, "code", get(args, "code"))
+    link_slug(mut b, "campaign", get(args, "campaign"))
+    link_int(mut b, "launch_id", integer(args, "launch_id", 0))
+    link_int(mut b, "post_id", integer(args, "post_id", 0))
+    link_int(mut b, "offset", integer(args, "offset", 0))
+    link_fragment(mut b, "outcomes")
+    link_finish(b)
+}
+
+priv fn handoff_compare(project: str, args: std.json.Value, marker: Option<ChangeMarker> = .None) -> DashboardHandoff {
+    let b = dashboard_link("compare", project)
+    if marker is .Some(m) {
+        if m.kind == "deploy" && m.id > 0 { link_int(mut b, "deploy_id", m.id) }
+        else if m.kind == "launch" && m.id > 0 { link_int(mut b, "launch_id", m.id) }
+        else if m.kind == "post" && m.id > 0 { link_int(mut b, "post_id", m.id) }
+        else if m.at_ms > 0 { link_int(mut b, "at_ms", m.at_ms) }
+    } else {
+        link_int(mut b, "deploy_id", integer(args, "deploy_id", 0))
+        link_int(mut b, "launch_id", integer(args, "launch_id", 0))
+        link_int(mut b, "post_id", integer(args, "post_id", 0))
+        link_int(mut b, "at_ms", integer(args, "at_ms", 0))
+        let around = get(args, "around_time")
+        if !around.is_empty() { link_ident(mut b, "around_time", around, 64) }
+    }
+    let minutes = integer(args, "minutes", 0)
+    if minutes > 0 { link_int(mut b, "minutes", minutes) }
+    link_ident(mut b, "goal", get(args, "goal"), 128)
+    link_finish(b)
+}
+
+// Derive a safe relative dashboard path (or an explanation when unavailable)
+// for any read-only tool invocation across diagnosis, release, launch and conversation flows.
+priv fn step_handoff(
+    tool: str,
+    args: std.json.Value,
+    fallback_window: Option<Window> = .None,
+    fallback_range: str = "",
+) -> DashboardHandoff {
+    let name = if tool.starts_with("ekg_") { tool[4..tool.len()].clone() } else { tool.clone() }
+    let project = get(args, "project")
+    if !slug(project) {
+        return DashboardHandoff {
+            dashboard_path: "",
+            dashboard_note: "Dashboard handoff unavailable without a valid project slug.",
+        }
+    }
+    match name {
+        "diagnose" | "pulse" => {
+            let b = dashboard_link("overview", project)
+            apply_timed_args(mut b, args, fallback_window, first(fallback_range, "24h"))
+            link_finish(b)
+        }
+        "diagnose_service" => {
+            let b = dashboard_link("services", project)
+            apply_timed_args(mut b, args, fallback_window, fallback_range)
+            let source = get(args, "source")
+            if source.is_empty() {
+                link_fail(mut b, "Dashboard handoff unavailable without a service name.")
+            } else {
+                link_ident(mut b, "source", source)
+            }
+            link_finish(b)
+        }
+        "services" | "service_map" => {
+            let b = dashboard_link("services", project)
+            apply_timed_args(mut b, args, fallback_window, first(fallback_range, "24h"))
+            link_finish(b)
+        }
+        "compare" => handoff_compare(project, args)
+        "digest_preview" => {
+            if !get(args, "account").is_empty() || integer(args, "route_id", 0) > 0 || !get(args, "search_account").is_empty() {
+                return DashboardHandoff {
+                    dashboard_path: "",
+                    dashboard_note: "The Digests screen does not prefill destination or Search Console review parameters via GET; open /digests?project=${url(project)} to review schedules.",
+                }
+            }
+            let b = dashboard_link("digests", project)
+            link_enum(mut b, "cadence", get(args, "cadence"), "daily weekly")
+            link_ident(mut b, "goal", get(args, "goal"), 128)
+            link_finish(b)
+        }
+        "releases" | "release_report" => {
+            let b = dashboard_link("releases", project)
+            apply_timed_args(mut b, args, fallback_window, first(fallback_range, "24h"))
+            link_ident(mut b, "source", get(args, "source"))
+            link_ident(mut b, "environment", get(args, "environment"), 128)
+            link_ident(mut b, "version", get(args, "version"))
+            link_finish(b)
+        }
+        "link_outcomes" => handoff_link_outcomes(project, args, fallback_window, fallback_range)
+        "campaigns" => {
+            let b = dashboard_link("campaigns", project)
+            apply_timed_args(mut b, args, fallback_window, first(fallback_range, "24h"))
+            link_finish(b)
+        }
+        "links_list" => link_finish(dashboard_link("campaigns", project))
+        "launches_list" => {
+            if !get(args, "campaign").is_empty() {
+                return DashboardHandoff {
+                    dashboard_path: "",
+                    dashboard_note: "The Launches screen lists all recent launches without a campaign filter; inspect individual launch links or filter campaign outcomes on Campaigns.",
+                }
+            }
+            let b = dashboard_link("launches", project)
+            if fallback_window is .Some(w) { link_window(mut b, w) }
+            link_finish(b)
+        }
+        "launch_get" => {
+            let id = integer(args, "id", 0)
+            if id <= 0 {
+                return DashboardHandoff {
+                    dashboard_path: "",
+                    dashboard_note: "Dashboard handoff unavailable without a positive launch id.",
+                }
+            }
+            let b = dashboard_link("launches", project)
+            link_int(mut b, "id", id)
+            link_finish(b)
+        }
+        "inbox" => {
+            let b = dashboard_link("inbox", project)
+            link_enum(mut b, "state", get(args, "state"), "active all unread read archived")
+            link_slug(mut b, "account", get(args, "account"))
+            link_int(mut b, "track_id", integer(args, "track_id", 0))
+            link_int(mut b, "id", integer(args, "id", 0))
+            link_slug(mut b, "campaign", get(args, "campaign"))
+            link_enum(mut b, "kind", get(args, "kind"), "mention reply quote comment match")
+            link_text(mut b, "q", get(args, "q"))
+            link_int(mut b, "before", integer(args, "before", 0))
+            link_finish(b)
+        }
+        "inbox_context" => {
+            let id = integer(args, "id", 0)
+            if id <= 0 {
+                return DashboardHandoff {
+                    dashboard_path: "",
+                    dashboard_note: "Dashboard handoff unavailable without a positive inbox message id.",
+                }
+            }
+            let b = dashboard_link("inbox", project)
+            link_int(mut b, "context", id)
+            let minutes = integer(args, "minutes", 15)
+            if minutes >= 1 && minutes <= 1440 { link_int(mut b, "minutes", minutes) }
+            link_finish(b)
+        }
+        "inbox_feeds" => {
+            let b = dashboard_link("inbox", project)
+            link_slug(mut b, "account", get(args, "account"))
+            link_int(mut b, "track_id", integer(args, "track_id", 0))
+            link_finish(b)
+        }
+        "ai_session" => {
+            let conv = get(args, "conversation_id")
+            if conv.is_empty() {
+                return DashboardHandoff {
+                    dashboard_path: "",
+                    dashboard_note: "Dashboard handoff unavailable without a conversation_id.",
+                }
+            }
+            let b = dashboard_link("ai", project)
+            apply_timed_args(mut b, args, fallback_window, fallback_range)
+            link_push(mut b, "ai_view", "conversation")
+            link_opaque(mut b, "conversation_id", conv)
+            link_finish(b)
+        }
+        "ai_usage" => handoff_ai(project, args, fallback_window, fallback_range, false)
+        "ai_calls" => handoff_ai(project, args, fallback_window, fallback_range, true)
+        "mcp_usage" => {
+            let b = dashboard_link("ai", project)
+            apply_timed_args(mut b, args, fallback_window, fallback_range)
+            link_push(mut b, "ai_view", "mcp")
+            link_ident(mut b, "source", get(args, "source"))
+            link_ident(mut b, "tool", get(args, "tool"), 128)
+            link_finish(b)
+        }
+        "trace" | "trace_analysis" | "trace_links" => {
+            let tid = get(args, "trace_id")
+            let b = dashboard_link("trace", project)
+            if tid.is_empty() {
+                link_fail(mut b, "Dashboard handoff unavailable without a trace_id.")
+            } else {
+                link_hex(mut b, "trace_id", tid, 32)
+            }
+            if field(args, "only_errors").as_bool() == .Some(true) { link_push(mut b, "only_errors", "1") }
+            if fallback_window is .Some(w) { link_window(mut b, w) }
+            link_finish(b)
+        }
+        "inspect_span" => {
+            let tid = get(args, "trace_id")
+            let sid = get(args, "span_id")
+            let b = dashboard_link("trace", project)
+            if tid.is_empty() || sid.is_empty() {
+                link_fail(mut b, "Dashboard handoff unavailable without trace_id and span_id.")
+            } else {
+                link_hex(mut b, "trace_id", tid, 32)
+                link_hex(mut b, "span_id", sid, 16)
+            }
+            if fallback_window is .Some(w) { link_window(mut b, w) }
+            link_fragment(mut b, "inspect-span")
+            link_finish(b)
+        }
+        "search_signals" | "signal_histogram" => handoff_signal_search(project, args, fallback_window, fallback_range)
+        "issues" => {
+            let b = dashboard_link("issues", project)
+            apply_timed_args(mut b, args, fallback_window, first(fallback_range, "24h"))
+            link_enum(mut b, "state", get(args, "state"), "active open regressed verifying snoozed resolved ignored all")
+            link_finish(b)
+        }
+        "issue_detail" => {
+            let id = integer(args, "id", 0)
+            let key = get(args, "issue_key")
+            if id <= 0 && key.is_empty() {
+                return DashboardHandoff {
+                    dashboard_path: "",
+                    dashboard_note: "The Errors detail screen requires an issue id or full issue_key; run ekg_issue_detail to resolve source and name first.",
+                }
+            }
+            let b = dashboard_link("issues", project)
+            apply_timed_args(mut b, args, fallback_window, fallback_range)
+            if !key.is_empty() { link_hex(mut b, "issue_key", key, 64) }
+            else { link_int(mut b, "id", id) }
+            link_finish(b)
+        }
+        "issue_checks" => {
+            if !get(args, "source").is_empty() || (!get(args, "state").is_empty() && get(args, "state") != "all") {
+                return DashboardHandoff {
+                    dashboard_path: "",
+                    dashboard_note: "The Errors screen shows active fix checks across the project without per-source or state filtering.",
+                }
+            }
+            let b = dashboard_link("issues", project)
+            link_range(mut b, fallback_range, "24h")
+            link_finish(b)
+        }
+        "handled_exceptions" => {
+            let b = dashboard_link("handled-exceptions", project)
+            apply_timed_args(mut b, args, fallback_window, first(fallback_range, "24h"))
+            link_ident(mut b, "source", get(args, "source"))
+            link_text(mut b, "name", get(args, "name"))
+            link_text(mut b, "q", get(args, "q"))
+            link_enum(mut b, "otel_status", get(args, "otel_status"), "ok unset")
+            link_ident(mut b, "version", get(args, "version"))
+            link_ident(mut b, "environment", get(args, "environment"), 128)
+            link_enum(mut b, "span_scope", get(args, "span_scope"), "all project root server entry")
+            link_finish(b)
+        }
+        "browser_report" => {
+            let b = dashboard_link("web", project)
+            apply_timed_args(mut b, args, fallback_window, first(fallback_range, "24h"))
+            link_slug(mut b, "code", get(args, "code"))
+            link_slug(mut b, "campaign", get(args, "campaign"))
+            link_enum(mut b, "breakdown_by", get(args, "breakdown_by"), "source page campaign referrer")
+            link_finish(b)
+        }
+        "browser_requests" => {
+            let b = dashboard_link("web", project)
+            apply_timed_args(mut b, args, fallback_window, first(fallback_range, "24h"))
+            link_slug(mut b, "code", get(args, "code"))
+            link_slug(mut b, "campaign", get(args, "campaign"))
+            link_slug(mut b, "ekg_link", get(args, "ekg_link"))
+            link_ident(mut b, "utm_source", get(args, "utm_source"), 128)
+            link_fragment(mut b, "requests")
+            link_finish(b)
+        }
+        "browser_list" | "browser_snippet" => {
+            let b = dashboard_link("web", project)
+            link_slug(mut b, "code", get(args, "code"))
+            link_finish(b)
+        }
+        "session_timeline" => {
+            let b = dashboard_link("sessions", project)
+            apply_timed_args(mut b, args, fallback_window, fallback_range)
+            link_opaque(mut b, "session_id", get(args, "session_id"))
+            if field(args, "only_errors").as_bool() == .Some(true) { link_push(mut b, "only_errors", "1") }
+            link_finish(b)
+        }
+        "user_inspect" => {
+            let b = dashboard_link("users", project)
+            apply_timed_args(mut b, args, fallback_window, fallback_range)
+            link_opaque(mut b, "user_id", get(args, "user_id"))
+            if field(args, "only_errors").as_bool() == .Some(true) { link_push(mut b, "only_errors", "1") }
+            link_finish(b)
+        }
+        "search_pages" | "search_queries" => {
+            let b = dashboard_link("search-console", project)
+            link_slug(mut b, "account", get(args, "account"))
+            link_enum(mut b, "period", get(args, "range"), "1d 7d 28d 30d")
+            link_ident(mut b, "goal", get(args, "goal"), 128)
+            link_enum(mut b, "rank_by", get(args, "sort"), "clicks impressions ctr low_ctr position sessions goal_sessions error_sessions google_referrals")
+            link_text(mut b, "term", get(args, "q"))
+            if name == "search_queries" { link_push(mut b, "view", "query") }
+            link_finish(b)
+        }
+        "ingest_freshness" => {
+            let b = dashboard_link("collector", project)
+            link_ident(mut b, "source", get(args, "source"))
+            link_int(mut b, "minutes", integer(args, "minutes", 0))
+            link_finish(b)
+        }
+        "incidents_list" | "alert_routes_list" | "alert_history" | "monitors_list" | "rules_list" => {
+            link_finish(dashboard_link("alerts", project))
+        }
+        "slos_list" => {
+            let b = dashboard_link("slos", project)
+            link_ident(mut b, "source", get(args, "source"))
+            link_finish(b)
+        }
+        "heartbeats_list" => link_finish(dashboard_link("heartbeats", project))
+        "queue_pauses_list" => {
+            if !get(args, "account").is_empty() {
+                return DashboardHandoff {
+                    dashboard_path: "",
+                    dashboard_note: "The Calendar screen lists all paused queues in the project without an account filter.",
+                }
+            }
+            let b = dashboard_link("calendar", project)
+            link_fragment(mut b, "queue-pauses")
+            link_finish(b)
+        }
+        "posts_list" => {
+            let b = dashboard_link("calendar", project)
+            link_enum(mut b, "state", get(args, "state"), "draft queued waiting_parent processing awaiting_creator sent unpublished retry failed uncertain cancelled simulated")
+            link_finish(b)
+        }
+        "post_receipts" => {
+            let b = dashboard_link("calendar", project)
+            let id = integer(args, "id", 0)
+            if id > 0 {
+                link_int(mut b, "focus", id)
+                link_fragment(mut b, "post-$id")
+            }
+            link_finish(b)
+        }
+        "post_stats" => {
+            let b = dashboard_link("performance", project)
+            apply_timed_args(mut b, args, fallback_window, first(fallback_range, "24h"))
+            link_slug(mut b, "account", get(args, "account"))
+            link_slug(mut b, "campaign", get(args, "campaign"))
+            link_int(mut b, "id", integer(args, "id", 0))
+            link_ident(mut b, "rank_by", get(args, "rank_by"), 64)
+            link_int(mut b, "before", integer(args, "before", 0))
+            link_ident(mut b, "goal", get(args, "goal"), 128)
+            link_finish(b)
+        }
+        "social_series" => {
+            let b = dashboard_link("audience", project)
+            apply_timed_args(mut b, args, fallback_window, first(fallback_range, "24h"))
+            link_finish(b)
+        }
+        "accounts_list" | "integration_guide" => link_finish(dashboard_link("accounts", project))
+        "oauth_setup" => {
+            let account_id = get(args, "account")
+            if !slug(account_id) {
+                return DashboardHandoff {
+                    dashboard_path: "",
+                    dashboard_note: "Dashboard handoff omitted because the account identifier is not a safe slug.",
+                }
+            }
+            DashboardHandoff {
+                dashboard_path: sign_in_handoff(project, account_id),
+                dashboard_note: "",
+            }
+        }
+        "otel_snippet" | "setup_status" => link_finish(dashboard_link("setup", project))
+        "audit_setup" => {
+            let b = dashboard_link("audit", project)
+            link_range(mut b, get(args, "range"), first(fallback_range, "24h"))
+            link_finish(b)
+        }
+        "find_tool" => DashboardHandoff {
+            dashboard_path: "",
+            dashboard_note: "Tool discovery is only available through MCP or the CLI, not a dashboard screen.",
+        }
+        "projects" => DashboardHandoff {
+            dashboard_path: "",
+            dashboard_note: "Use the project switcher in the dashboard header to browse other projects.",
+        }
+        _ => DashboardHandoff {
+            dashboard_path: "",
+            dashboard_note: "No direct private dashboard screen matches this inspection; run the tool directly.",
+        }
+    }
+}
+
+priv fn attach_step_handoff(mut step: AuditStep, fallback_window: Option<Window> = .None, fallback_range: str = "") {
+    let h = step_handoff(step.tool, step.arguments, fallback_window, fallback_range)
+    step.dashboard_path = h.dashboard_path
+    step.dashboard_note = h.dashboard_note
+}
+
+priv fn attach_steps_handoff(mut steps: Vec<AuditStep>, fallback_window: Option<Window> = .None, fallback_range: str = "") {
+    for step in mut steps {
+        attach_step_handoff(mut step, fallback_window, fallback_range)
+    }
+}
+
+// Safely attach additive handoff fields to a serialized JSON object response
+// without modifying structs owned by other modules.
+priv fn with_json_handoff(body: str, handoff: DashboardHandoff, next: Vec<AuditStep> = [], include_next: bool = false) -> str {
+    let parsed = std.json.Value.parse(body) ?? return body.clone()
+    if parsed is .Object { keys, values } {
+        let out = std.json.object()
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if k == "dashboard_path" || k == "dashboard_note" || (include_next && k == "next") { continue }
+            out.push(k, values[i])
+        }
+        out.push("dashboard_path", quoted(handoff.dashboard_path))
+        if !handoff.dashboard_note.is_empty() {
+            out.push("dashboard_note", quoted(handoff.dashboard_note))
+        }
+        if include_next {
+            out.push("next", std.json.Value.parse(std.json.encode(next)) ?? .Null)
+        }
+        return out.finish().encode()
+    }
+    body.clone()
+}
+
+priv fn args_with_project(project: str, v: std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("project", quoted(project))
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "project" { obj.push(keys[i], values[i]) }
+        }
+    }
+    obj.finish()
+}
+
+priv fn diagnosis_service_handoff(mut report: ServiceDiagnosis, v: std.json.Value, scope: ToolScope) {
+    let range = first(get(v, "range"), "")
+    let h = step_handoff("diagnose_service", args_with_project(report.project, v), .Some(report.window), range)
+    report.dashboard_path = h.dashboard_path
+    report.dashboard_note = h.dashboard_note
+    let plan = NextCalls {
+        scope: scope.clone(), project: report.project.clone(), range: "",
+        window: .Some(report.window), ops: operations(),
+    }
+    for err in report.recent_errors {
+        if !err.issue_key.is_empty() {
+            let a = std.json.object()
+            a.push("issue_key", quoted(err.issue_key))
+            a.push("from_ms", std.json.Value.from_i64(report.window.start))
+            a.push("to_ms", std.json.Value.from_i64(report.window.end))
+            offer(mut plan, "issue_detail", "Inspect the top error group for ${report.source} in this window.", a.finish())
+            break
+        }
+    }
+    let traces: i64 = 0
+    for tr in report.representative_traces {
+        if !valid_id(lower(tr.trace_id), 32) { continue }
+        offer(mut plan, "trace", "Inspect a representative trace for ${report.source}.", audit_arg("trace_id", lower(tr.trace_id)))
+        traces += 1
+        if traces >= 2 { break }
+    }
+    if report.current.signals > 0 {
+        let a = std.json.object()
+        a.push("kind", quoted("span"))
+        a.push("source", quoted(report.source))
+        a.push("from_ms", std.json.Value.from_i64(report.window.start))
+        a.push("to_ms", std.json.Value.from_i64(report.window.end - 1))
+        offer(mut plan, "search_signals", "Inspect spans for ${report.source} in this exact interval.", a.finish())
+    }
+    for dep in report.downstream {
+        if dep.relation == "service" && !dep.target.is_empty() && dep.target != report.source {
+            let a = std.json.object()
+            a.push("source", quoted(dep.target))
+            a.push("from_ms", std.json.Value.from_i64(report.window.start))
+            a.push("to_ms", std.json.Value.from_i64(report.window.end))
+            offer(mut plan, "diagnose_service", "Inspect downstream service ${dep.target} in the same window.", a.finish())
+            break
+        }
+    }
+    report.next = plan.calls
+}
+
+priv fn compare_handoff(mut report: ChangeReport, v: std.json.Value, scope: ToolScope) {
+    let args = std.json.object()
+    args.push("project", quoted(report.project))
+    args.push("minutes", std.json.Value.from_i64(report.requested_minutes))
+    args.push("goal", quoted(report.goal))
+    if v.get_view("around_time").is_some() { args.push("around_time", quoted(get(v, "around_time"))) }
+    let h = handoff_compare(report.project, args.finish(), .Some(report.marker.clone()))
+    report.dashboard_path = h.dashboard_path
+    report.dashboard_note = h.dashboard_note
+    if report.selected_links is .Some(links) {
+        let updated = links.clone()
+        attach_steps_handoff(mut updated.next, .Some(updated.window), "")
+        report.selected_links = .Some(updated)
+    }
+    let after_w = report.after.window
+    let plan = NextCalls {
+        scope: scope.clone(), project: report.project.clone(), range: "",
+        window: .Some(after_w), ops: operations(),
+    }
+    if (report.marker.kind == "launch" || report.marker.kind == "post") && report.marker.id > 0 {
+        let key = if report.marker.kind == "post" { "post_id" } else { "launch_id" }
+        outcome_followup(mut plan, after_w, report.goal, key, report.marker.id)
+    }
+    for svc in report.services {
+        if svc.error_rate_up || svc.latency_up || svc.throughput_drop {
+            let a = std.json.object()
+            a.push("source", quoted(svc.source))
+            a.push("from_ms", std.json.Value.from_i64(after_w.start))
+            a.push("to_ms", std.json.Value.from_i64(after_w.end))
+            offer(mut plan, "diagnose_service", "Inspect ${svc.source} in the after window.", a.finish())
+            break
+        }
+    }
+    if report.marker.kind == "deploy" && !report.marker.source.is_empty() {
+        let a = std.json.object()
+        a.push("source", quoted(report.marker.source))
+        offer(mut plan, "releases", "Compare service versions around this deployment.", a.finish())
+    }
+    report.next = plan.calls
+}
+
+priv fn release_report_handoff(mut report: Rollout, project: str, v: std.json.Value, scope: ToolScope) {
+    let r = report.health
+    let range = first(get(v, "range"), "24h")
+    let b = dashboard_link("releases", project)
+    link_range(mut b, range)
+    link_window(mut b, report.window)
+    link_ident(mut b, "source", r.source)
+    link_ident(mut b, "environment", r.environment, 128)
+    link_ident(mut b, "version", r.version)
+    let h = link_finish(b)
+    report.dashboard_path = h.dashboard_path
+    report.dashboard_note = h.dashboard_note
+    let plan = NextCalls {
+        scope: scope.clone(), project: project.clone(), range: "",
+        window: .Some(report.window), ops: operations(),
+    }
+    if valid_id(lower(r.error_trace_id), 32) {
+        offer(mut plan, "trace", "Inspect a failing trace from version ${r.version}.", audit_arg("trace_id", lower(r.error_trace_id)))
+    }
+    if valid_id(lower(r.slow_trace_id), 32) && lower(r.slow_trace_id) != lower(r.error_trace_id) {
+        offer(mut plan, "trace", "Inspect the slowest trace from version ${r.version}.", audit_arg("trace_id", lower(r.slow_trace_id)))
+    }
+    let issues_offered: i64 = 0
+    for item in report.issues {
+        if item.issue_key.is_empty() { continue }
+        let a = std.json.object()
+        a.push("issue_key", quoted(item.issue_key))
+        a.push("from_ms", std.json.Value.from_i64(report.window.start))
+        a.push("to_ms", std.json.Value.from_i64(report.window.end))
+        offer(mut plan, "issue_detail", "Inspect error group in version ${r.version}.", a.finish())
+        issues_offered += 1
+        if issues_offered >= 2 { break }
+    }
+    let sig = std.json.object()
+    sig.push("source", quoted(r.source))
+    sig.push("version", quoted(r.version))
+    if !r.environment.is_empty() { sig.push("environment", quoted(r.environment)) }
+    sig.push("from_ms", std.json.Value.from_i64(report.window.start))
+    sig.push("to_ms", std.json.Value.from_i64(report.window.end - 1))
+    offer(mut plan, "search_signals", "Inspect raw signals tagged with version ${r.version}.", sig.finish())
+    let svc = std.json.object()
+    svc.push("source", quoted(r.source))
+    svc.push("from_ms", std.json.Value.from_i64(report.window.start))
+    svc.push("to_ms", std.json.Value.from_i64(report.window.end))
+    offer(mut plan, "diagnose_service", "Compare ${r.source} latency, errors and dependencies in this window.", svc.finish())
+    if slug(r.campaign) {
+        let camp = std.json.object()
+        camp.push("campaign", quoted(r.campaign))
+        camp.push("from_ms", std.json.Value.from_i64(report.window.start))
+        camp.push("to_ms", std.json.Value.from_i64(report.window.end))
+        offer(mut plan, "link_outcomes", "Check launch link outcomes for campaign ${r.campaign}.", camp.finish())
+    }
+    report.next = plan.calls
+}
+
+priv fn releases_json_handoff(project: str, w: Window, v: std.json.Value, rows: Vec<ReleaseHealth>, scope: ToolScope) -> str {
+    let range = first(get(v, "range"), "24h")
+    let h = step_handoff("releases", args_with_project(project, v), .Some(w), range)
+    let plan = NextCalls {
+        scope: scope.clone(), project: project.clone(), range: range.clone(),
+        window: .Some(w), ops: operations(),
+    }
+    let offered: i64 = 0
+    for r in rows {
+        let a = std.json.object()
+        a.push("source", quoted(r.source))
+        a.push("version", quoted(r.version))
+        if !r.environment.is_empty() { a.push("environment", quoted(r.environment)) }
+        offer(mut plan, "release_report", "Inspect rollout share and top errors for ${r.source} ${r.version}.", a.finish())
+        offered += 1
+        if offered >= 3 { break }
+    }
+    with_json_handoff(rows_json(rows), h, plan.calls, true)
+}
+
+priv fn inbox_context_handoff(mut report: ConversationContext, project: str, minutes: i64, scope: ToolScope) {
+    let b = dashboard_link("inbox", project)
+    link_int(mut b, "context", report.id)
+    if minutes >= 1 && minutes <= 1440 { link_int(mut b, "minutes", minutes) }
+    let h = link_finish(b)
+    report.dashboard_path = h.dashboard_path
+    report.dashboard_note = h.dashboard_note
+    let plan = NextCalls {
+        scope: scope.clone(), project: project.clone(), range: "",
+        window: .Some(report.window), ops: operations(),
+    }
+    let sig = std.json.object()
+    sig.push("from_ms", std.json.Value.from_i64(report.window.start))
+    sig.push("to_ms", std.json.Value.from_i64(report.window.end - 1))
+    offer(mut plan, "search_signals", "Inspect signals recorded around this conversation.", sig.finish())
+    let offered_errors: i64 = 0
+    for err in report.errors {
+        if valid_id(lower(err.trace_id), 32) {
+            offer(mut plan, "trace", "Inspect a failing trace from the conversation window.", audit_arg("trace_id", lower(err.trace_id)))
+        } else if !err.issue_key.is_empty() {
+            let a = std.json.object()
+            a.push("issue_key", quoted(err.issue_key))
+            a.push("from_ms", std.json.Value.from_i64(report.window.start))
+            a.push("to_ms", std.json.Value.from_i64(report.window.end))
+            offer(mut plan, "issue_detail", "Inspect an error group active near this conversation.", a.finish())
+        }
+        offered_errors += 1
+        if offered_errors >= 2 { break }
+    }
+    if report.post_stats is .Some(ps) && ps.tracking.id > 0 {
+        let a = std.json.object()
+        a.push("id", std.json.Value.from_i64(ps.tracking.id))
+        offer(mut plan, "post_stats", "Inspect counters for the linked post.", a.finish())
+    }
+    if report.campaign is .Some(group) && slug(group.campaign) {
+        let a = std.json.object()
+        a.push("campaign", quoted(group.campaign))
+        a.push("from_ms", std.json.Value.from_i64(report.window.start))
+        a.push("to_ms", std.json.Value.from_i64(report.window.end))
+        offer(mut plan, "link_outcomes", "Check launch link visits and errors for campaign ${group.campaign}.", a.finish())
+    }
+    report.next = plan.calls
+}
+
+priv fn inbox_json_handoff(project: str, v: std.json.Value, body: str, scope: ToolScope) -> str {
+    let h = step_handoff("inbox", args_with_project(project, v))
+    let plan = NextCalls { scope: scope.clone(), project: project.clone(), range: "", ops: operations() }
+    let root = std.json.Value.parse(body) ?? .Null
+    if root.is_object() {
+        let offered: i64 = 0
+        for item in items(field(root, "items")) {
+            let id = integer(item, "id", 0)
+            let created = integer(item, "created_ms", 0)
+            if id <= 0 || created <= 0 { continue }
+            let a = std.json.object()
+            a.push("id", std.json.Value.from_i64(id))
+            a.push("minutes", std.json.Value.from_i64(15))
+            offer(mut plan, "inbox_context", "Inspect project activity around conversation #$id.", a.finish())
+            offered += 1
+            if offered >= 3 { break }
+        }
+        let next_before = integer(root, "next_before", 0)
+        if next_before > 0 {
+            let page_args = std.json.object()
+            if v is .Object { keys, values } {
+                for i in 0..keys.len() {
+                    if !names("project before").contains(keys[i]) { page_args.push(keys[i], values[i]) }
+                }
+            }
+            page_args.push("before", std.json.Value.from_i64(next_before))
+            offer(mut plan, "inbox", "Browse older matching conversations.", page_args.finish())
+        }
+    }
+    with_json_handoff(body, h, plan.calls, true)
+}
+
+priv fn ai_session_handoff(mut report: AiSession, v: std.json.Value, scope: ToolScope) {
+    let range = first(get(v, "range"), "")
+    let h = step_handoff("ai_session", args_with_project(report.project, v), .Some(report.window), range)
+    report.dashboard_path = h.dashboard_path
+    report.dashboard_note = h.dashboard_note
+    let plan = NextCalls {
+        scope: scope.clone(), project: report.project.clone(), range: "",
+        window: .Some(report.window), ops: operations(),
+    }
+    let traces: i64 = 0
+    for tid in report.error_trace_ids {
+        if !valid_id(lower(tid), 32) { continue }
+        offer(mut plan, "trace", "Inspect a failing trace from this AI conversation.", audit_arg("trace_id", lower(tid)))
+        traces += 1
+        if traces >= 2 { break }
+    }
+    if traces == 0 {
+        for tid in report.trace_ids {
+            if !valid_id(lower(tid), 32) { continue }
+            offer(mut plan, "trace", "Inspect a trace from this AI conversation.", audit_arg("trace_id", lower(tid)))
+            break
+        }
+    }
+    if report.truncated && report.refine_window is .Some(rw) {
+        let a = std.json.object()
+        a.push("conversation_id", quoted(report.conversation_id))
+        a.push("from_ms", std.json.Value.from_i64(rw.start))
+        a.push("to_ms", std.json.Value.from_i64(rw.end))
+        offer(mut plan, "ai_session", "Inspect later spans in this truncated AI conversation.", a.finish())
+    }
+    let calls = std.json.object()
+    calls.push("conversation_id", quoted(report.conversation_id))
+    offer(mut plan, "ai_calls", "Inspect individual model and tool calls for this conversation.", calls.finish())
+    report.next = plan.calls
+}
+
+priv fn link_outcomes_json_handoff(project: str, v: std.json.Value, mut report: LinkOutcomes) -> str {
+    let range = first(get(v, "range"), "")
+    let args = std.json.object()
+    args.push("project", quoted(project))
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !names("project goal").contains(keys[i]) { args.push(keys[i], values[i]) }
+        }
+    }
+    args.push("goal", quoted(first(get(v, "goal"), report.goal)))
+    let h = handoff_link_outcomes(project, args.finish(), .Some(report.window), range)
+    attach_steps_handoff(mut report.next, .Some(report.window), range)
+    with_json_handoff(std.json.encode(report), h)
+}
+
+priv fn launch_get_json_handoff(project: str, report: LaunchReview, scope: ToolScope) -> str {
+    let b = dashboard_link("launches", project)
+    link_int(mut b, "id", report.id)
+    let h = link_finish(b)
+    let plan = NextCalls { scope: scope.clone(), project: project.clone(), range: "", ops: operations() }
+    let delivered = report.items.any({ x => names("sent simulated unpublished").contains(x.state) })
+    if delivered && report.id > 0 {
+        let a = std.json.object()
+        a.push("launch_id", std.json.Value.from_i64(report.id))
+        offer(mut plan, "link_outcomes", "Follow tagged visits, goals and errors for launch #${report.id}.", a.finish())
+        let c = std.json.object()
+        c.push("launch_id", std.json.Value.from_i64(report.id))
+        offer(mut plan, "compare", "Compare project activity before and after launch #${report.id}.", c.finish())
+    }
+    with_json_handoff(std.json.encode(report), h, plan.calls, true)
+}
+
+priv fn launches_list_json_handoff(project: str, v: std.json.Value, rows: Vec<LaunchSummary>, scope: ToolScope) -> str {
+    let h = step_handoff("launches_list", args_with_project(project, v))
+    let plan = NextCalls { scope: scope.clone(), project: project.clone(), range: "", ops: operations() }
+    let offered: i64 = 0
+    for row in rows {
+        let a = std.json.object()
+        a.push("id", std.json.Value.from_i64(row.id))
+        offer(mut plan, "launch_get", "Inspect launch #${row.id} (${row.campaign}).", a.finish())
+        offered += 1
+        if offered >= 3 { break }
+    }
+    let campaign = get(v, "campaign")
+    if !campaign.is_empty() {
+        let c = std.json.object()
+        c.push("campaign", quoted(campaign))
+        offer(mut plan, "link_outcomes", "Inspect campaign outcomes for $campaign.", c.finish())
+    }
+    with_json_handoff(rows_json(rows), h, plan.calls, true)
+}
+
+priv fn campaigns_json_handoff(project: str, w: Window, v: std.json.Value, rows: Vec<Campaign>, limit: i64, scope: ToolScope) -> str {
+    let range = first(get(v, "range"), "24h")
+    let h = step_handoff("campaigns", args_with_project(project, v), .Some(w), range)
+    let plan = NextCalls {
+        scope: scope.clone(), project: project.clone(), range: "",
+        window: .Some(w), ops: operations(),
+    }
+    let offered: i64 = 0
+    for group in rows {
+        if !slug(group.campaign) { continue }
+        let a = std.json.object()
+        a.push("campaign", quoted(group.campaign))
+        a.push("from_ms", std.json.Value.from_i64(w.start))
+        a.push("to_ms", std.json.Value.from_i64(w.end))
+        offer(mut plan, "link_outcomes", "Inspect link outcomes for campaign ${group.campaign}.", a.finish())
+        offered += 1
+        if offered >= 3 { break }
+    }
+    with_json_handoff(result_page(rows, limit), h, plan.calls, true)
+}
+
+priv fn post_stats_json_handoff(project: str, w: Window, v: std.json.Value, rows: Vec<PostReport>) -> str {
+    let range = first(get(v, "range"), "24h")
+    let h = step_handoff("post_stats", args_with_project(project, v), .Some(w), range)
+    with_json_handoff(rows_json(rows), h)
+}
+
+// Validate an internal relative path preserved across the /login form.
+priv fn safe_login_next(raw: str) -> str {
+    if raw.is_empty() || raw.len() > HANDOFF_MAX_URL_BYTES { return "" }
+    if !raw.starts_with("/") || raw.starts_with("//") || handoff_has_control(raw) || raw.contains("\\") { return "" }
+    let qpos = raw.find("?") ?? raw.len()
+    let hpos = raw.find("#") ?? raw.len()
+    let path_end = std.num.min<u64>(qpos, hpos)
+    let path = raw[0..path_end].clone()
+    if path.contains("..") { return "" }
+    let page = if path == "/" { "overview" } else { path[1..path.len()].clone() }
+    if !handoff_route_allowed(page) && !path.starts_with("/dashboards/") { return "" }
+    if path.starts_with("/dashboards/") {
+        let board = path[12..path.len()].clone()
+        if !slug(board) { return "" }
+    }
+    if qpos < hpos {
+        let query = raw[qpos + 1..hpos].clone()
+        let pairs = http.Form.parse(query)
+        let seen_project = ""
+        for (k, val) in pairs {
+            if k == "project" {
+                if !slug(val) { return "" }
+                if !seen_project.is_empty() && seen_project != val { return "" }
+                seen_project = val.clone()
+            }
+        }
+    }
+    if hpos < raw.len() {
+        let frag = raw[hpos + 1..raw.len()].clone()
+        if !handoff_fragment_allowed(frag) { return "" }
+    }
+    raw.clone()
+}
