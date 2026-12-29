@@ -9,6 +9,7 @@ priv struct GbpAccountMeta {
     title: str = "",
     kind: str = "",
     role: str = "",
+    permission_level: str = "",
     verification: str = "",
 }
 
@@ -42,12 +43,16 @@ priv fn gbp_clean_text(raw: str, max_len: u64) -> str {
     short(raw.replace("\u{0}", "").replace("\r", " ").replace("\n", " ").trim(), max_len)
 }
 
-priv fn gbp_owner_role_ok(kind: str, role: str) -> bool {
-    if kind == "USER_GROUP" { return false }
-    if kind == "PERSONAL" {
-        return role.is_empty() || role == "PRIMARY_OWNER" || role == "OWNER"
+priv fn gbp_account_owner_ok(acct: GbpAccountMeta) -> bool {
+    if acct.kind == "USER_GROUP" || acct.kind.is_empty() { return false }
+    if !acct.permission_level.is_empty() && acct.permission_level != "OWNER_LEVEL" { return false }
+    if acct.kind == "PERSONAL" {
+        return acct.role.is_empty() || acct.role == "PRIMARY_OWNER" || acct.role == "OWNER"
     }
-    role == "PRIMARY_OWNER" || role == "OWNER"
+    if acct.kind == "LOCATION_GROUP" || acct.kind == "ORGANIZATION" {
+        return acct.role == "PRIMARY_OWNER" || acct.role == "OWNER"
+    }
+    false
 }
 
 priv fn gbp_parse_account_meta(row: std.json.Value) -> Option<GbpAccountMeta> {
@@ -59,8 +64,143 @@ priv fn gbp_parse_account_meta(row: std.json.Value) -> Option<GbpAccountMeta> {
         title: gbp_clean_text(get(row, "accountName"), 128),
         kind: gbp_clean_text(get(row, "type"), 32),
         role: gbp_clean_text(get(row, "role"), 32),
+        permission_level: gbp_clean_text(get(row, "permissionLevel"), 32),
         verification: gbp_clean_text(get(row, "verificationState"), 32),
     })
+}
+
+priv fn gbp_resolve_caller_personal(a: Account, token: str) -> (Option<GbpAccountMeta>, Vec<GbpAccountMeta>, bool, Reply)
+    needs { Transport } fails { Invalid } {
+    let (accounts, truncated, res) = gbp_list_accounts_raw(a, token)?
+    if !accepted(res) { return (.None, accounts, false, res) }
+    let found: Vec<GbpAccountMeta> = []
+    for item in accounts {
+        if item.kind == "PERSONAL" { found.push(item.clone()) }
+    }
+    if found.is_empty() {
+        fail Invalid { reason: "Google did not return a personal Business Profile account for this login. Cannot verify an individual owner identity." }
+    }
+    if found.len() > 1 {
+        fail Invalid { reason: "Google returned multiple personal Business Profile accounts for this login. Cannot bind a single stable owner identity." }
+    }
+    let personal = found[0].clone()
+    if !gbp_account_owner_ok(personal) {
+        fail Invalid { reason: "This Google login does not hold valid personal Business Profile owner standing." }
+    }
+    if !a.subject_id.is_empty() && personal.name != a.subject_id {
+        fail Invalid { reason: "Authenticated Google Business Profile personal account (${personal.name}) does not match the bound owner identity (${a.subject_id}). Reconnect with the original owner account or add a separate profile." }
+    }
+    (.Some(personal), accounts, truncated, res)
+}
+
+priv fn gbp_location_admin_id(loc_name: str, admin_resource: str) -> str {
+    let prefix = "$loc_name/admins/"
+    if !admin_resource.starts_with(prefix) { return "" }
+    let tail = admin_resource[prefix.len()..admin_resource.len()].trim()
+    if tail.is_empty() || tail.contains("/") || !no_lines(tail) { return "" }
+    tail
+}
+
+priv fn gbp_check_location_owner(a: Account, token: str, personal: GbpAccountMeta, acct: GbpAccountMeta, mut loc: GoogleBusinessLocation)
+    -> (i64, i64) needs { Transport } fails { Invalid } {
+    loc.owner_verified = false
+    loc.location_role = ""
+    let headers = gbp_api_headers(token)?
+    let addr = "${gbp_account_root(a)}/${loc.location_name}/admins"
+    let res = Transport.send(Outgoing { address: addr, headers, timeout_ms: 10000 })
+    if res.status == 401 { return (401, 0) }
+    if res.status == 429 || res.status == 0 || res.status == 408 || res.status >= 500 {
+        return (if res.status == 429 { 429 } else { 503 }, res.retry_after)
+    }
+    if res.status == 403 {
+        loc.eligibility_reasons.push("Google denied location admin listing (HTTP 403). Location-level owner standing could not be verified.")
+        return (200, 0)
+    }
+    if res.status == 404 {
+        loc.eligibility_reasons.push("Location admin list was not found (HTTP 404). Location-level owner standing could not be verified.")
+        return (200, 0)
+    }
+    if !accepted(res) {
+        loc.eligibility_reasons.push("Could not verify location-level owner standing (locations.admins.list HTTP ${res.status}).")
+        return (200, 0)
+    }
+    let data = response_data(res)
+    if !data.is_object() {
+        loc.eligibility_reasons.push("Google returned an unreadable location admin list. Failing closed until owner standing is verified.")
+        return (200, 0)
+    }
+    let rows = field(data, "admins")
+    if !rows.is_array() {
+        loc.eligibility_reasons.push("Google did not return a location admins array. Failing closed until owner standing is verified.")
+        return (200, 0)
+    }
+    let personal_id = personal.name[9..personal.name.len()]
+    let acct_id = acct.name[9..acct.name.len()]
+    let direct_owner = false
+    let group_owner = false
+    let non_owner_role = ""
+    let pending_match = false
+    let owner_role = ""
+
+    for row in items(rows) {
+        if !row.is_object() { continue }
+        let admin_name = get(row, "name").trim()
+        let admin_id = gbp_location_admin_id(loc.location_name, admin_name)
+        let ref_account = get(row, "account").trim()
+        if !ref_account.is_empty() && !gbp_valid_account_name(ref_account) { continue }
+        if admin_id.is_empty() && ref_account.is_empty() { continue }
+        let role = gbp_clean_text(get(row, "role"), 32)
+        let pending = field(row, "pendingInvitation").as_bool() ?? false
+
+        // Match strictly by immutable Google account/admin resource ID, never by display name.
+        let matches_personal = ref_account == personal.name || (ref_account.is_empty() && admin_id == personal_id)
+        let matches_group = acct.kind != "PERSONAL" && (ref_account == acct.name || (ref_account.is_empty() && admin_id == acct_id))
+        if !matches_personal && !matches_group { continue }
+
+        if pending {
+            pending_match = true
+            continue
+        }
+        let is_owner = role == "PRIMARY_OWNER" || role == "OWNER"
+        if matches_personal {
+            if is_owner {
+                direct_owner = true
+                if owner_role.is_empty() || role == "PRIMARY_OWNER" { owner_role = role.clone() }
+            } else if !role.is_empty() && non_owner_role.is_empty() {
+                non_owner_role = role.clone()
+            }
+        }
+        if matches_group {
+            if is_owner {
+                group_owner = true
+                if owner_role.is_empty() || role == "PRIMARY_OWNER" { owner_role = role.clone() }
+            } else if !role.is_empty() && non_owner_role.is_empty() {
+                non_owner_role = role.clone()
+            }
+        }
+    }
+
+    if acct.kind == "PERSONAL" {
+        if acct.name == personal.name && direct_owner {
+            loc.owner_verified = true
+            loc.location_role = owner_role
+        }
+    } else if gbp_account_owner_ok(acct) && (direct_owner || group_owner) {
+        loc.owner_verified = true
+        loc.location_role = owner_role
+    }
+
+    if !loc.owner_verified {
+        if !non_owner_role.is_empty() {
+            loc.location_role = non_owner_role.clone()
+            loc.eligibility_reasons.push("Owner-only policy: authenticated user has location role $non_owner_role on ${loc.location_name}, not PRIMARY_OWNER or OWNER.")
+        } else if pending_match {
+            loc.eligibility_reasons.push("Owner-only policy: owner invitation for ${loc.location_name} is still pending acceptance.")
+        } else {
+            loc.eligibility_reasons.push("Owner-only policy: could not verify location-level PRIMARY_OWNER or OWNER access for ${personal.name} on ${loc.location_name}.")
+        }
+    }
+    (200, 0)
 }
 
 priv fn gbp_list_accounts_raw(a: Account, token: str) -> (Vec<GbpAccountMeta>, bool, Reply) needs { Transport } fails { Invalid } {
@@ -126,43 +266,52 @@ priv fn gbp_oauth_subject(a: Connection, access: str) -> (str, str) needs { Tran
         id: a.id.clone(), network: "google-business", actor: a.actor.clone(),
         channel: a.channel.clone(), managed: true,
     }
+    // Always resolve and return the authenticated user's individual PERSONAL account as the
+    // stable OAuth subject_id, even when reconnecting to a LOCATION_GROUP or bound location.
+    let (personal_opt, accounts, _, list_res) = gbp_resolve_caller_personal(profile, access)?
+    if !accepted(list_res) {
+        fail Invalid { reason: "Google did not verify Business Profile accounts (HTTP ${list_res.status}). Ensure My Business Account Management API is enabled and Basic API access is approved." }
+    }
+    let personal = personal_opt ?? fail Invalid { reason: "Google did not return a personal Business Profile account for this login." }
+
+    // Separately verify owner standing on any bound account and location.
     if !a.actor.is_empty() {
-        let (meta_opt, res) = gbp_get_account_raw(profile, access, a.actor)?
-        if !accepted(res) {
-            fail Invalid { reason: "Google did not verify owner access to ${a.actor} (HTTP ${res.status}). Check Basic API access approval and business.manage scope." }
+        let target_acct_opt: Option<GbpAccountMeta> = .None
+        for item in accounts {
+            if item.name == a.actor { target_acct_opt = .Some(item.clone()); break }
         }
-        let meta = meta_opt ?? fail Invalid { reason: "Google did not return the requested Business Profile account." }
-        if !gbp_owner_role_ok(meta.kind, meta.role) {
-            fail Invalid { reason: "This Google login does not hold direct owner standing on ${meta.name}. ekg supports owner-only Google Business Profile access." }
+        let target_acct = if target_acct_opt is .Some(found) { found } else {
+            let (meta_opt, res) = gbp_get_account_raw(profile, access, a.actor)?
+            if !accepted(res) {
+                fail Invalid { reason: "Google did not verify owner access to ${a.actor} (HTTP ${res.status}). Check Basic API access approval and business.manage scope." }
+            }
+            meta_opt ?? fail Invalid { reason: "Google did not return the requested Business Profile account ${a.actor}." }
+        }
+        if !gbp_account_owner_ok(target_acct) {
+            fail Invalid { reason: "This Google login does not hold direct owner standing on ${target_acct.name}. ekg supports owner-only Google Business Profile access." }
+        }
+        if target_acct.kind == "PERSONAL" && target_acct.name != personal.name {
+            fail Invalid { reason: "Bound personal account ${target_acct.name} does not match the authenticated personal account ${personal.name}." }
         }
         if !a.channel.is_empty() {
-            let (found, loc_res) = gbp_find_location_under_account(profile, access, meta, a.channel)?
+            let (found_opt, loc_res) = gbp_find_location_under_account(profile, access, target_acct, a.channel)?
             if !accepted(loc_res) {
-                fail Invalid { reason: "Google denied verification of ${a.channel} under ${meta.name} (HTTP ${loc_res.status})." }
+                fail Invalid { reason: "Google denied verification of ${a.channel} under ${target_acct.name} (HTTP ${loc_res.status})." }
             }
-            if found.is_none() {
-                fail Invalid { reason: "Location ${a.channel} was not found under ${meta.name}. Verify the exact account and location IDs." }
+            let Some(loc) = found_opt else {
+                fail Invalid { reason: "Location ${a.channel} was not found under ${target_acct.name}. Verify the exact account and location IDs." }
+            }
+            let (owner_code, _) = gbp_check_location_owner(profile, access, personal, target_acct, mut loc)?
+            if owner_code != 200 {
+                fail Invalid { reason: "Google did not verify location-level owner access to ${a.channel} (HTTP $owner_code)." }
+            }
+            if !loc.owner_verified {
+                let detail = std.text.join(loc.eligibility_reasons, " ")
+                fail Invalid { reason: "Refused sign-in: authenticated user does not hold verified location-level owner standing on ${a.channel}. $detail" }
             }
         }
-        return (meta.name.clone(), first(meta.title, meta.name))
     }
-    let (accounts, _, res) = gbp_list_accounts_raw(profile, access)?
-    if !accepted(res) {
-        fail Invalid { reason: "Google did not verify Business Profile accounts (HTTP ${res.status}). Ensure My Business Account Management API is enabled and Basic API access is approved." }
-    }
-    let owners: Vec<GbpAccountMeta> = []
-    for item in accounts {
-        if gbp_owner_role_ok(item.kind, item.role) { owners.push(item.clone()) }
-    }
-    if owners.is_empty() {
-        fail Invalid { reason: "No owner-authorized Google Business Profile account was returned for this login. ekg supports owner-only access." }
-    }
-    // Prefer the PERSONAL account for a stable owner identity; fall back to the first owner account.
-    let chosen = owners[0].clone()
-    for item in owners {
-        if item.kind == "PERSONAL" { chosen = item.clone(); break }
-    }
-    (chosen.name.clone(), first(chosen.title, chosen.name))
+    (personal.name.clone(), first(personal.title, personal.name))
 }
 
 priv fn gbp_apply_vom(mut loc: GoogleBusinessLocation, res: Reply) -> i64 {
@@ -196,7 +345,7 @@ priv fn gbp_apply_vom(mut loc: GoogleBusinessLocation, res: Reply) -> i64 {
     if vom is .Some(v) { loc.has_voice_of_merchant = .Some(v) }
     if authority is .Some(v) { loc.has_business_authority = .Some(v) }
     if authority == .Some(false) {
-        loc.eligibility_reasons.push("Account lacks business authority over this location.")
+        loc.eligibility_reasons.push("Location does not currently have Google Maps business authority (Voice of Merchant state).")
     }
     if field(data, "verify").is_object() {
         let pending = field(field(data, "verify"), "hasPendingVerification").as_bool() ?? false
@@ -239,6 +388,7 @@ priv fn gbp_evaluate_location(acct: GbpAccountMeta, row: std.json.Value) -> Opti
         account_title: acct.title.clone(),
         account_type: acct.kind.clone(),
         account_role: acct.role.clone(),
+        account_permission: acct.permission_level.clone(),
         account_verification: acct.verification.clone(),
         location_name: name,
         title,
@@ -249,8 +399,8 @@ priv fn gbp_evaluate_location(acct: GbpAccountMeta, row: std.json.Value) -> Opti
         has_voice_of_merchant: meta_vom,
     }
 
-    if !gbp_owner_role_ok(acct.kind, acct.role) {
-        loc.eligibility_reasons.push("Owner-only policy: requires direct owner standing on this Google Business Profile account (not a third-party manager or user group).")
+    if !gbp_account_owner_ok(acct) {
+        loc.eligibility_reasons.push("Owner-only policy: requires direct owner standing on this Google Business Profile account (not a manager, member or user group).")
     }
     if open_status == "CLOSED_PERMANENTLY" {
         loc.eligibility_reasons.push("Location is marked CLOSED_PERMANENTLY.")
@@ -259,33 +409,41 @@ priv fn gbp_evaluate_location(acct: GbpAccountMeta, row: std.json.Value) -> Opti
     }
     let dup = get(meta, "duplicateLocation").trim()
     if !dup.is_empty() {
-        loc.eligibility_reasons.push("Location is flagged as a duplicate listing.")
-    }
-    let state = field(row, "locationState")
-    if field(meta, "isLocalPostApiDisabled").as_bool() == .Some(true) ||
-       field(state, "isLocalPostApiDisabled").as_bool() == .Some(true) {
-        loc.eligibility_reasons.push("Google has disabled the Local Posts API for this location (for example, chain or restricted listing).")
-    }
-    if field(meta, "canHaveLocalPost").as_bool() == .Some(false) {
-        loc.eligibility_reasons.push("Google reports this location cannot publish Local Posts.")
-    }
-    if field(state, "isSuspended").as_bool() == .Some(true) || field(state, "isDisabled").as_bool() == .Some(true) {
-        loc.eligibility_reasons.push("Location is suspended or disabled in Google Business Profile.")
+        loc.eligibility_reasons.push("Location is flagged as a duplicate listing ($dup).")
     }
     if field(meta, "hasPendingEdits").as_bool() == .Some(true) {
         loc.limitations.push("Location has pending profile edits under Google review.")
+    }
+    if field(meta, "hasGoogleUpdated").as_bool() == .Some(true) {
+        loc.limitations.push("Location has Google updates pending review in Google Business Profile.")
     }
     .Some(loc)
 }
 
 priv fn gbp_finalize_eligibility(mut loc: GoogleBusinessLocation) {
+    if !loc.owner_verified {
+        let already = loc.eligibility_reasons.any({ r => r.contains("Owner-only") || r.contains("owner") || r.contains("admin") })
+        if !already {
+            loc.eligibility_reasons.push("Location-level owner standing has not been verified for the authenticated user.")
+        }
+    }
     if loc.has_voice_of_merchant != .Some(true) {
         let already = loc.eligibility_reasons.any({ r => r.contains("Voice of Merchant") || r.contains("verification") || r.contains("guidelines") || r.contains("ownership") })
         if !already {
             loc.eligibility_reasons.push("Location does not have confirmed Voice of Merchant standing (hasVoiceOfMerchant is not true).")
         }
     }
-    loc.eligible = loc.eligibility_reasons.is_empty()
+    loc.eligible = loc.owner_verified && loc.has_voice_of_merchant == .Some(true) && loc.eligibility_reasons.is_empty()
+}
+
+priv fn gbp_check_location_eligibility(a: Account, token: str, personal: GbpAccountMeta, acct: GbpAccountMeta, mut loc: GoogleBusinessLocation)
+    -> (i64, i64) needs { Transport } fails { Invalid } {
+    // Verify caller's location-level owner standing separately from Voice of Merchant.
+    let (owner_code, owner_backoff) = gbp_check_location_owner(a, token, personal, acct, mut loc)?
+    if owner_code != 200 { return (owner_code, owner_backoff) }
+    let (vom_code, vom_backoff) = gbp_check_location_vom(a, token, mut loc)?
+    if vom_code != 200 { return (vom_code, vom_backoff) }
+    (200, 0)
 }
 
 priv fn gbp_check_location_vom(a: Account, token: str, mut loc: GoogleBusinessLocation) -> (i64, i64) needs { Transport } fails { Invalid } {
@@ -330,26 +488,51 @@ priv fn gbp_find_location_under_account(a: Account, token: str, acct: GbpAccount
 }
 
 priv fn gbp_preflight_delivery(a: Account) -> GbpPreflight needs { Transport } {
-    let (acct_opt, acct_res) = gbp_get_account_raw(a, a.secret, a.actor) catch {
-        Invalid { reason } => return GbpPreflight { status: 400, note: reason }
+    let (personal_opt, accounts, _, list_res) = gbp_resolve_caller_personal(a, a.secret) catch {
+        Invalid { reason } => return GbpPreflight { status: 403, note: "Refused to send: $reason" }
     }
-    if acct_res.status == 401 { return GbpPreflight { status: 401 } }
-    if acct_res.status == 429 || acct_res.status == 0 || acct_res.status == 408 || acct_res.status >= 500 {
+    if list_res.status == 401 { return GbpPreflight { status: 401 } }
+    if list_res.status == 429 || list_res.status == 0 || list_res.status == 408 || list_res.status >= 500 {
         return GbpPreflight {
-            status: if acct_res.status == 429 { 429 } else { 503 },
-            note: "Temporary error verifying Google Business Profile account before delivery.",
-            backoff_s: acct_res.retry_after,
+            status: if list_res.status == 429 { 429 } else { 503 },
+            note: "Temporary error verifying Google Business Profile caller identity before delivery.",
+            backoff_s: list_res.retry_after,
         }
     }
-    if acct_res.status == 403 {
-        return GbpPreflight { status: 403, note: "Google denied access to ${a.actor} before delivery (HTTP 403). Verify owner permissions and API approval." }
+    if !accepted(list_res) || personal_opt.is_none() {
+        return GbpPreflight { status: list_res.status, note: "Could not verify authenticated Google Business Profile personal account before delivery (HTTP ${list_res.status})." }
     }
-    if acct_res.status == 404 || acct_opt.is_none() {
-        return GbpPreflight { status: 404, note: "Google Business Profile account ${a.actor} was not found. Re-verify the target before retrying." }
+    let Some(personal) = personal_opt else { return GbpPreflight { status: 403, note: "Authenticated Google Business Profile personal account unavailable." } }
+
+    let acct_from_list: Option<GbpAccountMeta> = .None
+    for item in accounts {
+        if item.name == a.actor { acct_from_list = .Some(item.clone()); break }
     }
-    let Some(acct) = acct_opt else { return GbpPreflight { status: 404, note: "Google Business Profile account unavailable." } }
-    if !gbp_owner_role_ok(acct.kind, acct.role) {
+    let acct = if acct_from_list is .Some(found) { found } else {
+        let (acct_opt, acct_res) = gbp_get_account_raw(a, a.secret, a.actor) catch {
+            Invalid { reason } => return GbpPreflight { status: 400, note: reason }
+        }
+        if acct_res.status == 401 { return GbpPreflight { status: 401 } }
+        if acct_res.status == 429 || acct_res.status == 0 || acct_res.status == 408 || acct_res.status >= 500 {
+            return GbpPreflight {
+                status: if acct_res.status == 429 { 429 } else { 503 },
+                note: "Temporary error verifying Google Business Profile account before delivery.",
+                backoff_s: acct_res.retry_after,
+            }
+        }
+        if acct_res.status == 403 {
+            return GbpPreflight { status: 403, note: "Google denied access to ${a.actor} before delivery (HTTP 403). Verify owner permissions and API approval." }
+        }
+        if acct_res.status == 404 || acct_opt.is_none() {
+            return GbpPreflight { status: 404, note: "Google Business Profile account ${a.actor} was not found. Re-verify the target before retrying." }
+        }
+        acct_opt ?? return GbpPreflight { status: 404, note: "Google Business Profile account unavailable." }
+    }
+    if !gbp_account_owner_ok(acct) {
         return GbpPreflight { status: 403, note: "Refused to send: this Google login no longer holds direct owner standing on ${acct.name}." }
+    }
+    if acct.kind == "PERSONAL" && acct.name != personal.name {
+        return GbpPreflight { status: 403, note: "Refused to send: bound personal account ${acct.name} does not match authenticated personal account ${personal.name}." }
     }
 
     let (loc_opt, loc_res) = gbp_find_location_under_account(a, a.secret, acct, a.channel) catch {
@@ -372,12 +555,12 @@ priv fn gbp_preflight_delivery(a: Account) -> GbpPreflight needs { Transport } {
     let Some(loc) = loc_opt else {
         return GbpPreflight { status: 404, note: "Refused to send: ${a.channel} is no longer an authorized location under ${a.actor}." }
     }
-    let (vom_status, backoff_s) = gbp_check_location_vom(a, a.secret, mut loc) catch {
+    let (elig_status, backoff_s) = gbp_check_location_eligibility(a, a.secret, personal, acct, mut loc) catch {
         Invalid { reason } => return GbpPreflight { status: 400, note: reason }
     }
-    if vom_status == 401 { return GbpPreflight { status: 401 } }
-    if vom_status == 429 || vom_status == 503 {
-        return GbpPreflight { status: vom_status, note: "Temporary error checking Voice of Merchant status before delivery.", backoff_s }
+    if elig_status == 401 { return GbpPreflight { status: 401 } }
+    if elig_status == 429 || elig_status == 503 {
+        return GbpPreflight { status: elig_status, note: "Temporary error verifying location owner standing or Voice of Merchant status before delivery.", backoff_s }
     }
     if !loc.eligible {
         let detail = std.text.join(loc.eligibility_reasons, " ")
@@ -448,19 +631,29 @@ priv fn gbp_locations(cfg: Settings, project: str, id: str, limit: i64, t: i64) 
     let locations: Vec<GoogleBusinessLocation> = []
     let truncated = false
 
+    let (personal_opt, listed_accounts, listed_trunc, list_res) = gbp_resolve_caller_personal(a, a.secret)?
+    if !accepted(list_res) { gbp_list_http_error(cfg, project, a, list_res, "authorized accounts listing", t)? }
+    let personal = personal_opt ?? fail Invalid { reason: "Google did not return a personal Business Profile account for this login." }
+
     // Strictly scope discovery so a bound profile never enumerates or reveals other
     // GBP accounts or sibling locations.
     if bound {
-        let (acct_opt, acct_res) = gbp_get_account_raw(a, a.secret, a.actor)?
-        if !accepted(acct_res) { gbp_list_http_error(cfg, project, a, acct_res, "bound account lookup", t)? }
-        let acct = acct_opt ?? fail Invalid { reason: "Bound Google Business Profile account ${a.actor} was not returned." }
+        let acct_opt: Option<GbpAccountMeta> = .None
+        for item in listed_accounts {
+            if item.name == a.actor { acct_opt = .Some(item.clone()); break }
+        }
+        let acct = if acct_opt is .Some(found) { found } else {
+            let (fetched, acct_res) = gbp_get_account_raw(a, a.secret, a.actor)?
+            if !accepted(acct_res) { gbp_list_http_error(cfg, project, a, acct_res, "bound account lookup", t)? }
+            fetched ?? fail Invalid { reason: "Bound Google Business Profile account ${a.actor} was not returned." }
+        }
         let (loc_opt, loc_res) = gbp_find_location_under_account(a, a.secret, acct, a.channel)?
         if !accepted(loc_res) { gbp_list_http_error(cfg, project, a, loc_res, "bound location lookup", t)? }
         if loc_opt is .Some(loc) {
-            let (vom_code, _) = gbp_check_location_vom(a, a.secret, mut loc)?
-            if vom_code == 401 { gbp_list_http_error(cfg, project, a, Reply { status: 401 }, "Voice of Merchant check", t)? }
-            if vom_code == 429 || vom_code == 503 {
-                fail Invalid { reason: "Temporary error checking Voice of Merchant status (HTTP $vom_code). Try again shortly." }
+            let (elig_code, _) = gbp_check_location_eligibility(a, a.secret, personal, acct, mut loc)?
+            if elig_code == 401 { gbp_list_http_error(cfg, project, a, Reply { status: 401 }, "location eligibility check", t)? }
+            if elig_code == 429 || elig_code == 503 {
+                fail Invalid { reason: "Temporary error verifying location owner standing or Voice of Merchant status (HTTP $elig_code). Try again shortly." }
             }
             locations.push(loc)
         } else {
@@ -469,6 +662,7 @@ priv fn gbp_locations(cfg: Settings, project: str, id: str, limit: i64, t: i64) 
                 account_title: acct.title.clone(),
                 account_type: acct.kind.clone(),
                 account_role: acct.role.clone(),
+                account_permission: acct.permission_level.clone(),
                 account_verification: acct.verification.clone(),
                 location_name: a.channel.clone(),
                 title: a.channel.clone(),
@@ -493,14 +687,20 @@ priv fn gbp_locations(cfg: Settings, project: str, id: str, limit: i64, t: i64) 
 
     let accounts: Vec<GbpAccountMeta> = []
     if !a.actor.is_empty() {
-        let (acct_opt, acct_res) = gbp_get_account_raw(a, a.secret, a.actor)?
-        if !accepted(acct_res) { gbp_list_http_error(cfg, project, a, acct_res, "account lookup", t)? }
-        if acct_opt is .Some(meta) { accounts.push(meta) }
+        let acct_opt: Option<GbpAccountMeta> = .None
+        for item in listed_accounts {
+            if item.name == a.actor { acct_opt = .Some(item.clone()); break }
+        }
+        if acct_opt is .Some(meta) {
+            accounts.push(meta)
+        } else {
+            let (fetched, acct_res) = gbp_get_account_raw(a, a.secret, a.actor)?
+            if !accepted(acct_res) { gbp_list_http_error(cfg, project, a, acct_res, "account lookup", t)? }
+            if fetched is .Some(meta) { accounts.push(meta) }
+        }
     } else {
-        let (list, trunc, res) = gbp_list_accounts_raw(a, a.secret)?
-        if !accepted(res) { gbp_list_http_error(cfg, project, a, res, "authorized accounts listing", t)? }
-        accounts = list
-        truncated = trunc
+        accounts = listed_accounts
+        truncated = listed_trunc
     }
 
     let seen: Vec<str> = []
@@ -531,10 +731,10 @@ priv fn gbp_locations(cfg: Settings, project: str, id: str, limit: i64, t: i64) 
                     let key = "${acct.name}/${loc.location_name}"
                     if seen.contains(key) { continue }
                     seen.push(key)
-                    let (vom_code, _) = gbp_check_location_vom(a, a.secret, mut loc)?
-                    if vom_code == 401 { gbp_list_http_error(cfg, project, a, Reply { status: 401 }, "Voice of Merchant check", t)? }
-                    if vom_code == 429 || vom_code == 503 {
-                        fail Invalid { reason: "Temporary error checking Voice of Merchant status (HTTP $vom_code). Try again shortly." }
+                    let (elig_code, _) = gbp_check_location_eligibility(a, a.secret, personal, acct, mut loc)?
+                    if elig_code == 401 { gbp_list_http_error(cfg, project, a, Reply { status: 401 }, "location eligibility check", t)? }
+                    if elig_code == 429 || elig_code == 503 {
+                        fail Invalid { reason: "Temporary error verifying location owner standing or Voice of Merchant status (HTTP $elig_code). Try again shortly." }
                     }
                     locations.push(loc)
                 }
@@ -588,22 +788,34 @@ priv fn gbp_bind(cfg: Settings, project: str, v: std.json.Value, t: i64) -> Acco
         fail Invalid { reason: "This profile already has a bound location (${a.channel}). Add another profile for a different location." }
     }
 
-    // Verify ownership and posting eligibility live before binding.
-    let (acct_opt, acct_res) = gbp_get_account_raw(a, a.secret, acct_name)?
-    if !accepted(acct_res) { gbp_list_http_error(cfg, project, a, acct_res, "account verification", t)? }
-    let acct = acct_opt ?? fail Invalid { reason: "Google Business Profile account $acct_name was not found." }
-    if !gbp_owner_role_ok(acct.kind, acct.role) {
+    // Verify caller identity, location-level owner standing, and posting eligibility live before binding.
+    let (personal_opt, listed_accounts, _, list_res) = gbp_resolve_caller_personal(a, a.secret)?
+    if !accepted(list_res) { gbp_list_http_error(cfg, project, a, list_res, "caller account verification", t)? }
+    let personal = personal_opt ?? fail Invalid { reason: "Google did not return a personal Business Profile account for this login." }
+    let acct_from_list: Option<GbpAccountMeta> = .None
+    for item in listed_accounts {
+        if item.name == acct_name { acct_from_list = .Some(item.clone()); break }
+    }
+    let acct = if acct_from_list is .Some(found) { found } else {
+        let (acct_opt, acct_res) = gbp_get_account_raw(a, a.secret, acct_name)?
+        if !accepted(acct_res) { gbp_list_http_error(cfg, project, a, acct_res, "account verification", t)? }
+        acct_opt ?? fail Invalid { reason: "Google Business Profile account $acct_name was not found." }
+    }
+    if !gbp_account_owner_ok(acct) {
         fail Invalid { reason: "Refused to bind: this Google login does not hold direct owner standing on $acct_name." }
+    }
+    if acct.kind == "PERSONAL" && acct.name != personal.name {
+        fail Invalid { reason: "Refused to bind: $acct_name does not match the authenticated personal account (${personal.name})." }
     }
     let (loc_opt, loc_res) = gbp_find_location_under_account(a, a.secret, acct, loc_name)?
     if !accepted(loc_res) { gbp_list_http_error(cfg, project, a, loc_res, "location verification", t)? }
     let Some(loc) = loc_opt else {
         fail Invalid { reason: "Location $loc_name was not found under $acct_name." }
     }
-    let (vom_code, _) = gbp_check_location_vom(a, a.secret, mut loc)?
-    if vom_code == 401 { gbp_list_http_error(cfg, project, a, Reply { status: 401 }, "Voice of Merchant check", t)? }
-    if vom_code == 429 || vom_code == 503 {
-        fail Invalid { reason: "Temporary error verifying Voice of Merchant status (HTTP $vom_code). Try again shortly." }
+    let (elig_code, _) = gbp_check_location_eligibility(a, a.secret, personal, acct, mut loc)?
+    if elig_code == 401 { gbp_list_http_error(cfg, project, a, Reply { status: 401 }, "location eligibility check", t)? }
+    if elig_code == 429 || elig_code == 503 {
+        fail Invalid { reason: "Temporary error verifying location owner standing or Voice of Merchant status (HTTP $elig_code). Try again shortly." }
     }
     if !loc.eligible {
         let reasons = std.text.join(loc.eligibility_reasons, " ")
@@ -643,6 +855,7 @@ priv fn gbp_locations_panel(c: Panel, data: GoogleBusinessLocations) -> str {
     let rows = ""
     for loc in data.locations {
         let status = if loc.eligible { badge("eligible") } else { badge("ineligible") }
+        let role_note = if !loc.location_role.is_empty() { " · ${esc(loc.location_role)}" } else if loc.owner_verified { " · owner" } else { " · owner unverified" }
         let reasons = ""
         for r in loc.eligibility_reasons { reasons.push("<p class=\"bad\">${esc(r)}</p>") }
         for l in loc.limitations { reasons.push("<p class=\"warn\">${esc(l)}</p>") }
@@ -654,7 +867,7 @@ priv fn gbp_locations_panel(c: Panel, data: GoogleBusinessLocations) -> str {
         } else { "" }
         rows.push("""
             <div class="between"><div><b>${esc(loc.title)}</b> $status<br>
-            <small>${esc(loc.account_name)} · ${esc(loc.location_name)}${if !loc.open_status.is_empty() { " · ${esc(loc.open_status)}" } else { "" }}</small>
+            <small>${esc(loc.account_name)} · ${esc(loc.location_name)}$role_note${if !loc.open_status.is_empty() { " · ${esc(loc.open_status)}" } else { "" }}</small>
             $reasons</div>$action</div>
             """)
     }
