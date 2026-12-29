@@ -102,7 +102,7 @@ ekg slo edit --project shop --id 1 --revision 1 --target-pct 99.5 --threshold-ms
   --review-token TOKEN --confirm
 ```
 
-- **No writes during preview:** `ekg slo edit-preview` (MCP `ekg_slo_edit_preview`, or **Edit objective → Preview edit** on `/slos`) shows old vs. proposed terms, current observation impact, burn-window changes, future alert effects and any linked status-page impact without modifying state.
+- **Preview an edit** with `ekg slo edit-preview`, `ekg_slo_edit_preview` over MCP, or **Edit objective → Preview edit** on `/slos`. Compare the current and proposed terms, observations, burn windows and future alerts. Only owners see the impact on linked status pages or receive an approval token.
 - **Owner-only, revision-checked apply:** `ekg slo edit` (MCP `ekg_slo_edit`) requires owner access, `--confirm`, the current `--revision` and the unexpired `--review-token` (valid for 10 minutes). Outdated revisions, changed arguments or reader keys are rejected.
 - **Preserved identity and state:** Editing keeps the numeric objective ID, paused state (`paused` objectives stay paused and do not alert until resumed) and linked status-page components.
 - **Interpretable incident history:** Past and open SLO incidents keep a snapshot of the objective revision active when they opened, so `ekg incident report` and `/alerts?id=N` continue to evaluate historical SLI, failing examples and search links under those opening terms while noting any subsequent revision.
