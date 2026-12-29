@@ -15,7 +15,7 @@ check:
 
 JOURNEYS := launch lifecycle installer reports status heartbeats error_groups
 WORKERS := $(if $(EKG_TEST_PORT),1,3)
-.PHONY: ci release quick $(addprefix journey-,$(JOURNEYS))
+.PHONY: ci release draft quick $(addprefix journey-,$(JOURNEYS))
 
 ci:
 	sh deploy/local.sh ci
@@ -23,7 +23,19 @@ ci:
 release:
 	sh deploy/local.sh release
 
-quick: dev
+draft:
+	sh deploy/draft.sh
+
+quick:
+ifneq ($(filter-out $(JOURNEYS),$(ONLY)),)
+	$(error Choose ONLY from $(JOURNEYS))
+endif
+	@set -eu; cache=$$(git rev-parse --absolute-git-dir)/ekg-quick; \
+	mkdir -p "$$cache"; mkdir "$$cache/lock" || { echo "Another quick build is using $$cache" >&2; exit 1; }; \
+	trap 'rmdir "$$cache/lock"' EXIT; trap 'exit 1' HUP INT TERM; \
+	rsync -ac --delete --exclude=/ekg --exclude=/lock/ --include=/site/ --include=/site/install.sh --exclude='/site/*' \
+	    src tests skills site package.blood package.lock Makefile "$$cache/"; \
+	cd "$$cache"; $(MAKE) dev; \
 	$(MAKE) -j$(WORKERS) $(addprefix journey-,$(if $(ONLY),$(ONLY),$(JOURNEYS)))
 
 test: build
@@ -38,7 +50,6 @@ $(addprefix journey-,$(JOURNEYS)):
 	port=$${EKG_TEST_PORT:-$$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')}; \
 	if [ "$$name" = launch ]; then set -- python3 tests/launch.py; else set -- sh "tests/$$name.sh"; fi; \
 	env -i PATH="$$PATH" HOME="$$home" TMPDIR="$$home" EKG_TEST_PORT="$$port" EKG_TEST_ARCHIVE="$${EKG_TEST_ARCHIVE:-}" "$$@"
-
 
 demo: dev
 	./ekg demo
