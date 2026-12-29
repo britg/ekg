@@ -20,7 +20,7 @@ for bad in '' http://docs.invalid https://user@docs.invalid https://docs.invalid
     (EKG_CONNECT_ORIGIN="$bad" reject "$tmp/source")
 done
 python3 deploy/configure.py "$tmp/source"
-git diff --quiet
+git diff --quiet HEAD
 cd "$tmp/source"
 blood pkg fetch
 blood --frozen build --dev -o ./ekg

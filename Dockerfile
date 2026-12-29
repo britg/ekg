@@ -16,6 +16,10 @@ WORKDIR /src
 COPY package.blood package.lock ./
 RUN blood --version && blood pkg fetch
 
+FROM toolchain AS verification
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    python3 && rm -rf /var/lib/apt/lists/*
+
 FROM toolchain AS build
 COPY src/ ./src/
 RUN blood --frozen check && blood --frozen lint && blood --frozen build -o /out-ekg && /out-ekg version

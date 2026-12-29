@@ -13,18 +13,32 @@ check:
 	$(BLOOD) check
 	$(BLOOD) lint
 
+JOURNEYS := launch lifecycle installer reports status heartbeats error_groups
+WORKERS := $(if $(EKG_TEST_PORT),1,3)
+.PHONY: ci release quick $(addprefix journey-,$(JOURNEYS))
+
+ci:
+	sh deploy/local.sh ci
+
+release:
+	sh deploy/local.sh release
+
+quick: dev
+	$(MAKE) -j$(WORKERS) $(addprefix journey-,$(if $(ONLY),$(ONLY),$(JOURNEYS)))
+
 test: build
-	$(MAKE) test-built
-	sh tests/installer.sh
+	$(MAKE) -j$(WORKERS) $(addprefix journey-,$(JOURNEYS))
 
 test-built:
+	$(MAKE) -j$(WORKERS) $(addprefix journey-,$(filter-out installer,$(JOURNEYS)))
+
+$(addprefix journey-,$(JOURNEYS)):
 	@set -eu; home=$$(mktemp -d); trap 'rm -rf "$$home"' EXIT; trap 'exit 1' HUP INT TERM; \
-	port=$${EKG_TEST_PORT:-$$(env -i PATH="$$PATH" HOME="$$home" TMPDIR="$$home" python3 -c \
-		'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')}; \
-	for journey in lifecycle status heartbeats reports error_groups; do \
-		env -i PATH="$$PATH" HOME="$$home" TMPDIR="$$home" EKG_TEST_PORT="$$port" sh tests/$$journey.sh; \
-	done; \
-	env -i PATH="$$PATH" HOME="$$home" TMPDIR="$$home" EKG_TEST_PORT="$$port" python3 tests/launch.py
+	name="$(patsubst journey-%,%,$@)"; \
+	port=$${EKG_TEST_PORT:-$$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')}; \
+	if [ "$$name" = launch ]; then set -- python3 tests/launch.py; else set -- sh "tests/$$name.sh"; fi; \
+	env -i PATH="$$PATH" HOME="$$home" TMPDIR="$$home" EKG_TEST_PORT="$$port" EKG_TEST_ARCHIVE="$${EKG_TEST_ARCHIVE:-}" "$$@"
+
 
 demo: dev
 	./ekg demo
