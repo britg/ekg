@@ -14,7 +14,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.error import HTTPError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
 
 
@@ -309,10 +309,17 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         request = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": params}
         result = json.loads(http_status("/mcp", json.dumps(request).encode(), owner_headers)[1])
         guide = json.loads(result["result"]["content"][0]["text"])
-        assert guide["can_open"] and guide["connect_url"] == base + "/accounts?project=shop&pair=youtube"
+        assert guide["can_open"] and guide["connect_url"].startswith(base + "/accounts?project=shop&")
         page = http_status(guide["connect_url"][len(base):], client=owner_client)[1]
         assert all(label in page for label in ("YouTube Shorts", "Instagram Reels", "TikTok", "Advanced", "Upload-Post"))
-        assert "pair=x" in page and 'name="mode" value="read" checked' in page and 'value="publish"' in page
+        managed = guide["connect_url"].endswith("&pair=youtube")
+        if managed:
+            assert "pair=x" in page and 'name="mode" value="read" checked' in page and 'value="publish"' in page
+            service = urlsplit(re.search(r"Sign in through <b>(https://[^<]+)</b>", page)[1])
+        else:
+            assert guide["connect_url"].endswith("&network=youtube") and "network=x" in page
+            assert "Managed sign-in is unavailable" in page and 'id="advanced" open' in page
+            assert 'value="youtube" selected' in page and 'name="pair" value="start"' not in page
         csrf = re.search(r'name="csrf" value="([^"]+)"', page)[1]
         form = dict(pair="start", network="youtube", mode="read", csrf=csrf)
 
@@ -324,11 +331,16 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         assert begin(dict(form, csrf="invalid"))[0] == 403
         assert not select.select([site], [], [], 0)[0]
         # Route HTTPS to a local rejecting proxy. Never contact a real provider.
-        proxy = threading.Thread(target=site.handle_request, daemon=True)
-        proxy.start()
-        status, page = begin(form)
-        proxy.join(timeout=2)
-        assert status == 503 and "sign-in unavailable" in page and site.proxy_request == "connect.ekg.sh:443"
+        if managed:
+            proxy = threading.Thread(target=site.handle_request, daemon=True)
+            proxy.start()
+            status, page = begin(form)
+            proxy.join(timeout=2)
+            assert site.proxy_request == f"{service.hostname}:{service.port or 443}"
+        else:
+            status, page = begin(form)
+            assert not select.select([site], [], [], 0)[0]
+        assert status == 503 and "sign-in unavailable" in page and "Use your own app" in page
         assert json.loads(run("accounts"))["count"] == 1
         # A headless runner can prove tracing without generating HTTP traffic or a player.
         game = {"project": "game"}

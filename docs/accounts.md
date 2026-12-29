@@ -14,10 +14,14 @@ Watch a public profile, authorize publishing, renew credentials or disconnect an
 
 ## Sign in with a social network
 
-Open **Accounts** on your collector as the owner. Choose **YouTube Shorts**, **Instagram Reels** (Business or Creator), **TikTok** or **X**. You can start without a developer app, handle or channel ID. Managed sign-in depends on availability for each network. If it’s unavailable, no account is added. Expand **Advanced** for manual profiles, your own developer app or Upload-Post.
+Open **Accounts** on your collector as the owner. Choose **YouTube Shorts**, **Instagram Reels** (Business or Creator), **TikTok** or **X**. By default, building from source leaves managed sign-in disabled. Selecting a network opens **Advanced** with that network selected. [Register a profile and configure your own app](#connect-in-the-browser) or choose Upload-Post.
+
+A distributor can configure a trusted HTTPS sign-in service at build time with `EKG_CONNECT_ORIGIN`. The collector shows that address before you continue. Changing the environment of an installed binary has no effect. If the service changes between builds, start a new sign-in. The collector won’t send a pending verifier or an existing refresh token to a different service.
+
+With managed sign-in enabled, you can start without a developer app, handle or channel ID. Availability depends on the network. If it’s unavailable, no account is added. Expand **Advanced** for manual profiles, your own developer app or Upload-Post.
 
 1. Leave **Read only** selected for analytics. Choose **Read and publish** only when you need it. For YouTube, review the collector privacy terms.
-2. Select **Continue**. Keep the collector tab open. Open **connect.ekg.sh** in the new tab, type the eight-character code there and authorize the selected account. The request expires after ten minutes. Never paste the code or sign-in link into chat.
+2. Select **Continue**. Keep the collector tab open. Open the sign-in link in a new tab, check that the address matches the service shown on the collector, type the eight-character code there and authorize the selected account. The request expires after ten minutes. Never paste the code or sign-in link into chat.
 3. Return to the collector and select **Check connection**. If sign-in is still pending, finish in the other tab and check again. **Cancel** ends the local request.
 4. Check the name, provider ID and access level. **Confirm connection** saves the verified identity under a generated local account name and sets hourly sync. **Discard** leaves your accounts unchanged. The review expires after ten minutes.
 
@@ -29,14 +33,14 @@ For a local handoff, run the following command or call `ekg_oauth_setup` with `p
 ekg oauth --project shop --network youtube
 ```
 
-Opening Accounts or generating a handoff makes no request to the connection service. When you continue, the collector sends the network, access choice, pairing challenges and a digest binding the request to your local project and profile. The service handles the provider token exchange. The collector claims the result over HTTPS with its private verifier and checks the identity directly with the network. The verifier and staged credentials use owner-only files. After confirmation, the collector renews YouTube, TikTok and X access by sending the refresh token to `https://connect.ekg.sh`. Instagram renews directly with Meta. Manual app connections keep using the provider directly. To withdraw authorization, revoke the app at the provider.
+Opening Accounts or generating a handoff makes no request to the connection service. When you continue, the collector sends the network, access choice, pairing challenges and a digest binding the request to your local project and profile. The service handles the provider token exchange. The collector claims the result over HTTPS with its private verifier and checks the identity directly with the network. The verifier and staged credentials use owner-only files. After confirmation, the collector renews YouTube, TikTok and X access by sending the refresh token to the same service that issued the grant. Instagram renews directly with Meta. Manual app connections keep using the provider directly. To withdraw authorization, revoke the app at the provider.
 
 ## Watch an audience
 
 No credentials are needed to read a public GitHub repository, Bluesky handle or Hacker News search. Measurements are snapshots. The first sample establishes a baseline.
 
 ```sh
-ekg accounts add --project shop --account repo --network github --actor britg/ekg
+ekg accounts add --project shop --account repo --network github --actor octocat/Hello-World
 ekg accounts sync --project shop --account repo
 ekg social --project shop --range 24h
 ```
@@ -89,7 +93,7 @@ ekg post draft --project shop --to rd --title 'Release notes' --text 'What we sh
 ekg post reddit-review --project shop --id ID
 ```
 
-For a future delivery, pass the same `--scheduled-at` timestamp with an explicit UTC offset to both review and submit. Check the account, community, rules, title, content, flair and timing with the owner. If any of these change before approval, repeat the review. Only after approval, run `ekg post reddit-submit --project shop --id ID --review-token TOKEN --confirm` within ten minutes. If delivery is `uncertain`, inspect Reddit for the receipt before considering another submission. [Live verification in an approved private community](https://github.com/britg/ekg/issues/111) is pending.
+For a future delivery, pass the same `--scheduled-at` timestamp with an explicit UTC offset to both review and submit. Check the account, community, rules, title, content, flair and timing with the owner. If any of these change before approval, repeat the review. Only after approval, run `ekg post reddit-submit --project shop --id ID --review-token TOKEN --confirm` within ten minutes. If delivery is `uncertain`, inspect Reddit for the receipt before considering another submission. Live verification in an approved private community is pending in #111.
 
 ## Read Google Business Profile reviews
 
