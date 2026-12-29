@@ -10,14 +10,19 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.error import HTTPError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
 
 
 class Destination(BaseHTTPRequestHandler):
+    def do_CONNECT(self):
+        self.server.proxy_request = self.path
+        self.send_error(503)
+
     def do_POST(self):
         self.server.received.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
         self.send_response(200)
@@ -47,7 +52,7 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
     destination = {"id": "news", "network": "webhook", "base": f"http://127.0.0.1:{site.server_port}"}
     env = dict(PATH=os.environ["PATH"], HOME=home, EKG_HOME=os.path.join(home, "source"), EKG_PROJECT="shop",
                EKG_LISTEN="127.0.0.1", EKG_PORT=os.getenv("EKG_TEST_PORT") or free_port(),
-               EKG_ACCOUNTS=json.dumps([destination]))
+               EKG_ACCOUNTS=json.dumps([destination]), https_proxy=destination["base"])
     base = f"http://127.0.0.1:{env['EKG_PORT']}"
     opener = build_opener(ProxyHandler({}))
 
@@ -298,6 +303,45 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         owner_client = build_opener(ProxyHandler({}), HTTPCookieProcessor())
         login = urlencode({"token": run("key", "owner")}).encode()
         assert http_status("/login", login, {"Content-Type": "application/x-www-form-urlencoded"}, owner_client)[0] == 200
+        # A managed handoff stays local until the owner explicitly starts pairing.
+        owner_headers = dict(mcp_headers, Authorization=f"Bearer {run('key', 'owner')}")
+        params = {"name": "ekg_oauth_setup", "arguments": {"project": "shop", "network": "youtube"}}
+        request = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": params}
+        result = json.loads(http_status("/mcp", json.dumps(request).encode(), owner_headers)[1])
+        guide = json.loads(result["result"]["content"][0]["text"])
+        assert guide["can_open"] and guide["connect_url"].startswith(base + "/accounts?project=shop&")
+        page = http_status(guide["connect_url"][len(base):], client=owner_client)[1]
+        assert all(label in page for label in ("YouTube Shorts", "Instagram Reels", "TikTok", "Advanced", "Upload-Post"))
+        managed = guide["connect_url"].endswith("&pair=youtube")
+        if managed:
+            assert "pair=x" in page and 'name="mode" value="read" checked' in page and 'value="publish"' in page
+            service = urlsplit(re.search(r"Sign in through <b>(https://[^<]+)</b>", page)[1])
+        else:
+            assert guide["connect_url"].endswith("&network=youtube") and "network=x" in page
+            assert "Managed sign-in is unavailable" in page and 'id="advanced" open' in page
+            assert 'value="youtube" selected' in page and 'name="pair" value="start"' not in page
+        csrf = re.search(r'name="csrf" value="([^"]+)"', page)[1]
+        form = dict(pair="start", network="youtube", mode="read", csrf=csrf)
+
+        def begin(fields):
+            return http_status("/oauth/begin?project=shop", urlencode(fields).encode(), {"Origin": base}, owner_client)
+
+        assert begin(form)[0] == 400
+        form["data_terms"] = "accepted"
+        assert begin(dict(form, csrf="invalid"))[0] == 403
+        assert not select.select([site], [], [], 0)[0]
+        # Route HTTPS to a local rejecting proxy. Never contact a real provider.
+        if managed:
+            proxy = threading.Thread(target=site.handle_request, daemon=True)
+            proxy.start()
+            status, page = begin(form)
+            proxy.join(timeout=2)
+            assert site.proxy_request == f"{service.hostname}:{service.port or 443}"
+        else:
+            status, page = begin(form)
+            assert not select.select([site], [], [], 0)[0]
+        assert status == 503 and "sign-in unavailable" in page and "Use your own app" in page
+        assert json.loads(run("accounts"))["count"] == 1
         # A headless runner can prove tracing without generating HTTP traffic or a player.
         game = {"project": "game"}
         snippet = mcp_tool("ekg_otel_snippet", dict(game, stack="rust-native", source="client"))

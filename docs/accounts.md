@@ -4,6 +4,7 @@
 
 Watch a public profile, authorize publishing, renew credentials or disconnect an account.
 
+- [Sign in with a social network](#sign-in-with-a-social-network)
 - [Watch an audience](#watch-an-audience)
 - [Connect in the browser](#connect-in-the-browser)
 - [Review Reddit posts](#review-reddit-posts)
@@ -11,12 +12,35 @@ Watch a public profile, authorize publishing, renew credentials or disconnect an
 - [Existing OAuth credentials](#existing-oauth-credentials)
 - [Disconnect Google and remove imported data](#disconnect-google-and-remove-imported-data)
 
+## Sign in with a social network
+
+Open **Accounts** on your collector as the owner. Choose **YouTube Shorts**, **Instagram Reels** (Business or Creator), **TikTok** or **X**. By default, building from source leaves managed sign-in disabled. Selecting a network opens **Advanced** with that network selected. [Register a profile and configure your own app](#connect-in-the-browser) or choose Upload-Post.
+
+A distributor can configure a trusted HTTPS sign-in service at build time with `EKG_CONNECT_ORIGIN`. The collector shows that address before you continue. Changing the environment of an installed binary has no effect. If the service changes between builds, start a new sign-in. The collector won’t send a pending verifier or an existing refresh token to a different service.
+
+With managed sign-in enabled, you can start without a developer app, handle or channel ID. Availability depends on the network. If it’s unavailable, no account is added. Expand **Advanced** for manual profiles, your own developer app or Upload-Post.
+
+1. Leave **Read only** selected for analytics. Choose **Read and publish** only when you need it. For YouTube, review the collector privacy terms.
+2. Select **Continue**. Keep the collector tab open. Open the sign-in link in a new tab, check that the address matches the service shown on the collector, type the eight-character code there and authorize the selected account. The request expires after ten minutes. Never paste the code or sign-in link into chat.
+3. Return to the collector and select **Check connection**. If sign-in is still pending, finish in the other tab and check again. **Cancel** ends the local request.
+4. Check the name, provider ID and access level. **Confirm connection** saves the verified identity under a generated local account name and sets hourly sync. **Discard** leaves your accounts unchanged. The review expires after ten minutes.
+
+Use **Reconnect** on an existing profile to add publishing access or renew consent. Choose the original identity. Review any queued posts before confirming. New YouTube profiles include YouTube Analytics. TikTok publishing uses Direct Post with creator review. Connecting alone sends no posts.
+
+For a local handoff, run the following command or call `ekg_oauth_setup` with `project` and `network` (`youtube`, `instagram`, `tiktok` or `x`). For an existing profile, use `account` instead of `network`. Give the owner the returned local `connect_url`. The owner completes the remaining steps in the browser.
+
+```sh
+ekg oauth --project shop --network youtube
+```
+
+Opening Accounts or generating a handoff makes no request to the connection service. When you continue, the collector sends the network, access choice, pairing challenges and a digest binding the request to your local project and profile. The service handles the provider token exchange. The collector claims the result over HTTPS with its private verifier and checks the identity directly with the network. The verifier and staged credentials use owner-only files. After confirmation, the collector renews YouTube, TikTok and X access by sending the refresh token to the same service that issued the grant. Instagram renews directly with Meta. Manual app connections keep using the provider directly. To withdraw authorization, revoke the app at the provider.
+
 ## Watch an audience
 
 No credentials are needed to read a public GitHub repository, Bluesky handle or Hacker News search. Measurements are snapshots. The first sample establishes a baseline.
 
 ```sh
-ekg accounts add --project shop --account repo --network github --actor britg/ekg
+ekg accounts add --project shop --account repo --network github --actor octocat/Hello-World
 ekg accounts sync --project shop --account repo
 ekg social --project shop --range 24h
 ```
@@ -25,7 +49,7 @@ Check `ekg integrations` for private networks. Register the account first. Pipe 
 
 ## Connect in the browser
 
-For a managed profile with `can_login`, open **Accounts → Sign in** or use `ekg_oauth_setup` in MCP. For example, replace the instance, start the collector and run these commands in a separate terminal.
+To use your own app, register a profile under **Accounts → Advanced**. For a profile with `can_login`, open **Sign in** and expand **Advanced** if shown. You can also use `ekg_oauth_setup` with the existing account name. For example, replace the instance, start the collector and run these commands in a separate terminal.
 
 ```sh
 ekg accounts add --project shop --account studio --network mastodon --base https://mastodon.social
@@ -69,7 +93,7 @@ ekg post draft --project shop --to rd --title 'Release notes' --text 'What we sh
 ekg post reddit-review --project shop --id ID
 ```
 
-For a future delivery, pass the same `--scheduled-at` timestamp with an explicit UTC offset to both review and submit. Check the account, community, rules, title, content, flair and timing with the owner. If any of these change before approval, repeat the review. Only after approval, run `ekg post reddit-submit --project shop --id ID --review-token TOKEN --confirm` within ten minutes. If delivery is `uncertain`, inspect Reddit for the receipt before considering another submission. [Live verification in an approved private community](https://github.com/britg/ekg/issues/111) is pending.
+For a future delivery, pass the same `--scheduled-at` timestamp with an explicit UTC offset to both review and submit. Check the account, community, rules, title, content, flair and timing with the owner. If any of these change before approval, repeat the review. Only after approval, run `ekg post reddit-submit --project shop --id ID --review-token TOKEN --confirm` within ten minutes. If delivery is `uncertain`, inspect Reddit for the receipt before considering another submission. Live verification in an approved private community is pending in #111.
 
 ## Read Google Business Profile reviews
 

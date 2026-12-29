@@ -1,0 +1,214 @@
+namespace ekg
+
+priv const CONNECT_ORIGIN:str=""
+
+priv fn pairing_configured() -> bool {
+    CONNECT_ORIGIN.starts_with("https://") && site_origin(CONNECT_ORIGIN)
+}
+
+// Existing requests and renewable credentials must stay with their issuer,
+// including across restarts with a differently configured binary.
+priv fn current_issuer(origin:str) -> bool {
+    pairing_configured() && origin==CONNECT_ORIGIN
+}
+
+// Only the collector can claim a flow. Replace this private file with the
+// staged grant at review, then use normal login cleanup for both phases.
+@derive(std.Json)
+priv struct PairProof { flow:str,verifier:str,broker_origin:str }
+
+priv fn pairing_network(network:str) -> bool {
+    names("youtube instagram tiktok x").contains(network)
+}
+
+priv fn pairing_profile(project:str,id:str,network:str) -> Connection fails {Invalid} {
+    if !pairing_network(network) {fail Invalid {reason:"Choose a supported network in Accounts."}}
+    let channel=match network {"youtube"=>"analytics","tiktok"=>"direct",_=>""}
+    Connection {project:project.clone(),id:id.clone(),network:network.clone(),channel,actor:"",base:"",version:"",enabled:1,sync_minutes:60}
+}
+
+priv fn can_pair(a:Connection) -> bool {
+    if !pairing_configured() || !a.base.is_empty() || !pairing_network(a.network) {return false}
+    match a.network {
+        "youtube"=>a.channel=="analytics"
+        "tiktok"=>a.channel=="direct"
+        "instagram"=>a.channel!="facebook"
+        _=>true
+    }
+}
+
+// An unconfirmed first login has no connections row. Its provider is fixed
+// in the redirect slot, which otherwise holds a manual OAuth callback URL.
+priv fn flow_profile(cfg:Settings,flow:LoginFlow) -> Connection needs {sql.Db} fails {sql.Error,Invalid} {
+    if flow.redirect.starts_with("new:") {
+        if cfg.accounts.any({ a => a.id==flow.account }) ||
+           sql"SELECT count(*) FROM connections WHERE id=${flow.account}".scalar<i64>()?!=0 {
+            fail Invalid {reason:"This account name is already in use. Start again."}
+        }
+        return pairing_profile(flow.project,flow.account,flow.redirect[4..flow.redirect.len()].clone())?
+    }
+    login_account(cfg,flow.project,flow.account)?
+}
+
+priv fn pairing_binding(a:Connection,mode:str) -> str {
+    content_digest("${a.project}\u{0}${a.id}\u{0}${a.network}\u{0}$mode")
+}
+
+priv fn begin_pairing(cfg:Settings,project:str,sid:str,t:i64,form:[(str,str)]) -> http.Response
+    needs {sql.Db,std.sys.Fs,std.sys.Random,Transport} fails {sql.Error,Invalid} {
+    let csrf=authenticated_session(sid,t)?
+    let network=param(form,"network")
+    let mode=param(form,"mode")
+    let account=param(form,"account")
+    if !pairing_network(network) || !names("read publish").contains(mode) {
+        fail Invalid {reason:"Choose a network and access level in Accounts."}
+    }
+    if network=="youtube" && param(form,"data_terms")!="accepted" {
+        fail Invalid {reason:"Read and accept the collector privacy terms before connecting YouTube."}
+    }
+    if !pairing_configured() {return pairing_unavailable(project,network)}
+    let a=if account.is_empty() {
+        let suffix=token() ?? fail Invalid {reason:"Cannot create an account name."}
+        pairing_profile(project,"$network-${short(suffix,10)}",network)?
+    } else {login_account(cfg,project,account)?}
+    if a.network!=network || !can_pair(a) {fail Invalid {reason:"Use Advanced for this profile."}}
+    ensure_secret_dir(cfg.home)?
+    let verifier=token() ?? fail Invalid {reason:"Cannot start secure sign-in."}
+    let challenge=pkce(verifier)
+    let payload="""
+        {"provider":${j(network)},"mode":${j(mode)},"challenge":${j(challenge)},
+         "code_challenge":${j(content_digest(short(verifier,8)))},"binding":${j(pairing_binding(a,mode))}}
+        """
+    let result=Transport.send(json_post("$CONNECT_ORIGIN/v1/start",[],payload))
+    let data=response_data(result)
+    let remote=field(data,"flow").as_str() ?? ""
+    if result.status!=200 || !scheduled_edit_hex64(remote) || integer(data,"expires_in",0)!=600 {
+        return pairing_unavailable(project,network)
+    }
+    let id=flow_id("$challenge:$remote")
+    let marker=if account.is_empty() {"new:$network"} else {"pair:$network"}
+    let flow=LoginFlow {id,account:a.id.clone(),project:project.clone(),sid:sid.clone(),redirect:marker,
+        challenge,read_only:if mode=="read" {1} else {0},phase:"pair",expires_ms:t+10*MINUTE}
+    let proof=PairProof {flow:remote,verifier,broker_origin:CONNECT_ORIGIN.clone()}
+    std.sys.Fs.with_lock(credential_lock(cfg.home,a.id),.Exclusive) {
+        let _=flow_profile(cfg,flow)?
+        invalidate_login(cfg,a.id)?
+        let _=sql"""
+            INSERT INTO login_flows(id,account,project,sid,redirect,challenge,read_only,phase,expires_ms)
+            VALUES(${flow.id},${a.id},$project,$sid,${flow.redirect},${flow.challenge},${flow.read_only},'pair',${flow.expires_ms})
+            """.exec()?
+        replace_credential(stage_path(cfg,flow.id),std.json.encode(proof)) catch {
+            err=>{discard_login(cfg,flow)?;fail err}
+        }
+    } catch {
+        std.sys.IoError { .. }=>fail Invalid {reason:"Cannot save the private sign-in request."}
+        e=>fail e
+    }
+    pairing_wait(flow,proof,a,csrf,false)
+}
+
+priv fn pairing_scopes(network:str,read_only:bool,scope:str) -> bool {
+    let profile=pairing_profile("","",network) ?? return false
+    let required=profile_scopes(profile,read_only)
+    let granted=names(scope)
+    if read_only {
+        for permission in names(profile_scopes(profile,false)) {
+            if !names(required).contains(permission) && granted.contains(permission) {return false}
+        }
+    }
+    for expected in names(required) {
+        if !granted.contains(expected) {return false}
+    }
+    true
+}
+
+priv fn paired_grant(a:Connection,data:std.json.Value,mode:str,t:i64) -> GrantData
+    needs {Transport,std.sys.Random} fails {Invalid} {
+    let read=mode=="read"
+    let access=field(data,"access_token").as_str() ?? ""
+    let expires=ttl_ms(data,false,t,0)?
+    let refresh=ttl_ms(data,true,t,0)?
+    if get(data,"provider")!=a.network || get(data,"mode")!=mode || !pairing_scopes(a.network,read,get(data,"scope")) ||
+       access.is_empty() || access.len()>16384 || !no_lines(access) || access.trim()!=access ||
+       expires<=t || (refresh!=0 && refresh<=t) {
+        fail Invalid {reason:"The provider did not confirm the requested access. Start again from Accounts."}
+    }
+    let (id,handle)=if a.network=="instagram" {member_subject(a,access,true)?} else {verified_subject(a,access)?}
+    if (a.network=="x" && (!digits(id) || !a.actor.is_empty() && digits(a.actor) && a.actor!=id)) ||
+       (data.get_view("open_id").is_some() && get(data,"open_id")!=id) {
+        fail Invalid {reason:"The provider returned a different account. Start again from Accounts."}
+    }
+    GrantData {network:a.network.clone(),managed:true,broker_origin:CONNECT_ORIGIN.clone(),read_only:read,client_id:field(data,"client_id").as_str() ?? "",
+        client_secret:"",access_token:access,refresh_token:field(data,"refresh_token").as_str() ?? "",
+        issued_ms:t,expires_at_ms:expires,refresh_expires_at_ms:if a.network=="instagram" {expires} else {refresh},
+        subject_id:id,subject_handle:handle,grant_id:new_grant_id()?}
+}
+
+priv fn check_pairing(cfg:Settings,project:str,sid:str,t:i64,id:str,cancel:bool) -> http.Response
+    needs {sql.Db,std.sys.Fs,std.sys.Random,Transport} fails {sql.Error,Invalid} {
+    let csrf=authenticated_session(sid,t)?
+    let row=sql.tx_write({mut tx =>
+        tx.returning_opt<LoginFlow>(sql"""
+            UPDATE login_flows SET phase='exchange'
+            WHERE id=$id AND project=$project AND sid=$sid AND phase='pair' AND expires_ms>$t RETURNING *
+            """)?
+    })?
+    let flow=row ?? fail Invalid {reason:"This request expired, was used or belongs to another session. Start again."}
+    if cancel {
+        discard_login(cfg,flow)?
+        return redirect("/accounts?project=${url(project)}&done=discarded")
+    }
+    claim_pairing(cfg,flow,csrf,t) catch {
+        e=>{discard_login(cfg,flow)?;fail e}
+    }
+}
+
+priv fn claim_pairing(cfg:Settings,flow:LoginFlow,csrf:str,t:i64) -> http.Response
+    needs {sql.Db,std.sys.Fs,std.sys.Random,Transport} fails {sql.Error,Invalid} {
+    let a=flow_profile(cfg,flow)?
+    let proof=std.json.decode<PairProof>(read_secret(stage_path(cfg,flow.id))?) ?? fail Invalid {reason:"Sign-in request unavailable."}
+    if !current_issuer(proof.broker_origin) || !can_pair(a) || !scheduled_edit_hex64(proof.flow) || !scheduled_edit_hex64(proof.verifier) ||
+       pkce(proof.verifier)!=flow.challenge || flow_id("${flow.challenge}:${proof.flow}")!=flow.id {
+        fail Invalid {reason:"The sign-in request changed. Start again."}
+    }
+    let mode=if flow.read_only==1 {"read"} else {"publish"}
+    let payload="""
+        {"flow":${j(proof.flow)},"verifier":${j(proof.verifier)},"binding":${j(pairing_binding(a,mode))},
+         "provider":${j(a.network)},"mode":${j(mode)}}
+        """
+    let r=Transport.send(json_post("$CONNECT_ORIGIN/v1/claim",[],payload))
+    let data=response_data(r)
+    if r.status==202 && get(data,"status")=="pending" {
+        let n=sql"UPDATE login_flows SET phase='pair' WHERE id=${flow.id} AND phase='exchange'".exec()?
+        if n!=1 {fail Invalid {reason:"This request is no longer active."}}
+        return pairing_wait(flow,proof,a,csrf,true)
+    }
+    if r.status==410 {fail Invalid {reason:"The link expired or was already used. Start again."}}
+    if r.status==403 {fail Invalid {reason:"Access was denied. No connection was changed."}}
+    if r.status!=200 {fail Invalid {reason:"Couldn’t check the connection. Start again from Accounts."}}
+    let grant=paired_grant(a,data,mode,t)?
+    let review=stage_login(cfg,flow,grant,t)?
+    login_review(review,a)
+}
+
+// The generated name must still be free at confirmation. Never upsert an
+// existing or disabled profile, even if someone registered it during review.
+priv fn activate_pairing(cfg:Settings,a:Connection,grant:GrantData,stored:str)
+    needs {sql.Db,std.sys.Fs} fails {sql.Error,Invalid} {
+    let actor=grant.subject_id.clone()
+    let path=secret_path(cfg.home,a.id)
+    if !grant.managed || !slug(actor) || (std.sys.Fs.exists(path) ?? true) {
+        fail Invalid {reason:"The profile changed. Start again from Accounts."}
+    }
+    validate_connection(Account {id:a.id.clone(),project:a.project.clone(),network:a.network.clone(),actor:actor.clone(),
+        channel:a.channel.clone(),managed:true,sync_minutes:a.sync_minutes})?
+    sql.tx_write({mut tx =>
+        let n=tx.exec(sql"""
+            INSERT OR IGNORE INTO connections(id,project,network,actor,channel,base,version,sync_minutes)
+            SELECT ${a.id},${a.project},${a.network},$actor,${a.channel},'','',${a.sync_minutes}
+            WHERE (SELECT count(*) FROM connections WHERE enabled=1)<100
+            """)?
+        if n!=1 {fail Invalid {reason:"No free profile slot. Check connected accounts and try again."}}
+        replace_credential(path,stored) ?? fail Invalid {reason:"Cannot save the credential on this collector."}
+    })?
+}
