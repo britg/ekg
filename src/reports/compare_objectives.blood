@@ -33,6 +33,7 @@ priv struct ObjectiveCheckState {
 priv struct ObjectiveIncident {
     id:i64, name:str, priority:str, state:str, detail:str,
     opened_ms:i64, closed_ms:i64, ack_ms:i64, overlaps_after_window:bool,
+    overlaps_before_window:bool, current_incident_id:Option<i64>,
 }
 
 @derive(sql.Row,std.Json)
@@ -83,7 +84,7 @@ priv struct SelectedSloTotals {
 }
 
 priv struct RankedObjective {
-    objective:Objective, tier:i64, open_incident:bool,
+    objective:Objective, tier:i64, relevant_incident:bool,
     after_bad_hint:i64, total_hint:i64,
 }
 
@@ -145,15 +146,15 @@ priv fn match_objective_incident(list:Vec<Incident>,s:Objective,before_w:Window,
     let target="SLO · ${s.name}"
     let best:Option<ObjectiveIncident> = .None
     let best_rank:i64 = 99
+    let current:Option<i64> = .None
     for i in list {
         if i.name!=target { continue }
         let open=i.closed_ms==0
         if !open && (i.opened_ms>t || (i.closed_ms<=before_w.start && !(i.opened_ms==i.closed_ms && i.opened_ms==before_w.start))) { continue }
+        if open { current=.Some(i.id) }
         let overlaps=incident_overlaps_window(i,after_w)
-        let rank=if open && overlaps { 0i64 }
-            else if open { 1i64 }
-            else if overlaps { 2i64 }
-            else { 3i64 }
+        let before=incident_overlaps_window(i,before_w)
+        let rank=if overlaps { 0i64 } else if before { 1i64 } else if open { 2i64 } else { 3i64 }
         let better=if best is .Some(cur) {
             rank<best_rank || (rank==best_rank && (i.opened_ms>cur.opened_ms || (i.opened_ms==cur.opened_ms && i.id>cur.id)))
         } else { true }
@@ -163,10 +164,15 @@ priv fn match_objective_incident(list:Vec<Incident>,s:Objective,before_w:Window,
             best=.Some(ObjectiveIncident {
                 id:i.id,name:i.name.clone(),priority:i.priority.clone(),state,detail:i.detail.clone(),
                 opened_ms:i.opened_ms,closed_ms:i.closed_ms,ack_ms:i.ack_ms,overlaps_after_window:overlaps,
+                overlaps_before_window:before,current_incident_id:.None,
             })
         }
     }
-    best
+    if best is .Some(chosen) {
+        chosen.current_incident_id=current
+        return .Some(chosen)
+    }
+    .None
 }
 
 // Single bounded scan across the comparison window for all objective sources.
@@ -294,6 +300,11 @@ priv fn objective_matches_shift(s:Objective,services:Vec<ServiceShift>) -> bool 
     false
 }
 
+priv fn objective_incident_matters(incident:Option<ObjectiveIncident>) -> bool {
+    if incident is .Some(i) { return i.current_incident_id.is_some() || i.overlaps_before_window || i.overlaps_after_window }
+    false
+}
+
 priv fn live_objective_relevance(s:Objective,mark:ChangeMarker,deploy_env:str,
     linked_sources:std.Set<str>,services:Vec<ServiceShift>,
     before:ObjectiveWindow,after:ObjectiveWindow,rolling:RollingObjectiveState,
@@ -309,7 +320,10 @@ priv fn live_objective_relevance(s:Objective,mark:ChangeMarker,deploy_env:str,
     if is_deploy { return "deploy_source" }
     if is_linked { return "linked_failure" }
     if after.bad>0 { return "after_misses" }
-    if incident is .Some(inc) && inc.state!="resolved" { return "open_incident" }
+    if incident is .Some(inc) {
+        if inc.overlaps_before_window || inc.overlaps_after_window { return "window_incident" }
+        if inc.current_incident_id.is_some() { return "open_incident" }
+    }
     if rolling.active_burn.is_some() || names("critical warning").contains(rolling.status) { return "burning" }
     if before.total+after.total>0 && objective_matches_shift(s,services) { return "service_shift" }
     if before.total+after.total>0 { return "active_in_window" }
@@ -461,8 +475,8 @@ priv fn live_objective_order(a:ObjectiveComparison,b:ObjectiveComparison) -> std
     if a.objective.active!=b.objective.active { return b.objective.active.cmp(a.objective.active) }
     let a_direct=if a.relevance=="deploy_source" || a.relevance=="linked_failure" { 0i64 } else { 1i64 }
     let b_direct=if b.relevance=="deploy_source" || b.relevance=="linked_failure" { 0i64 } else { 1i64 }
-    let a_hot=if a.objective.active==1 && (a.rolling.active_burn.is_some() || a.selected_window.after.bad>0 || (a.incident is .Some(i) && i.state!="resolved")) { 0i64 } else { 1i64 }
-    let b_hot=if b.objective.active==1 && (b.rolling.active_burn.is_some() || b.selected_window.after.bad>0 || (b.incident is .Some(i) && i.state!="resolved")) { 0i64 } else { 1i64 }
+    let a_hot=if a.objective.active==1 && (a.rolling.active_burn.is_some() || a.selected_window.after.bad>0 || objective_incident_matters(a.incident)) { 0i64 } else { 1i64 }
+    let b_hot=if b.objective.active==1 && (b.rolling.active_burn.is_some() || b.selected_window.after.bad>0 || objective_incident_matters(b.incident)) { 0i64 } else { 1i64 }
     if a_direct+a_hot!=b_direct+b_hot { return (a_direct+a_hot).cmp(b_direct+b_hot) }
     if a.selected_window.after.bad!=b.selected_window.after.bad { return b.selected_window.after.bad.cmp(a.selected_window.after.bad) }
     let a_rank=slo_status_rank(a.rolling.status)
@@ -482,9 +496,26 @@ priv fn compare_objectives(tx:sql.Tx,cfg:Settings,project:str,mark:ChangeMarker,
         """)?
     if all.is_empty() { return [] }
     let before_w=Window {start:after_w.start-width,end:after_w.start}
+    // Episodes for one objective do not overlap. Keep its latest resolved
+    // episode starting before the window ends and its current incident.
+    // A global limit on recent incidents can hide an older launch entirely.
+    let targets:Vec<str> = []
+    for s in all { targets.push("SLO · ${s.name}") }
     let slo_incidents=tx.query_as<Incident>(sql"""
-        ${incident_query()} WHERE i.project=$project AND i.name LIKE 'SLO · %'
-        ORDER BY i.closed_ms=0 DESC,i.opened_ms DESC,i.id DESC LIMIT 200
+        WITH recent AS (
+            SELECT id,name,opened_ms,closed_ms FROM incidents WHERE project=$project AND closed_ms=0
+            UNION ALL
+            SELECT id,name,opened_ms,closed_ms FROM incidents
+            WHERE project=$project AND closed_ms>0 AND closed_ms>=${before_w.start}
+              AND (closed_ms>${before_w.start} OR opened_ms=closed_ms)
+        ), candidates AS (
+            SELECT id,row_number() OVER (
+                PARTITION BY name,closed_ms=0
+                ORDER BY opened_ms<${after_w.end} DESC,opened_ms DESC,id DESC
+            ) AS preference FROM recent
+            WHERE name IN ${sql.list<str>(targets)} AND opened_ms<=$t
+        )
+        ${incident_query()} WHERE i.id IN (SELECT id FROM candidates WHERE preference=1)
         """)?
     let deploy_env=if mark.kind=="deploy" && mark.id>0 {
         tx.scalar_opt<str>(sql"""
@@ -530,7 +561,7 @@ priv fn compare_objectives(tx:sql.Tx,cfg:Settings,project:str,mark:ChangeMarker,
         for s in all {
             let (before_h,after_h,after_bad_h,exact_attr)=objective_hint_totals(s,hints,attr_groups)
             let inc=match_objective_incident(slo_incidents,s,before_w,after_w,t)
-            let has_open=s.active==1 && (inc is .Some(i) && i.state!="resolved")
+            let relevant_incident=objective_incident_matters(inc)
             let has_inc=inc.is_some()
             let is_deploy=objective_matches_deploy(s,mark,deploy_env)
             let is_linked=linked_sources.contains(s.source) && (!exact_attr || before_h+after_h>0)
@@ -540,17 +571,16 @@ priv fn compare_objectives(tx:sql.Tx,cfg:Settings,project:str,mark:ChangeMarker,
                 if is_deploy || is_linked { 5i64 }
                 else if has_inc || after_bad_h>0 { 6i64 }
                 else { 7i64 }
-            } else if is_deploy { if after_bad_h>0 || has_open || is_burning { 0i64 } else { 1i64 } }
-            else if is_linked { if after_bad_h>0 || has_open || is_burning { 0i64 } else { 1i64 } }
-            else if after_bad_h>0 || has_open || is_burning || is_shifted { 2i64 }
+            } else if is_deploy || is_linked { if after_bad_h>0 || relevant_incident || is_burning { 0i64 } else { 1i64 } }
+            else if after_bad_h>0 || relevant_incident || is_burning || is_shifted { 2i64 }
             else if before_h+after_h>0 || (!exact_attr && active_sources.contains(s.source)) { 3i64 }
             else { 4i64 }
-            ranked.push(RankedObjective {objective:s.clone(),tier,open_incident:has_open,after_bad_hint:after_bad_h,total_hint:before_h+after_h})
+            ranked.push(RankedObjective {objective:s.clone(),tier,relevant_incident,after_bad_hint:after_bad_h,total_hint:before_h+after_h})
         }
         ranked.sort_by { a,b =>
             if a.objective.active!=b.objective.active { b.objective.active.cmp(a.objective.active) }
             else if a.tier!=b.tier { a.tier.cmp(b.tier) }
-            else if a.open_incident!=b.open_incident { if a.open_incident { std.Ordering.Less } else { std.Ordering.Greater } }
+            else if a.relevant_incident!=b.relevant_incident { if a.relevant_incident { std.Ordering.Less } else { std.Ordering.Greater } }
             else if a.after_bad_hint!=b.after_bad_hint { b.after_bad_hint.cmp(a.after_bad_hint) }
             else if slo_status_rank(a.objective.status)!=slo_status_rank(b.objective.status) { slo_status_rank(a.objective.status).cmp(slo_status_rank(b.objective.status)) }
             else if a.total_hint!=b.total_hint { b.total_hint.cmp(a.total_hint) }
@@ -590,6 +620,9 @@ priv fn compare_objectives(tx:sql.Tx,cfg:Settings,project:str,mark:ChangeMarker,
             objective_failed_examples(tx,s,rolling_w,after_w)?
         } else { [] }
         let obj_notes:Vec<str> = []
+        if incident is .Some(inc) && inc.current_incident_id is .Some(open_id) && inc.id!=open_id {
+            obj_notes.push("Incident #${open_id} is open now. It began after the selected window.")
+        }
         if sample_state=="missing_both" {
             obj_notes.push("No matching observations in either side of the selected comparison window; selected SLI and burn rate are unknown.")
         } else if sample_state=="missing_before" {
