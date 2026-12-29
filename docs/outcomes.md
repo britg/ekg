@@ -77,6 +77,22 @@ Each request reads [one channel report](https://developers.google.com/youtube/an
 - MCP uses `ekg_youtube_refresh` for an owner to fetch and `ekg_youtube_analytics` for a reader to inspect. Use `window_days` and pass the same account, report and video each time. Repeating a fetch within 12 hours reads the saved result. Search terms are untrusted and can be private. Everyone with collector read access can see them.
 - ekg keeps up to 256 reports per account. They expire after seven days or the collector’s shorter retention period. Maintenance deletes expired copies while jobs run. Clear all reports immediately with `ekg youtube clear --project shop --account studio-yt --confirm`. Disconnecting or removing the credential also clears the report cache. Other post and account measurements have separate storage. Manage authorization in [Google Account connections](https://myaccount.google.com/connections).
 
+## Compare posts across networks
+
+Open **Campaigns → Compare posts** or ask your agent “Which announcements led to signups, and where did visitors hit errors?” The read-only `ekg_post_outcomes` report compares posts sent during the selected window.
+
+```sh
+ekg post outcomes --project shop --range 7d --goal signup
+ekg post outcomes --project shop --range 7d --goal signup --rank-by affected_sessions
+ekg post outcomes --project shop --campaign spring --rank-by conversion_pct --min-sessions 20
+```
+
+Rank by `goal_sessions` (default), `sessions`, `conversion_pct`, `affected_sessions` or `recent`. A session counts once per launch link, even if it completes the goal twice. A visit with an error can still convert. The red part of the bar counts only visits that hit an error and never reached the goal. Follow **Failed trace** to inspect a linked request.
+
+A post without a verified launch link has no attributed count. A tracked destination with page views and no tagged landings has zero observed visits. Missing goal coverage leaves the conversion rate blank. Provider totals use the last retained sample for each post between delivery and the window end. Check its timestamp before comparing networks. Shared links cannot prove who saw a post.
+
+The report ranks up to 250 matching deliveries before paging. Narrow the window, `--campaign` or `--account` if more match. Use `--limit` for 1–50 rows (default 10). Follow `next` to keep the exact bounds. For a fixed window pass both `--from-ms` (inclusive) and `--to-ms` (exclusive), up to 30 days.
+
 ## Follow a delivered link
 
 Ask your agent “Which posts led to signups, and where did checkout fail?” or call `ekg_link_outcomes` with a project and an exact browser event.

@@ -1,0 +1,181 @@
+namespace ekg
+
+// Rank after attribution. Limiting the newest posts before comparing them
+// would let an earlier, better-performing delivery disappear from the result.
+priv const MAX_OUTCOME_POSTS:i64 = 250
+
+priv struct PostOutcomeQuery {
+    account:str, campaign:str, goal:str, rank_by:str, min_sessions:i64, offset:i64, limit:i64,
+}
+
+priv fn post_outcome_query(v:std.json.Value,demo:bool=false) -> PostOutcomeQuery fails {Invalid} {
+    let q=outcome_query(v)?
+    let rank=first(get(v,"rank_by"),"goal_sessions")
+    if !names("goal_sessions sessions conversion_pct affected_sessions recent").contains(rank) {
+        fail Invalid {reason:"Rank by goal_sessions, sessions, conversion_pct, affected_sessions or recent"}
+    }
+    let minimum=integer(v,"min_sessions",0)
+    if minimum<0 || minimum>100000 {fail Invalid {reason:"Choose a minimum from 0 to 100,000 tagged sessions"}}
+    let limit=integer(v,"limit",10)
+    if limit<1 || limit>50 || q.offset>MAX_OUTCOME_POSTS {
+        fail Invalid {reason:"Choose 1–50 posts per page and an offset from 0 to $MAX_OUTCOME_POSTS"}
+    }
+    let goal=if demo && get(v,"goal").is_empty() {"install"} else {q.goal.clone()}
+    PostOutcomeQuery {account:q.account,campaign:q.campaign,goal,rank_by:rank,min_sessions:minimum,offset:q.offset,limit}
+}
+
+@derive(sql.Row)
+priv struct OutcomeDelivery {
+    post_id:i64, sent_ms:i64, state:str, account:str, campaign:str, network:str, platform:str, track_id:i64,
+}
+
+@derive(sql.Row)
+priv struct OutcomeSample {track_id:i64, at_ms:i64, name:str, total:i64}
+
+@derive(std.Json)
+priv struct OutcomeProvider {
+    track_id:Option<i64> = .None, status:str="not_tracked",
+    sampled_ms:Option<i64> = .None, age_ms:Option<i64> = .None, counters:Vec<Counter> = [],
+}
+
+@derive(std.Json)
+priv struct PostOutcome {
+    post_id:i64, sent_ms:i64, state:str, account:str, campaign:str, network:str, platform:str,
+    coverage:str="no_link", code:str="", launch_id:Option<i64> = .None,
+    sessions:Option<i64> = .None, goal_sessions:Option<i64> = .None, conversion_pct:Option<f64> = .None,
+    affected_sessions:Option<i64> = .None, affected_without_goal:Option<i64> = .None,
+    error_trace:Option<OutcomeTrace> = .None, provider:OutcomeProvider = OutcomeProvider {},
+    post_path:str="", campaign_path:str="", link_path:str="", trace_path:str="",
+}
+
+@derive(std.Json)
+priv struct PostOutcomes {
+    project:str, window:Window, goal:str, rank_by:str, account:str, campaign:str, min_sessions:i64,
+    deliveries:i64=0, with_visits:i64=0, with_goal_coverage:i64=0, eligible:i64=0,
+    items:Vec<PostOutcome> = [], offset:i64, more:bool=false,
+    dashboard_path:str="", dashboard_note:str="", next:Vec<AuditStep> = [],
+    method:str="Posts sent in this window. Each post counts sessions that landed via its exact launch link after delivery. Shared tags do not prove causation. Affected sessions had a script, request or linked backend error. Null means coverage was missing. Provider totals are the last retained sample per post in this window, aged at the window end. They are not summed or used to rank posts.",
+}
+
+priv fn post_outcome_order(a:PostOutcome,b:PostOutcome,rank:str) -> std.Ordering {
+    let by=match rank {
+        "sessions" => (b.sessions ?? -1).cmp(a.sessions ?? -1)
+        "affected_sessions" => (b.affected_sessions ?? -1).cmp(a.affected_sessions ?? -1)
+        "conversion_pct" => descending(a.conversion_pct ?? -1.0,b.conversion_pct ?? -1.0)
+        "recent" => b.sent_ms.cmp(a.sent_ms)
+        _ => (b.goal_sessions ?? -1).cmp(a.goal_sessions ?? -1)
+    }
+    if by!=.Equal {return by}
+    if a.sessions!=b.sessions {return (b.sessions ?? -1).cmp(a.sessions ?? -1)}
+    if a.sent_ms!=b.sent_ms {return b.sent_ms.cmp(a.sent_ms)}
+    b.post_id.cmp(a.post_id)
+}
+
+priv fn post_outcome_delivery(d:OutcomeDelivery) -> PostOutcome {
+    let row=PostOutcome {post_id:d.post_id,sent_ms:d.sent_ms,state:d.state.clone(),account:d.account.clone(),
+        campaign:d.campaign.clone(),network:d.network.clone(),platform:d.platform.clone()}
+    if d.track_id>0 {
+        row.provider.track_id=.Some(d.track_id)
+        row.provider.status="no_sample"
+    }
+    row
+}
+
+priv fn add_post_attribution(mut r:PostOutcome,o:LinkOutcome) {
+    r.code=o.code.clone()
+    r.launch_id=o.launch_id
+    r.error_trace=o.error_trace.clone()
+    if o.site_coverage.pageviews==0 {
+        r.coverage=o.site_coverage.status.clone()
+        return
+    }
+    r.sessions=.Some(o.sessions)
+    if o.sessions==0 {
+        r.coverage="no_landings"
+        if o.site_coverage.goal_observed {r.goal_sessions=.Some(0)}
+        return
+    }
+    r.affected_sessions=.Some(o.affected_sessions)
+    if !o.conversion_supported {r.coverage="goal_unobserved";return}
+    r.coverage="measured"
+    r.conversion_pct=o.conversion_pct
+    r.goal_sessions=.Some(o.goal_sessions)
+    r.affected_without_goal=.Some(o.affected_without_goal)
+}
+
+// Restrict counters to the actual delivery and to samples available by the
+// report cutoff. Current success_ms may refer to a much later refresh.
+priv fn post_outcome_samples(tx:sql.Tx,mut report:PostOutcomes) needs {sql.Db} fails {sql.Error} {
+    let ids:Vec<i64> = []
+    let positions=std.Map.new<i64,u64>()
+    for i in 0..report.items.len() {
+        if report.items[i].provider.track_id is .Some(id) {
+            ids.push(id)
+            positions.insert(id,i)
+        }
+    }
+    if ids.is_empty() {return}
+    let rows=tx.query_as<OutcomeSample>(sql"""
+        WITH samples AS (
+            SELECT t.id,max(m.at_ms) AS sample
+            FROM tracked_posts t JOIN posts p ON p.id=t.post_id AND p.project=t.project AND p.target=t.account
+            JOIN post_metrics m ON m.track_id=t.id AND m.at_ms>=p.sent_ms AND m.at_ms<${report.window.end}
+            WHERE t.project=${report.project} AND t.id IN ${sql.list<i64>(ids)}
+            GROUP BY t.id
+        )
+        SELECT m.track_id,m.at_ms,m.name,m.total FROM samples s
+        JOIN post_metrics m ON m.track_id=s.id AND m.at_ms=s.sample ORDER BY m.track_id,m.name
+        """)?
+    for r in rows {
+        let i=positions.get(r.track_id) ?? continue
+        report.items[i].provider.status="sampled"
+        report.items[i].provider.sampled_ms=.Some(r.at_ms)
+        report.items[i].provider.age_ms=.Some(report.window.end-r.at_ms)
+        report.items[i].provider.counters.push(Counter {name:r.name.clone(),total:r.total})
+    }
+}
+
+priv fn post_outcome_snapshot(tx:sql.Tx,project:str,w:Window,q:PostOutcomeQuery) -> PostOutcomes
+    needs {sql.Db} fails {sql.Error,Invalid} {
+    let report=PostOutcomes {project:project.clone(),window:w,goal:q.goal.clone(),rank_by:q.rank_by.clone(),
+        account:q.account.clone(),campaign:q.campaign.clone(),min_sessions:q.min_sessions,offset:q.offset}
+    let posts=tx.query_as<OutcomeDelivery>(sql"""
+        SELECT p.id AS post_id,p.sent_ms,p.state,p.target AS account,p.campaign,
+            coalesce(i.network,o.network,t.network,'') AS network,coalesce(t.platform,'') AS platform,
+            coalesce(t.id,0) AS track_id
+        FROM posts p LEFT JOIN launch_items i ON i.post_id=p.id
+        LEFT JOIN post_origins o ON o.post_id=p.id
+        LEFT JOIN tracked_posts t ON t.post_id=p.id AND t.post_id>0 AND t.project=p.project AND t.account=p.target
+        WHERE p.project=$project AND p.sent_ms>0 AND p.sent_ms>=${w.start} AND p.sent_ms<${w.end}
+            AND p.state IN ('sent','simulated','unpublished')
+            AND (${q.account}='' OR p.target=${q.account}) AND (${q.campaign}='' OR p.campaign=${q.campaign})
+        ORDER BY p.sent_ms DESC,p.id DESC LIMIT ${MAX_OUTCOME_POSTS+1}
+        """)?
+    report.deliveries=posts.len().to_i64()
+    if report.deliveries>MAX_OUTCOME_POSTS {
+        fail Invalid {reason:"More than $MAX_OUTCOME_POSTS deliveries. Narrow the time window, campaign or account to compare every matching post."}
+    }
+    if posts.is_empty() {return report}
+    let links=OutcomeQuery {goal:q.goal.clone(),launches_only:true,limit:MAX_OUTCOME_POSTS}
+    for post in posts {links.selected_posts.push(post.post_id)}
+    let attribution=outcome_snapshot(tx,project,w,links)?
+    let positions=std.Map.new<i64,u64>()
+    for i in 0..attribution.items.len() {
+        if attribution.items[i].post_id is .Some(id) {positions.insert(id,i)}
+    }
+    for post in posts {
+        let item=post_outcome_delivery(post)
+        if positions.get_view(post.post_id) is .Some(i) {add_post_attribution(mut item,attribution.items[i])}
+        if (item.sessions ?? 0)>0 {report.with_visits+=1}
+        if item.goal_sessions.is_some() {report.with_goal_coverage+=1}
+        if (item.sessions ?? 0)>=q.min_sessions {report.items.push(item)}
+    }
+    report.items.sort_by {a,b => post_outcome_order(a,b,q.rank_by)}
+    report.eligible=report.items.len().to_i64()
+    let start=std.num.min<i64>(q.offset,report.eligible)
+    let end=std.num.min<i64>(start+q.limit,report.eligible)
+    report.more=end<report.eligible
+    report.items=report.items.slice(start.to_u64(),end.to_u64())
+    post_outcome_samples(tx,mut report)?
+    report
+}
