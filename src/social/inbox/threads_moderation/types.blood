@@ -7,27 +7,35 @@ namespace ekg
 // - Host: https://graph.threads.com/v1.0 (or host-configured loopback HTTP)
 // - Live verification (GET):
 //   - GET /me?fields=id,username
-//   - GET /{parent-id}?fields=id,owner,is_reply,media_product_type,permalink,timestamp
+//   - GET /debug_token?input_token=... (Authorization: Bearer TH|app|secret or user token; never query-string app secrets)
+//   - GET /{parent-id}?fields=id,owner,is_reply,media_product_type,permalink,timestamp,root_post,replied_to
 //   - GET /{reply-id}?fields=id,text,owner,username,is_reply,is_reply_owned_by_me,root_post,replied_to,hide_status,has_replies,timestamp,permalink
+//   - GET /{reply-id}/conversation?fields=id,replied_to,root_post,hide_status&reverse=true&limit=50 (bounded cascade binding)
 // - Reversible mutation (POST):
 //   - POST /{reply-id}/manage_reply with form field hide=true|false and Bearer token
-//   - Requires threads_manage_replies (plus threads_basic / threads_read_replies)
-//   - Targets top-level replies directly under the verified owned parent only
+//   - Requires verified threads_basic, threads_read_replies and threads_manage_replies
+//   - Targets top-level external replies directly under a verified owned root post only
 //   - Never deletes replies or bans users
 //
 // Privacy & safety invariants:
 // - Strictly owner-only across CLI, HTTP, MCP and dashboard; disabled in demo.
 // - Never stores or returns hidden reply text in reviews, receipts, logs,
 //   signals, digests, status pages or reader endpoints.
-// - Clears inbox_items.body while a Threads reply is hidden so hidden text
-//   stays private and unsearchable in broad inbox listings.
+// - Separates each reply's own visibility from inherited visibility under a
+//   hidden ancestor, clearing inbox_items.body for both own-hidden replies and
+//   all imported descendants (children, grandchildren, out-of-order rows, loops).
 // - Every apply requires an unexpired single-use review_token bound to exact
-//   project, account, credential, verified owner, owned parent, single reply,
-//   live hide_status/visibility and intended state, with full live recheck.
+//   project, account, credential, verified owner, owned root post, single direct
+//   external reply, live hide_status/visibility, cascade risk (has_replies and
+//   descendant reply fingerprint) and intended state, with full live recheck and
+//   a pre-POST active-account/credential/permission/deadline check after reservation.
 // - Ambiguous writes record state='uncertain' with zero automatic retries and
-//   block further mutations on that reply until read-only live reconciliation.
+//   block further mutations on that reply until read-only live reconciliation
+//   records applied, unchanged, restricted or unavailable without replaying a write.
 
 priv const THREADS_MODERATION_PREVIEW_TTL_MS: i64 = 10 * MINUTE
+priv const THREADS_MOD_MAX_CASCADE_PAGES: i64 = 5
+priv const THREADS_MOD_MAX_CASCADE_REPLIES: u64 = 250
 
 @derive(sql.Row)
 priv struct ThreadsReplyStateRow {
@@ -35,9 +43,24 @@ priv struct ThreadsReplyStateRow {
     account: str,
     reply_remote_id: str,
     parent_remote_id: str,
+    replied_to_remote_id: str,
     hide_status: str,
     visibility: str,
     updated_ms: i64,
+}
+
+priv struct ThreadsReplyVisibility {
+    own_hide_status: str = "",
+    own_visibility: str = "unknown",
+    inherited_hidden: bool = false,
+    inherited_from_remote_id: str = "",
+    effective_visibility: str = "unknown",
+}
+
+priv struct ThreadsModCascadeNode {
+    remote_id: str,
+    replied_to_remote_id: str = "",
+    hide_status: str = "",
 }
 
 @derive(sql.Row)
@@ -138,6 +161,7 @@ priv struct ThreadsModerationPreview {
     intended_hide_status: str,
     intended_visibility: str,
     has_replies: bool,
+    cascade_reply_count: i64,
     can_apply: bool,
     blockers: Vec<str>,
     warnings: Vec<str>,
@@ -195,6 +219,9 @@ priv struct ThreadsModerationEvaluation {
     intended_hide_status: str,
     intended_visibility: str,
     has_replies: bool,
+    cascade_reply_count: i64,
+    cascade_fingerprint: str,
+    cascade_descendants: Vec<ThreadsModCascadeNode>,
     live_reply_text: str,
     dedupe_key: str,
     binding_hash: str,
@@ -229,7 +256,16 @@ priv fn threads_is_hidden_status(raw: str) -> bool {
     vis == "hidden" || vis == "restricted"
 }
 
+priv fn threads_visibility_is_private(vis: ThreadsReplyVisibility) -> bool {
+    vis.own_visibility == "hidden" || vis.own_visibility == "restricted" || vis.inherited_hidden
+}
+
 priv fn threads_moderation_to_receipt(row: ThreadsModerationRow) -> ThreadsModerationReceipt {
+    let observed_vis = if row.state == "unavailable" && row.observed_hide_status.is_empty() {
+        "unavailable"
+    } else {
+        threads_visibility_of(row.observed_hide_status)
+    }
     ThreadsModerationReceipt {
         id: row.id,
         project: row.project.clone(),
@@ -250,7 +286,7 @@ priv fn threads_moderation_to_receipt(row: ThreadsModerationRow) -> ThreadsModer
         target_hide_status: row.target_hide_status.clone(),
         target_visibility: threads_visibility_of(row.target_hide_status),
         observed_hide_status: row.observed_hide_status.clone(),
-        observed_visibility: threads_visibility_of(row.observed_hide_status),
+        observed_visibility: observed_vis,
         state: row.state.clone(),
         http_status: row.http_status,
         note: row.note.clone(),
