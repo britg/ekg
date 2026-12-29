@@ -241,13 +241,15 @@ Repeating the exact command reports `matching` for unchanged files and `edited` 
 2. **Install and start the user service** (the standalone [unit template](ekg.service) is also kept in this directory):
 
    ```sh
-   mkdir -p "$HOME/.config/ekg" "$HOME/.config/systemd/user"
-   chmod 0700 "$HOME/.config/ekg"
+   (umask 077 && mkdir -p "$HOME/.config/ekg" "$HOME/.config/systemd/user")
    install -m 0600 "$HOME/ekg-host-plan/service.env" "$HOME/.config/ekg/service.env"
    install -m 0600 "$HOME/ekg-host-plan/ekg.service" "$HOME/.config/systemd/user/ekg.service"
+   systemctl --user enable "$HOME/.config/systemd/user/ekg.service"
    systemctl --user daemon-reload
-   systemctl --user enable --now ekg.service
+   systemctl --user start ekg.service
    ```
+
+   With a custom unit path, match the filename to the service name. For example, pair `--service-name shop` with `--unit-file "$HOME/services/shop.service"`. Enable the absolute path so systemd can find the unit. Use trusted directories for both files. The commands create private directories and preserve permissions on existing ones. Check for local edits before installing.
 
    Without systemd (or before enabling the unit), verify the same configuration in the foreground using the `verification.foreground_command` returned by `ekg deploy plan`.
 
