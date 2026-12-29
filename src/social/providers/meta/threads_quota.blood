@@ -1,0 +1,868 @@
+namespace ekg
+
+// Official Meta Threads Publishing Limit adapter:
+// - Endpoint: GET /{threads-user-id}/threads_publishing_limit
+//   ?fields=quota_usage,config,reply_quota_usage,reply_config
+// - Postman reference: Meta Threads collection request 34203612-f4590341-9bee-44f5-901b-606078a03c96
+// - Docs: https://developers.facebook.com/docs/threads/troubleshooting#rate-limiting
+//   and https://developers.facebook.com/docs/threads/reply-management#rate-limiting
+// - Auth: Authorization: Bearer <token> against graph_root(a) (https://graph.threads.com/{version}
+//   or an explicit loopback HTTP origin configured on the host).
+// - Invariants:
+//   - Always verify connected user identity via /me?fields=id before checking quota.
+//   - Never invent quota_total, quota_duration or a reset timestamp.
+//   - Keep post and reply counters separate and distinct from unavailable/partial states.
+//   - Never auto-refresh during previews, accounts_list or launch_readiness.
+//   - Never reflect raw provider error text, trace IDs or tokens.
+//   - Bind cached evidence to project, account, actor, subject_id, host origin, version,
+//     managed mode and credential identity so changes never reuse stale evidence.
+
+priv const THREADS_QUOTA_FRESH_MS: i64 = 15 * MINUTE
+priv const THREADS_QUOTA_MAX_VALUE: i64 = 1_000_000_000
+priv const THREADS_QUOTA_MAX_DURATION_S: i64 = 366 * 86400
+priv const THREADS_QUOTA_RESET_NOTE: str = "Threads uses a provider-reported rolling window and does not provide a reset time. Scheduled drafts do not reserve quota."
+
+@derive(std.Json)
+priv struct ThreadsQuotaCounter {
+    status: str = "unavailable",
+    usage: Option<i64> = .None,
+    total: Option<i64> = .None,
+    remaining: Option<i64> = .None,
+    duration_s: Option<i64> = .None,
+    window_label: str = "",
+    note: str = "",
+}
+
+@derive(std.Json)
+priv struct ThreadsQuota {
+    account: str,
+    network: str = "threads",
+    actor: str = "",
+    availability: str = "unchecked",
+    freshness: str = "unobserved",
+    checked_ms: Option<i64> = .None,
+    checked_at: str = "",
+    age_ms: Option<i64> = .None,
+    stale_after_ms: Option<i64> = .None,
+    http_status: i64 = 0,
+    error_kind: str = "",
+    verified_owner: str = "",
+    posts: ThreadsQuotaCounter = ThreadsQuotaCounter {},
+    replies: ThreadsQuotaCounter = ThreadsQuotaCounter {},
+    reset_note: str = "Threads uses a provider-reported rolling window and does not provide a reset time. Scheduled drafts do not reserve quota.",
+    summary: str = "",
+    note: str = "",
+}
+
+@derive(sql.Row)
+priv struct ThreadsQuotaRow {
+    binding: str,
+    checked_ms: i64,
+    summary: str,
+}
+
+@derive(Copy)
+priv struct ThreadsQuotaDemand {
+    planned_posts: i64 = 0,
+    planned_replies: i64 = 0,
+    queued_posts: i64 = 0,
+    queued_replies: i64 = 0,
+}
+
+priv struct ThreadsQuotaAssessment {
+    warnings: Vec<str> = [],
+    notes: Vec<str> = [],
+    stale: bool = false,
+    unobserved: bool = false,
+    unavailable: bool = false,
+    exhausted: bool = false,
+    insufficient: bool = false,
+    partial: bool = false,
+    identity_issue: bool = false,
+    binding_changed: bool = false,
+}
+
+priv struct ThreadsPendingCount {
+    account: str,
+    aliases: Vec<str> = [],
+    queued_posts: i64 = 0,
+    queued_replies: i64 = 0,
+}
+
+priv fn threads_credential_expired(a: Account, t: i64) -> bool {
+    if a.expired { return true }
+    let end = grant_deadline(a)
+    end > 0 && end <= t
+}
+
+priv fn threads_quota_delivery_context(delivery: str, due_ms: i64, t: i64) -> str {
+    if delivery == "time" || delivery == "slots" { return delivery.clone() }
+    if due_ms > t { return "time" }
+    "now"
+}
+
+priv fn threads_quota_binding(project: str, a: Account) -> str {
+    let origin = origin_of(graph_root(a)) ?? ""
+    let cred = if a.managed && a.renewable && !a.grant_identity.is_empty() {
+        "grant:${a.grant_identity}"
+    } else if a.secret.is_empty() {
+        "none"
+    } else {
+        "secret:${content_digest(a.secret)}"
+    }
+    let mg = if a.managed { "1" } else { "0" }
+    content_digest(launch_tuple([
+        "threads-quota-v1",
+        project.clone(),
+        a.id.clone(),
+        a.network.clone(),
+        a.actor.trim(),
+        a.channel.clone(),
+        origin,
+        a.base.clone(),
+        a.version.clone(),
+        a.subject_id.trim(),
+        mg,
+        cred,
+    ]))
+}
+
+priv fn clear_threads_quota(tx: sql.Tx, id: str, project: str = "") needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM threads_quotas WHERE account=$id AND ($project='' OR project=$project)")?
+}
+
+priv fn threads_window_label(duration_s: Option<i64>) -> str {
+    let .Some(s) = duration_s else { return "" }
+    if s <= 0 { return "" }
+    if s % 3600 == 0 { return counted(s / 3600, "hour") }
+    if s % 60 == 0 { return counted(s / 60, "minute") }
+    counted(s, "second")
+}
+
+priv fn threads_quota_stale_after_ms(q: ThreadsQuota) -> i64 {
+    let cap = THREADS_QUOTA_FRESH_MS
+    if q.posts.duration_s is .Some(s) && s > 0 {
+        let d_ms = std.num.max<i64>(1000, s * 1000)
+        if d_ms < cap { cap = d_ms }
+    }
+    if q.replies.duration_s is .Some(s) && s > 0 {
+        let d_ms = std.num.max<i64>(1000, s * 1000)
+        if d_ms < cap { cap = d_ms }
+    }
+    cap
+}
+
+priv fn threads_strict_nonneg_i64(obj: std.json.Value, key: str, max_val: i64) -> Option<i64> {
+    let .Some(raw) = obj.get_view(key) else { return .None }
+    if raw.is_null() { return .None }
+    let .Some(n) = raw.as_i64() else { return .None }
+    if n < 0 || n > max_val { return .None }
+    .Some(n)
+}
+
+priv fn threads_strict_pos_i64(obj: std.json.Value, key: str, max_val: i64) -> Option<i64> {
+    let .Some(n) = threads_strict_nonneg_i64(obj, key, max_val) else { return .None }
+    if n <= 0 { return .None }
+    .Some(n)
+}
+
+priv fn threads_parse_counter(entry: std.json.Value, usage_key: str, config_key: str, label: str, fallback_omitted: bool) -> ThreadsQuotaCounter {
+    let usage = threads_strict_nonneg_i64(entry, usage_key, THREADS_QUOTA_MAX_VALUE)
+    let cfg = field(entry, config_key)
+    let total: Option<i64> = if cfg.is_object() { threads_strict_nonneg_i64(cfg, "quota_total", THREADS_QUOTA_MAX_VALUE) } else { .None }
+    let duration_s: Option<i64> = if cfg.is_object() { threads_strict_pos_i64(cfg, "quota_duration", THREADS_QUOTA_MAX_DURATION_S) } else { .None }
+    let window_label = threads_window_label(duration_s)
+
+    if usage is .Some(u) && total is .Some(lim) {
+        let rem = std.num.max<i64>(0, lim - u)
+        let status = if rem == 0 { "exhausted" } else { "available" }
+        let note = if duration_s.is_none() {
+            "Provider did not report a $label quota window duration."
+        } else if rem == 0 {
+            "Threads $label quota is exhausted in the current provider window."
+        } else { "" }
+        return ThreadsQuotaCounter {
+            status, usage: .Some(u), total: .Some(lim), remaining: .Some(rem),
+            duration_s, window_label, note,
+        }
+    }
+
+    if usage.is_some() || total.is_some() || duration_s.is_some() {
+        let note = if usage.is_some() && total.is_none() {
+            "Threads reported $label usage without a provider limit; remaining $label capacity is unknown."
+        } else if usage.is_none() && total.is_some() {
+            "Threads reported a $label limit without current usage; remaining $label capacity is unknown."
+        } else {
+            "Threads returned only a $label window duration without usage or limit; remaining $label capacity is unknown."
+        }
+        return ThreadsQuotaCounter {
+            status: "partial", usage, total, remaining: .None,
+            duration_s, window_label, note,
+        }
+    }
+
+    let note = if fallback_omitted {
+        "Threads did not return $label quota (may require threads_manage_replies). Remaining $label capacity is unknown."
+    } else {
+        "Threads did not supply $label quota. Remaining $label capacity is unknown."
+    }
+    ThreadsQuotaCounter { status: "unavailable", note }
+}
+
+priv fn threads_counter_brief(label: str, c: ThreadsQuotaCounter) -> str {
+    let win = if !c.window_label.is_empty() { ", ${c.window_label} window" } else { "" }
+    match c.status {
+        "available" => {
+            let u = c.usage ?? 0
+            let lim = c.total ?? 0
+            let rem = c.remaining ?? 0
+            "$label: $u/$lim used ($rem remaining$win)"
+        }
+        "exhausted" => {
+            let u = c.usage ?? 0
+            let lim = c.total ?? 0
+            "$label: $u/$lim used (0 remaining — exhausted$win)"
+        }
+        "partial" => {
+            if c.usage is .Some(u) { "$label: $u used, limit unknown$win (partial)" }
+            else if c.total is .Some(lim) { "$label: usage unknown of $lim limit$win (partial)" }
+            else { "$label: incomplete$win (partial)" }
+        }
+        _ => "$label: unavailable"
+    }
+}
+
+priv fn threads_quota_build_summary(q: ThreadsQuota) -> str {
+    if q.availability == "unchecked" {
+        if q.error_kind == "binding_changed" {
+            return "Unchecked (previous check belonged to a different identity, host or credential and was not reused)."
+        }
+        return "Unchecked (no Threads publishing quota check recorded for this profile)."
+    }
+    if q.availability == "unavailable" {
+        let prefix = if q.freshness == "stale" { "Stale · unavailable" }
+            else if q.freshness == "clock_skew" { "Clock skew · unavailable" }
+            else { "Unavailable" }
+        let why = if !q.note.is_empty() { q.note.clone() } else { "Threads publishing quota is unavailable." }
+        return "$prefix: $why"
+    }
+    let fresh_tag = if q.freshness == "stale" { "Stale · " }
+        else if q.freshness == "clock_skew" { "Clock skew · " }
+        else { "" }
+    "$fresh_tag${threads_counter_brief("Posts", q.posts)}; ${threads_counter_brief("Replies", q.replies)}."
+}
+
+priv fn threads_quota_apply_freshness(mut q: ThreadsQuota, t: i64) {
+    q.reset_note = THREADS_QUOTA_RESET_NOTE.clone()
+    let .Some(checked) = q.checked_ms else {
+        q.freshness = "unobserved"
+        q.checked_at = ""
+        q.age_ms = .None
+        q.stale_after_ms = .None
+        q.summary = threads_quota_build_summary(q)
+        return
+    }
+    q.checked_at = exact_utc_time(checked)
+    let stale_after = threads_quota_stale_after_ms(q)
+    q.stale_after_ms = .Some(stale_after)
+    if checked > t + MINUTE {
+        q.freshness = "clock_skew"
+        q.age_ms = .None
+    } else {
+        let age = std.num.max<i64>(0, t - checked)
+        q.age_ms = .Some(age)
+        q.freshness = if age > stale_after { "stale" } else { "fresh" }
+    }
+    q.summary = threads_quota_build_summary(q)
+}
+
+priv fn threads_quota_unavailable(a: Account, t: Option<i64>, status: i64, kind: str, note: str, owner: str = "") -> ThreadsQuota {
+    let q = ThreadsQuota {
+        account: a.id.clone(),
+        network: "threads",
+        actor: a.actor.trim(),
+        availability: "unavailable",
+        checked_ms: t,
+        http_status: status,
+        error_kind: kind.clone(),
+        verified_owner: owner.clone(),
+        posts: ThreadsQuotaCounter { status: "unavailable", note: note.clone() },
+        replies: ThreadsQuotaCounter { status: "unavailable", note: note.clone() },
+        note: note.clone(),
+    }
+    let eval_t = t ?? 0
+    threads_quota_apply_freshness(mut q, eval_t)
+    q
+}
+
+priv fn threads_quota_unchecked(a: Account, kind: str, note: str) -> ThreadsQuota {
+    let q = ThreadsQuota {
+        account: a.id.clone(),
+        network: "threads",
+        actor: a.actor.trim(),
+        availability: "unchecked",
+        freshness: "unobserved",
+        error_kind: kind.clone(),
+        posts: ThreadsQuotaCounter { status: "unavailable", note: note.clone() },
+        replies: ThreadsQuotaCounter { status: "unavailable", note: note.clone() },
+        note: note.clone(),
+    }
+    q.summary = threads_quota_build_summary(q)
+    q
+}
+
+// Classify Threads quota errors without reflecting untrusted provider text, trace IDs or tokens.
+priv fn threads_quota_api_error(a: Account, res: Reply, verifying_me: bool) -> (str, str) {
+    let parsed = facebook_oauth_parse_error(res)
+    if res.status == 401 {
+        if parsed is .Some(err) {
+            if err.subcode == 463 {
+                return ("unauthorized", "Threads authorization expired (HTTP 401). ${reconnect_hint(a)}")
+            }
+            if err.subcode == 458 || err.subcode == 460 || err.subcode == 467 {
+                return ("unauthorized", "Threads authorization was revoked or invalidated (HTTP 401). ${reconnect_hint(a)}")
+            }
+        }
+        return ("unauthorized", "Threads rejected the access token (HTTP 401). ${reconnect_hint(a)}")
+    }
+    if res.status == 403 {
+        if verifying_me {
+            return ("denied", "Threads denied profile verification (HTTP 403). Reconnect with threads_basic and threads_content_publish.")
+        }
+        return ("denied", "Threads denied publishing quota access (HTTP 403). Verify threads_basic and threads_content_publish permissions (and threads_manage_replies for reply quota).")
+    }
+    if res.status == 429 {
+        return ("rate_limited", "Threads rate limited the publishing quota check (HTTP 429). Wait before retrying.")
+    }
+    if res.status == 404 {
+        return ("provider_error", "Threads profile was not found or is no longer available (HTTP 404).")
+    }
+    if res.status == 0 {
+        return ("network_error", "Could not reach the Threads API (network error). Check connectivity and retry.")
+    }
+    if res.status == 408 || res.status >= 500 {
+        return ("provider_error", "Threads API is temporarily unavailable (HTTP ${res.status}). Retry shortly.")
+    }
+    if parsed is .Some(err) && err.code == 100 {
+        return ("provider_error", "Threads rejected the publishing quota request (HTTP ${res.status}). Check the numeric Threads user ID and granted scopes.")
+    }
+    ("provider_error", "Threads API returned HTTP ${res.status} while checking publishing quota. Check profile access and granted scopes.")
+}
+
+priv fn threads_quota_request(a: Account, owner: str, include_replies: bool) -> Outgoing fails { Invalid } {
+    if !social_comment_pos_digits(owner, 64) {
+        fail Invalid { reason: "Could not verify the connected Threads profile." }
+    }
+    let fields = if include_replies {
+        "quota_usage,config,reply_quota_usage,reply_config"
+    } else {
+        "quota_usage,config"
+    }
+    let address = "${graph_root(a)}/$owner/threads_publishing_limit?fields=$fields"
+    if !allowed_address(address) {
+        fail Invalid { reason: "Invalid Threads publishing quota endpoint." }
+    }
+    Outgoing { address, headers: bearer(a.secret), timeout_ms: 10000 }
+}
+
+priv fn decode_threads_quota(a: Account, owner: str, t: i64, res: Reply, reply_fallback: bool) -> ThreadsQuota {
+    if !accepted(res) {
+        let (kind, note) = threads_quota_api_error(a, res, false)
+        return threads_quota_unavailable(a, .Some(t), res.status, kind, note, owner)
+    }
+    if res.invalid_text || res.body.len() > 65536 {
+        return threads_quota_unavailable(a, .Some(t), res.status, "invalid_response",
+            "Threads returned an unreadable publishing quota response. Retry shortly.", owner)
+    }
+    let data = response_data(res)
+    if !data.is_object() {
+        return threads_quota_unavailable(a, .Some(t), res.status, "invalid_response",
+            "Threads returned an unreadable publishing quota response. Retry shortly.", owner)
+    }
+    if field(data, "error").is_object() {
+        let probe = Reply { status: 400, body: res.body.clone() }
+        probe.status = facebook_oauth_classify_status(probe)
+        let (kind, note) = threads_quota_api_error(a, probe, false)
+        return threads_quota_unavailable(a, .Some(t), probe.status, kind, note, owner)
+    }
+    let entries = items(field(data, "data"))
+    if entries.len() != 1 || !entries[0].is_object() {
+        return threads_quota_unavailable(a, .Some(t), res.status, "invalid_response",
+            "Threads did not return a publishing quota entry. Check profile permissions and retry.", owner)
+    }
+    let entry = entries[0]
+    let posts = threads_parse_counter(entry, "quota_usage", "config", "post", false)
+    let replies = threads_parse_counter(entry, "reply_quota_usage", "reply_config", "reply", reply_fallback)
+
+    if posts.status == "unavailable" && replies.status == "unavailable" {
+        return threads_quota_unavailable(a, .Some(t), res.status, "invalid_response",
+            "Threads returned no supported publishing quota counters. Missing limits stay unknown rather than zero.", owner)
+    }
+
+    let availability = if posts.status == "exhausted" { "exhausted" }
+        else if posts.status == "available" { "available" }
+        else { "partial" }
+
+    let note = if posts.status == "exhausted" {
+        "Post publishing quota is exhausted in the current provider window."
+    } else if posts.status == "partial" || posts.status == "unavailable" {
+        posts.note.clone()
+    } else if replies.status == "exhausted" {
+        "Post quota has capacity remaining, but reply quota is separately exhausted."
+    } else if replies.status == "partial" || replies.status == "unavailable" {
+        replies.note.clone()
+    } else { "" }
+
+    let q = ThreadsQuota {
+        account: a.id.clone(),
+        network: "threads",
+        actor: a.actor.trim(),
+        availability,
+        checked_ms: .Some(t),
+        http_status: res.status,
+        verified_owner: owner.clone(),
+        posts,
+        replies,
+        note,
+    }
+    threads_quota_apply_freshness(mut q, t)
+    q
+}
+
+priv fn save_threads_quota(cfg: Settings, project: str, a: Account, q: ThreadsQuota, t: i64) -> bool
+    needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let expected_binding = threads_quota_binding(project, a)
+    let fresh_opt = account(connected(cfg, project)?, project, a.id)
+    let .Some(fresh) = fresh_opt else { return false }
+    if fresh.network != "threads" || fresh.secret.is_empty() || threads_credential_expired(fresh, t) { return false }
+    if !std.crypto.ct_eq(threads_quota_binding(project, fresh), expected_binding) { return false }
+    let encoded = std.json.encode(q)
+    sql.tx_write({ mut tx =>
+        let _ = tx.exec(sql"""
+            INSERT INTO threads_quotas(project,account,binding,checked_ms,summary)
+            VALUES($project,${a.id},$expected_binding,$t,$encoded)
+            ON CONFLICT(project,account) DO UPDATE SET
+                binding=excluded.binding,
+                checked_ms=excluded.checked_ms,
+                summary=excluded.summary
+            """)?
+    })?
+    true
+}
+
+priv fn threads_quota_precheck(a: Account, t: i64) -> Option<ThreadsQuota> {
+    if a.secret.is_empty() {
+        return .Some(threads_quota_unavailable(a, .None, 0, "missing_credential",
+            "Missing credential for ${a.id}. Add a Threads credential before checking publishing quota."))
+    }
+    if threads_credential_expired(a, t) {
+        return .Some(threads_quota_unavailable(a, .None, 401, "expired_credential", reconnect_hint(a)))
+    }
+    if a.read_only {
+        return .Some(threads_quota_unavailable(a, .None, 403, "read_only",
+            "This Threads profile is connected read-only without publishing access (threads_content_publish). Reconnect with publishing access to check publishing quota."))
+    }
+    if threads_expected_owner(a).is_none() {
+        let subject = a.subject_id.trim()
+        let configured = a.actor.trim()
+        let kind = if !subject.is_empty() && !configured.is_empty() && subject != configured {
+            "identity_mismatch"
+        } else {
+            "missing_identity"
+        }
+        let reason = if kind == "identity_mismatch" {
+            "Configured Threads actor does not match this account's verified identity. Reconnect the account."
+        } else {
+            "Threads publishing quota requires a verified numeric Threads user ID. Set actor to the numeric Threads user ID or reconnect with browser sign-in."
+        }
+        return .Some(threads_quota_unavailable(a, .None, 403, kind, reason))
+    }
+    .None
+}
+
+// Strictly read-only lookup of the latest cached Threads publishing quota for this exact
+// account binding. Never writes to storage, never makes network requests and never reuses
+// evidence from another account, actor, host or credential.
+priv fn threads_quota_read_in(tx: sql.Tx, cfg: Settings, project: str, a: Account, t: i64) -> Option<ThreadsQuota>
+    needs { sql.Db } fails { sql.Error } {
+    if a.network != "threads" || cfg.demo { return .None }
+    if threads_quota_precheck(a, t) is .Some(pre) { return .Some(pre) }
+    let expected_owner = threads_expected_owner(a) ?? return .None
+    let current_binding = threads_quota_binding(project, a)
+    let row_opt = tx.query_opt<ThreadsQuotaRow>(sql"""
+        SELECT binding, checked_ms, summary FROM threads_quotas
+        WHERE project=$project AND account=${a.id}
+        """)?
+    let .Some(row) = row_opt else {
+        return .Some(threads_quota_unchecked(a, "",
+            "Threads publishing quota has not been checked for ${a.id}. Run ekg creator-options --account ${a.id} (or Publishing quota in Accounts) before launch."))
+    }
+    if !std.crypto.ct_eq(row.binding, current_binding) {
+        return .Some(threads_quota_unchecked(a, "binding_changed",
+            "Previous Threads quota check belonged to a different identity, host or credential and was not reused. Run a fresh quota check for ${a.id}."))
+    }
+    let saved = std.json.decode<ThreadsQuota>(row.summary) ?? {
+        return .Some(threads_quota_unchecked(a, "",
+            "Saved Threads quota record could not be read. Run a fresh quota check for ${a.id}."))
+    }
+    if saved.account != a.id || saved.network != "threads" || saved.actor != a.actor.trim() ||
+        saved.checked_ms != .Some(row.checked_ms) {
+        return .Some(threads_quota_unchecked(a, "binding_changed",
+            "Previous Threads quota check belonged to a different profile configuration and was not reused. Run a fresh quota check for ${a.id}."))
+    }
+    if !saved.verified_owner.is_empty() && saved.verified_owner != expected_owner {
+        return .Some(threads_quota_unchecked(a, "binding_changed",
+            "Previous Threads quota check belonged to a different Threads user ID and was not reused. Run a fresh quota check for ${a.id}."))
+    }
+    threads_quota_apply_freshness(mut saved, t)
+    .Some(saved)
+}
+
+priv fn threads_quota_read(cfg: Settings, project: str, a: Account, t: i64) -> Option<ThreadsQuota>
+    needs { sql.Db } fails { sql.Error } {
+    if a.network != "threads" || cfg.demo { return .None }
+    sql.tx_with(.ReadOnly, { mut tx => threads_quota_read_in(tx, cfg, project, a, t)? })?
+}
+
+// Explicit owner-triggered live Threads quota check. Verifies connected user identity
+// via /me?fields=id before querying /{owner}/threads_publishing_limit.
+priv fn refresh_threads_quota(cfg: Settings, project: str, a: Account, t: i64) -> ThreadsQuota
+    needs { Transport, sql.Db, std.sys.Fs } fails { Invalid, sql.Error } {
+    if cfg.demo { fail Invalid { reason: "Live quota checks are disabled in demo mode." } }
+    if a.network != "threads" { fail Invalid { reason: "Select a connected Threads account." } }
+    if a.secret.is_empty() || threads_credential_expired(a, t) {
+        fail Invalid { reason: if threads_credential_expired(a, t) { reconnect_hint(a) } else { "Missing credential for ${a.id}. Add a Threads credential before checking publishing quota." } }
+    }
+    if a.read_only {
+        let q = threads_quota_unavailable(a, .Some(t), 403, "read_only",
+            "This Threads profile is connected read-only without publishing access (threads_content_publish). Reconnect with publishing access to check publishing quota.")
+        let _ = save_threads_quota(cfg, project, a, q, t)?
+        return q
+    }
+    let expected = threads_expected_owner(a) ?? {
+        let subject = a.subject_id.trim()
+        let configured = a.actor.trim()
+        let kind = if !subject.is_empty() && !configured.is_empty() && subject != configured {
+            "identity_mismatch"
+        } else {
+            "missing_identity"
+        }
+        let reason = if kind == "identity_mismatch" {
+            "Configured Threads actor does not match this account's verified identity. Reconnect the account."
+        } else {
+            "Threads publishing quota requires a verified numeric Threads user ID. Set actor to the numeric Threads user ID or reconnect with browser sign-in."
+        }
+        let q = threads_quota_unavailable(a, .Some(t), 403, kind, reason)
+        let _ = save_threads_quota(cfg, project, a, q, t)?
+        return q
+    }
+
+    let me = read_authorized(cfg, project, a, t) { authorized => Transport.send(threads_me_request(authorized)) }?
+    if !accepted(me) {
+        let (kind, note) = threads_quota_api_error(a, me, true)
+        let q = threads_quota_unavailable(a, .Some(t), me.status, kind, note)
+        if me.status != 401 { let _ = save_threads_quota(cfg, project, a, q, t)? }
+        return q
+    }
+
+    if me.invalid_text || me.body.len() > 65536 {
+        let q = threads_quota_unavailable(a, .Some(t), me.status, "invalid_response",
+            "Threads returned an unreadable profile verification response. Retry shortly.")
+        let _ = save_threads_quota(cfg, project, a, q, t)?
+        return q
+    }
+    let me_data = response_data(me)
+    if !me_data.is_object() {
+        let q = threads_quota_unavailable(a, .Some(t), me.status, "invalid_response",
+            "Threads returned an unreadable profile verification response. Retry shortly.")
+        let _ = save_threads_quota(cfg, project, a, q, t)?
+        return q
+    }
+    if field(me_data, "error").is_object() {
+        let probe = Reply { status: 400, body: me.body.clone() }
+        probe.status = facebook_oauth_classify_status(probe)
+        if probe.status == 401 { deactivate_key(cfg, project, a, t)? }
+        let (kind, note) = threads_quota_api_error(a, probe, true)
+        let q = threads_quota_unavailable(a, .Some(t), probe.status, kind, note)
+        if probe.status != 401 { let _ = save_threads_quota(cfg, project, a, q, t)? }
+        return q
+    }
+    let owner = get(me_data, "id").trim()
+    if !social_comment_pos_digits(owner, 64) {
+        let q = threads_quota_unavailable(a, .Some(t), me.status, "invalid_response",
+            "Threads returned an unreadable profile verification response. Retry shortly.")
+        let _ = save_threads_quota(cfg, project, a, q, t)?
+        return q
+    }
+    if owner != expected {
+        let reason = if !a.subject_id.is_empty() {
+            "Connected Threads user does not match this account's verified identity. Reconnect the account."
+        } else {
+            "Connected Threads user does not match the configured numeric Threads user ID."
+        }
+        let q = threads_quota_unavailable(a, .Some(t), 403, "identity_mismatch", reason)
+        let _ = save_threads_quota(cfg, project, a, q, t)?
+        return q
+    }
+
+    let reply_fallback = false
+    let res = read_authorized(cfg, project, a, t) { authorized =>
+        let r = Transport.send(threads_quota_request(authorized, owner, true)?)
+        classify_page_reply(authorized, mut r)
+        if r.status == 403 || threads_is_invalid_param(r) {
+            reply_fallback = true
+            r = Transport.send(threads_quota_request(authorized, owner, false)?)
+            classify_page_reply(authorized, mut r)
+        }
+        r
+    }?
+
+    let quota = decode_threads_quota(a, owner, t, res, reply_fallback)
+    if res.status != 401 {
+        let _ = save_threads_quota(cfg, project, a, quota, t)?
+    }
+    quota
+}
+
+priv fn threads_post_demand_from_attachments(m: Attachments) -> (i64, i64) {
+    if repost_kind(m) { return (1, 0) }
+    let is_reply = !m.reply_to.trim().is_empty() || m.inbox_id > 0 || m.parent_required || m.thread_position > 1
+    if is_reply { return (0, 1) }
+    let replies: i64 = if !m.first_comment.trim().is_empty() { 1 } else { 0 }
+    (1, replies)
+}
+
+// Count verified pending posts and replies already waiting in the private queue for one
+// Threads account. Call ONLY in owner contexts to preserve private queue boundaries.
+priv fn threads_pending_demand_in(tx: sql.Tx, project: str, a: Account) -> (i64, i64)
+    needs { sql.Db } fails { sql.Error } {
+    if a.network != "threads" { return (0, 0) }
+    let bkey = binding_secret_in_tx(tx)?
+    let rows = tx.query_as<PendingSendRow>(sql"""
+        SELECT p.id AS post_id, p.target AS account, p.state, p.due_ms, p.campaign,
+            coalesce(li.launch_id, 0) AS launch_id, p.remote_id, p.media,
+            coalesce(pb.network, '') AS pb_network,
+            coalesce(pb.account_binding, '') AS pb_binding,
+            coalesce(li.network, '') AS launch_network,
+            coalesce(li.account_binding, '') AS launch_binding,
+            coalesce(pt.network, '') AS thread_network,
+            coalesce(irs.network, '') AS suggestion_network,
+            coalesce(irs.platform, '') AS suggestion_platform,
+            coalesce(irs.account_binding, '') AS suggestion_binding,
+            coalesce(irs.owner_binding, '') AS suggestion_owner_binding,
+            coalesce(irs.state, '') AS suggestion_state,
+            coalesce(ias.salt, '') AS salt_value,
+            coalesce(ias.self_key, '') AS salt_self_key,
+            coalesce(ias.binding, '') AS salt_binding,
+            CASE WHEN upi.post_id IS NOT NULL THEN 1 ELSE 0 END AS upload_post_import
+        FROM posts p
+        LEFT JOIN launch_items li ON li.post_id = p.id
+        LEFT JOIN post_bindings pb ON pb.post_id = p.id
+        LEFT JOIN thread_parts tp ON tp.post_id = p.id
+        LEFT JOIN post_threads pt ON pt.id = tp.thread_id
+        LEFT JOIN inbox_reply_suggestions irs ON irs.post_id = p.id
+        LEFT JOIN inbox_author_salts ias ON ias.project = p.project AND ias.account = p.target
+        LEFT JOIN upload_post_imports upi ON upi.post_id = p.id
+        WHERE p.project=$project AND p.target=${a.id}
+          AND p.state IN ('queued','retry','processing','sending','waiting_parent','awaiting_creator')
+        ORDER BY p.id ASC
+        """)?
+    let queued_posts: i64 = 0
+    let queued_replies: i64 = 0
+    for s in rows {
+        let ev = PostBindingEvidence {
+            post_id: s.post_id, pb_network: s.pb_network.clone(), pb_binding: s.pb_binding.clone(),
+            launch_network: s.launch_network.clone(), launch_binding: s.launch_binding.clone(),
+            thread_network: s.thread_network.clone(), suggestion_network: s.suggestion_network.clone(),
+            suggestion_platform: s.suggestion_platform.clone(), suggestion_binding: s.suggestion_binding.clone(),
+            suggestion_owner_binding: s.suggestion_owner_binding.clone(), suggestion_state: s.suggestion_state.clone(),
+            salt_value: s.salt_value.clone(), salt_self_key: s.salt_self_key.clone(), salt_binding: s.salt_binding.clone(),
+            upload_post_import: s.upload_post_import, media: s.media.clone(), remote_id: s.remote_id.clone(),
+        }
+        if classify_post_binding(bkey, a, ev) != .Verified { continue }
+        let media = std.json.decode<Attachments>(s.media) ?? Attachments {}
+        let (p_cnt, r_cnt) = threads_post_demand_from_attachments(media)
+        queued_posts += p_cnt
+        queued_replies += r_cnt
+    }
+    (queued_posts, queued_replies)
+}
+
+priv fn threads_same_verified_owner_in(tx: sql.Tx, cfg: Settings, project: str, primary: Account, owner_id: str, candidate: Account, t: i64) -> bool
+    needs { sql.Db } fails { sql.Error } {
+    if candidate.id == primary.id { return true }
+    if !social_comment_pos_digits(owner_id, 64) { return false }
+    if primary.network != "threads" || candidate.network != "threads" { return false }
+    if !candidate.project.is_empty() && candidate.project != project { return false }
+    let p_origin = origin_of(graph_root(primary)) ?? ""
+    let c_origin = origin_of(graph_root(candidate)) ?? ""
+    if p_origin != c_origin { return false }
+    if threads_expected_owner(candidate) != .Some(owner_id.clone()) { return false }
+    if threads_quota_read_in(tx, cfg, project, candidate, t)? is .Some(oq) {
+        if oq.error_kind == "identity_mismatch" { return false }
+        if !oq.verified_owner.is_empty() && oq.verified_owner != owner_id { return false }
+    }
+    true
+}
+
+priv fn threads_owner_aliases_in(tx: sql.Tx, cfg: Settings, project: str, a: Account, owner_id: str, t: i64) -> Vec<Account>
+    needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Account> = []
+    let seen: Vec<str> = []
+    if a.network != "threads" { return out }
+    out.push(a.clone())
+    seen.push(a.id.clone())
+    if !social_comment_pos_digits(owner_id, 64) { return out }
+    for oa in cfg.accounts {
+        if seen.contains(oa.id) { continue }
+        if threads_same_verified_owner_in(tx, cfg, project, a, owner_id, oa, t)? {
+            seen.push(oa.id.clone())
+            out.push(oa.clone())
+        }
+    }
+    out
+}
+
+priv fn threads_owner_pending_demand_in(tx: sql.Tx, cfg: Settings, project: str, a: Account, owner_id: str, t: i64) -> (i64, i64)
+    needs { sql.Db } fails { sql.Error } {
+    if a.network != "threads" || cfg.demo { return (0, 0) }
+    let aliases = threads_owner_aliases_in(tx, cfg, project, a, owner_id, t)?
+    let queued_posts: i64 = 0
+    let queued_replies: i64 = 0
+    for alias in aliases {
+        let (qp, qr) = threads_pending_demand_in(tx, project, alias)?
+        queued_posts += qp
+        queued_replies += qr
+    }
+    (queued_posts, queued_replies)
+}
+
+priv fn threads_counted(n: i64, singular: str, plural: str) -> str {
+    if n == 1 { "$n $singular" } else { "$n $plural" }
+}
+
+priv fn threads_demand_breakdown(planned: i64, queued: i64, singular: str, plural: str) -> str {
+    if queued > 0 && planned > 0 {
+        "${threads_counted(planned, singular, plural)} planned + ${threads_counted(queued, singular, plural)} already queued"
+    } else if queued > 0 {
+        "${threads_counted(queued, "pending $singular", "pending $plural")} already queued"
+    } else {
+        "${threads_counted(planned, singular, plural)} planned"
+    }
+}
+
+priv fn assess_threads_quota(q: ThreadsQuota, demand: ThreadsQuotaDemand, target: str, context: str) -> ThreadsQuotaAssessment {
+    let out = ThreadsQuotaAssessment {}
+    let total_posts = demand.planned_posts + demand.queued_posts
+    let total_replies = demand.planned_replies + demand.queued_replies
+    let checked_suffix = if !q.checked_at.is_empty() { " (checked ${q.checked_at})" } else { "" }
+
+    if q.availability == "unchecked" {
+        out.unobserved = true
+        if q.error_kind == "binding_changed" {
+            out.binding_changed = true
+            out.warnings.push("$target · previous Threads quota check belonged to a different identity, host or credential and was not reused. Run ekg creator-options --account $target before launch.")
+        } else {
+            out.notes.push("$target · Threads publishing quota has not been checked yet. Run ekg creator-options --account $target to verify capacity before launch.")
+        }
+        return out
+    }
+
+    if q.availability == "unavailable" {
+        out.unavailable = true
+        if q.error_kind == "identity_mismatch" || q.error_kind == "missing_identity" {
+            out.identity_issue = true
+        }
+        if q.freshness == "stale" || q.freshness == "clock_skew" {
+            out.stale = true
+        }
+        let fresh_word = if q.freshness == "stale" { "stale " } else if q.freshness == "clock_skew" { "clock-skewed " } else { "" }
+        let kind_tag = if !q.error_kind.is_empty() { " [${q.error_kind}]" } else { "" }
+        out.warnings.push("$target · ${fresh_word}Threads publishing quota unavailable$kind_tag$checked_suffix: ${q.note}")
+        return out
+    }
+
+    if q.freshness == "stale" {
+        out.stale = true
+        out.warnings.push("$target · Threads publishing quota reading is stale$checked_suffix. Re-check with ekg creator-options --account $target before relying on these counts.")
+    } else if q.freshness == "clock_skew" {
+        out.stale = true
+        out.warnings.push("$target · Threads publishing quota timestamp is ahead of local clock$checked_suffix. Re-check with ekg creator-options --account $target.")
+    }
+
+    let post_win = if !q.posts.window_label.is_empty() { ", ${q.posts.window_label} window" } else { "" }
+    let reply_win = if !q.replies.window_label.is_empty() { ", ${q.replies.window_label} window" } else { "" }
+    let immediate = context == "now" || context == "preview"
+    let stall_phrase = if immediate {
+        "Immediate delivery may stall until capacity opens in the rolling window."
+    } else {
+        "Delivery may stall if provider capacity has not opened in the rolling window by send time."
+    }
+    let reply_stall_phrase = if immediate {
+        "Immediate replies may stall until capacity opens in the rolling window."
+    } else {
+        "Replies may stall if provider capacity has not opened in the rolling window by send time."
+    }
+
+    if demand.planned_posts > 0 {
+        match q.posts.status {
+            "exhausted" => {
+                out.exhausted = true
+                let u = q.posts.usage ?? 0
+                let lim = q.posts.total ?? 0
+                out.warnings.push("$target · Threads post quota is exhausted ($u/$lim used, 0 remaining$post_win)$checked_suffix. $stall_phrase Threads does not return a reset time.")
+            }
+            "available" => {
+                if q.posts.remaining is .Some(rem) && total_posts > rem {
+                    out.insufficient = true
+                    let u = q.posts.usage ?? 0
+                    let lim = q.posts.total ?? 0
+                    let detail = threads_demand_breakdown(demand.planned_posts, demand.queued_posts, "post", "posts")
+                    out.warnings.push("$target · Threads post quota has $rem remaining ($u/$lim used$post_win)$checked_suffix, below ${threads_counted(total_posts, "post", "posts")} needed ($detail). Later posts may stall; Threads does not return a reset time.")
+                }
+            }
+            "partial" | "unavailable" => {
+                out.partial = true
+                out.warnings.push("$target · Threads post quota is ${q.posts.status}$checked_suffix (${q.posts.note}). Remaining post capacity is unknown.")
+            }
+            _ => {}
+        }
+    } else if q.posts.status == "exhausted" {
+        out.notes.push("$target · Threads has no post quota remaining$checked_suffix. Replies use a separate quota.")
+    }
+
+    if demand.planned_replies > 0 {
+        match q.replies.status {
+            "exhausted" => {
+                out.exhausted = true
+                let u = q.replies.usage ?? 0
+                let lim = q.replies.total ?? 0
+                out.warnings.push("$target · Threads reply quota is exhausted ($u/$lim used, 0 remaining$reply_win)$checked_suffix. $reply_stall_phrase Threads does not return a reset time.")
+            }
+            "available" => {
+                if q.replies.remaining is .Some(rem) && total_replies > rem {
+                    out.insufficient = true
+                    let u = q.replies.usage ?? 0
+                    let lim = q.replies.total ?? 0
+                    let detail = threads_demand_breakdown(demand.planned_replies, demand.queued_replies, "reply", "replies")
+                    out.warnings.push("$target · Threads reply quota has $rem remaining ($u/$lim used$reply_win)$checked_suffix, below ${threads_counted(total_replies, "reply", "replies")} needed ($detail). Later replies may stall; Threads does not return a reset time.")
+                }
+            }
+            "partial" | "unavailable" => {
+                out.partial = true
+                out.warnings.push("$target · Threads reply quota is ${q.replies.status}$checked_suffix (${q.replies.note}). Remaining reply capacity is unknown.")
+            }
+            _ => {}
+        }
+    } else {
+        if q.replies.status == "exhausted" {
+            let u = q.replies.usage ?? 0
+            let lim = q.replies.total ?? 0
+            out.notes.push("$target · Threads reply quota is separately exhausted ($u/$lim used, 0 remaining$reply_win); root post quota is tracked separately.")
+        } else if q.replies.status == "partial" || q.replies.status == "unavailable" {
+            out.notes.push("$target · Threads reply quota is ${q.replies.status} (${q.replies.note}).")
+        }
+    }
+
+    out
+}
