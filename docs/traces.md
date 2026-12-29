@@ -80,9 +80,11 @@ Machine-readable exit statuses from the CLI (and `exit_code` in JSON from CLI, H
 | `0` | `pass` | Candidate met sample, rollout, baseline and error/latency thresholds. |
 | `1` | `fail` | Candidate breached an error rate, p95 latency, new-error or regression threshold. |
 | `2` | *(error)* | Invalid arguments, unauthorized key or collector/storage error. |
-| `3` | `inconclusive` | Missing signals, wrong environment, partial rollout below `--min-rollout-pct` or insufficient candidate/baseline traffic. |
+| `3` | `inconclusive` | Missing signals, wrong environment, partial rollout below `--min-rollout-pct`, insufficient traffic or a truncated scan. |
 
 Ignored and active snoozed error groups are reported under `suppressions` and excluded from `max_new_issues` / `max_regressed_issues` unless `--include-suppressed` is set. Active maintenance silences are listed for context without overriding threshold failures.
+
+When `coverage.truncated` is true, the check can report a failure or an inconclusive result. It cannot pass. Shorten the window if it contains more than 65,536 records or 50 error groups. Choose a baseline version if more than 16 versions compete. The response shows up to 10 groups. A shorter display list alone does not affect the verdict.
 
 ### Minimal reversible CI step
 

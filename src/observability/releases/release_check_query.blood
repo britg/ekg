@@ -77,11 +77,13 @@ priv struct ReleaseCheckCandidateScan {
     wrong_env_requests: i64 = 0,
     other_envs: Vec<ReleaseCheckEnvCount> = [],
     concurrent_baselines: Vec<ReleaseVersionAccum> = [],
+    concurrent_versions_truncated: bool = false,
     truncated: bool = false,
 }
 
 priv struct ReleaseCheckBaselineScan {
     groups: Vec<ReleaseVersionAccum> = [],
+    versions_truncated: bool = false,
     truncated: bool = false,
 }
 
@@ -90,6 +92,8 @@ priv struct ReleaseCheckSnapshot {
     baseline: ReleaseCheckBaseline,
     baseline_window: Window,
     baseline_truncated: bool = false,
+    versions_truncated: bool = false,
+    issue_scan_truncated: bool = false,
     error_groups: Vec<ReleaseCheckIssue> = [],
     error_groups_truncated: bool = false,
     total_issues: i64 = 0,
@@ -149,6 +153,7 @@ priv fn release_check_add_other_env(
 priv fn release_check_record_version_accum(
     mut groups: Vec<ReleaseVersionAccum>,
     mut index: std.Map<str, u64>,
+    mut versions_truncated: bool,
     ver: str,
     at_ms: i64,
     value: f64,
@@ -157,7 +162,7 @@ priv fn release_check_record_version_accum(
 ) {
     let pos = index.get(ver) ?? groups.len()
     if pos == groups.len() {
-        if groups.len() >= RELEASE_CHECK_MAX_BASELINE_VERSIONS { return }
+        if groups.len() >= RELEASE_CHECK_MAX_BASELINE_VERSIONS { versions_truncated=true; return }
         index.insert(ver.clone(), pos)
         groups.push(ReleaseVersionAccum {
             version: ver.clone(),
@@ -189,11 +194,8 @@ priv fn release_check_scan_candidate(tx: sql.Tx, project: str, spec: ReleaseChec
     let scanned: i64 = 0
     while true {
         let remain = RELEASE_CHECK_MAX_SCAN_ROWS - scanned
-        if remain <= 0 {
-            out.truncated = true
-            break
-        }
-        let page_limit = std.num.min<i64>(RELEASE_CHECK_PAGE_SIZE, remain)
+        // Probe for an additional row before treating an exact fit as incomplete.
+        let page_limit = std.num.min<i64>(RELEASE_CHECK_PAGE_SIZE, remain + 1)
         let rows = tx.query_as<ReleaseCheckRow>(sql"""
             SELECT s.id, s.at_ms, s.kind, s.level, s.name, s.value, s.trace_id, s.span_id,
                 ${release_version()} AS version,
@@ -209,6 +211,7 @@ priv fn release_check_scan_candidate(tx: sql.Tx, project: str, spec: ReleaseChec
             LIMIT $page_limit
             """)?
         for r in rows {
+            if scanned == RELEASE_CHECK_MAX_SCAN_ROWS { out.truncated=true; break }
             cursor = r.at_ms
             before = r.id
             scanned += 1
@@ -259,7 +262,7 @@ priv fn release_check_scan_candidate(tx: sql.Tx, project: str, spec: ReleaseChec
                 if !r.version.is_empty() && (spec.baseline_version.is_empty() || r.version == spec.baseline_version) {
                     if unique_req || failed {
                         release_check_record_version_accum(
-                            mut out.concurrent_baselines, mut conc_index,
+                            mut out.concurrent_baselines, mut conc_index, mut out.concurrent_versions_truncated,
                             r.version, r.at_ms, r.value, failed, unique_req,
                         )
                     }
@@ -315,11 +318,7 @@ priv fn release_check_scan_candidate(tx: sql.Tx, project: str, spec: ReleaseChec
                 }
             }
         }
-        if rows.len() < page_limit.to_u64() { break }
-        if scanned >= RELEASE_CHECK_MAX_SCAN_ROWS {
-            out.truncated = true
-            break
-        }
+        if out.truncated || rows.len() < page_limit.to_u64() { break }
     }
     out.other_envs.sort_by { a, b =>
         if a.requests != b.requests { b.requests.cmp(a.requests) }
@@ -347,11 +346,8 @@ priv fn release_check_scan_baseline(tx: sql.Tx, project: str, spec: ReleaseCheck
     let scanned: i64 = 0
     while true {
         let remain = RELEASE_CHECK_MAX_SCAN_ROWS - scanned
-        if remain <= 0 {
-            out.truncated = true
-            break
-        }
-        let page_limit = std.num.min<i64>(RELEASE_CHECK_PAGE_SIZE, remain)
+        // Probe for an additional row before treating an exact fit as incomplete.
+        let page_limit = std.num.min<i64>(RELEASE_CHECK_PAGE_SIZE, remain + 1)
         let ver_filter = if !spec.baseline_version.is_empty() {
             sql"AND ${release_version()}=${spec.baseline_version}"
         } else {
@@ -375,6 +371,7 @@ priv fn release_check_scan_baseline(tx: sql.Tx, project: str, spec: ReleaseCheck
             LIMIT $page_limit
             """)?
         for r in rows {
+            if scanned == RELEASE_CHECK_MAX_SCAN_ROWS { out.truncated=true; break }
             cursor = r.at_ms
             before = r.id
             scanned += 1
@@ -393,15 +390,11 @@ priv fn release_check_scan_baseline(tx: sql.Tx, project: str, spec: ReleaseCheck
             }
             if unique_req || failed {
                 release_check_record_version_accum(
-                    mut out.groups, mut index, r.version, r.at_ms, r.value, failed, unique_req,
+                    mut out.groups, mut index, mut out.versions_truncated, r.version, r.at_ms, r.value, failed, unique_req,
                 )
             }
         }
-        if rows.len() < page_limit.to_u64() { break }
-        if scanned >= RELEASE_CHECK_MAX_SCAN_ROWS {
-            out.truncated = true
-            break
-        }
+        if out.truncated || rows.len() < page_limit.to_u64() { break }
     }
     out
 }
@@ -560,6 +553,7 @@ priv fn release_check_query_issues(
         LIMIT $limit_scan
         """)?
     if rows.len() > RELEASE_CHECK_ISSUE_SCAN_LIMIT.to_u64() {
+        snap.issue_scan_truncated = true
         snap.error_groups_truncated = true
         rows.truncate(RELEASE_CHECK_ISSUE_SCAN_LIMIT.to_u64())
     }
@@ -665,6 +659,9 @@ priv fn release_check_snapshot(project: str, spec: ReleaseCheckSpec, t: i64)
         let prev_scan = release_check_scan_baseline(tx, project, spec)?
         let base_trunc = prev_scan.truncated
         let (baseline, base_w) = release_check_select_baseline(spec, mut prev_scan, mut cand_scan.concurrent_baselines)
+        let truncated_versions = prev_scan.versions_truncated ||
+            (cand_scan.concurrent_versions_truncated && !spec.explicit_baseline_window &&
+             (!baseline.available || baseline.mode=="concurrent_version"))
         let silences_rows = tx.query_as<Silence>(sql"""
             SELECT * FROM silences
             WHERE project=$project AND (source='' OR source=${spec.source})
@@ -711,6 +708,7 @@ priv fn release_check_snapshot(project: str, spec: ReleaseCheckSpec, t: i64)
             baseline,
             baseline_window: base_w,
             baseline_truncated: base_trunc,
+            versions_truncated: truncated_versions,
             silences: silences_out,
             span_stream_status: span_status,
             span_backlog,
