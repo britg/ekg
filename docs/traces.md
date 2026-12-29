@@ -63,14 +63,12 @@ CI can POST a marker to `/api/events` using an ingest key and `X-Ekg-Project`.
 
 ## Check a release in CLI or CI
 
-Run a read-only release check against exact `service.name`, `deployment.environment.name` and `service.version` tags before announcing a deployment. It compares a bounded candidate window against the preceding baseline (or concurrent baseline version when no preceding baseline exists), separates missing signals, wrong-environment telemetry, partial rollout and insufficient traffic, and links new or regressed error groups and example traces.
+Run a read-only release check against exact `service.name`, `deployment.environment.name` and `service.version` tags before announcing a deployment. Both candidate and baseline count deduplicated service-entry requests (non-internal roots and server spans arriving from outside the service, excluding same-service nested server spans and self-parents), separate missing signals, wrong-environment telemetry, partial rollout and insufficient traffic, and link new or regressed error groups and example traces.
 
 ```sh
 ekg release check --read-only \
   --project shop --source web --version 2.1 --environment production \
-  --minutes 30 --min-requests 20 --min-baseline-requests 20 \
-  --max-error-pct 5 --max-error-delta-pp 1 --max-p95-delta-pct 25 \
-  --max-new-issues 0 --max-regressed-issues 0
+  --minutes 30 --max-error-pct 5 --max-error-delta-pp 1 --max-new-issues 0
 ```
 
 Machine-readable exit statuses from the CLI (and `exit_code` in JSON from CLI, HTTP and MCP):
@@ -79,12 +77,12 @@ Machine-readable exit statuses from the CLI (and `exit_code` in JSON from CLI, H
 | --- | --- | --- |
 | `0` | `pass` | Candidate met sample, rollout, baseline and error/latency thresholds. |
 | `1` | `fail` | Candidate breached an error rate, p95 latency, new-error or regression threshold. |
-| `2` | *(error)* | Invalid arguments, unauthorized key or collector/storage error. |
+| `2` | *(error)* | Invalid or conflicting arguments, unauthorized key or collector/storage error. |
 | `3` | `inconclusive` | Missing signals, wrong environment, partial rollout below `--min-rollout-pct`, insufficient traffic or a truncated scan. |
 
-Ignored and active snoozed error groups are reported under `suppressions` and excluded from `max_new_issues` / `max_regressed_issues` unless `--include-suppressed` is set. Active maintenance silences are listed for context without overriding threshold failures.
+Ignored and active snoozed error groups are reported under `suppressions` and excluded from `max_new_issues` / `max_regressed_issues` unless `--include-suppressed` is set. Active maintenance silences are listed for context without overriding threshold failures. Pass `--require-baseline false` (or `--min-baseline-requests 0`) only for absolute-threshold checks without explicit baseline selection or delta thresholds; conflicting baseline directives exit `2`.
 
-When `coverage.truncated` is true, the check can report a failure or an inconclusive result. It cannot pass. Shorten the window if it contains more than 65,536 records or 50 error groups. Choose a baseline version if more than 16 versions compete. The response shows up to 10 groups. A shorter display list alone does not affect the verdict.
+When `coverage.truncated` is true, the check can report a failure or an inconclusive result. It cannot pass. Shorten the window if it contains more than 65,536 records or 50 error groups. Choose a baseline version if more than 16 versions compete. The response shows up to 10 groups (`error_groups_truncated` alone reflects the display cap and does not fail or invalidate the verdict).
 
 ### Minimal reversible CI step
 
@@ -94,20 +92,19 @@ Remote CI can call `POST /api/tools/ekg_release_check` using a read-only `EKG_RE
 # Required CI secrets/env: EKG_ORIGIN (https://...), EKG_READ_TOKEN (reader key only)
 # Deployment inputs: EKG_PROJECT, SERVICE, VERSION, ENVIRONMENT
 payload=$(jq -n \
-  --arg project "$EKG_PROJECT" \
-  --arg source "$SERVICE" \
-  --arg version "$VERSION" \
-  --arg environment "$ENVIRONMENT" \
-  '{project:$project,source:$source,version:$version,environment:$environment,minutes:30,min_requests:20,min_baseline_requests:20,max_error_pct:5,max_error_delta_pp:1,max_new_issues:0}')
+  --arg project "$EKG_PROJECT" --arg source "$SERVICE" \
+  --arg version "$VERSION" --arg environment "$ENVIRONMENT" \
+  '{project:$project,source:$source,version:$version,environment:$environment,minutes:30,max_error_pct:5,max_error_delta_pp:1,max_new_issues:0}')
 
-report=$(printf 'header = "Authorization: Bearer %s"\n' "$EKG_READ_TOKEN" \
-  | curl -fsS --max-time 20 --config - \
-      -H 'Content-Type: application/json' \
-      --data "$payload" \
-      "$EKG_ORIGIN/api/tools/ekg_release_check")
+body=$(mktemp); trap 'rm -f "$body"' EXIT
+http=$(printf 'header = "Authorization: Bearer %s"\n' "$EKG_READ_TOKEN" \
+  | curl -sS --max-time 20 -o "$body" -w '%{http_code}' --config - \
+      -H 'Content-Type: application/json' --data "$payload" \
+      "$EKG_ORIGIN/api/tools/ekg_release_check") || exit 2
 
-printf '%s\n' "$report" | jq '{status,exit_code,summary,reasons,rollout,error_groups,examples}'
-exit "$(printf '%s\n' "$report" | jq -r '.exit_code // 2')"
+jq 'if .status then {status,exit_code,summary,reasons,rollout,error_groups,examples} else . end' "$body"
+[ "$http" = "200" ] || exit 2
+exit "$(jq -r '.exit_code // 2' "$body")"
 ```
 
 Treat exit `3` (`inconclusive`) as a prompt to wait for more traffic or inspect `coverage.signal_state` and `coverage.other_environments` before promoting. The same `ekg_release_check` tool is available read-only over MCP (`ekg mcp --read-only` or `/mcp/observe` and `/mcp/pulse` with `EKG_READ_TOKEN`).
