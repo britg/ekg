@@ -1,10 +1,10 @@
 # ekg
 
-**Does your project have life?** See whether a release reached people, what they did next and where the service failed them. One self-hosted [Blood](https://blood-lang.org/) binary runs the OpenTelemetry collector, dashboard, MCP server and social scheduler. Your data stays in local SQLite.
+**Does your project have a pulse?** See whether a release reached people, what they did next and where the service failed them. One self-hosted [Blood](https://blood-lang.org/) binary runs the OpenTelemetry collector, dashboard, MCP server and social scheduler. Your data stays in local SQLite.
 
 ## Give this to your agent
 
-> Set up ekg for my project using https://raw.githubusercontent.com/britg/ekg/main/skills/ekg/SKILL.md. Inspect the repo, connect OpenTelemetry and verify a real trace. Help me connect social accounts using secure credential input. Keep sample posts as drafts. Show me whether my project has life.
+> Set up ekg for my project using https://raw.githubusercontent.com/britg/ekg/main/skills/ekg/SKILL.md. Inspect the repo, connect OpenTelemetry and verify a real trace. Help me connect social accounts using secure credential input. Keep sample posts as drafts. Show me whether my project has a pulse.
 
 [Read the skill](skills/ekg/SKILL.md) · [Connect MCP](docs/setup.md#connect-an-agent) · [Verify setup](deploy/agent-setup.md) · [Provider capabilities](docs/accounts.md)
 
@@ -31,7 +31,7 @@ Check that `running` and `listener.same_database` are true. Use the MCP registra
 
 ## Find a workflow
 
-Start with `ekg diagnose --project shop --range 24h` or ask your agent “Does my project have life?” Check what ekg actually observed before interpreting a quiet chart. A missing browser snippet, a disconnected social account and a day with no visits need different responses.
+Start with `ekg diagnose --project shop --range 24h` or ask your agent “Does my project have a pulse?” Check what ekg actually observed before interpreting a quiet chart. A missing browser snippet, a disconnected social account and a day with no visits need different responses.
 
 | Guide | What you can do |
 | --- | --- |
