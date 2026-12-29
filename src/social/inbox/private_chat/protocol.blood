@@ -10,7 +10,8 @@ namespace ekg
 //   cursors or response fields.
 // - Verify actor DID via createSession + getSession before any chat access.
 // - Always attach `atproto-proxy: did:web:api.bsky.chat#bsky_chat`.
-// - Never send messages (read-only: listConvos, getMessages, getLog only).
+// - Never call getConvoForMembers (refuse new unsolicited conversations);
+//   replies only target existing direct conversations via getConvo + sendMessage.
 
 priv struct BskyChatSession {
     root: str,
@@ -176,7 +177,7 @@ priv fn bsky_chat_scope_error_reply(res: Reply) -> bool {
 }
 
 priv fn bsky_chat_scope_message() -> str {
-    "Bluesky rejected direct-message access (missing chat scope). Create an app password with 'Allow access to your direct messages' enabled in Bluesky settings and store it with ekg secret set ACCOUNT --stdin."
+    "Bluesky rejected direct-message access (missing chat scope). Create a Bluesky app password with direct message access. For managed accounts, use ekg secret set ACCOUNT --stdin. For a host-configured account, update the collector secret and run ekg secret resume ACCOUNT."
 }
 
 priv fn bsky_chat_check_did_doc(doc: std.json.Value, did: str) fails { Invalid } {
@@ -260,6 +261,31 @@ priv fn bsky_chat_get(session: BskyChatSession, path_and_query: str) -> Reply ne
         headers: bsky_chat_headers(session.jwt),
         timeout_ms: 15000,
     })
+}
+
+priv fn bsky_chat_post(session: BskyChatSession, path: str, body: str) -> Reply needs { Transport } {
+    let headers = bsky_chat_headers(session.jwt)
+    headers.push("Accept: application/json")
+    let req = json_post("${session.root}$path", headers, body)
+    req.timeout_ms = 15000
+    Transport.send(req)
+}
+
+priv fn bsky_chat_get_convo_req(session: BskyChatSession, convo_id: str) -> Reply needs { Transport } fails { Invalid } {
+    if !bsky_chat_valid_convo_id(convo_id) {
+        fail Invalid { reason: "Invalid Bluesky conversation identifier." }
+    }
+    bsky_chat_get(session, "/xrpc/chat.bsky.convo.getConvo?convoId=${url(convo_id)}")
+}
+
+priv fn bsky_chat_send_message_req(session: BskyChatSession, convo_id: str, text: str) -> Reply needs { Transport } fails { Invalid } {
+    if !bsky_chat_valid_convo_id(convo_id) {
+        fail Invalid { reason: "Invalid Bluesky conversation identifier." }
+    }
+    let payload = """
+        {"convoId":${j(convo_id)},"message":{"text":${j(text)}}}
+        """
+    bsky_chat_post(session, "/xrpc/chat.bsky.convo.sendMessage", payload)
 }
 
 priv fn bsky_chat_list_convos_req(session: BskyChatSession, cursor: str) -> Reply needs { Transport } fails { Invalid } {
@@ -416,4 +442,186 @@ priv fn bsky_chat_decode_log_page(data: std.json.Value) -> BskyChatLogPage {
         page.events.push(BskyChatLogEvent { kind, rev, convo_id, message: msg, related_profiles: related })
     }
     page
+}
+
+priv struct BskyChatLiveMember {
+    did: str,
+    handle: str,
+    display_name: str,
+    chat_disabled: bool,
+    blocked: bool,
+    is_group_member: bool,
+}
+
+priv struct BskyChatLiveConvo {
+    valid: bool = false,
+    convo_id: str = "",
+    rev: str = "",
+    status: str = "",
+    invalid_status: bool = false,
+    muted: bool = false,
+    is_group: bool = false,
+    raw_member_count: i64 = 0,
+    invalid_member_count: i64 = 0,
+    members: Vec<BskyChatLiveMember> = [],
+    last_message: Option<BskyChatMessageInput> = .None,
+}
+
+priv fn bsky_chat_decode_get_convo(data: std.json.Value) -> BskyChatLiveConvo {
+    if !data.is_object() { return BskyChatLiveConvo {} }
+    let convo = field(data, "convo")
+    if !convo.is_object() { return BskyChatLiveConvo {} }
+    let convo_id = get(convo, "id").trim()
+    if !bsky_chat_valid_convo_id(convo_id) { return BskyChatLiveConvo {} }
+    let kind_type = get(field(convo, "kind"), "$$type").trim()
+    let is_group = !kind_type.is_empty() &&
+        kind_type != "chat.bsky.convo.defs#directConvo" &&
+        !kind_type.ends_with("#directConvo")
+    let rev = bsky_chat_clean_text(get(convo, "rev"), 128)
+    let raw_status = lower(get(convo, "status").trim())
+    let invalid_status = !raw_status.is_empty() && raw_status != "accepted" && raw_status != "request"
+    let status = if raw_status.is_empty() { "accepted" } else { raw_status }
+    let muted = field(convo, "muted").as_bool() ?? false
+    let members_val = field(convo, "members")
+    if !members_val.is_array() { return BskyChatLiveConvo {} }
+    let raw_member_count = members_val.len().to_i64()
+    let invalid_member_count: i64 = 0
+    let members: Vec<BskyChatLiveMember> = []
+    for item in items(members_val) {
+        if !item.is_object() {
+            invalid_member_count += 1
+            continue
+        }
+        let did = get(item, "did").trim()
+        let handle = bsky_chat_clean_text(get(item, "handle"), 256)
+        if !bsky_valid_did(did) || handle.is_empty() || !can_address(handle) {
+            invalid_member_count += 1
+            continue
+        }
+        let display_name = bsky_chat_clean_text(get(item, "displayName"), 256)
+        let chat_disabled = field(item, "chatDisabled").as_bool() ?? false
+        let viewer = field(item, "viewer")
+        let blocked_by = field(viewer, "blockedBy").as_bool() ?? false
+        let blocking = !get(viewer, "blocking").trim().is_empty() || field(viewer, "blockingByList").is_object()
+        let member_kind = get(field(item, "kind"), "$$type").trim()
+        let is_group_member = !member_kind.is_empty() &&
+            member_kind != "chat.bsky.actor.defs#directConvoMember" &&
+            !member_kind.ends_with("#directConvoMember")
+        let dup = for existing in members { if existing.did == did { break true } } else { false }
+        if dup {
+            invalid_member_count += 1
+            continue
+        }
+        members.push(BskyChatLiveMember {
+            did, handle, display_name, chat_disabled,
+            blocked: blocked_by || blocking,
+            is_group_member,
+        })
+    }
+    let last_message = bsky_chat_decode_message(field(convo, "lastMessage"))
+    BskyChatLiveConvo {
+        valid: true,
+        convo_id,
+        rev,
+        status,
+        invalid_status,
+        muted,
+        is_group,
+        raw_member_count,
+        invalid_member_count,
+        members,
+        last_message,
+    }
+}
+
+priv struct BskyChatSendOutcome {
+    state: str,
+    message_id: str = "",
+    rev: str = "",
+    http_status: i64 = 0,
+    note: str = "",
+    unauthorized: bool = false,
+}
+
+// Classify one direct `POST /xrpc/chat.bsky.convo.sendMessage` response.
+// Never retries automatically, never echoes the body, and marks any transport,
+// 5xx/408/409, unreadable, or missing/invalid messageView receipt as `uncertain`.
+priv fn bsky_chat_classify_send_reply(res: Reply, self_did: str, expected_text: str) -> BskyChatSendOutcome {
+    let status = res.status
+    if res.status == 0 || res.error != 0 || status == 408 || status == 409 || status >= 500 {
+        return BskyChatSendOutcome {
+            state: "uncertain",
+            http_status: status,
+            note: "Private Bluesky direct message delivery outcome is uncertain (HTTP $status). Check Bluesky before taking further action; ekg did not retry automatically or fall back to a public post.",
+        }
+    }
+    if bsky_chat_scope_error_reply(res) {
+        return BskyChatSendOutcome {
+            state: "rejected",
+            http_status: status,
+            note: bsky_chat_scope_message(),
+        }
+    }
+    if status == 401 {
+        return BskyChatSendOutcome {
+            state: "rejected",
+            http_status: 401,
+            note: "Bluesky rejected the session token while sending the direct message (HTTP 401). Reconnect or rotate the app password before running a fresh preview.",
+            unauthorized: true,
+        }
+    }
+    if status == 429 {
+        return BskyChatSendOutcome {
+            state: "rejected",
+            http_status: 429,
+            note: "Bluesky rate limited private direct message delivery (HTTP 429). Wait and run a fresh preview before trying again; ekg did not retry automatically or fall back to a public post.",
+        }
+    }
+    if !accepted(res) {
+        let code = bsky_chat_error_code(res)
+        let note = match code {
+            "convolocked" => "Bluesky rejected the direct message because this conversation is locked (ConvoLocked). No public fallback was attempted."
+            "invalidconvo" => "Bluesky rejected the direct message because this conversation is unavailable (InvalidConvo). No public fallback was attempted."
+            "replytargetnotfound" => "Bluesky rejected the direct message because the reply target was not found (ReplyTargetNotFound). No public fallback was attempted."
+            "xrpcnotsupported" => "This Bluesky PDS does not support chat.bsky.convo.sendMessage (XRPCNotSupported). No public fallback was attempted."
+            _ => "Bluesky rejected the private direct message (HTTP $status). No automatic retry or public fallback was attempted."
+        }
+        return BskyChatSendOutcome { state: "rejected", http_status: status, note }
+    }
+    if res.invalid_text {
+        return BskyChatSendOutcome {
+            state: "uncertain",
+            http_status: status,
+            note: "Bluesky accepted the direct message request with an unreadable response body. Check Bluesky before taking further action; ekg did not retry automatically or fall back to a public post.",
+        }
+    }
+    let data = response_data(res)
+    if !data.is_object() {
+        return BskyChatSendOutcome {
+            state: "uncertain",
+            http_status: status,
+            note: "Bluesky accepted the direct message request without a valid JSON receipt. Check Bluesky before taking further action; ekg did not retry automatically or fall back to a public post.",
+        }
+    }
+    let message_id = get(data, "id")
+    let rev = get(data, "rev")
+    let sender_did = get(field(data, "sender"), "did")
+    let sent_at_ms = provider_time(get(data, "sentAt"))
+    let kind = get(data, "$$type")
+    let matches = get(data, "text") == expected_text && sender_did == self_did &&
+        (kind.is_empty() || kind == "chat.bsky.convo.defs#messageView")
+    if !matches || !bsky_chat_valid_msg_id(message_id) || rev.len() > 128 || !can_address(rev) || sent_at_ms <= 0 {
+        return BskyChatSendOutcome {
+            state: "uncertain",
+            http_status: status,
+            note: "Bluesky accepted the direct message request without a matching message receipt. Check Bluesky before taking further action; ekg did not retry automatically or fall back to a public post.",
+        }
+    }
+    BskyChatSendOutcome {
+        state: "sent",
+        message_id,
+        rev,
+        http_status: status,
+        note: "Private direct message sent once to existing Bluesky conversation.",
+    }
 }
