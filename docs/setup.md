@@ -16,7 +16,7 @@ Start the collector, register MCP, choose read access and check that your projec
 
 The default branch can include changes ahead of the latest release. Run `ekg tools` and `ekg skill` for the installed version. Build from source for the newest commands.
 
-For an always-on Linux collector, [run the prebuilt release with Docker](../deploy/README.md#docker-from-a-release). Choose a loopback listener or a Compose deployment with HTTPS and optional OTLP/gRPC.
+For an always-on Linux collector, either generate a reviewable loopback user service plan with `ekg deploy plan` ([standalone Linux service guide](../deploy/README.md#standalone-linux-service)) or [run the prebuilt release with Docker](../deploy/README.md#docker-from-a-release). Both keep loopback as the default and support optional HTTPS and OTLP/gRPC.
 
 The [installer](https://ekg-blood.vercel.app/install.sh) puts one binary in `~/.local/bin` and verifies its archive against the release checksums. It works on Apple silicon (macOS 15+) and 64-bit Linux (x86-64 and arm64, built on Ubuntu 24.04). Use the system libcurl, CA certificates and time zone data.
 
