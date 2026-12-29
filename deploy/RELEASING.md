@@ -61,3 +61,11 @@ shasum -a 256 -c SHA256SUMS
 ```
 
 Publish the three archives, `install.sh` and `SHA256SUMS` at the verified commit. Download the public files and check their digests before deploying the matching site. Install into an empty directory and confirm the installed version and MCP setup.
+
+## Refresh the Docker release after publication
+
+The archives include `deploy/`. Pinning a checksum inside the archive it describes would change the checksum. The image recipe in a release archive therefore points to the last verified release when it was packaged.
+
+Once the new assets are public, update the two URLs, SHA-256 pins and version label in [release/Dockerfile](release/Dockerfile) and the [deployment guide](README.md#docker-from-a-release) in a follow-up PR. Use the verified public digests for `ekg-linux-x86_64.tar.gz` and `ekg-linux-arm64.tar.gz`. Review the Ubuntu image index pin when a base update is due.
+
+Build each supported platform with `docker buildx build --platform linux/amd64 --load -t ekg:release-amd64 deploy/release` and the equivalent `arm64` command. Verify `ekg version`, then run the [local HTTPS rehearsal](README.md#local-https-rehearsal) with the release override and check a reader MCP request across a restart.

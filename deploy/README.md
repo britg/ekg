@@ -1,8 +1,45 @@
 # Run ekg on a persistent host
 
-One ekg process runs the collector, private dashboard, MCP server and workers. The optional [Compose file](compose.yaml) builds that process from this checkout, stores its data in a named volume and adds [Caddy](https://caddyserver.com/docs/running#docker-compose) for HTTPS. A standalone [systemd user service](ekg.service) is also included. If you are moving an existing OpenTelemetry project from Maple, follow the [reversible Maple cutover guide](from-maple.md).
+One ekg process runs the collector, private dashboard, MCP server and workers. The optional [Compose file](compose.yaml) runs a release or source build, stores its data in a named volume and adds [Caddy](https://caddyserver.com/docs/running#docker-compose) for HTTPS. A standalone [systemd user service](ekg.service) is also included. If you are moving an existing OpenTelemetry project from Maple, follow the [reversible Maple cutover guide](from-maple.md).
 
 Before a busy launch, [measure ingestion, report latency and disk usage together](capacity.md). The guide includes a disposable collector exercise and two reference workloads.
+
+## Docker from a release
+
+Use this path to run ekg on a small Linux host without compiling Blood. It requires Docker with BuildKit. The [release Dockerfile](release/Dockerfile) downloads the [0.16.0 archive](https://github.com/britg/ekg/releases/tag/v0.16.0) for Linux x86-64 or arm64 and checks its SHA-256 digest against the value pinned in this checkout. The image runs as user 10001. It needs a writable `/data` volume for credentials, SQLite and media.
+
+For a private first run, start in the repository root. Replace `orbit` with your project.
+
+```sh
+docker build -t ekg:0.16.0 deploy/release
+docker volume create ekg-data
+docker run -d --name ekg --read-only --cap-drop ALL \
+  --security-opt no-new-privileges --tmpfs /tmp:mode=1777,noexec,nosuid,size=64m \
+  -e EKG_PROJECT=orbit -p 127.0.0.1:7331:7331 -v ekg-data:/data ekg:0.16.0
+docker exec ekg ekg version
+docker exec ekg ekg doctor --json
+```
+
+Check `running` and `listener.same_database`. The [dashboard](http://127.0.0.1:7331/) is available on the host. Read `docker exec ekg ekg key owner` in a private terminal to sign in. Stop and start the container with `docker stop ekg` and `docker start ekg`. Reuse `ekg-data` when replacing it.
+
+For a public hostname, **use the Compose instructions below instead of starting a second collector**. Choose one deployment for a project. The standalone Docker command and Compose create different volumes by default.
+
+Before replacing a standalone container, stop it and keep a private copy of its volume. The commands below keep the old container stopped.
+
+```sh
+(
+  set -eu
+  umask 077
+  mkdir -p "$HOME/ekg-backups"
+  backup=$(mktemp "$HOME/ekg-backups/ekg-XXXXXXXX")
+  docker stop ekg
+  docker run --rm --network none -v ekg-data:/data:ro --entrypoint tar ekg:0.16.0 -C /data -czf - . > "$backup"
+  tar -tzf "$backup" >/dev/null
+  printf 'Backed up to %s\n' "$backup"
+)
+```
+
+For Compose, follow the [Compose backup steps](#docker-compose-volume-archives) instead. Keep the previous version tag, checkout and matching configuration. For Compose, save the current image with `docker tag "$(docker compose images -q ekg)" "ekg:rollback-$(date +%Y%m%d-%H%M%S)"` in `deploy` before rebuilding. Use the previous checkout if you need to rebuild the previous version. Review the release notes and verify the pinned version before replacing the container. Start with `EKG_PAUSE_JOBS=1` to review pending work. To roll back after a migration, stop the new process and restore the matching backup to a fresh volume with the earlier image. Reconcile deliveries before resuming jobs.
 
 ## Public HTTPS with Docker Compose
 
@@ -18,7 +55,14 @@ EKG_PUBLIC_STATUS=0
 EKG_PAUSE_JOBS=0
 ```
 
-Run from the `deploy` directory.
+Choose the build in `deploy/.env`. On Linux, add one of the following lines for a verified release. Leave `COMPOSE_FILE` unset to compile the source checkout using the root Dockerfile.
+
+| Transport | Setting |
+| --- | --- |
+| HTTPS and OTLP/HTTP | `COMPOSE_FILE=compose.yaml:compose.release.yaml` |
+| Also accept OTLP/gRPC | `COMPOSE_FILE=compose.yaml:compose.release.yaml:compose.grpc.yaml` |
+
+The [release override](compose.release.yaml) changes only the build context. Caddy, the data volume and operating settings stay the same. Run from the `deploy` directory.
 
 ```sh
 cd deploy
@@ -32,7 +76,9 @@ The collector initializes separate keys under `/data/.ekg` on first start. The d
 
 ### Optional OTLP over gRPC
 
-Use both files to serve gRPC and HTTP on the same HTTPS hostname. Run these commands from `deploy`.
+With the release and gRPC setting above, keep using `docker compose` without `-f`. Verify the exporter address with `docker compose exec -T ekg ekg otel --stack python --protocol grpc --source api`. Explicit file arguments replace `COMPOSE_FILE`.
+
+For a source build, use both files to serve gRPC and HTTP on the same HTTPS hostname. Run these commands from `deploy`.
 
 ```sh
 docker compose -f compose.yaml -f compose.grpc.yaml up --build --wait -d
@@ -40,7 +86,7 @@ docker compose -f compose.yaml -f compose.grpc.yaml exec -T ekg ekg doctor --jso
 docker compose -f compose.yaml -f compose.grpc.yaml exec -T ekg ekg otel --stack python --protocol grpc --source api
 ```
 
-Use the two `-f` arguments together for subsequent Compose operations. Caddy routes the trace, log and metric Export methods over HTTP/2 to an internal listener. Only Caddy publishes host ports. Export to `https://ekg.example.org` without a path, set `OTEL_EXPORTER_OTLP_PROTOCOL=grpc` and supply the ingest key through a secret manager. Use lowercase metadata names, for example `authorization=Bearer%20<ingest-key>,x-ekg-project=orbit`. The normal HTTP collector and browser endpoint remain available. Use the HTTP health check for readiness.
+For this source build, keep both `-f` arguments on subsequent Compose commands. Caddy routes the trace, log and metric Export methods over HTTP/2 to an internal listener. Only Caddy publishes host ports. Export to `https://ekg.example.org` without a path, set `OTEL_EXPORTER_OTLP_PROTOCOL=grpc` and supply the ingest key through a secret manager. Use lowercase metadata names, for example `authorization=Bearer%20<ingest-key>,x-ekg-project=orbit`. The normal HTTP collector and browser endpoint remain available. Use the HTTP health check for readiness.
 
 For standalone deployments, `EKG_GRPC_PORT=4317` enables cleartext HTTP/2 on the same bind address as HTTP. The default is loopback. For remote clients keep this port private behind a trusted TLS proxy with gRPC support and set `EKG_GRPC_ORIGIN=https://ekg.example.org` before starting ekg. Never expose the cleartext port to the public internet. The listener accepts unary OTLP exports with `identity` or `gzip` compression up to 4 MiB decoded (`deflate` and `zstd` are supported on OTLP/HTTP only). Leave `EKG_GRPC_PORT` unset to disable gRPC.
 
@@ -68,7 +114,7 @@ Register each exact website origin with `ekg browser add` on the collector host.
 
 ## Local HTTPS rehearsal
 
-Use an isolated Compose project on loopback. These settings keep the listener local and ask Caddy to use its local certificate authority.
+Use an isolated Compose project on loopback. These settings keep the listener local and ask Caddy to use its local certificate authority. Choose your `COMPOSE_FILE` in `deploy/.env` first.
 
 ```sh
 cd deploy
