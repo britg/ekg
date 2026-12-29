@@ -1,0 +1,325 @@
+namespace ekg
+
+priv fn plan_group_reschedule(
+    tx: sql.Tx,
+    cfg: Settings,
+    project: str,
+    input: GroupRescheduleInput,
+    t: i64,
+    issued: i64,
+) -> GroupReschedulePlan needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    if t < 1 || t > MAX_TIME || issued < 1 || issued > t {
+        fail Invalid { reason: "Invalid timestamp." }
+    }
+    let (posts, selection_notes) = select_group_posts(tx, project, input)?
+    let batch_ids: Vec<i64> = []
+    for p in posts { batch_ids.push(p.id) }
+
+    let conflicts: Vec<RescheduleConflict> = []
+    let top_warnings: Vec<str> = []
+    for note in selection_notes { top_warnings.push(note.clone()) }
+    if cfg.jobs_paused {
+        top_warnings.push("Background publishing is paused globally. Rescheduled posts wait until jobs resume.")
+    }
+
+    let paused_accounts: Vec<str> = []
+    let seen_threads: Vec<i64> = []
+    let candidates: Vec<GroupRescheduleCandidate> = []
+    let slot_accounts: Vec<str> = []
+    let slot_taken: Vec<std.Set<i64>> = []
+    let any_time_changed = false
+
+    for p in posts {
+        let id = p.id
+        let dedupe = tx.scalar<str>(sql"SELECT coalesce(dedupe,'') FROM posts WHERE project=$project AND id=$id")?
+        let media = post_copy(p)?.media
+        let item_warnings: Vec<str> = []
+        let item_ready = true
+
+        let linked_thread = tx.scalar_opt<i64>(sql"""
+            SELECT x.thread_id FROM thread_parts x JOIN post_threads t ON x.thread_id=t.id
+            WHERE x.post_id=$id AND t.project=$project
+            """)?
+        let thread_id = linked_thread ?? media.thread_id
+        let thread_opt: Option<ThreadInfo> = .None
+        let thread_parts_remaining: i64 = 0
+        let thread_revision: i64 = 0
+
+        if thread_id > 0 {
+            let (t_opt, rem, rev) = validate_group_thread_item(
+                tx, cfg, project, p, media, thread_id,
+                mut seen_threads, mut conflicts, mut item_warnings, mut item_ready,
+            )?
+            thread_opt = t_opt
+            thread_parts_remaining = rem
+            thread_revision = rev
+        } else {
+            validate_group_standalone_item(
+                tx, project, p, dedupe, media,
+                mut conflicts, mut item_warnings, mut item_ready,
+            )?
+        }
+
+        let (new_due_ms, item_tz, has_new_time) = compute_group_item_time(
+            tx, project, p, input, batch_ids, t,
+            mut slot_accounts, mut slot_taken, mut conflicts, mut item_warnings, mut item_ready,
+        )?
+
+        if has_new_time && new_due_ms != p.due_ms { any_time_changed = true }
+
+        if has_new_time && (new_due_ms <= t || new_due_ms > MAX_TIME) {
+            add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "past_time", true, 0,
+                "New schedule time ${stamp(new_due_ms)} must be in the future and within supported bounds.")
+        }
+
+        let pause = queue_pause_in(tx, project, p.target)?
+        let queue_paused = pause.is_some()
+        let pause_reason = if pause is .Some(qp) { qp.reason.clone() } else { "" }
+        let paused_since_ms = if pause is .Some(qp) { qp.paused_ms } else { 0 }
+        if queue_paused {
+            if !paused_accounts.contains(p.target) { paused_accounts.push(p.target.clone()) }
+            let detail = if pause_reason.is_empty() {
+                "Queue paused for ${p.target}. Delivery waits for an approved resume."
+            } else {
+                "Queue paused for ${p.target} ($pause_reason). Delivery waits for an approved resume."
+            }
+            item_warnings.push(detail)
+        } else if !cfg.jobs_paused && p.state == "queued" && p.due_ms - t < MINUTE {
+            item_warnings.push("Post #$id is due within 60 seconds and may be claimed before confirmation.")
+        }
+
+        let zone = load_zone(item_tz)?
+        if has_new_time && new_due_ms > 0 && new_due_ms <= MAX_TIME && p.due_ms > 0 && p.due_ms <= MAX_TIME {
+            let old_off = offset_at(zone, p.due_ms / 1000)
+            let new_off = offset_at(zone, new_due_ms / 1000)
+            if old_off != new_off {
+                item_warnings.push("UTC offset in $item_tz changes from ${group_reschedule_utc_offset(old_off)} to ${group_reschedule_utc_offset(new_off)} (daylight saving transition).")
+            }
+        }
+
+        let acct = account(cfg, project, p.target)
+        validate_group_account_item(
+            tx, cfg, project, p, media, thread_id, new_due_ms, acct,
+            mut conflicts, mut item_warnings, mut item_ready,
+        )?
+
+        let item_revision = group_item_revision(p, dedupe, thread_id, thread_revision)
+        candidates.push(GroupRescheduleCandidate {
+            post: p.clone(), dedupe, media, account: acct, thread: thread_opt,
+            thread_parts_remaining, item_revision, delivery_key: post_key(p),
+            new_due_ms, timezone: item_tz, queue_paused, pause_reason, paused_since_ms,
+            warnings: item_warnings, ready: item_ready,
+        })
+    }
+
+    let has_blocking_before_conflicts = for cf in conflicts {
+        if cf.blocking { break true }
+    } else { false }
+    if !any_time_changed && !has_blocking_before_conflicts {
+        fail Invalid { reason: "Every selected post already has the requested schedule time. Choose a different time or shift." }
+    }
+
+    check_group_schedule_conflicts(tx, project, batch_ids, mut candidates, mut conflicts)?
+
+    let review_items: Vec<GroupRescheduleItem> = []
+    let all_ready = true
+    let blocking_conflicts: u64 = 0
+    for cf in conflicts {
+        if cf.blocking { blocking_conflicts += 1 }
+    }
+    if blocking_conflicts > 0 { all_ready = false }
+
+    let token_parts: Vec<str> = [
+        "group-reschedule-v1",
+        "$issued",
+        project.clone(),
+        group_reschedule_selector_label(input),
+        std.json.encode(input.post_ids),
+        std.json.encode(input.targets),
+        group_reschedule_mode_label(input),
+        "${input.target_due_ms}",
+        input.timezone.clone(),
+        if cfg.jobs_paused { "1" } else { "0" },
+    ]
+
+    for c in candidates {
+        if !c.ready { all_ready = false }
+        let zone = load_zone(c.timezone)?
+        let old_utc = stamp(c.post.due_ms)
+        let old_local = format_local_rfc3339(zone, c.post.due_ms)
+        let has_valid_new = c.new_due_ms > 0 && c.new_due_ms <= MAX_TIME
+        let new_utc = if has_valid_new { stamp(c.new_due_ms) } else { "" }
+        let new_local = if has_valid_new { format_local_rfc3339(zone, c.new_due_ms) } else { "" }
+        let delta_minutes = if has_valid_new { (c.new_due_ms - c.post.due_ms) / MINUTE } else { 0 }
+        let network = if c.account is .Some(a) { a.network.clone() } else { "unknown" }
+        let platform = if c.account is .Some(a) { post_platform(a) } else { "unknown" }
+        let actor = if c.account is .Some(a) { first(a.subject_handle, a.actor) } else { "" }
+        let binding = if c.account is .Some(a) { scheduled_edit_account_binding(cfg, a) } else { "" }
+        let t_id = if c.thread is .Some(tr) { tr.id } else { 0 }
+        let t_rev = if c.thread is .Some(tr) { tr.revision } else { 0 }
+        let excerpt = short(first(c.post.body.replace("\n", " ").trim(), "Media post"), 80)
+
+        token_parts.push(launch_tuple([
+            "${c.post.id}",
+            c.post.target.clone(),
+            network.clone(),
+            "${c.post.created_ms}",
+            c.post.state.clone(),
+            "${c.post.attempts}",
+            "${c.post.sent_ms}",
+            "${c.post.due_ms}",
+            "${c.post.next_ms}",
+            "${c.new_due_ms}",
+            c.timezone.clone(),
+            old_local.clone(),
+            new_local.clone(),
+            c.post.campaign.clone(),
+            c.dedupe.clone(),
+            c.delivery_key.clone(),
+            "${c.media.revision}",
+            c.item_revision.clone(),
+            "$t_id",
+            "${c.media.thread_position}",
+            "$t_rev",
+            if c.queue_paused { "1" } else { "0" },
+            c.pause_reason.clone(),
+            "${c.paused_since_ms}",
+            binding,
+        ]))
+
+        review_items.push(GroupRescheduleItem {
+            post_id: c.post.id,
+            target: c.post.target.clone(),
+            network,
+            platform,
+            actor,
+            state: c.post.state.clone(),
+            campaign: c.post.campaign.clone(),
+            excerpt,
+            revision: c.media.revision,
+            item_revision: c.item_revision.clone(),
+            delivery_key: c.delivery_key.clone(),
+            dedupe: c.dedupe.clone(),
+            thread_id: t_id,
+            thread_position: c.media.thread_position,
+            thread_parts_remaining: c.thread_parts_remaining,
+            thread_revision: t_rev,
+            old_due_ms: c.post.due_ms,
+            old_utc,
+            old_local,
+            new_due_ms: c.new_due_ms,
+            new_utc,
+            new_local,
+            timezone: c.timezone.clone(),
+            delta_minutes,
+            queue_paused: c.queue_paused,
+            pause_reason: c.pause_reason.clone(),
+            paused_since_ms: c.paused_since_ms,
+            ready: c.ready,
+            warnings: c.warnings.clone(),
+        })
+    }
+
+    token_parts.push(std.json.encode(conflicts))
+    let token = if all_ready { "$issued.${content_digest(launch_tuple(token_parts))}" } else { "" }
+    let expires_ms = if all_ready { issued + GROUP_RESCHEDULE_TTL_MS } else { 0 }
+    let expires_at = if expires_ms > 0 { stamp(expires_ms) } else { "" }
+    let display_timezone = if input.has_timezone { input.timezone.clone() } else { "per-account" }
+
+    let review = GroupRescheduleReview {
+        project: project.clone(),
+        selector: group_reschedule_selector_label(input),
+        mode: group_reschedule_mode_label(input),
+        display_timezone,
+        count: review_items.len(),
+        ready: all_ready,
+        jobs_paused: cfg.jobs_paused,
+        paused_accounts,
+        conflict_count: conflicts.len(),
+        blocking_conflicts,
+        conflicts,
+        warnings: top_warnings,
+        items: review_items,
+        review_token: token,
+        expires_ms,
+        expires_at,
+    }
+    GroupReschedulePlan { candidates, review }
+}
+
+priv fn preview_group_reschedule(cfg: Settings, project: str, v: std.json.Value, t: i64)
+    -> GroupRescheduleReview needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    let input = read_group_reschedule_input(project, v, false)?
+    sql.tx({ mut tx =>
+        plan_group_reschedule(tx, cfg, project, input, t, t)?.review
+    })?
+}
+
+priv fn apply_group_reschedule(cfg: Settings, project: str, v: std.json.Value, t: i64)
+    -> GroupRescheduleResult needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    let input = read_group_reschedule_input(project, v, true)?
+    if t < 1 || t > MAX_TIME { fail Invalid { reason: "Invalid timestamp." } }
+    let issued = group_reschedule_token_issued(input.review_token, t)?
+    sql.tx_write({ mut tx =>
+        let plan = plan_group_reschedule(tx, cfg, project, input, t, issued)?
+        if !plan.review.ready {
+            let reason = if !plan.review.conflicts.is_empty() {
+                "Group reschedule blocked: ${plan.review.conflicts[0].detail}"
+            } else {
+                "Group reschedule is blocked. Review conflicts and preview again."
+            }
+            fail Invalid { reason }
+        }
+        if plan.review.review_token != input.review_token {
+            fail Invalid { reason: "One or more queued posts, revisions, pauses, accounts or conflicts changed since preview. Run ekg_post_group_reschedule_preview again and approve the new review_token." }
+        }
+        if t > plan.review.expires_ms {
+            fail Invalid { reason: "Review expired before apply. Run ekg_post_group_reschedule_preview again." }
+        }
+
+        for i in 0..plan.candidates.len() {
+            let c = plan.candidates[i]
+            let p = c.post
+            let updated = tx.returning_opt<Post>(sql"""
+                UPDATE posts
+                SET due_ms=${c.new_due_ms}, next_ms=${c.new_due_ms}
+                WHERE project=$project AND id=${p.id}
+                  AND state='queued' AND attempts=0 AND sent_ms=0
+                  AND remote_id='' AND url=''
+                  AND due_ms=${p.due_ms} AND next_ms=${p.next_ms}
+                  AND body=${p.body} AND media=${p.media}
+                  AND target=${p.target} AND campaign=${p.campaign}
+                  AND coalesce(dedupe,'')=${c.dedupe}
+                RETURNING *
+                """)?
+            if updated.is_none() {
+                fail Invalid { reason: "Post #${p.id} changed concurrently before reschedule. Preview again." }
+            }
+            if c.thread is .Some(tr) {
+                let changed = tx.exec(sql"""
+                    UPDATE post_threads SET revision=revision+1
+                    WHERE project=$project AND id=${tr.id} AND revision=${tr.revision}
+                    """)?
+                if changed != 1 {
+                    fail Invalid { reason: "Thread #${tr.id} changed concurrently before reschedule. Preview again." }
+                }
+                plan.review.items[i].thread_revision = tr.revision + 1
+            }
+        }
+
+        GroupRescheduleResult {
+            project: plan.review.project,
+            selector: plan.review.selector,
+            mode: plan.review.mode,
+            display_timezone: plan.review.display_timezone,
+            applied_ms: t,
+            applied_at: stamp(t),
+            count: plan.review.count,
+            jobs_paused: plan.review.jobs_paused,
+            paused_accounts: plan.review.paused_accounts,
+            conflicts: plan.review.conflicts,
+            warnings: plan.review.warnings,
+            items: plan.review.items,
+        }
+    })?
+}

@@ -1080,6 +1080,12 @@ ekg issue detail --project shop --issue-key KEY
 - To pause notifications temporarily, preview and apply `--action snooze --hours 6`. Choose 1–720 hours. The default is 24. At expiry the issue returns to `open`. Repeating an identical active check or snooze preserves its start time. `--action reopen` cancels it.
 - The detail view shows the target, progress and transition history. A numeric `--id` can replace `--issue-key` while that occurrence is retained. Reading a result after a deadline requires no background job.
 
+## Follow a launch from your project report
+
+Run `ekg diagnose --project shop --goal checkout_complete` or `ekg digest --project shop --goal checkout_complete`. Open the local `launch` result and follow its `ekg_link_outcomes` call in `next`. The call keeps the project, launch, post, goal and exact reporting window. In **Project digests**, choose **Inspect visits and errors**.
+
+ekg compares up to 25 recent launch deliveries. It highlights the post with the most tagged sessions that saw an error and had no observed goal. Ties favor more visits, then more sessions with a goal, more measured clicks and finally newer deliveries. A post needs a delivery, tagged activity or recorded clicks in the period to qualify. Check the destination snippet and the goal event before concluding that an error prevented a sale. The outgoing digest includes aggregate counts for the highlighted post. Its identity and follow-up stay local.
+
 ## Read or schedule a project digest
 
 Open **Project digests**, ask your agent to “summarize this week in ekg”, or run `ekg digest --project orbit`. This local preview works without a destination. Read the change in sessions, page views, goal completions, service errors, p95, uptime, AI costs, posts, tagged visits, conversations and audience counts. The last lines flag today's open incidents, delivery problems and setup warnings.

@@ -1,0 +1,189 @@
+namespace ekg
+
+// Official Meta Instagram Graph API account insights adapter for online_followers.
+// Verified against Meta Instagram Platform IGUser Insights docs:
+// - Endpoint: GET /{ig-user-id}/insights?metric=online_followers&period=lifetime&since={unix}&until={unix}
+// - Hosts: https://graph.facebook.com/{version} (Facebook Login) or https://graph.instagram.com/{version} (Instagram Login)
+// - Permissions: instagram_manage_insights or instagram_business_manage_insights
+// - Reporting timezone: America/Los_Angeles (US Pacific Time); end_time marks midnight Pacific in UTC
+// - Limits: Business/Creator accounts with >=100 followers; rolling window of last 30 days; up to 48h lag
+
+priv fn instagram_online_followers_request(a: Account, since_s: i64, until_s: i64) -> Outgoing fails { Invalid } {
+    if !audience_activity_supported(a) {
+        fail Invalid { reason: audience_unavailable_reason(a) }
+    }
+    let address = "${graph_root(a)}/${url(a.actor)}/insights?metric=online_followers&period=lifetime&since=$since_s&until=$until_s"
+    if !allowed_address(address) {
+        fail Invalid { reason: "Invalid Instagram insights endpoint." }
+    }
+    Outgoing { address, headers: bearer(a.secret), timeout_ms: 12000 }
+}
+
+priv fn decode_instagram_online_followers(
+    project: str,
+    a: Account,
+    res: Reply,
+    since_s: i64,
+    until_s: i64,
+    requested_days: i64,
+    t: i64,
+    ttl_ms: i64,
+) -> Option<AudienceSnapshot> needs { std.sys.Fs } fails { Invalid } {
+    if !accepted(res) || res.invalid_text || res.body.len() > 524288 { return .None }
+    let data = response_data(res)
+    if !data.is_object() { return .None }
+    let rows = field(data, "data")
+    if !rows.is_array() { return .None }
+
+    let pacific = load_zone(PACIFIC)?
+    let req_start_day = wall_day(wall_time(pacific, since_s * 1000))
+    let req_end_day = wall_day(wall_time(pacific, std.num.max<i64>(since_s * 1000, until_s * 1000 - 1000)))
+    let req_start_date = short(stamp(req_start_day * DAY), 10)
+    let req_end_date = short(stamp(req_end_day * DAY), 10)
+
+    let days: Vec<AudienceDay> = []
+    for metric_row in items(rows) {
+        if !metric_row.is_object() { continue }
+        if get(metric_row, "name") != "online_followers" { continue }
+        let period = first(get(metric_row, "period"), "lifetime")
+        if period != "lifetime" { continue }
+        for entry in items(field(metric_row, "values")) {
+            if !entry.is_object() { continue }
+            let end_ms = provider_time(get(entry, "end_time"))
+            if end_ms <= 0 || end_ms < t - 60 * DAY || end_ms > t + 2 * DAY { continue }
+            let val = field(entry, "value")
+            let .Object { keys, values } = val else { continue }
+            let hours: Vec<AudienceDayHour> = []
+            for i in 0..keys.len() {
+                let raw_h = keys[i].trim()
+                if !digits(raw_h) || raw_h.len() > 2 { continue }
+                let h = std.num.parse_i64(raw_h) ?? -1
+                if h < 0 || h > 23 { continue }
+                let count = values[i].as_i64() ?? -1
+                if count < 0 || count > 1_000_000_000 { continue }
+                let seen = for existing in hours { if existing.hour == h.to_u8() { break true } } else { false }
+                if !seen { hours.push(AudienceDayHour { hour: h.to_u8(), count }) }
+            }
+            if hours.is_empty() { continue }
+            hours.sort_by { x, y => x.hour.cmp(y.hour) }
+            let day_num = wall_day(wall_time(pacific, end_ms - 1000))
+            let date = short(stamp(day_num * DAY), 10)
+            let replaced = for saved in mut days {
+                if saved.day_num == day_num {
+                    if end_ms >= saved.end_ms {
+                        saved.end_ms = end_ms
+                        saved.hours = hours.clone()
+                    }
+                    break true
+                }
+            } else { false }
+            if !replaced && days.len() < 35 {
+                days.push(AudienceDay { date, day_num, end_ms, hours })
+            }
+        }
+    }
+    days.sort_by { x, y => x.day_num.cmp(y.day_num) }
+
+    let note = if days.is_empty() {
+        "Instagram returned no online_followers data. Accounts need at least 100 followers and recent activity; data can lag up to 48 hours."
+    } else { "" }
+    let cooldown = if days.is_empty() { 15 * MINUTE } else { 6 * HOUR }
+    .Some(AudienceSnapshot {
+        project: project.clone(),
+        account: a.id.clone(),
+        network: a.network.clone(),
+        actor: a.actor.clone(),
+        provider_metric: "online_followers",
+        reporting_timezone: PACIFIC.clone(),
+        requested_days,
+        requested_start_date: req_start_date,
+        requested_end_date: req_end_date,
+        checked_ms: t,
+        expires_ms: t + ttl_ms,
+        refresh_after_ms: t + cooldown,
+        status: res.status,
+        note,
+        days,
+    })
+}
+
+priv fn refresh_audience_activity(cfg: Settings, project: str, v: std.json.Value, t: i64) -> AudienceActivity
+    needs { sql.Db, std.sys.Fs, std.sys.Random, Transport } fails { sql.Error, Invalid } {
+    if cfg.demo { fail Invalid { reason: "Audience activity refresh is disabled in demo mode." } }
+    let account_id = get(v, "account")
+    let preview_tz = first(get(v, "timezone"), "UTC")
+    let _ = load_zone(preview_tz)?
+    let ready = connected(cfg, project)?
+    let a = account(ready, project, account_id) ?? fail Invalid { reason: "Choose a connected account from ekg_accounts_list." }
+    if !audience_activity_supported(a) {
+        fail Invalid { reason: audience_unavailable_reason(a) }
+    }
+    if a.secret.is_empty() || a.expired {
+        fail Invalid { reason: reconnect_hint(a) }
+    }
+    let raw_days = integer(v, "window_days", AUDIENCE_DEFAULT_DAYS)
+    if raw_days < 1 || raw_days > AUDIENCE_MAX_DAYS {
+        fail Invalid { reason: "Choose window_days between 1 and 29 (Instagram online_followers covers at most the last 30 days)." }
+    }
+
+    if load_audience_snapshot(project, a, t, cfg.retention)? is .Some(saved) && saved.refresh_after_ms > t && saved.requested_days == raw_days {
+        return project_audience_snapshot(project, a, saved, preview_tz, t, true)?
+    }
+
+    let claim = token() ?? fail Invalid { reason: "Cannot reserve an audience activity refresh." }
+    claim_audience_read(project, a, t, claim)?
+
+    let fresh_opt = account(connected(cfg, project)?, project, a.id)
+    let .Some(fresh) = fresh_opt else {
+        let _ = finish_audience_read(project, a, claim, 0, .None)?
+        fail Invalid { reason: "The account is no longer available. Check ekg_accounts_list." }
+    }
+    if !std.crypto.ct_eq(audience_binding(project, fresh), audience_binding(project, a)) || fresh.expired || fresh.secret.is_empty() {
+        let _ = finish_audience_read(project, a, claim, 0, .None)?
+        fail Invalid { reason: "The account configuration or credential changed. Retry after checking the profile." }
+    }
+
+    let until_s = t / 1000
+    let since_s = until_s - raw_days * 86400
+    let reply = read_authorized(cfg, project, fresh, t) { authorized =>
+        let req = instagram_online_followers_request(authorized, since_s, until_s)?
+        let res = Transport.send(req)
+        res.status = instagram_read_status(res)
+        res
+    }?
+
+    let ttl = std.num.min<i64>(7, cfg.retention) * DAY
+    let decoded = decode_instagram_online_followers(project, fresh, reply, since_s, until_s, raw_days, t, ttl)?
+    let wait_s = if decoded.is_some() {
+        0
+    } else if reply.status == 429 {
+        std.num.clamp<i64>(reply.retry_after, 300, 86400)
+    } else if reply.status == 403 {
+        std.num.clamp<i64>(reply.retry_after, 600, 86400)
+    } else {
+        std.num.clamp<i64>(reply.retry_after, 30, 86400)
+    }
+    let until_ms = t + wait_s * 1000
+    let valid = finish_audience_read(project, fresh, claim, until_ms, decoded, reply.status)?
+    if reply.status == 401 {
+        fail Invalid { reason: "Instagram rejected the credential (HTTP 401). ${reconnect_hint(fresh)}" }
+    }
+    if !valid {
+        fail Invalid { reason: "This audience activity read is no longer current and was discarded." }
+    }
+    if decoded is .Some(snap) {
+        return project_audience_snapshot(project, fresh, snap, preview_tz, t, false)?
+    }
+    let detail = if reply.status == 429 {
+        "Instagram rate limited insight requests."
+    } else if reply.status == 403 {
+        "Instagram denied online_followers insights. Verify Business or Creator account type and insights permission."
+    } else if reply.status == 400 && facebook_oauth_parse_error(reply) is .Some(err) && err.code == 100 {
+        "Instagram rejected the online_followers query. Verify the account is a Business or Creator profile with at least 100 followers."
+    } else if accepted(reply) {
+        "Instagram returned an unexpected online_followers payload."
+    } else {
+        "Instagram could not return online_followers insights."
+    }
+    fail Invalid { reason: "Instagram audience activity (HTTP ${reply.status}). $detail Retry after ${stamp(until_ms)}." }
+}
