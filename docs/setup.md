@@ -86,6 +86,8 @@ For the next step, inspect `steps` (`collector`, `profile`, `trace`, `website`, 
 
 `pulse`, `observe` and reader connections show launch summaries only after a delivery. They omit draft bodies, pre-launch readiness checks (`ekg_launch_readiness`), review tokens, reserved links and inbox conversations.
 
+Readers can check delivery states and timing with `ekg_posts_list`, `ekg_thread_get` and `ekg_post_receipts` in profiles that offer them. Those results leave out drafts, copy, attachments and provider notes. Readers may preview new text they supply and get timing suggestions based on past results. Suggestions ignore private bookings. Signal search, facets, rule previews and campaign summaries exclude unpublished delivery attempts for readers. Use an owner connection to preview a `failed_posts` rule or inspect its dashboard value. A thread appears under an account filter only after a part has been sent. Feed health marks queue details as omitted for readers. Use an owner connection to check availability, read pause reasons, inspect saved copy, import calendars, review changes or obtain a publishing approval token.
+
 Reader sessions on `pulse`, `observe`, `social` and `all` also expose `ekg_incident_report` and the `incident` prompt (with optional `id` and `minutes`). Copy the prompt from `/alerts?project=shop&id=ID` to follow the same time window into traces and read-only checks.
 
 To check access after an unknown-tool error, ask `ekg_find_tool` for the exact name, such as `{"q":"ekg_launch_get"}`. It gives the required profile or role without running the tool.
