@@ -1,0 +1,262 @@
+namespace ekg
+
+// Erasure keeps enough metadata to verify a delivery without recreating the reply.
+priv fn erased_reply_receipt(media: Attachments) -> bool {
+    media.parent_required && media.inbox_id == 0 && !media.inbox_platform.is_empty()
+}
+
+priv fn inbox_purge_minimized_attachments(row: InboxPurgeReplyPostRow, fallback_network: str) -> Attachments {
+    let old = std.json.decode<Attachments>(row.media) ?? Attachments {}
+    let net = first(old.inbox_network, fallback_network)
+    let plat = first(old.inbox_platform, first(net, "inbox"))
+    Attachments {
+        parent_required: true,
+        inbox_id: 0,
+        reply_to: "",
+        inbox_root: "",
+        inbox_network: net,
+        inbox_platform: plat,
+        revision: old.revision,
+    }
+}
+
+priv fn inbox_purge_minimized_note(row: InboxPurgeReplyPostRow) -> str {
+    if row.note.is_empty() || row.note.starts_with("Suggested by keyword rule") {
+        return "Conversation erased. Delivery receipt retained."
+    }
+    row.note.clone()
+}
+
+priv fn inbox_purge_apply_tx(
+    mut tx: sql.Tx,
+    cfg: Settings,
+    project: str,
+    account_id: str,
+    supplied: str,
+    issued: i64,
+    t: i64,
+) -> InboxPurgeResult needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    let token_hash = content_digest(supplied)
+    let snap = inbox_purge_snapshot_in_tx(tx, cfg, project, account_id, t)?
+    if !snap.known {
+        fail Invalid { reason: "No disconnected account or imported conversation data found for '$account_id' in project '$project'." }
+    }
+
+    // Idempotent replay of an already-applied confirmation token when the
+    // account remains disconnected, unblocked and clean.
+    let prior = tx.query_opt<InboxPurgeRunRow>(sql"""
+        SELECT completed_ms, summary_json FROM inbox_purge_runs
+        WHERE project=$project AND account=$account_id AND token_hash=$token_hash
+        """)?
+    if prior is .Some(run) {
+        if !snap.connected && !snap.blocked && snap.already_clean {
+            let rec = std.json.decode<InboxPurgeRunRecord>(run.summary_json) ?? InboxPurgeRunRecord {
+                already_clean: true,
+                removed: InboxPurgeRemoveCounts {},
+                preserved: snap.preserved,
+                warnings: snap.warnings.clone(),
+            }
+            return InboxPurgeResult {
+                purged: true,
+                project: snap.project,
+                account: snap.account,
+                network: snap.network,
+                actor: snap.actor,
+                already_clean: true,
+                idempotent_replay: true,
+                credential_file_present: snap.credential_file_present,
+                completed_ms: run.completed_ms,
+                completed_at: if run.completed_ms > 0 { stamp(run.completed_ms) } else { "" },
+                removed: rec.removed,
+                preserved: snap.preserved,
+                warnings: snap.warnings,
+                note: "Cleanup for this exact confirmation was already completed. No further changes were made.",
+            }
+        }
+        fail Invalid { reason: "Account or conversation state changed after this review_token was applied. Run inbox_purge_preview again." }
+    }
+
+    if snap.blocked {
+        fail Invalid { reason: "Cannot purge imported conversation content: ${std.text.join(snap.blockers, " ")}" }
+    }
+
+    let expected = inbox_purge_review_token(issued, cfg, snap)
+    if expected.is_empty() || !std.crypto.ct_eq(supplied, expected) {
+        fail Invalid { reason: "Preview is stale or account state changed. Run inbox_purge_preview again before confirming." }
+    }
+
+    let removed = snap.remove.clone()
+    if !snap.already_clean {
+        // 1. Delete staged suggestions before deleting linked unsent draft posts
+        //    (inbox_reply_suggestions.post_id references posts.id without CASCADE).
+        let _ = tx.exec(sql"""
+            DELETE FROM inbox_reply_suggestions WHERE project=$project AND account=$account_id
+            """)?
+
+        // 2. Delete unsent suggested and manual inbox reply drafts only.
+        if !snap.delete_post_ids.is_empty() {
+            let _ = tx.exec(sql"""
+                DELETE FROM posts
+                WHERE project=$project AND target=$account_id
+                  AND id IN ${sql.list<i64>(snap.delete_post_ids)}
+                  AND state IN ('draft','cancelled','failed') AND attempts=0
+                """)?
+        }
+
+        // 3. Minimize preserved sent/ambiguous/attempted inbox reply receipts so
+        //    minimal delivery and duplicate-prevention state remains without
+        //    third-party comment IDs, author DIDs or reply body text.
+        for row in snap.minimize_posts {
+            let clean_media = std.json.encode(inbox_purge_minimized_attachments(row, snap.network))
+            let clean_note = inbox_purge_minimized_note(row)
+            let _ = tx.exec(sql"""
+                UPDATE posts SET body='', media=$clean_media, note=$clean_note,
+                    state=CASE WHEN state='draft' THEN 'cancelled' ELSE state END
+                WHERE project=$project AND target=$account_id AND id=${row.id}
+                """)?
+        }
+        if !snap.preserved_post_ids.is_empty() && removed.live_change_payloads_minimized > 0 {
+            let _ = tx.exec(sql"""
+                UPDATE live_changes SET before_json='{}', after_json='{}'
+                WHERE project=$project AND post_id IN ${sql.list<i64>(snap.preserved_post_ids)}
+                  AND state NOT IN ('pending','sending')
+                  AND (before_json<>'{}' OR after_json<>'{}')
+                """)?
+        }
+
+        // 4. Erase backfill markers, author identifiers, salts, sync state, feeds
+        //    and all imported inbox items (including expired tombstones).
+        let _ = tx.exec(sql"""
+            DELETE FROM inbox_backfill_seen
+            WHERE inbox_id IN (SELECT id FROM inbox_items WHERE project=$project AND account=$account_id)
+               OR feed_id IN (SELECT id FROM inbox_feeds WHERE project=$project AND account=$account_id)
+            """)?
+        let _ = tx.exec(sql"""
+            DELETE FROM inbox_item_authors WHERE project=$project AND account=$account_id
+            """)?
+        let _ = tx.exec(sql"""
+            DELETE FROM inbox_author_salts WHERE project=$project AND account=$account_id
+            """)?
+        let _ = tx.exec(sql"""
+            DELETE FROM inbox_sync_state WHERE project=$project AND account=$account_id
+            """)?
+        let _ = tx.exec(sql"""
+            DELETE FROM inbox_feeds WHERE project=$project AND account=$account_id
+            """)?
+        let _ = tx.exec(sql"""
+            DELETE FROM inbox_items WHERE project=$project AND account=$account_id
+            """)?
+
+        // 5. Pause any still-active keyword reply rules and clear stale bindings
+        //    so a future reconnect requires explicit owner verification and resume.
+        pause_inbox_rules_for_account(tx, project, account_id, "Imported conversation data purged", t)?
+        let _ = tx.exec(sql"""
+            UPDATE inbox_reply_rules SET binding='', updated_ms=$t
+            WHERE project=$project AND account=$account_id AND state<>'removed' AND binding<>''
+            """)?
+
+        // 6. Erase derived conversation signals (strictly scoped by inbox_id so
+        //    unrelated telemetry sharing a source name is never touched) and
+        //    inbox alert notices.
+        let sig_where = inbox_purge_conversation_signals_where(project, account_id)
+        let _ = tx.exec(sql"DELETE FROM signals WHERE $sig_where")?
+        let _ = tx.exec(sql"""
+            DELETE FROM social_notices WHERE project=$project AND topic='inbox' AND subject=$account_id
+            """)?
+
+        // 7. Pause conversation-only alert rules scoped to this account and
+        //    clear their derived check history and state.
+        let conv_rules = inbox_purge_conversation_rules_ids(project, account_id)
+        let matching_rules = tx.query_as<Rule>(sql"${rules_query()} WHERE r.id IN ($conv_rules)")?
+        for rule in matching_rules {
+            let _ = tx.exec(sql"UPDATE rules SET active=0, next_ms=0 WHERE id=${rule.id}")?
+            let _ = tx.exec(sql"DELETE FROM rule_checks WHERE rule_id=${rule.id}")?
+            let _ = tx.exec(sql"DELETE FROM rule_state WHERE rule_id=${rule.id}")?
+            if rule.active != 0 {
+                transition(tx, project, "Rule · ${rule.name}", "", false, t, false)?
+            }
+        }
+
+        // 8. Clear cached pending digest payloads in this project so digests
+        //    recompute without the purged conversation counts.
+        if removed.pending_digest_payloads_cleared > 0 {
+            let _ = tx.exec(sql"""
+                UPDATE digest_notices SET payload=''
+                WHERE project=$project AND payload<>'' AND state='pending'
+                """)?
+        }
+    }
+
+    let record = InboxPurgeRunRecord {
+        already_clean: snap.already_clean,
+        removed: removed.clone(),
+        preserved: snap.preserved,
+        warnings: snap.warnings.clone(),
+    }
+    let summary_json = std.json.encode(record)
+    let _ = tx.exec(sql"""
+        INSERT OR REPLACE INTO inbox_purge_runs(project, account, token_hash, completed_ms, summary_json)
+        VALUES($project, $account_id, $token_hash, $t, $summary_json)
+        """)?
+
+    let note = if snap.already_clean {
+        "No imported conversation content or unsent reply drafts remained for this disconnected account. Minimal preserved receipts and unrelated data were left untouched."
+    } else {
+        "Erased imported conversation content, author identifiers, sync cursors, conversation signals, staged suggestions and unsent reply drafts for this disconnected account. Unrelated data and minimal delivery receipts were preserved."
+    }
+    InboxPurgeResult {
+        purged: true,
+        project: snap.project,
+        account: snap.account,
+        network: snap.network,
+        actor: snap.actor,
+        already_clean: snap.already_clean,
+        idempotent_replay: false,
+        credential_file_present: snap.credential_file_present,
+        completed_ms: t,
+        completed_at: stamp(t),
+        removed,
+        preserved: snap.preserved,
+        warnings: snap.warnings,
+        note,
+    }
+}
+
+priv fn inbox_purge_execute(
+    cfg: Settings,
+    project: str,
+    v: std.json.Value,
+    t: i64,
+    scope: ToolScope,
+) -> InboxPurgeResult needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    if scope.read_only {
+        fail Invalid { reason: "Erasing disconnected inbox conversation content requires owner access." }
+    }
+    if cfg.demo {
+        fail Invalid { reason: "Disconnecting and purging live accounts is disabled in the demo." }
+    }
+    if !(field(v, "confirm").as_bool() is .Some(true)) {
+        fail Invalid { reason: "Preview the cleanup with inbox_purge_preview and set confirm=true after approval." }
+    }
+    let account_id = get(v, "account").trim()
+    if !slug(account_id) {
+        fail Invalid { reason: "Choose an account slug in this project." }
+    }
+    let supplied = get(v, "review_token").trim()
+    let issued = inbox_purge_token_issued(supplied, t)?
+
+    if !cfg.home.is_empty() {
+        ensure_secret_dir(cfg.home)?
+        return std.sys.Fs.with_lock(credential_lock(cfg.home, account_id), .Exclusive) {
+            sql.tx_write({ mut tx =>
+                inbox_purge_apply_tx(mut tx, cfg, project, account_id, supplied, issued, t)?
+            })?
+        } catch {
+            std.sys.IoError { .. } => fail Invalid { reason: "Could not lock account state for cleanup. Try again after any local credential change finishes." }
+            e => fail e
+        }
+    }
+    sql.tx_write({ mut tx =>
+        inbox_purge_apply_tx(mut tx, cfg, project, account_id, supplied, issued, t)?
+    })?
+}
