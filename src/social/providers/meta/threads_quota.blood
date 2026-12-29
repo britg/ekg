@@ -84,8 +84,21 @@ priv struct ThreadsQuotaAssessment {
 
 priv struct ThreadsPendingCount {
     account: str,
+    aliases: Vec<str> = [],
     queued_posts: i64 = 0,
     queued_replies: i64 = 0,
+}
+
+priv fn threads_credential_expired(a: Account, t: i64) -> bool {
+    if a.expired { return true }
+    let end = grant_deadline(a)
+    end > 0 && end <= t
+}
+
+priv fn threads_quota_delivery_context(delivery: str, due_ms: i64, t: i64) -> str {
+    if delivery == "time" || delivery == "slots" { return delivery.clone() }
+    if due_ms > t { return "time" }
+    "now"
 }
 
 priv fn threads_quota_binding(project: str, a: Account) -> str {
@@ -421,7 +434,7 @@ priv fn save_threads_quota(cfg: Settings, project: str, a: Account, q: ThreadsQu
     let expected_binding = threads_quota_binding(project, a)
     let fresh_opt = account(connected(cfg, project)?, project, a.id)
     let .Some(fresh) = fresh_opt else { return false }
-    if fresh.network != "threads" || fresh.expired || fresh.secret.is_empty() { return false }
+    if fresh.network != "threads" || fresh.secret.is_empty() || threads_credential_expired(fresh, t) { return false }
     if !std.crypto.ct_eq(threads_quota_binding(project, fresh), expected_binding) { return false }
     let encoded = std.json.encode(q)
     sql.tx_write({ mut tx =>
@@ -437,12 +450,12 @@ priv fn save_threads_quota(cfg: Settings, project: str, a: Account, q: ThreadsQu
     true
 }
 
-priv fn threads_quota_precheck(a: Account) -> Option<ThreadsQuota> {
+priv fn threads_quota_precheck(a: Account, t: i64) -> Option<ThreadsQuota> {
     if a.secret.is_empty() {
         return .Some(threads_quota_unavailable(a, .None, 0, "missing_credential",
             "Missing credential for ${a.id}. Add a Threads credential before checking publishing quota."))
     }
-    if a.expired {
+    if threads_credential_expired(a, t) {
         return .Some(threads_quota_unavailable(a, .None, 401, "expired_credential", reconnect_hint(a)))
     }
     if a.read_only {
@@ -473,7 +486,7 @@ priv fn threads_quota_precheck(a: Account) -> Option<ThreadsQuota> {
 priv fn threads_quota_read_in(tx: sql.Tx, cfg: Settings, project: str, a: Account, t: i64) -> Option<ThreadsQuota>
     needs { sql.Db } fails { sql.Error } {
     if a.network != "threads" || cfg.demo { return .None }
-    if threads_quota_precheck(a) is .Some(pre) { return .Some(pre) }
+    if threads_quota_precheck(a, t) is .Some(pre) { return .Some(pre) }
     let expected_owner = threads_expected_owner(a) ?? return .None
     let current_binding = threads_quota_binding(project, a)
     let row_opt = tx.query_opt<ThreadsQuotaRow>(sql"""
@@ -517,8 +530,8 @@ priv fn refresh_threads_quota(cfg: Settings, project: str, a: Account, t: i64) -
     needs { Transport, sql.Db, std.sys.Fs } fails { Invalid, sql.Error } {
     if cfg.demo { fail Invalid { reason: "Live quota checks are disabled in demo mode." } }
     if a.network != "threads" { fail Invalid { reason: "Select a connected Threads account." } }
-    if a.secret.is_empty() || a.expired {
-        fail Invalid { reason: if a.expired { reconnect_hint(a) } else { "Missing credential for ${a.id}. Add a Threads credential before checking publishing quota." } }
+    if a.secret.is_empty() || threads_credential_expired(a, t) {
+        fail Invalid { reason: if threads_credential_expired(a, t) { reconnect_hint(a) } else { "Missing credential for ${a.id}. Add a Threads credential before checking publishing quota." } }
     }
     if a.read_only {
         let q = threads_quota_unavailable(a, .Some(t), 403, "read_only",
@@ -526,7 +539,7 @@ priv fn refresh_threads_quota(cfg: Settings, project: str, a: Account, t: i64) -
         let _ = save_threads_quota(cfg, project, a, q, t)?
         return q
     }
-    if threads_expected_owner(a).is_none() {
+    let expected = threads_expected_owner(a) ?? {
         let subject = a.subject_id.trim()
         let configured = a.actor.trim()
         let kind = if !subject.is_empty() && !configured.is_empty() && subject != configured {
@@ -552,12 +565,44 @@ priv fn refresh_threads_quota(cfg: Settings, project: str, a: Account, t: i64) -
         return q
     }
 
-    let owner = threads_verify_owner(a, response_data(me)) catch {
-        Invalid { reason } => {
-            let q = threads_quota_unavailable(a, .Some(t), 403, "identity_mismatch", reason)
-            let _ = save_threads_quota(cfg, project, a, q, t)?
-            return q
+    if me.invalid_text || me.body.len() > 65536 {
+        let q = threads_quota_unavailable(a, .Some(t), me.status, "invalid_response",
+            "Threads returned an unreadable profile verification response. Retry shortly.")
+        let _ = save_threads_quota(cfg, project, a, q, t)?
+        return q
+    }
+    let me_data = response_data(me)
+    if !me_data.is_object() {
+        let q = threads_quota_unavailable(a, .Some(t), me.status, "invalid_response",
+            "Threads returned an unreadable profile verification response. Retry shortly.")
+        let _ = save_threads_quota(cfg, project, a, q, t)?
+        return q
+    }
+    if field(me_data, "error").is_object() {
+        let probe = Reply { status: 400, body: me.body.clone() }
+        probe.status = facebook_oauth_classify_status(probe)
+        if probe.status == 401 { deactivate_key(cfg, project, a, t)? }
+        let (kind, note) = threads_quota_api_error(a, probe, true)
+        let q = threads_quota_unavailable(a, .Some(t), probe.status, kind, note)
+        if probe.status != 401 { let _ = save_threads_quota(cfg, project, a, q, t)? }
+        return q
+    }
+    let owner = get(me_data, "id").trim()
+    if !digits(owner) || owner == "0" {
+        let q = threads_quota_unavailable(a, .Some(t), me.status, "invalid_response",
+            "Threads returned an unreadable profile verification response. Retry shortly.")
+        let _ = save_threads_quota(cfg, project, a, q, t)?
+        return q
+    }
+    if owner != expected {
+        let reason = if !a.subject_id.is_empty() {
+            "Connected Threads user does not match this account's verified identity. Reconnect the account."
+        } else {
+            "Connected Threads user does not match the configured numeric Threads user ID."
         }
+        let q = threads_quota_unavailable(a, .Some(t), 403, "identity_mismatch", reason)
+        let _ = save_threads_quota(cfg, project, a, q, t)?
+        return q
     }
 
     let reply_fallback = false
@@ -642,19 +687,66 @@ priv fn threads_pending_demand_in(tx: sql.Tx, project: str, a: Account) -> (i64,
     (queued_posts, queued_replies)
 }
 
-priv fn threads_pending_demand(cfg: Settings, project: str, a: Account) -> (i64, i64)
+priv fn threads_same_verified_owner_in(tx: sql.Tx, cfg: Settings, project: str, primary: Account, owner_id: str, candidate: Account, t: i64) -> bool
     needs { sql.Db } fails { sql.Error } {
-    if a.network != "threads" || cfg.demo { return (0, 0) }
-    sql.tx_with(.ReadOnly, { mut tx => threads_pending_demand_in(tx, project, a)? })?
+    if candidate.id == primary.id { return true }
+    if owner_id.is_empty() || !digits(owner_id) || owner_id == "0" { return false }
+    if primary.network != "threads" || candidate.network != "threads" { return false }
+    if !candidate.project.is_empty() && candidate.project != project { return false }
+    let p_origin = origin_of(graph_root(primary)) ?? ""
+    let c_origin = origin_of(graph_root(candidate)) ?? ""
+    if p_origin != c_origin { return false }
+    if threads_expected_owner(candidate) != .Some(owner_id.clone()) { return false }
+    if threads_quota_read_in(tx, cfg, project, candidate, t)? is .Some(oq) {
+        if oq.error_kind == "identity_mismatch" { return false }
+        if !oq.verified_owner.is_empty() && oq.verified_owner != owner_id { return false }
+    }
+    true
 }
 
-priv fn threads_demand_breakdown(planned: i64, queued: i64, unit: str) -> str {
+priv fn threads_owner_aliases_in(tx: sql.Tx, cfg: Settings, project: str, a: Account, owner_id: str, t: i64) -> Vec<Account>
+    needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Account> = []
+    let seen: Vec<str> = []
+    if a.network != "threads" { return out }
+    out.push(a.clone())
+    seen.push(a.id.clone())
+    if owner_id.is_empty() || !digits(owner_id) || owner_id == "0" { return out }
+    for oa in cfg.accounts {
+        if seen.contains(oa.id) { continue }
+        if threads_same_verified_owner_in(tx, cfg, project, a, owner_id, oa, t)? {
+            seen.push(oa.id.clone())
+            out.push(oa.clone())
+        }
+    }
+    out
+}
+
+priv fn threads_owner_pending_demand_in(tx: sql.Tx, cfg: Settings, project: str, a: Account, owner_id: str, t: i64) -> (i64, i64)
+    needs { sql.Db } fails { sql.Error } {
+    if a.network != "threads" || cfg.demo { return (0, 0) }
+    let aliases = threads_owner_aliases_in(tx, cfg, project, a, owner_id, t)?
+    let queued_posts: i64 = 0
+    let queued_replies: i64 = 0
+    for alias in aliases {
+        let (qp, qr) = threads_pending_demand_in(tx, project, alias)?
+        queued_posts += qp
+        queued_replies += qr
+    }
+    (queued_posts, queued_replies)
+}
+
+priv fn threads_counted(n: i64, singular: str, plural: str) -> str {
+    if n == 1 { "$n $singular" } else { "$n $plural" }
+}
+
+priv fn threads_demand_breakdown(planned: i64, queued: i64, singular: str, plural: str) -> str {
     if queued > 0 && planned > 0 {
-        "${counted(planned, unit)} planned + ${counted(queued, "pending")} already queued"
+        "${threads_counted(planned, singular, plural)} planned + ${counted(queued, "pending")} already queued"
     } else if queued > 0 {
-        "${counted(queued, "pending $unit")} already queued"
+        "${threads_counted(queued, "pending $singular", "pending $plural")} already queued"
     } else {
-        "${counted(planned, unit)} planned"
+        "${threads_counted(planned, singular, plural)} planned"
     }
 }
 
@@ -699,10 +791,16 @@ priv fn assess_threads_quota(q: ThreadsQuota, demand: ThreadsQuotaDemand, target
 
     let post_win = if !q.posts.window_label.is_empty() { ", ${q.posts.window_label} window" } else { "" }
     let reply_win = if !q.replies.window_label.is_empty() { ", ${q.replies.window_label} window" } else { "" }
-    let stall_phrase = if context == "now" || context == "preview" {
+    let immediate = context == "now" || context == "preview"
+    let stall_phrase = if immediate {
         "Immediate delivery may stall until capacity opens in the rolling window."
     } else {
         "Delivery may stall if provider capacity has not opened in the rolling window by send time."
+    }
+    let reply_stall_phrase = if immediate {
+        "Immediate replies may stall until capacity opens in the rolling window."
+    } else {
+        "Replies may stall if provider capacity has not opened in the rolling window by send time."
     }
 
     if total_posts > 0 || q.posts.status == "exhausted" {
@@ -718,8 +816,8 @@ priv fn assess_threads_quota(q: ThreadsQuota, demand: ThreadsQuotaDemand, target
                     out.insufficient = true
                     let u = q.posts.usage ?? 0
                     let lim = q.posts.total ?? 0
-                    let detail = threads_demand_breakdown(demand.planned_posts, demand.queued_posts, "post")
-                    out.warnings.push("$target · Threads post quota has $rem remaining ($u/$lim used$post_win)$checked_suffix, below ${counted(total_posts, "post")} needed ($detail). Later posts may stall; Threads does not return a reset time.")
+                    let detail = threads_demand_breakdown(demand.planned_posts, demand.queued_posts, "post", "posts")
+                    out.warnings.push("$target · Threads post quota has $rem remaining ($u/$lim used$post_win)$checked_suffix, below ${threads_counted(total_posts, "post", "posts")} needed ($detail). Later posts may stall; Threads does not return a reset time.")
                 }
             }
             "partial" | "unavailable" => {
@@ -738,15 +836,15 @@ priv fn assess_threads_quota(q: ThreadsQuota, demand: ThreadsQuotaDemand, target
                 out.exhausted = true
                 let u = q.replies.usage ?? 0
                 let lim = q.replies.total ?? 0
-                out.warnings.push("$target · Threads reply quota is exhausted ($u/$lim used, 0 remaining$reply_win)$checked_suffix. Replies may stall; Threads does not return a reset time.")
+                out.warnings.push("$target · Threads reply quota is exhausted ($u/$lim used, 0 remaining$reply_win)$checked_suffix. $reply_stall_phrase Threads does not return a reset time.")
             }
             "available" => {
                 if q.replies.remaining is .Some(rem) && total_replies > rem {
                     out.insufficient = true
                     let u = q.replies.usage ?? 0
                     let lim = q.replies.total ?? 0
-                    let detail = threads_demand_breakdown(demand.planned_replies, demand.queued_replies, "reply")
-                    out.warnings.push("$target · Threads reply quota has $rem remaining ($u/$lim used$reply_win)$checked_suffix, below ${counted(total_replies, "reply")} needed ($detail). Later replies may stall; Threads does not return a reset time.")
+                    let detail = threads_demand_breakdown(demand.planned_replies, demand.queued_replies, "reply", "replies")
+                    out.warnings.push("$target · Threads reply quota has $rem remaining ($u/$lim used$reply_win)$checked_suffix, below ${threads_counted(total_replies, "reply", "replies")} needed ($detail). Later replies may stall; Threads does not return a reset time.")
                 }
             }
             "partial" | "unavailable" => {
