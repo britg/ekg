@@ -1,12 +1,13 @@
 [ekg](../README.md) / [Guides](../README.md#find-a-workflow)
 
-# Import provider bills from a local statement
+# Import and attribute provider bills
 
-Preview and confirm an owner-only import of dated provider billing statements with exact money accounting, provenance tracking and strict separation from instrumented AI token estimates.
+Preview and confirm an owner-only import of dated provider billing statements, then review exact currency-grouped totals, provider, service and release changes, unallocated spend, coverage and cautious cost per measured goal across the CLI, read-only MCP and dashboard.
 
 - [Statement schema](#statement-schema)
 - [Small synthetic example](#small-synthetic-example)
 - [Preview, confirm and verify](#preview-confirm-and-verify)
+- [Attribute spending to services, releases and goals](#attribute-spending-to-services-releases-and-goals)
 - [Corrections, idempotency and provenance](#corrections-idempotency-and-provenance)
 
 ## Statement schema
@@ -98,8 +99,37 @@ Verify current approved cost lines and import provenance (available to both owne
 ```sh
 ekg costs list --project shop --limit 25 --read-only
 ekg costs list --project shop --currency USD --service api --read-only
+ekg costs list --project shop --unallocated-only --read-only
 ekg costs imports --project shop --limit 10 --read-only
 ```
+
+## Attribute spending to services, releases and goals
+
+Open **Performance → Costs** (`/costs?project=shop`) in the dashboard, run `ekg costs report`, or call the read-only `ekg_costs_report` MCP tool (available in the `pulse`, `observe` and `all` profiles with reader or owner access; use the `costs` MCP prompt for a guided read-only review).
+
+```sh
+# Compare the latest approved statement month with the preceding equal-length period
+ekg costs report --project shop --goal signup --read-only
+
+# Compare two explicit equal-length civil-date periods
+ekg costs report --project shop \
+  --from-date 2026-02-01 --to-date 2026-02-28 \
+  --compare-from-date 2026-01-01 \
+  --goal signup --read-only
+
+# Drill into one service, provider, release or currency
+ekg costs report --project shop --from-date 2026-02-01 --to-date 2026-02-28 --service api --read-only
+ekg costs report --project shop --from-date 2026-02-01 --to-date 2026-02-28 --currency EUR --read-only
+```
+
+How `ekg_costs_report` and `/costs` keep accounting honest:
+
+- **Current revision only, no double counting:** Every total reads only the latest approved revision of each `(project, provider, external_id)` line. Re-importing a corrected charge updates the line in place (incrementing `revision`) and reports `revised_line_count` alongside explicit `correction` rows without double-counting superseded revisions.
+- **Exact per-currency accounting:** Charges, fees, negative credits, corrections, net spend and period deltas use exact integer micros (`1,000,000` micros = 1 major unit) grouped strictly by ISO 4217 currency. Different currencies are never converted or summed together.
+- **Like-for-like disjoint periods:** Current and comparison periods always span the same number of civil days (`1–366`) and never overlap. When dates are omitted, ekg defaults to the latest approved statement month (capped at today UTC if in progress) compared against the immediately preceding equal-length period. Percentage deltas stay `null` when the prior period net is zero or negative.
+- **Explicit unallocated and unversioned spend:** Cost lines without a `service` appear in a dedicated `unallocated` section (by currency and provider) rather than being hidden or prorated. Lines without a `version` are counted separately as `unversioned` and excluded from `by_release`.
+- **Cautious cost per measured goal:** Cost per goal is computed per currency only when there are approved cost lines in that currency, non-negative net spend, and a positive measured goal denominator in the matching UTC civil-date window. It exposes the exact numerator, denominator, `denominator_kind` (such as `browser_goal_sessions`), goal coverage status, retention coverage and caveats (multi-currency, unallocated spend, filtered scope, low sample). When goal tracking is missing, paused, has no browser data, or observed page views with zero matching goal events, `measured_goals` and `cost_per_goal` stay `null` (`withheld`) instead of reporting a false zero or fabricated figure.
+- **Observed AI estimates kept distinct:** Instrumented OpenTelemetry `gen_ai` spend estimates appear in a separate `ai_estimates` section for the matching UTC windows and are never added to invoiced bills. No live billing API calls or billing credentials are ever used or stored.
 
 ## Corrections, idempotency and provenance
 
