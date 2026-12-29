@@ -6,16 +6,16 @@ Before a busy launch, [measure ingestion, report latency and disk usage together
 
 ## Docker from a release
 
-Use this path to run ekg on a small Linux host without compiling Blood. It requires Docker with BuildKit. The [release Dockerfile](release/Dockerfile) downloads the [0.16.0 archive](https://github.com/britg/ekg/releases/tag/v0.16.0) for Linux x86-64 or arm64 and checks its SHA-256 digest against the value pinned in this checkout. The image runs as user 10001. It needs a writable `/data` volume for credentials, SQLite and media.
+Use this path to run ekg on a small Linux host without compiling Blood. It requires Docker with BuildKit. The [release Dockerfile](release/Dockerfile) downloads the [0.17.0 archive](https://github.com/britg/ekg/releases/tag/v0.17.0) for Linux x86-64 or arm64 and checks its SHA-256 digest against the value pinned in this checkout. The image runs as user 10001. It needs a writable `/data` volume for credentials, SQLite and media.
 
 For a private first run, start in the repository root. Replace `orbit` with your project.
 
 ```sh
-docker build -t ekg:0.16.0 deploy/release
+docker build -t ekg:0.17.0 deploy/release
 docker volume create ekg-data
 docker run -d --name ekg --read-only --cap-drop ALL \
   --security-opt no-new-privileges --tmpfs /tmp:mode=1777,noexec,nosuid,size=64m \
-  -e EKG_PROJECT=orbit -p 127.0.0.1:7331:7331 -v ekg-data:/data ekg:0.16.0
+  -e EKG_PROJECT=orbit -p 127.0.0.1:7331:7331 -v ekg-data:/data ekg:0.17.0
 docker exec ekg ekg version
 docker exec ekg ekg doctor --json
 ```
@@ -33,7 +33,7 @@ Before replacing a standalone container, stop it and keep a private copy of its 
   mkdir -p "$HOME/ekg-backups"
   backup=$(mktemp "$HOME/ekg-backups/ekg-XXXXXXXX")
   docker stop ekg
-  docker run --rm --network none -v ekg-data:/data:ro --entrypoint tar ekg:0.16.0 -C /data -czf - . > "$backup"
+  docker run --rm --network none -v ekg-data:/data:ro --entrypoint tar ekg:0.17.0 -C /data -czf - . > "$backup"
   tar -tzf "$backup" >/dev/null
   printf 'Backed up to %s\n' "$backup"
 )

@@ -7,6 +7,7 @@ Compare observed visits, errors and goals with post engagement and audience insi
 To follow traffic from a post to a goal, [set up browser capture](web.md) before the [launch](publishing.md). Keep the same campaign name on the post and its links.
 
 - [Measure the launch](#measure-the-launch)
+- [Facebook Page post insights](#facebook-page-post-insights)
 - [Instagram media insights](#instagram-media-insights)
 - [Where did YouTube viewers come from?](#where-did-youtube-viewers-come-from)
 - [Follow a delivered link](#follow-a-delivered-link)
@@ -38,6 +39,24 @@ For individual posts, `--published-at` takes the original RFC 3339 timestamp or 
 `ekg post times` compares a single counter by local posting hour using your latest readings for up to 2,000 active posts from the last 180 days. It needs ten eligible posts, measured at least 24 hours after publication, with three or more posts in each of two different hours. It suggests up to three hours with an above-median result, and returns an explanation if none qualify. Check the number and age of the posts before acting. The dashboard can prefill a recurring slot for review.
 
 Post analytics show lifetime counts and movement between samples. Automatic tracking slows down as posts age and ends after 30 days. Manual refresh remains available. A project dashboard can combine up to twelve live widgets. Use `ekg dashboards templates` to choose a template or inspect all widget types. Save the current revision before changing the layout.
+
+## Facebook Page post insights
+
+Connect the verified Facebook Page with `pages_show_list`, `pages_read_engagement` and `read_insights` (requiring the Page `ANALYZE` or `MANAGE` task). For live non-role users, request `pages_show_list`, `pages_read_engagement` and `read_insights` in Meta App Review, register the exact HTTPS callback under **Facebook Login → Valid OAuth Redirect URIs**, and switch the app to live mode.
+
+```sh
+ekg post import --project shop --account updates --limit 20
+ekg post sync --project shop --id 42
+ekg post stats --project shop --account updates --read-only
+ekg post history --project shop --id 42 --metric views --range 7d
+ekg post history --project shop --id 42 --metric unique_viewers --range 7d
+```
+
+ekg verifies the Page token against `/me`, verifies post ownership against the configured numeric Page ID, and reads official lifetime [Page post insights](https://developers.facebook.com/docs/graph-api/reference/insights/) (`post_media_view` as `views` and `post_total_media_view_unique` as `unique_viewers`) for both imported historical posts and newly published posts.
+
+- **Distinct metrics and non-additive viewers**: `views` counts lifetime plays and displays (`post_media_view`) separately from reactions, comments, shares and plays on unrelated media. `unique_viewers` (`post_total_media_view_unique`) counts unique people per post and is never summed across posts.
+- **Basic engagement stays intact**: If `read_insights` is missing, declined, pending App Review, unsupported for a post, delayed or rate-limited, ekg still saves `reactions`, `comments` and `shares` and records the insight status and timestamp beside the post.
+- **Measured zero vs absent vs stale**: Check `insights.checked_ms`, `insights.reason`, `insights.available`, `insights.missing`, `insights.stale`, `insights.details` (with per-metric `state`, `value`, `observed_ms`, `stale` and `summable_across_posts`) and `insights.note` across CLI, MCP and dashboard views, including `--read-only`. Missing or unavailable values stay `null` (never zero), and previously observed values are explicitly marked `stale` with their original `observed_ms` timestamp if a later refresh cannot update them.
 
 ## Instagram media insights
 
