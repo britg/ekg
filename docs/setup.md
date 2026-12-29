@@ -140,7 +140,7 @@ ekg --collector https://ekg.example.com --token-file "$HOME/.config/ekg/owner.ke
 
 ## Try the demo
 
-[Explore Orbit in your browser](https://ekg-blood.vercel.app/demo). Follow a release through the publishing queue, [compare signups](https://ekg-blood.vercel.app/demo/impact), then open an [audience reply](https://ekg-blood.vercel.app/demo/inbox) and inspect a [nearby failed trace](https://ekg-blood.vercel.app/demo/trace). The public tour uses fixed sample data and is read-only.
+[Explore a fictional Uncommon Rares playtest in your browser](https://ekg-blood.vercel.app/demo). Follow a release through the publishing queue, [compare Steam referrals](https://ekg-blood.vercel.app/demo/impact), then open an [audience reply](https://ekg-blood.vercel.app/demo/inbox) and inspect a [nearby failed trace](https://ekg-blood.vercel.app/demo/trace). The public tour uses fixed sample data and is read-only.
 
 Run `ekg demo` before starting a collector, or use `EKG_PORT=7332 ekg demo` to run it alongside your collector. The demo binds to loopback and starts fresh in memory. Follow a launch from its release marker to an error group and trace, open a funnel for a campaign, compare return cohorts, or preview a post and save a draft. All deliveries are simulated.
 
