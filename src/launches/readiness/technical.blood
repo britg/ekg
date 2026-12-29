@@ -1,0 +1,481 @@
+namespace ekg
+
+priv fn readiness_issue_link(project: str, issue_key: str, w: Window, range: str) -> str {
+    let b = dashboard_link("issues", project)
+    link_range(mut b, range, "24h")
+    link_window(mut b, w)
+    link_hex(mut b, "issue_key", issue_key, 64)
+    link_finish(b).dashboard_path
+}
+
+priv fn readiness_monitor_link(project: str, monitor_id: i64) -> str {
+    let b = dashboard_link("alerts", project)
+    link_int(mut b, "monitor_id", monitor_id)
+    link_finish(b).dashboard_path
+}
+
+priv fn readiness_slo_link(project: str, slo_id: i64) -> str {
+    let b = dashboard_link("slos", project)
+    link_int(mut b, "id", slo_id)
+    link_finish(b).dashboard_path
+}
+
+// Classify an incident relative to the selected service scope:
+// "service" (directly matches source or unscoped query), "project_wide"
+// (unscoped global incident while filtering by source), or "other".
+priv fn readiness_incident_scope(row: ScopedIncidentRow, source: str, obj_names: std.Set<str>, hb_names: std.Set<str>) -> str {
+    if source.is_empty() { return "service" }
+    if row.scope_source == source || row.rule_source == source || row.monitor_name == source { return "service" }
+    if row.name == "Uptime · $source" { return "service" }
+    let slo_prefix = "SLO · "
+    if row.name.starts_with(slo_prefix) {
+        let obj_name = row.name[slo_prefix.len()..row.name.len()].clone()
+        return if obj_names.contains(obj_name) { "service" } else { "other" }
+    }
+    let hb_prefix = "Heartbeat · "
+    if row.name.starts_with(hb_prefix) {
+        let hb_name = row.name[hb_prefix.len()..row.name.len()].clone()
+        return if hb_names.contains(hb_name) { "service" } else { "other" }
+    }
+    if row.scope_source.is_empty() && row.rule_id == 0 && row.monitor_id == 0 {
+        return "project_wide"
+    }
+    "other"
+}
+
+priv fn stream_status_by_kind(streams: Vec<StreamHealth>, kind: str) -> str {
+    for st in streams {
+        if st.kind == kind { return st.status.clone() }
+    }
+    "none"
+}
+
+priv fn readiness_technical(cfg: Settings, project: str, w: Window, range: str, source: str, environment: str,
+    t: i64, snap: ReadinessSnapshot) -> (LaunchTechnicalHealth, Vec<str>, Vec<str>) {
+    let blockers: Vec<str> = []
+    let warnings: Vec<str> = []
+    let notes: Vec<str> = []
+    let ctx_notes: Vec<str> = []
+
+    let requests: i64 = 0
+    let failed_requests: i64 = 0
+    let error_signals: i64 = 0
+    let p95_ms: Option<f64> = .None
+    let last_signal_raw: i64 = 0
+    let scoped_last_signal_raw: i64 = 0
+    let low_sample = false
+    let non_production_only = false
+    let mixed_environments = false
+    let tech_signals: i64 = 0
+    let degraded_env = false
+
+    // Uptime checks never carry deployment.environment tags; sum them from the
+    // dedicated environmentless check_counts query for consistent totals.
+    let checks: i64 = 0
+    let down_checks: i64 = 0
+    for cc in snap.check_counts {
+        checks += cc.total
+        down_checks += cc.down
+    }
+
+    if snap.pulse_opt is .Some(p) {
+        requests = p.current.requests
+        failed_requests = p.current.failed
+        error_signals = p.current.errors
+        if requests > 0 { p95_ms = .Some(slo_value(p.p95_ms)) }
+        last_signal_raw = p.current.last_ms
+        scoped_last_signal_raw = p.current.last_ms
+        low_sample = p.coverage.low_sample || p.coverage.production_low_sample ||
+            (p.coverage.production_requests == 0 && p.coverage.unknown_low_sample)
+        non_production_only = p.coverage.non_production_only
+        mixed_environments = p.coverage.mixed_environments
+        tech_signals = p.current.requests + p.current.spans + p.current.logs + p.current.metrics
+        degraded_env = p.coverage.environments.any({ g => health_environment(g.environment) && g.failed > 0 && g.error_pct >= 5.0 })
+        if mixed_environments && p.coverage.production_requests > 0 {
+            push_bounded(mut notes, "Production requests are pooled with other environments; pass environment=production to isolate production.")
+        }
+    } else {
+        let s = snap.scoped_stats
+        requests = s.requests
+        failed_requests = s.failed
+        error_signals = s.errors
+        if requests > 0 && s.p95 is .Some(v) { p95_ms = .Some(slo_value(v)) }
+        last_signal_raw = s.last_ms
+        scoped_last_signal_raw = s.last_ms
+        tech_signals = s.signals
+        let non_prod: i64 = 0
+        let prod_reqs: i64 = 0
+        let unknown_low = false
+        for g in snap.scoped_envs {
+            if names("development test staging demo").contains(g.environment) { non_prod += g.requests }
+            if g.environment == "production" { prod_reqs += g.requests }
+            if (g.environment == "unspecified" || g.environment == "other") && g.requests < PULSE_REQUEST_FLOOR && g.requests < requests {
+                unknown_low = true
+            }
+            if health_environment(g.environment) && g.failed > 0 && percentage(g.failed, g.requests) >= 5.0 {
+                degraded_env = true
+            }
+        }
+        mixed_environments = snap.scoped_envs.len() > 1
+        non_production_only = requests > 0 && non_prod == requests
+        let prod_low = prod_reqs > 0 && prod_reqs < PULSE_REQUEST_FLOOR
+        low_sample = (requests > 0 && requests < PULSE_REQUEST_FLOOR) || prod_low || (prod_reqs == 0 && unknown_low)
+        if mixed_environments && prod_reqs > 0 {
+            push_bounded(mut notes, "Production requests are pooled with other environments in this service scope; pass environment=production to isolate production.")
+        }
+    }
+
+    if !environment.is_empty() {
+        push_bounded(mut ctx_notes, "Uptime monitors and check signals never carry deployment.environment tags; monitor availability is reported as environmentless context.")
+        push_bounded(mut ctx_notes, "Collector ingest_activity freshness is tracked per service without an environment dimension; freshness for environment='$environment' also checks scoped signal timestamps.")
+    }
+
+    let error_pct: Option<f64> = if requests > 0 { .Some(slo_value(percentage(failed_requests, requests))) } else { .None }
+    let availability_pct: Option<f64> = if requests > 0 { .Some(slo_value(percentage(requests - failed_requests, requests))) } else { .None }
+    let uptime_pct: Option<f64> = if checks > 0 { .Some(slo_value(percentage(checks - down_checks, checks))) } else { .None }
+
+    // Scoped active error groups (already filtered by source & environment before grouping/limiting).
+    let top_errors: Vec<ReadinessError> = []
+    let active_error_groups = snap.active_error_groups
+    for issue in snap.scoped_issues {
+        top_errors.push(ReadinessError {
+            id: issue.id, source: issue.source.clone(), name: issue.name.clone(),
+            state: issue.state.clone(), count: issue.count,
+            last_ms: issue.last_ms, last_at: exact_utc_time(issue.last_ms),
+            issue_key: issue.issue_key.clone(), fingerprint: issue.fingerprint.clone(),
+            trace_id: issue.trace_id.clone(),
+            dashboard_path: readiness_issue_link(project, issue.issue_key, w, range),
+        })
+    }
+    let errors_truncated = active_error_groups.to_u64() > top_errors.len()
+
+    // Uptime monitors (never exposing target URLs or body match values).
+    let monitors: Vec<ReadinessMonitor> = []
+    let monitors_total = snap.monitors.len().to_i64()
+    let active_monitors: i64 = 0
+    let paused_monitors: i64 = 0
+    let monitor_down_any = false
+    let monitor_watch_any = false
+    let monitor_stale_any = false
+    let monitor_pending_any = false
+    let monitor_fresh_any = false
+    for m in snap.monitors {
+        let m_checks: i64 = 0
+        let m_down: i64 = 0
+        for cc in snap.check_counts {
+            if cc.monitor_id == m.id { m_checks = cc.total; m_down = cc.down; break }
+        }
+        let m_up: Option<f64> = if m_checks > 0 { .Some(slo_value(percentage(m_checks - m_down, m_checks))) } else { .None }
+        if m.active == 1 {
+            active_monitors += 1
+            if environment.is_empty() && m.checked_ms > last_signal_raw { last_signal_raw = m.checked_ms }
+            match m.state {
+                "incident" => {
+                    monitor_down_any = true
+                    push_bounded(mut blockers, "Uptime monitor ${m.name} is failing (${counted(m.failures, "consecutive failure")}).")
+                }
+                "watch" | "recovering" => {
+                    monitor_watch_any = true
+                    push_bounded(mut warnings, "Uptime monitor ${m.name} is ${m.state}.")
+                }
+                "stale" => {
+                    monitor_stale_any = true
+                    push_bounded(mut warnings, "Uptime monitor ${m.name} is stale (last checked ${exact_utc_time(m.checked_ms)}).")
+                }
+                "pending" => {
+                    monitor_pending_any = true
+                    push_bounded(mut notes, "Uptime monitor ${m.name} is pending and has not completed its first check yet.")
+                }
+                "healthy" => { monitor_fresh_any = true }
+                _ => {}
+            }
+        } else {
+            paused_monitors += 1
+            push_bounded(mut notes, "Uptime monitor ${m.name} is paused and not actively checking availability.")
+        }
+        if monitors.len() < READINESS_MAX_MONITORS {
+            monitors.push(ReadinessMonitor {
+                id: m.id, name: m.name.clone(), state: m.state.clone(), active: m.active == 1,
+                checked_ms: positive_time(m.checked_ms),
+                checked_at: if m.checked_ms > 0 { exact_utc_time(m.checked_ms) } else { "" },
+                every_s: m.every_s, failures: m.failures, checks: m_checks, down: m_down,
+                uptime_pct: m_up, dashboard_path: readiness_monitor_link(project, m.id),
+            })
+        }
+    }
+    let monitors_truncated = monitors_total.to_u64() > monitors.len()
+
+    // Scoped incidents vs project-wide context vs other-service incidents.
+    let obj_names = std.Set.new<str>()
+    for o in snap.objectives_result.objectives { obj_names.insert(o.name.clone()) }
+    let incidents: Vec<ReadinessIncident> = []
+    let active_incidents: i64 = 0
+    let project_wide_open_incidents: i64 = 0
+    let other_open_incidents: i64 = 0
+    let resolved_in_window: i64 = 0
+    let resolved_added: u64 = 0
+    let incidents_truncated = false
+    for row in snap.incidents {
+        let open = row.closed_ms == 0
+        let inc_scope = readiness_incident_scope(row, source, obj_names, snap.hb_names)
+        if inc_scope == "other" {
+            if open { other_open_incidents += 1 }
+            continue
+        }
+        let state = if row.closed_ms > 0 { "resolved" } else if row.ack_ms > 0 { "acknowledged" } else { "open" }
+        let inc_source = first(first(row.scope_source, row.rule_source), row.monitor_name)
+        let detail = sanitize_issue_text(row.detail, 240)
+        if open {
+            active_incidents += 1
+            if inc_scope == "project_wide" {
+                project_wide_open_incidents += 1
+                push_bounded(mut blockers, "Active project-wide incident #${row.id} (${row.name}, $state since ${exact_utc_time(row.opened_ms)}).")
+            } else {
+                push_bounded(mut blockers, "Active incident #${row.id} (${row.name}, $state since ${exact_utc_time(row.opened_ms)}).")
+            }
+            if incidents.len() < READINESS_MAX_INCIDENTS {
+                incidents.push(ReadinessIncident {
+                    id: row.id, name: row.name.clone(), priority: row.priority.clone(), state,
+                    scope: inc_scope, detail, source: inc_source,
+                    opened_ms: row.opened_ms, opened_at: exact_utc_time(row.opened_ms),
+                    ack_ms: positive_time(row.ack_ms), closed_ms: .None, closed_at: "",
+                    dashboard_path: incident_dashboard_handoff(project, row.id).dashboard_path,
+                })
+            } else { incidents_truncated = true }
+        } else {
+            resolved_in_window += 1
+            if incidents.len() < READINESS_MAX_INCIDENTS && resolved_added < READINESS_MAX_RESOLVED_INCIDENTS {
+                resolved_added += 1
+                incidents.push(ReadinessIncident {
+                    id: row.id, name: row.name.clone(), priority: row.priority.clone(), state,
+                    scope: inc_scope, detail, source: inc_source,
+                    opened_ms: row.opened_ms, opened_at: exact_utc_time(row.opened_ms),
+                    ack_ms: positive_time(row.ack_ms), closed_ms: positive_time(row.closed_ms),
+                    closed_at: exact_utc_time(row.closed_ms),
+                    dashboard_path: incident_dashboard_handoff(project, row.id).dashboard_path,
+                })
+            } else { incidents_truncated = true }
+        }
+    }
+    if project_wide_open_incidents > 0 {
+        push_bounded(mut ctx_notes, "${counted(project_wide_open_incidents, "unscoped project-wide open incident")} applies across services and blocks launch.")
+    }
+    if other_open_incidents > 0 {
+        push_bounded(mut warnings, "${counted(other_open_incidents, "open incident")} outside source scope '$source'.")
+        push_bounded(mut ctx_notes, "${counted(other_open_incidents, "open incident")} belongs to other services outside source='$source'.")
+    }
+    if resolved_in_window > 0 && active_incidents == 0 {
+        push_bounded(mut notes, "${counted(resolved_in_window, "incident")} recovered within this $range window; no active incidents remain.")
+    }
+
+    // Scoped error budgets (live ranked evaluation).
+    let obj_res = snap.objectives_result
+    let error_budgets: Vec<ReadinessBudget> = []
+    let objectives_total = obj_res.objectives.len().to_i64()
+    let slo_critical = false
+    let slo_warning = false
+    let slo_stalled = false
+    let slo_waiting = false
+    let slo_paused_any = false
+    for b in obj_res.budgets {
+        let s = b.objective
+        let check = objective_check_state(cfg, s, b.status, t)
+        if s.active == 1 {
+            if names("restore_hold jobs_paused stalled").contains(check.state) {
+                slo_stalled = true
+                push_bounded(mut warnings, "Background SLO evaluation for ${s.name} is ${check.state}; live error budget was computed from retained signals, while SLO incidents may lag.")
+            } else if check.state == "pending" {
+                slo_stalled = true
+                push_bounded(mut notes, "Background SLO evaluation for ${s.name} is pending its first run; live error budget was computed from retained signals.")
+            }
+            if b.status == "critical" {
+                slo_critical = true
+                let left = if b.budget_remaining_pct is .Some(v) { "${fmt(v, 1)}% budget left" } else { "budget unknown" }
+                push_bounded(mut blockers, "SLO ${s.name} is critical (${b.reason}; $left).")
+            } else if b.status == "warning" || (b.budget_remaining_pct is .Some(v) && v <= 0.0) {
+                slo_warning = true
+                let left = if b.budget_remaining_pct is .Some(v) { "${fmt(v, 1)}% budget left" } else { "budget unknown" }
+                push_bounded(mut warnings, "SLO ${s.name} is ${b.status} (${b.reason}; $left).")
+            } else if b.status == "waiting" || b.status == "hold" {
+                slo_waiting = true
+                push_bounded(mut notes, "SLO ${s.name} has incomplete data (${b.reason}; ${b.total}/${s.min_events} observations).")
+            }
+        } else {
+            slo_paused_any = true
+        }
+        error_budgets.push(ReadinessBudget {
+            id: s.id, name: s.name.clone(), source: s.source.clone(), metric: s.metric.clone(),
+            days: s.days, active: s.active == 1, status: b.status.clone(), reason: b.reason.clone(),
+            target_pct: s.target_pct, sli_pct: b.sli_pct, budget_remaining_pct: b.budget_remaining_pct,
+            burn_rate: b.burn_rate, total: b.total, bad: b.bad, min_events: s.min_events,
+            last_ms: positive_time(b.last_ms), last_at: if b.last_ms > 0 { exact_utc_time(b.last_ms) } else { "" },
+            check_state: check.state, dashboard_path: readiness_slo_link(project, s.id),
+        })
+    }
+    let objectives_truncated = obj_res.omitted_count > 0
+    if obj_res.omitted_with_issues > 0 {
+        push_bounded(mut warnings, "${counted(obj_res.omitted_with_issues, "additional objective")} beyond the top $READINESS_MAX_BUDGETS showed live misses or open burn alerts; inspect ekg_slos_list.")
+    } else if obj_res.omitted_count > 0 {
+        push_bounded(mut notes, "${counted(obj_res.omitted_count, "additional objective")} omitted after live severity ranking; inspect ekg_slos_list for the full list.")
+    }
+    if obj_res.environment_excluded > 0 {
+        push_bounded(mut ctx_notes, "Excluded ${counted(obj_res.environment_excluded, "objective")} pinned to a different deployment environment than '$environment'.")
+    }
+    if slo_paused_any {
+        push_bounded(mut notes, "At least one reliability objective in scope is paused; paused objectives do not raise SLO incidents.")
+    }
+
+    if snap.failing_heartbeats > 0 {
+        push_bounded(mut blockers, "${counted(snap.failing_heartbeats, "scheduled job heartbeat")} is failing or missed a deadline.")
+    }
+
+    // Request and service error classification.
+    let err_rate_high = (failed_requests > 0 && (error_pct ?? 0.0) >= 5.0) || degraded_env
+    if err_rate_high {
+        let scope_label = if source.is_empty() { "project" } else { source.clone() }
+        push_bounded(mut blockers, "High error rate in $scope_label: $failed_requests of $requests requests failed (${fmt(error_pct ?? 0.0, 2)}%).")
+    } else if active_error_groups > 0 {
+        let top = top_errors[0]
+        push_bounded(mut warnings, "Active error in ${top.source} (${short(top.name, 96)}, ${counted(top.count, "occurrence")}).")
+    } else if failed_requests > 0 || error_signals > 0 {
+        push_bounded(mut warnings, "${counted(error_signals, "error signal")} recorded in this $range window.")
+    }
+
+    // Telemetry freshness (from the same read-only snapshot).
+    let fresh = snap.fresh
+    let delivery_24h = delivery_coverage(fresh.otlp_24h)
+    let otlp_gaps = delivery_24h.rejected_records + delivery_24h.rejected_fields + delivery_24h.filtered_records > 0
+    if delivery_24h.rejected_records + delivery_24h.rejected_fields > 0 {
+        push_bounded(mut warnings, "OTLP rejected ${delivery_24h.rejected_records} records and ${delivery_24h.rejected_fields} fields in the last 24h.")
+    }
+    if environment.is_empty() {
+        for st in fresh.streams {
+            if st.last_seen_ms is .Some(ms) && ms > last_signal_raw { last_signal_raw = ms }
+        }
+    }
+    let span_stream = stream_status_by_kind(fresh.streams, "span")
+    let check_stream = stream_status_by_kind(fresh.streams, "check")
+    let live_request_fresh = if environment.is_empty() {
+        span_stream == "receiving" && requests > 0
+    } else {
+        requests > 0 && scoped_last_signal_raw > 0 && (t - scoped_last_signal_raw) <= 5 * MINUTE
+    }
+    let live_check_fresh = monitor_fresh_any || (environment.is_empty() && check_stream == "receiving" && checks > 0)
+    let env_scoped_stale = !environment.is_empty() && scoped_last_signal_raw > 0 && (t - scoped_last_signal_raw) > 15 * MINUTE
+    let env_scoped_delayed = !environment.is_empty() && scoped_last_signal_raw > 0 && (t - scoped_last_signal_raw) > 5 * MINUTE && !env_scoped_stale
+    let env_scoped_empty = !environment.is_empty() && tech_signals == 0
+
+    let freshness = if fresh.telemetry == "clock_skew" {
+        push_bounded(mut warnings, "Telemetry timestamps are ahead of the collector clock.")
+        "clock_skew"
+    } else if fresh.telemetry == "stalled" || fresh.telemetry == "backlog" || fresh.stalled_services > 0 || monitor_stale_any || env_scoped_stale {
+        if fresh.telemetry == "stalled" || fresh.telemetry == "backlog" || fresh.stalled_services > 0 {
+            push_bounded(mut warnings, fresh.hint)
+        }
+        if env_scoped_stale {
+            push_bounded(mut warnings, "No telemetry in environment='$environment' within the last 15 minutes (latest ${exact_utc_time(scoped_last_signal_raw)}).")
+        }
+        "stale"
+    } else if fresh.telemetry == "delayed" || fresh.telemetry == "mixed" || env_scoped_delayed {
+        if fresh.telemetry == "delayed" || fresh.telemetry == "mixed" {
+            push_bounded(mut warnings, fresh.hint)
+        }
+        if env_scoped_delayed {
+            push_bounded(mut warnings, "Telemetry in environment='$environment' is delayed (latest ${exact_utc_time(scoped_last_signal_raw)}).")
+        }
+        "delayed"
+    } else if env_scoped_empty {
+        push_bounded(mut notes, "No signals observed in environment='$environment' during this $range window.")
+        "unobserved"
+    } else if live_request_fresh || live_check_fresh {
+        if !live_request_fresh && requests == 0 && tech_signals > 0 {
+            push_bounded(mut notes, "Only non-request telemetry (logs or metrics) and uptime checks are fresh; no live request spans were observed.")
+        }
+        "fresh"
+    } else if tech_signals > 0 && requests == 0 && checks == 0 {
+        push_bounded(mut notes, "Only logs or metrics are arriving; no live request spans or uptime checks were observed.")
+        "unobserved"
+    } else if requests > 0 || checks > 0 {
+        push_bounded(mut warnings, "Historical signals exist in this $range window, but no live request span or uptime check is currently fresh.")
+        "stale"
+    } else {
+        "unobserved"
+    }
+
+    let all_checks_down = checks > 0 && down_checks == checks
+    if all_checks_down && !monitor_down_any {
+        push_bounded(mut blockers, "All ${counted(checks, "uptime check")} failed in this $range window.")
+    }
+
+    let availability_observed = requests > 0 || (environment.is_empty() && (checks > 0 || monitor_fresh_any))
+    let health = if active_incidents > 0 || slo_critical || monitor_down_any || all_checks_down || err_rate_high || snap.failing_heartbeats > 0 {
+        "unhealthy"
+    } else if active_error_groups > 0 || failed_requests > 0 || error_signals > 0 || slo_warning || monitor_watch_any || down_checks > 0 {
+        "watch"
+    } else if !availability_observed {
+        "unobserved"
+    } else {
+        "healthy"
+    }
+
+    let uncertainty = if !availability_observed {
+        if tech_signals > 0 {
+            push_bounded(mut notes, "Signals exist in this window without request spans or scoped availability checks; service availability is unobserved.")
+        } else if !environment.is_empty() && checks > 0 {
+            push_bounded(mut notes, "No requests observed in environment='$environment'; environmentless uptime checks cannot prove environment-specific request health.")
+        } else {
+            push_bounded(mut notes, "No matching technical signals or uptime checks observed in this $range window.")
+        }
+        "unobserved"
+    } else if non_production_only || low_sample || (requests == 0 && checks < 2) {
+        if non_production_only {
+            push_bounded(mut notes, "All observed requests in this window are tagged non-production.")
+        } else if requests == 0 {
+            push_bounded(mut notes, "Only ${counted(checks, "uptime check")} and no traced requests observed in this window; sample size is low.")
+        } else {
+            push_bounded(mut notes, "Fewer than $PULSE_REQUEST_FLOOR requests observed in this window; sample size is low.")
+        }
+        "low_sample"
+    } else if requests == 0 || slo_waiting || slo_stalled || obj_res.omitted_with_issues > 0 || obj_res.omitted_incomplete > 0 || otlp_gaps || mixed_environments || monitor_pending_any || paused_monitors > 0 || (checks == 0 && active_monitors == 0) {
+        if requests == 0 {
+            push_bounded(mut notes, "No traced requests observed in this window; availability reflects uptime checks only.")
+        }
+        if checks == 0 && active_monitors == 0 && paused_monitors == 0 {
+            push_bounded(mut notes, "No uptime monitors configured in this scope; availability reflects traced requests only.")
+        }
+        "partial"
+    } else {
+        "none"
+    }
+
+    let uptime_scope = if source.is_empty() { "project_environmentless" } else { "monitor_name_environmentless" }
+    let freshness_scope = if source.is_empty() { "project_environmentless" } else { "service_environmentless" }
+    let context = ReadinessTechnicalContext {
+        uptime_environment_scoped: false,
+        uptime_scope,
+        telemetry_freshness_scope: freshness_scope,
+        project_wide_open_incidents,
+        other_scope_open_incidents: other_open_incidents,
+        objectives_omitted: obj_res.omitted_count,
+        objectives_omitted_with_issues: obj_res.omitted_with_issues,
+        notes: ctx_notes,
+    }
+
+    let tech = LaunchTechnicalHealth {
+        health, freshness, uncertainty,
+        scope: ReadinessScope { source: source.clone(), environment: environment.clone() },
+        context,
+        requests, failed_requests, error_pct, availability_pct, p95_ms,
+        error_signals, active_error_groups, errors_truncated,
+        checks, down_checks, uptime_pct, monitors_total, monitors_truncated,
+        active_incidents, other_open_incidents, resolved_incidents_in_window: resolved_in_window,
+        incidents_truncated, objectives_total, objectives_truncated,
+        failing_heartbeats: snap.failing_heartbeats,
+        telemetry_freshness: fresh.telemetry.clone(), stalled_services: fresh.stalled_services,
+        last_signal_ms: positive_time(last_signal_raw),
+        last_signal_at: if last_signal_raw > 0 { exact_utc_time(last_signal_raw) } else { "" },
+        low_sample, non_production_only, mixed_environments,
+        top_errors, monitors, incidents, error_budgets, notes,
+    }
+    (tech, blockers, warnings)
+}
