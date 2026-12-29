@@ -32,6 +32,12 @@ Open **Project digests**, ask your agent to “summarize this week in ekg”, or
 
 A daily report covers the preceding 24 hours and a weekly report covers seven days. ekg compares the preceding equal period only when retention covers both and each has signals. Audience deltas require paired accounts and units. The digest lists changes since the first reading separately. It accepts the native count unit or the metric name as the unit, and counts a profile once for each of followers, subscribers and stars. A campaign gain counts distinct tagged sessions. Treat missing data as unknown. The default goal is the exact event `signup`.
 
+To check a slowdown, open the digest’s service comparison. Follow a regression to its entry traces and check the environment, sample size and deployment verdict. ekg keeps staging separate. A missing baseline or a small sample can leave a comparison undecided.
+
+- With at least five requests in each period, ekg flags a p95 increase of at least 25% and 20 ms, or a failure rate increase of at least one percentage point with at least two failures.
+- A drop in requests of 30% or more needs at least five earlier requests. Check whether instrumentation changed before inferring lost traffic.
+- The preview highlights up to five regressions and checks up to six deployment candidates. It shows one verdict and counts omitted candidates. Webhooks carry aggregate results. Service names, versions and trace details stay in the local report.
+
 To include Google Search totals, add `--search-account site` to the preview and approved schedule. The digest includes the last final date and aggregate figures only. Search terms, landing pages, property names and profile IDs stay local. Existing schedules omit search data until reviewed again.
 
 For recurring delivery, preview a writable Slack, Telegram, Discord or webhook account. Use `--route-id` in place of `--account` to tie the schedule to an existing alert route. Deleting that route will pause the schedule. Alert topics and silences are independent of scheduled reports.
