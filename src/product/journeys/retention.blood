@@ -80,18 +80,25 @@ priv fn period_start(at:i64,width:i64) -> i64 {
     if width==DAY { day*DAY } else { (day-(weekday_number(day)+6)%7)*DAY }
 }
 
-priv fn cohort_at(mut report:RetentionReport,at:i64,end:i64,width:i64) -> u64 {
+@derive(Copy)
+priv struct RetentionSubject {
+    bucket:u64,
+    base:i64,
+    last_age:i64,
+}
+
+priv fn cohort_at(mut report:RetentionReport,mut cohorts_by_start:std.Map<i64,u64>,at:i64,end:i64,width:i64) -> u64 {
     let start=period_start(at,width)
-    for i in 0..report.cohorts.len() {
-        if report.cohorts[i].start_ms==start { return i }
-    }
+    if (try cohorts_by_start.get(start)) is .Ok(pos) { return pos }
     let row=ProductCohort {start_ms:start,label:short(stamp(start),10)}
     for period in report.overall {
         let eligible:i64=if period.period==0 || start+(period.period+1)*width<=end { 0 } else { -1 }
         row.returns.push(ReturnRate {period:period.period,eligible})
     }
+    let pos=report.cohorts.len()
+    cohorts_by_start.insert(start,pos)
     report.cohorts.push(row)
-    report.cohorts.len()-1
+    pos
 }
 
 priv fn finish_cohorts(mut report:RetentionReport) {
@@ -112,7 +119,7 @@ priv fn finish_cohorts(mut report:RetentionReport) {
     report.cohorts.sort_by { a,b => b.start_ms.cmp(a.start_ms) }
 }
 
-priv fn retention(project:str,w:Window,v:std.json.Value) -> RetentionReport needs { sql.Db } fails { sql.Error,Invalid } {
+priv fn retention(project:str,w:Window,v:std.json.Value) -> RetentionReport needs { sql.Db,std.sys.Clock } fails { sql.Error,Invalid } {
     let key=first(get(v,"key_by"),"session")
     let unit=first(get(v,"interval"),"day")
     if unit!="day" && unit!="week" { fail Invalid {reason:"Choose day or week for the interval"} }
@@ -122,38 +129,57 @@ priv fn retention(project:str,w:Window,v:std.json.Value) -> RetentionReport need
     let returning=if field(v,"return_step").is_null() { ProductStep {kind:"any"} } else { step_value(field(v,"return_step"))? }
     let width=if unit=="day" { DAY } else { 7*DAY }
     let query=JourneyQuery {key_by:key.clone(),steps:[start.clone(),returning.clone()],campaign:get(v,"campaign"),entry_source:get(v,"source")}
+    let plan=product_marks_plan(query)?
     let report=RetentionReport {key_by:key.clone(),identity:cohort_identity(key),interval:unit,anchor:start,return_step:returning}
     for n in 0..periods.to_u64()+1 { report.overall.push(ReturnRate {period:n.to_i64()}) }
-    let rows=product_marks(project,w,query)?
-    let i:u64=0
-    while i<rows.len() {
-        let first=i
-        i+=1
-        while i<rows.len() && rows[i].subject==rows[first].subject { i+=1 }
-        let k=first
-        if !identified(rows[first].subject) {
-            while k<i { if matched_at(rows[k],0) { report.ignored_entry_events+=1 };k+=1 }
-            continue
-        }
-        while k<i && !matched_at(rows[k],0) { k+=1 }
-        if k==i { continue }
-        let bucket=cohort_at(mut report,rows[k].at_ms,w.end,width)
-        report.entrants+=1
-        report.cohorts[bucket].entrants+=1
-        report.cohorts[bucket].returns[0].returned+=1
-        let base=report.cohorts[bucket].start_ms
-        let last:i64=0
-        k+=1
-        while k<i {
-            let age=(rows[k].at_ms-base)/width
-            if age>periods { break }
-            if age>last && matched_at(rows[k],1) {
-                report.cohorts[bucket].returns[age.to_u64()].returned+=1
-                last=age
+    let budget=journey_budget_start()
+    let cohorts_by_start=std.Map.new<i64,u64>()
+    let subject_index=std.Map.new<str,u64>()
+    let states:Vec<RetentionSubject> = []
+
+    sql.tx_with(.ReadOnly,{ mut tx =>
+        let edges=journey_browser_edges(tx,project,w,query,plan,mut budget)?
+        let cursor_ms:i64=0
+        let cursor_id:i64=0
+        let paged=false
+        while true {
+            budget_check_time(budget)?
+            let rows=product_marks_page(tx,project,w,plan,edges,false,paged,cursor_ms,cursor_id)?
+            if rows.is_empty() { break }
+            let last=rows[rows.len()-1]
+            cursor_ms=last.at_ms
+            cursor_id=last.id
+            paged=true
+            for row in rows {
+                if !identified(row.subject) {
+                    if matched_at(row,0) { report.ignored_entry_events+=1 }
+                    continue
+                }
+                if (try subject_index.get(row.subject)) is .Ok(pos) {
+                    if states[pos].last_age>periods { continue }
+                    let age=(row.at_ms-states[pos].base)/width
+                    if age>periods {
+                        states[pos].last_age=periods+1
+                        continue
+                    }
+                    if age>states[pos].last_age && matched_at(row,1) {
+                        report.cohorts[states[pos].bucket].returns[age.to_u64()].returned+=1
+                        states[pos].last_age=age
+                    }
+                } else if matched_at(row,0) {
+                    budget_add_identity(mut budget,row.subject.len(),64)?
+                    let bucket=cohort_at(mut report,mut cohorts_by_start,row.at_ms,w.end,width)
+                    report.entrants+=1
+                    report.cohorts[bucket].entrants+=1
+                    report.cohorts[bucket].returns[0].returned+=1
+                    subject_index.insert(row.subject.clone(),states.len())
+                    states.push(RetentionSubject {bucket,base:report.cohorts[bucket].start_ms,last_age:0})
+                }
             }
-            k+=1
+            if rows.len()<JOURNEY_PAGE_SIZE.to_u64() { break }
         }
-    }
+    })?
+
     finish_cohorts(mut report)
     report.warnings=retention_warnings(report)
     report

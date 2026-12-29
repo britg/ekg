@@ -26,25 +26,74 @@ priv struct FunnelReport {
 
 priv struct StageTimes { since_start:Vec<i64> = [],since_previous:Vec<i64> = [] }
 
-priv struct FunnelVisit {
-    label:str,times:Vec<i64> = [],errors:Vec<u64> = [],excluded:bool=false,open:bool=false,inferred:bool=false,
+@derive(Copy)
+priv struct FunnelExactState {
+    entry_ms:i64=0,
+    deadline:i64=0,
+    last_step_ms:i64=0,
+    step:u64=0,
+    error_mask:u64=0,
+    group_pos:u64=0,
+    excluded:bool=false,
+    open:bool=false,
+    done:bool=false,
+    committed:bool=false,
 }
 
-priv fn add_visit(mut group:FunnelCounts,visit:FunnelVisit) {
+priv struct FunnelInferredState {
+    entry_ms:i64=0,
+    deadline:i64=0,
+    last_step_ms:i64=0,
+    step:u64=0,
+    error_mask:u64=0,
+    excluded:bool=false,
+    open:bool=false,
+    done:bool=false,
+    label:str="",
+    session_id:str="",
+    times:Vec<i64> = [],
+    traces:Vec<str> = [],
+}
+
+priv struct FunnelSubject {
+    has_exact:bool=false,
+    exact:FunnelExactState=FunnelExactState {},
+    has_inferred:bool=false,
+    inferred:FunnelInferredState=FunnelInferredState {},
+}
+
+priv fn add_visit_counts(mut group:FunnelCounts,step:u64,error_mask:u64,excluded:bool,open:bool,inferred:bool) {
     group.entered+=1
-    if visit.inferred { group.inferred+=1 }
-    for i in 0..visit.times.len() { group.reached[i]+=1 }
-    if !visit.errors.is_empty() { group.saw_error+=1 }
-    if visit.times.len()==group.reached.len() {
+    if inferred { group.inferred+=1 }
+    for i in 0..step { group.reached[i]+=1 }
+    if error_mask!=0 { group.saw_error+=1 }
+    if step==group.reached.len() {
         group.completed+=1
-        if !visit.errors.is_empty() { group.completed_with_error+=1 }
-    } else if visit.excluded { group.excluded+=1 }
-    else if visit.open { group.window_open+=1 }
+        if error_mask!=0 { group.completed_with_error+=1 }
+    } else if excluded { group.excluded+=1 }
+    else if open { group.window_open+=1 }
     else { group.expired+=1 }
     group.conversion_pct=product_rate(group.completed,group.entered)
 }
 
-priv fn time_summary(move values:Vec<i64>) -> (Option<f64>,Option<i64>) {
+priv fn record_stage_errors(mut stages:Vec<ConversionStage>,error_mask:u64) {
+    if error_mask==0 { return }
+    for pos in 0..stages.len() {
+        if (error_mask & (1u64 << pos))!=0 { stages[pos].errors_before_next+=1 }
+    }
+}
+
+priv fn commit_exact_visit(mut report:FunnelReport,mut st:FunnelExactState) {
+    if st.committed { return }
+    st.committed=true
+    record_stage_errors(mut report.stages,st.error_mask)
+    add_visit_counts(mut report.total,st.step,st.error_mask,st.excluded,st.open,false)
+    if report.breakdown_by!="none" {
+        add_visit_counts(mut report.groups[st.group_pos],st.step,st.error_mask,st.excluded,st.open,false)
+    }
+}
+
+priv fn time_summary_in_place(mut values:Vec<i64>) -> (Option<f64>,Option<i64>) {
     let n=values.len()
     if n==0 { return (.None,.None) }
     values.sort_by { a,b => a.cmp(b) }
@@ -52,104 +101,274 @@ priv fn time_summary(move values:Vec<i64>) -> (Option<f64>,Option<i64>) {
     (.Some(median),.Some(values[(n*9-1)/10]))
 }
 
-priv fn ensure_funnel_group(mut groups:std.Map<str,u64>,mut report_groups:Vec<FunnelCounts>,label:str,stages:u64) -> u64 fails { Invalid } {
-    let pos=groups.get(label) ?? report_groups.len()
-    if pos==report_groups.len() {
-        if pos>=10000 { fail Invalid {reason:"Over 10,000 groups. Choose a lower-cardinality breakdown or a shorter range."} }
-        groups.insert(label.clone(),pos)
-        report_groups.push(FunnelCounts {label:label.clone(),reached:Vec.filled<i64>(stages,0)})
-    }
+priv fn ensure_funnel_group(mut groups:std.Map<str,u64>,mut report_groups:Vec<FunnelCounts>,label:str,stages:u64,mut budget:JourneyBudget) -> u64 fails { Invalid } {
+    if (try groups.get(label)) is .Ok(pos) { return pos }
+    let pos=report_groups.len()
+    if pos>=JOURNEY_MAX_GROUPS { fail Invalid {reason:"Over 10,000 groups. Choose a lower-cardinality breakdown or a shorter range."} }
+    budget_charge_bytes(mut budget,label.len()+128+stages*8)?
+    groups.insert(label.clone(),pos)
+    report_groups.push(FunnelCounts {label:label.clone(),reached:Vec.filled<i64>(stages,0)})
     pos
 }
 
-priv fn count_journeys(mut report:FunnelReport,rows:Vec<ProductMark>,tracking:AttributionSessions,end:i64,limit:u64) -> i64 fails { Invalid } {
-    let n=report.stages.len()
+priv fn funnel(project:str,w:Window,v:std.json.Value) -> FunnelReport needs { sql.Db,std.sys.Clock } fails { sql.Error,Invalid } {
+    let inputs=items(field(v,"steps"))
+    if inputs.is_empty() || inputs.len()>8 { fail Invalid {reason:"Provide one to eight ordered steps"} }
+    let seconds=conversion_seconds(v)?
+    let key_by=first(get(v,"key_by"),"session")
+    let identity_mode=parse_identity_mode(v,key_by)?
+    let dimension=first(get(v,"breakdown_by"),"none")
+    let limit=std.num.clamp<i64>(integer(v,"limit",10),1,50)
+    let exclude=field(v,"exclude_errors").as_bool() ?? false
+    let n=inputs.len()
+    let window_ms=seconds*1000
+    let report=FunnelReport {
+        key_by:key_by.clone(),identity_mode:identity_mode.clone(),window_seconds:seconds,
+        exclude_errors:exclude,breakdown_by:dimension.clone(),
+        attribution:FunnelAttribution {mode:identity_mode.clone()},
+        total:FunnelCounts {label:"All",reached:Vec.filled<i64>(n,0)},
+        method:funnel_method(identity_mode),
+    }
+    let steps:Vec<ProductStep> = []
+    for input in inputs {
+        let step=step_value(input)?
+        if exclude && step.kind=="error" { fail Invalid {reason:"Cannot require an error step while excluding errors"} }
+        report.stages.push(ConversionStage {position:steps.len()+1,step:step.clone()})
+        steps.push(step)
+    }
+    let query=JourneyQuery {steps,key_by:key_by.clone(),dimension,campaign:get(v,"campaign"),entry_source:get(v,"source"),include_errors:true}
+    let plan=product_marks_plan(query)?
+    let budget=journey_budget_start()
     let groups=std.Map.new<str,u64>()
+    let subject_index=std.Map.new<str,u64>()
+    let subjects:Vec<FunnelSubject> = []
     let inferred_sessions=std.Set.new<str>()
     let unknown_sessions=std.Set.new<str>()
     let unknown_session_list:Vec<str> = []
     let measures:Vec<StageTimes> = []
     for _ in 0..n { measures.push(StageTimes {}) }
-    let i:u64=0
-    while i<rows.len() {
-        let start=i
-        i+=1
-        while i<rows.len() && rows[i].subject==rows[start].subject { i+=1 }
-        let k=start
-        if !identified(rows[start].subject) {
-            while k<i {
-                if matched_at(rows[k],0) {
-                    report.ignored_entry_events+=1
-                    if identified(rows[k].session_id) && !unknown_sessions.contains(rows[k].session_id) {
-                        unknown_sessions.insert(rows[k].session_id.clone())
-                        unknown_session_list.push(rows[k].session_id.clone())
+    let tracking=AttributionSessions {}
+    let session_cache=SessionUserCache {}
+    let use_session_user=identity_mode=="session_user"
+
+    sql.tx_with(.ReadOnly,{ mut tx =>
+        let edges=journey_browser_edges(tx,project,w,query,plan,mut budget)?
+        let cursor_ms:i64=0
+        let cursor_id:i64=0
+        let paged=false
+        while true {
+            budget_check_time(budget)?
+            let rows=product_marks_page(tx,project,w,plan,edges,false,paged,cursor_ms,cursor_id)?
+            if rows.is_empty() { break }
+            let last=rows[rows.len()-1]
+            cursor_ms=last.at_ms
+            cursor_id=last.id
+            paged=true
+            for row in mut rows {
+                if use_session_user {
+                    resolve_session_user_row(tx,project,w,mut row,mut session_cache,mut report.attribution,mut tracking,mut budget)?
+                }
+                if !identified(row.subject) {
+                    if matched_at(row,0) {
+                        report.ignored_entry_events+=1
+                        if report.key_by!="session" && identified(row.session_id) && !unknown_sessions.contains(row.session_id) {
+                            budget_charge_bytes(mut budget,row.session_id.len()+32)?
+                            unknown_sessions.insert(row.session_id.clone())
+                            unknown_session_list.push(row.session_id.clone())
+                        }
+                        if report.breakdown_by!="none" {
+                            let pos=ensure_funnel_group(mut groups,mut report.groups,row.label,n,mut budget)?
+                            report.groups[pos].unknown_entry_events+=1
+                        }
                     }
-                    if report.breakdown_by!="none" {
-                        let pos=ensure_funnel_group(mut groups,mut report.groups,rows[k].label,n)?
-                        report.groups[pos].unknown_entry_events+=1
+                    continue
+                }
+                if row.inferred==0 {
+                    if (try subject_index.get(row.subject)) is .Ok(pos) {
+                        if subjects[pos].has_exact {
+                            if subjects[pos].exact.done { continue }
+                            if row.at_ms>subjects[pos].exact.deadline {
+                                subjects[pos].exact.done=true
+                                commit_exact_visit(mut report,mut subjects[pos].exact)
+                                continue
+                            }
+                            let step=subjects[pos].exact.step
+                            if row.problem==1 {
+                                subjects[pos].exact.error_mask=subjects[pos].exact.error_mask | (1u64 << (step-1))
+                                if !row.trace_id.is_empty() && report.error_traces.len()<10 && !report.error_traces.contains(row.trace_id) {
+                                    report.error_traces.push(row.trace_id.clone())
+                                }
+                                if report.exclude_errors {
+                                    subjects[pos].exact.excluded=true
+                                    subjects[pos].exact.done=true
+                                    commit_exact_visit(mut report,mut subjects[pos].exact)
+                                    continue
+                                }
+                            }
+                            if matched_at(row,step) {
+                                budget_charge_bytes(mut budget,16)?
+                                measures[step].since_previous.push(row.at_ms-subjects[pos].exact.last_step_ms)
+                                measures[step].since_start.push(row.at_ms-subjects[pos].exact.entry_ms)
+                                subjects[pos].exact.last_step_ms=row.at_ms
+                                subjects[pos].exact.step+=1
+                                if subjects[pos].exact.step==n {
+                                    subjects[pos].exact.done=true
+                                    commit_exact_visit(mut report,mut subjects[pos].exact)
+                                }
+                            }
+                            continue
+                        }
+                        // Exact entry supersedes any earlier tentative inferred journey for this user.
+                        if matched_at(row,0) {
+                            if subjects[pos].has_inferred {
+                                subjects[pos].has_inferred=false
+                                subjects[pos].inferred=FunnelInferredState {}
+                            }
+                            let gpos:u64=if report.breakdown_by!="none" {
+                                ensure_funnel_group(mut groups,mut report.groups,row.label,n,mut budget)?
+                            } else { 0 }
+                            let deadline=row.at_ms+window_ms
+                            subjects[pos].has_exact=true
+                            subjects[pos].exact=FunnelExactState {
+                                entry_ms:row.at_ms,deadline,last_step_ms:row.at_ms,step:1,group_pos:gpos,
+                                open:deadline>=w.end,done:n==1,
+                            }
+                            report.attribution.exact_entries+=1
+                            if n==1 { commit_exact_visit(mut report,mut subjects[pos].exact) }
+                            continue
+                        }
+                        if subjects[pos].has_inferred && !subjects[pos].inferred.done {
+                            if row.at_ms>subjects[pos].inferred.deadline {
+                                subjects[pos].inferred.done=true
+                                continue
+                            }
+                            let step=subjects[pos].inferred.step
+                            if row.problem==1 {
+                                subjects[pos].inferred.error_mask=subjects[pos].inferred.error_mask | (1u64 << (step-1))
+                                if !row.trace_id.is_empty() && subjects[pos].inferred.traces.len()<10 && !subjects[pos].inferred.traces.contains(row.trace_id) {
+                                    subjects[pos].inferred.traces.push(row.trace_id.clone())
+                                }
+                                if report.exclude_errors {
+                                    subjects[pos].inferred.excluded=true
+                                    subjects[pos].inferred.done=true
+                                    continue
+                                }
+                            }
+                            if matched_at(row,step) {
+                                subjects[pos].inferred.last_step_ms=row.at_ms
+                                subjects[pos].inferred.times.push(row.at_ms)
+                                subjects[pos].inferred.step+=1
+                                if subjects[pos].inferred.step==n { subjects[pos].inferred.done=true }
+                            }
+                        }
+                    } else if matched_at(row,0) {
+                        budget_add_identity(mut budget,row.subject.len(),96)?
+                        let gpos:u64=if report.breakdown_by!="none" {
+                            ensure_funnel_group(mut groups,mut report.groups,row.label,n,mut budget)?
+                        } else { 0 }
+                        let deadline=row.at_ms+window_ms
+                        let pos=subjects.len()
+                        subject_index.insert(row.subject.clone(),pos)
+                        subjects.push(FunnelSubject {
+                            has_exact:true,
+                            exact:FunnelExactState {
+                                entry_ms:row.at_ms,deadline,last_step_ms:row.at_ms,step:1,group_pos:gpos,
+                                open:deadline>=w.end,done:n==1,
+                            },
+                        })
+                        report.attribution.exact_entries+=1
+                        if n==1 { commit_exact_visit(mut report,mut subjects[pos].exact) }
+                    }
+                } else {
+                    // Inferred pre-confirmation signal in session_user mode.
+                    if (try subject_index.get(row.subject)) is .Ok(pos) {
+                        if subjects[pos].has_exact { continue }
+                        if !subjects[pos].has_inferred {
+                            if !matched_at(row,0) { continue }
+                            let deadline=row.at_ms+window_ms
+                            let label=if report.breakdown_by!="none" { row.label.clone() } else { "" }
+                            budget_charge_bytes(mut budget,row.session_id.len()+label.len()+64)?
+                            subjects[pos].has_inferred=true
+                            subjects[pos].inferred=FunnelInferredState {
+                                entry_ms:row.at_ms,deadline,last_step_ms:row.at_ms,step:1,
+                                open:deadline>=w.end,done:n==1,label,session_id:row.session_id.clone(),
+                                times:[row.at_ms],
+                            }
+                            continue
+                        }
+                        if subjects[pos].inferred.done { continue }
+                        if row.session_id!=subjects[pos].inferred.session_id { continue }
+                        if row.at_ms>subjects[pos].inferred.deadline {
+                            subjects[pos].inferred.done=true
+                            continue
+                        }
+                        let step=subjects[pos].inferred.step
+                        if row.problem==1 {
+                            subjects[pos].inferred.error_mask=subjects[pos].inferred.error_mask | (1u64 << (step-1))
+                            if !row.trace_id.is_empty() && subjects[pos].inferred.traces.len()<10 && !subjects[pos].inferred.traces.contains(row.trace_id) {
+                                subjects[pos].inferred.traces.push(row.trace_id.clone())
+                            }
+                            if report.exclude_errors {
+                                subjects[pos].inferred.excluded=true
+                                subjects[pos].inferred.done=true
+                                continue
+                            }
+                        }
+                        if matched_at(row,step) {
+                            subjects[pos].inferred.last_step_ms=row.at_ms
+                            subjects[pos].inferred.times.push(row.at_ms)
+                            subjects[pos].inferred.step+=1
+                            if subjects[pos].inferred.step==n { subjects[pos].inferred.done=true }
+                        }
+                    } else if matched_at(row,0) {
+                        let label=if report.breakdown_by!="none" { row.label.clone() } else { "" }
+                        budget_add_identity(mut budget,row.subject.len(),160+row.session_id.len()+label.len())?
+                        let deadline=row.at_ms+window_ms
+                        let pos=subjects.len()
+                        subject_index.insert(row.subject.clone(),pos)
+                        subjects.push(FunnelSubject {
+                            has_inferred:true,
+                            inferred:FunnelInferredState {
+                                entry_ms:row.at_ms,deadline,last_step_ms:row.at_ms,step:1,
+                                open:deadline>=w.end,done:n==1,label,session_id:row.session_id.clone(),
+                                times:[row.at_ms],
+                            },
+                        })
                     }
                 }
-                k+=1
             }
-            continue
+            if rows.len()<JOURNEY_PAGE_SIZE.to_u64() { break }
         }
-        // Give exact entries precedence over inferred entries for the same subject.
-        let exact_k=i
-        let inferred_k=i
-        while k<i {
-            if matched_at(rows[k],0) {
-                if rows[k].inferred==0 {
-                    exact_k=k
-                    break
-                } else if inferred_k==i {
-                    inferred_k=k
-                }
+    })?
+
+    for i in 0..subjects.len() {
+        if subjects[i].has_exact {
+            if !subjects[i].exact.committed {
+                commit_exact_visit(mut report,mut subjects[i].exact)
             }
-            k+=1
-        }
-        k=if exact_k<i { exact_k } else { inferred_k }
-        if k>=i { continue }
-        let entry=rows[k]
-        let is_inferred=entry.inferred==1
-        if is_inferred {
+        } else if subjects[i].has_inferred {
+            let inf=subjects[i].inferred
             report.attribution.inferred_entries+=1
-            if identified(entry.session_id) { inferred_sessions.insert(entry.session_id.clone()) }
-        } else {
-            report.attribution.exact_entries+=1
-        }
-        let deadline=entry.at_ms+report.window_seconds*1000
-        let visit=FunnelVisit {label:entry.label.clone(),times:[entry.at_ms],open:deadline>=end,inferred:is_inferred}
-        k+=1
-        while k<i && visit.times.len()<n {
-            let event=rows[k]
-            if event.at_ms>deadline { break }
-            // Never let pre-confirmation inferred signals enter an exact journey or cross sessions.
-            if event.inferred==1 && (!is_inferred || event.session_id!=entry.session_id) {
-                k+=1
-                continue
+            if identified(inf.session_id) { inferred_sessions.insert(inf.session_id.clone()) }
+            for step_i in 1..inf.times.len() {
+                budget_charge_bytes(mut budget,16)?
+                measures[step_i].since_previous.push(inf.times[step_i]-inf.times[step_i-1])
+                measures[step_i].since_start.push(inf.times[step_i]-inf.times[0])
             }
-            let step=visit.times.len()
-            if event.problem==1 {
-                if !visit.errors.contains(step-1) { visit.errors.push(step-1) }
-                if !event.trace_id.is_empty() && report.error_traces.len()<10 && !report.error_traces.contains(event.trace_id) {
-                    report.error_traces.push(event.trace_id.clone())
+            for tr in inf.traces {
+                if report.error_traces.len()<10 && !report.error_traces.contains(tr) {
+                    report.error_traces.push(tr.clone())
                 }
-                if report.exclude_errors { visit.excluded=true; break }
             }
-            if matched_at(event,step) {
-                measures[step].since_previous.push(event.at_ms-visit.times[step-1])
-                measures[step].since_start.push(event.at_ms-entry.at_ms)
-                visit.times.push(event.at_ms)
+            record_stage_errors(mut report.stages,inf.error_mask)
+            add_visit_counts(mut report.total,inf.step,inf.error_mask,inf.excluded,inf.open,true)
+            if report.breakdown_by!="none" {
+                let gpos=ensure_funnel_group(mut groups,mut report.groups,inf.label,n,mut budget)?
+                add_visit_counts(mut report.groups[gpos],inf.step,inf.error_mask,inf.excluded,inf.open,true)
             }
-            k+=1
-        }
-        for position in visit.errors { report.stages[position].errors_before_next+=1 }
-        add_visit(mut report.total,visit)
-        if report.breakdown_by!="none" {
-            let pos=ensure_funnel_group(mut groups,mut report.groups,visit.label,n)?
-            add_visit(mut report.groups[pos],visit)
         }
     }
+
     report.total.unknown_entry_events=report.ignored_entry_events
     report.attribution.inferred_sessions=inferred_sessions.len().to_i64()
     if report.identity_mode=="session_user" {
@@ -192,9 +411,9 @@ priv fn count_journeys(mut report:FunnelReport,rows:Vec<ProductMark>,tracking:At
         else if a.unknown_entry_events!=b.unknown_entry_events { b.unknown_entry_events.cmp(a.unknown_entry_events) }
         else { a.label.cmp(b.label) }
     }
-    if report.groups.len()>limit {
-        report.groups_omitted=report.groups.len()-limit
-        report.groups=report.groups.slice(0,limit)
+    if report.groups.len()>limit.to_u64() {
+        report.groups_omitted=report.groups.len()-limit.to_u64()
+        report.groups=report.groups.slice(0,limit.to_u64())
     }
     for j in 0..n {
         let hits=report.total.reached[j]
@@ -204,8 +423,8 @@ priv fn count_journeys(mut report:FunnelReport,rows:Vec<ProductMark>,tracking:At
         if j+1<n { stage.not_reached_next=.Some(hits-report.total.reached[j+1]) }
         if j>0 {
             stage.from_previous_pct=product_rate(hits,report.total.reached[j-1])
-            let (median,p90)=time_summary(measures[j].since_previous.clone())
-            let (cumulative,high)=time_summary(measures[j].since_start.clone())
+            let (median,p90)=time_summary_in_place(mut measures[j].since_previous)
+            let (cumulative,high)=time_summary_in_place(mut measures[j].since_start)
             stage.median_step_ms=median
             stage.p90_step_ms=p90
             stage.median_elapsed_ms=cumulative
@@ -213,46 +432,6 @@ priv fn count_journeys(mut report:FunnelReport,rows:Vec<ProductMark>,tracking:At
         }
         report.stages[j]=stage
     }
-    unknown_only_groups
-}
-
-priv fn funnel(project:str,w:Window,v:std.json.Value) -> FunnelReport needs { sql.Db } fails { sql.Error,Invalid } {
-    let inputs=items(field(v,"steps"))
-    if inputs.is_empty() || inputs.len()>8 { fail Invalid {reason:"Provide one to eight ordered steps"} }
-    let seconds=conversion_seconds(v)?
-    let key_by=first(get(v,"key_by"),"session")
-    let identity_mode=parse_identity_mode(v,key_by)?
-    let dimension=first(get(v,"breakdown_by"),"none")
-    let limit=std.num.clamp<i64>(integer(v,"limit",10),1,50)
-    let exclude=field(v,"exclude_errors").as_bool() ?? false
-    let report=FunnelReport {
-        key_by:key_by.clone(),identity_mode:identity_mode.clone(),window_seconds:seconds,
-        exclude_errors:exclude,breakdown_by:dimension.clone(),
-        attribution:FunnelAttribution {mode:identity_mode.clone()},
-        total:FunnelCounts {label:"All",reached:Vec.filled<i64>(inputs.len(),0)},
-        method:funnel_method(identity_mode),
-    }
-    let steps:Vec<ProductStep> = []
-    for input in inputs {
-        let step=step_value(input)?
-        if exclude && step.kind=="error" { fail Invalid {reason:"Cannot require an error step while excluding errors"} }
-        report.stages.push(ConversionStage {position:steps.len()+1,step:step.clone()})
-        steps.push(step)
-    }
-    let query=JourneyQuery {steps,key_by:key_by.clone(),dimension,campaign:get(v,"campaign"),entry_source:get(v,"source"),include_errors:true}
-    let candidates=product_marks_query(project,w,query)?
-    let (rows,attribution,tracking)=sql.tx_with(.ReadOnly,{ mut tx =>
-        let rows=product_marks_in_tx(tx,project,w,query,candidates)?
-        let attr=FunnelAttribution {mode:identity_mode.clone()}
-        let track=AttributionSessions {}
-        if identity_mode=="session_user" && rows.len()<=100000 {
-            resolve_session_user_attribution(tx,project,w,mut rows,mut attr,mut track)?
-        }
-        (rows,attr,track)
-    })?
-    if rows.len()>100000 { fail Invalid {reason:"Over 100,000 relevant events. Narrow the time range to keep journeys complete."} }
-    report.attribution=attribution
-    let unknown_only_groups=count_journeys(mut report,rows,tracking,w.end,limit.to_u64())?
     finish_funnel_attribution(mut report,unknown_only_groups)
     report
 }
