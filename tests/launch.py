@@ -303,6 +303,9 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         owner_client = build_opener(ProxyHandler({}), HTTPCookieProcessor())
         login = urlencode({"token": run("key", "owner")}).encode()
         assert http_status("/login", login, {"Content-Type": "application/x-www-form-urlencoded"}, owner_client)[0] == 200
+        status, setup = http_status("/setup", client=owner_client)
+        assert status == 200 and "Local setup" in setup and "ekg key reader" in setup
+        assert "MCP keys" not in setup and reader_key not in setup
         # A managed handoff stays local until the owner explicitly starts pairing.
         owner_headers = dict(mcp_headers, Authorization=f"Bearer {run('key', 'owner')}")
         params = {"name": "ekg_oauth_setup", "arguments": {"project": "shop", "network": "youtube"}}
@@ -394,6 +397,28 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         print("OTLP trace, launch campaign, reader HTTP MCP, private dashboard and scheduled delivery verified")
 
         run("down", "--json")
+
+        # The key manager and MCP server can live on different hosts.
+        origin, portal = "https://collector.example.com", "https://portal.example.com/keys/mcp"
+        invalid = subprocess.run([binary, "status"], capture_output=True, timeout=20,
+                                 env=dict(env, EKG_ORIGIN=origin, EKG_KEY_PORTAL=portal + "?token=private"))
+        assert invalid.returncode != 0 and b"EKG_KEY_PORTAL" in invalid.stderr and b"private" not in invalid.stderr
+        env.update(EKG_ORIGIN=origin, EKG_KEY_PORTAL=portal)
+        run("up", "--json")
+        status, public = http_status("/setup")
+        assert status == 401 and portal not in public
+        status, overview = http_status("/", headers=owner_headers)
+        assert status == 200 and f'href="{portal}"' in overview and "MCP keys" in overview
+        status, setup = http_status("/setup?project=shop", headers=owner_headers)
+        assert status == 200
+        main = setup.split("<main", 1)[1]
+        assert f'href="{portal}"' in main and "Create a read-only MCP key" in main
+        assert all(text in main for text in (f"{origin}/mcp", f"{origin}/SKILL.md", "project shop",
+                                             "Streamable HTTP", "raw reader key", "Authorization: Bearer"))
+        assert all(text not in setup for text in ("127.0.0.1", "localhost", "Local setup", "ekg key", "ekg mcp",
+                                                  reader_key, run("key", "owner"), run("key", "ingest")))
+        run("down", "--json")
+        del env["EKG_ORIGIN"], env["EKG_KEY_PORTAL"]
 
         # Rehearse operator policy with a separate collector and the same rejecting proxy.
         original = env
