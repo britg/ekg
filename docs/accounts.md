@@ -16,11 +16,11 @@ Watch a public profile, authorize publishing, renew credentials or disconnect an
 
 Open **Accounts** on your collector as the owner. Choose **YouTube Shorts**, **Instagram Reels** (Business or Creator), **TikTok** or **X**. By default, building from source leaves managed sign-in disabled. Selecting a network opens **Advanced** with that network selected. [Register a profile and configure your own app](#connect-in-the-browser) or choose Upload-Post.
 
-A distributor can configure a trusted HTTPS sign-in service at build time with `EKG_CONNECT_ORIGIN`. The collector shows that address before you continue. Changing the environment of an installed binary has no effect. If the service changes between builds, start a new sign-in. The collector won’t send a pending verifier or an existing refresh token to a different service.
+A distributor can configure a trusted HTTPS sign-in service at build time with `EKG_CONNECT_ORIGIN`. The collector shows that address before you continue. The collector ignores runtime changes to that address. If the service changes between builds, start a new sign-in. The collector won’t send a pending verifier or an existing refresh token to a different service.
 
-With managed sign-in enabled, you can start without a developer app, handle or channel ID. Availability depends on the network. If it’s unavailable, no account is added. Expand **Advanced** for manual profiles, your own developer app or Upload-Post.
+Accounts shows the managed access offered for each network. You can start without a developer app, handle or channel ID. The provider may still require app approval or tester access, including for read-only YouTube. If sign-in is unavailable, no account is added. Choose **Advanced** for manual profiles, your own developer app or Upload-Post.
 
-1. Leave **Read only** selected for analytics. Choose **Read and publish** only when you need it. For YouTube, review the collector privacy terms.
+1. Choose **Read only** for analytics when available. Continue with **Read and publish** only if you need it. For YouTube, review the collector privacy terms.
 2. Select **Continue**. Keep the collector tab open. Open the sign-in link in a new tab, check that the address matches the service shown on the collector, type the eight-character code there and authorize the selected account. The request expires after ten minutes. Never paste the code or sign-in link into chat.
 3. Return to the collector and select **Check connection**. If sign-in is still pending, finish in the other tab and check again. **Cancel** ends the local request.
 4. Check the name, provider ID and access level. **Confirm connection** saves the verified identity under a generated local account name and sets hourly sync. **Discard** leaves your accounts unchanged. The review expires after ten minutes.
@@ -34,6 +34,20 @@ ekg oauth --project shop --network youtube
 ```
 
 Opening Accounts or generating a handoff makes no request to the connection service. When you continue, the collector sends the network, access choice, pairing challenges and a digest binding the request to your local project and profile. The service handles the provider token exchange. The collector claims the result over HTTPS with its private verifier and checks the identity directly with the network. The verifier and staged credentials use owner-only files. After confirmation, the collector renews YouTube, TikTok and X access by sending the refresh token to the same service that issued the grant. Instagram renews directly with Meta. Manual app connections keep using the provider directly. To withdraw authorization, revoke the app at the provider.
+
+### Limit managed sign-in on a collector
+
+Set `EKG_CONNECT_MODES` in the collector environment and restart it. Use the same setting for local CLI and MCP handoffs. For example, this offers read-only YouTube and both Instagram choices.
+
+```sh
+export EKG_CONNECT_MODES='youtube:read instagram:read instagram:publish'
+```
+
+- Leave it unset to keep the build defaults. A build without a sign-in service always uses Advanced.
+- Use space-separated, lowercase `network:mode` pairs. Networks are `youtube`, `instagram`, `tiktok` and `x`. Each `read` or `publish` choice needs its own entry. A lone `publish` entry offers **Read and publish** only.
+- Set `none` to turn off new managed sign-ins. An empty value or any invalid entry, including `none` mixed with other entries, disables the entire list.
+
+The setting applies when starting a managed sign-in or reconnecting. Pending requests, stored grants, renewals and your own app continue to work as before.
 
 ## Watch an audience
 

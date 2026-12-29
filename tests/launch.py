@@ -331,12 +331,17 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         assert begin(dict(form, csrf="invalid"))[0] == 403
         assert not select.select([site], [], [], 0)[0]
         # Route HTTPS to a local rejecting proxy. Never contact a real provider.
-        if managed:
+        def through_proxy(fields):
+            site.proxy_request = None
             proxy = threading.Thread(target=site.handle_request, daemon=True)
             proxy.start()
-            status, page = begin(form)
+            response = begin(fields)
             proxy.join(timeout=2)
             assert site.proxy_request == f"{service.hostname}:{service.port or 443}"
+            return response
+
+        if managed:
+            status, page = through_proxy(form)
         else:
             status, page = begin(form)
             assert not select.select([site], [], [], 0)[0]
@@ -388,8 +393,53 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         assert json.loads(run("posts"))["count"] == 2
         print("OTLP trace, launch campaign, reader HTTP MCP, private dashboard and scheduled delivery verified")
 
-        # Stop the collector, then create a due post that only the restored worker may deliver.
         run("down", "--json")
+
+        # Rehearse operator policy with a separate collector and the same rejecting proxy.
+        original = env
+        env = dict(env, EKG_HOME=os.path.join(home, "restricted"), EKG_PAUSE_JOBS="1")
+        run("accounts", "add", "--network", "youtube", "--account", "studio",
+            "--actor", "UC" + "a" * 22, "--channel", "analytics", "--sync-minutes", "0")
+        restricted = "youtube:read instagram:read instagram:publish x:publish"
+
+        def dashboard(path):
+            status, body = http_status(path, client=owner_client)
+            assert status == 200
+            return body
+
+        for modes in ([restricted, "none", "youtube:read x:typo", ""] if managed else [restricted]):
+            env["EKG_CONNECT_MODES"] = modes
+            run("up", "--json")
+            login = urlencode({"token": run("key", "owner")}).encode()
+            assert http_status("/login", login, client=owner_client)[0] == 200
+
+            page = dashboard("/accounts?project=shop&pair=youtube")
+            reconnect = dashboard("/connect?project=shop&account=studio")
+            csrf = re.search(r'name="csrf" value="([^"]+)"', page)[1]
+            enabled = managed and modes == restricted
+            if enabled:
+                for screen in (page, reconnect):
+                    assert 'name="mode" value="read" checked' in screen and 'name="mode" value="publish"' not in screen
+                    assert "app approval or tester access" in screen
+                assert "network=tiktok#advanced" in page and "Managed sign-in unavailable" in page
+                publish = dashboard("/accounts?project=shop&pair=x")
+                assert 'name="mode" value="publish" checked' in publish and 'name="mode" value="read"' not in publish
+                both = dashboard("/accounts?project=shop&pair=instagram")
+                assert 'name="mode" value="read" checked' in both and 'name="mode" value="publish"' in both
+            else:
+                assert 'name="pair" value="start"' not in page + reconnect
+                assert "pair=youtube" not in page
+            assert "Use your own app" in page and "Store app settings first" in reconnect
+            for account in ("", "studio"):
+                denied = dict(form, account=account, csrf=csrf, mode="publish" if enabled else "read")
+                assert begin(denied)[0] == 503
+            assert not select.select([site], [], [], 0)[0]
+            if enabled:
+                assert through_proxy(dict(form, csrf=csrf))[0] == 503
+            run("down", "--json")
+        env = original
+
+        # Create a due post that only the restored worker may deliver.
         post = ["--targets", "news", "--text", "Restored announcement"]
         token = json.loads(run("post", "preview", *post))["items"][0]["review_token"]
         queued = json.loads(run("post", "enqueue", *post, "--review-token", token,
