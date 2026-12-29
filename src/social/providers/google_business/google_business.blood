@@ -1,0 +1,663 @@
+namespace ekg
+
+// Isolated native owner-only Google Business Profile integration.
+//
+// Official Google Business Profile API references verified:
+// - Policies (authorized owner with own approved project for personal automation,
+//   never an indirect third-party proxy):
+//   https://developers.google.com/my-business/content/policies
+// - Local Posts API v4 (STANDARD local update):
+//   https://developers.google.com/my-business/content/posts-data
+//   POST https://mybusiness.googleapis.com/v4/{parent=accounts/*/locations/*}/localPosts
+// - Account Management API v1:
+//   GET https://mybusinessaccountmanagement.googleapis.com/v1/accounts
+//   GET https://mybusinessaccountmanagement.googleapis.com/v1/{name=accounts/*}
+//   GET https://mybusinessaccountmanagement.googleapis.com/v1/{parent=locations/*}/admins
+// - Business Information API v1:
+//   GET https://mybusinessbusinessinformation.googleapis.com/v1/{parent=accounts/*}/locations?readMask=...
+// - Verifications API v1:
+//   GET https://mybusinessverifications.googleapis.com/v1/{name=locations/*}/VoiceOfMerchantState
+//
+// Scope is intentionally narrow:
+// - Owner-only personal automation using the owner's own approved Google Cloud project.
+// - List authorized locations with explicit eligibility and limitations without revealing
+//   other profiles.
+// - Preview, explicitly approve, and schedule one supported STANDARD local update for
+//   one verified, eligible location, preventing sends on identity drift or ambiguous delivery.
+// - No analytics, post imports, inbox, live edits, or deletion in ekg.
+// - Live provider approval and test-location verification are tracked separately under #112.
+
+priv const GBP_ACCOUNT_API: str = "https://mybusinessaccountmanagement.googleapis.com/v1"
+priv const GBP_INFO_API: str = "https://mybusinessbusinessinformation.googleapis.com/v1"
+priv const GBP_VERIFICATIONS_API: str = "https://mybusinessverifications.googleapis.com/v1"
+priv const GBP_POSTS_API: str = "https://mybusiness.googleapis.com/v4"
+priv const GBP_OAUTH_SCOPE: str = "https://www.googleapis.com/auth/business.manage"
+priv const GBP_SUMMARY_MAX_CHARS: u64 = 1500
+priv const GBP_IMAGE_MIN_BYTES: i64 = 10_240
+priv const GBP_IMAGE_MAX_BYTES: i64 = 5_242_880
+priv const GBP_LOCATION_READ_MASK: str = "name,title,storeCode,openInfo,metadata"
+priv const GBP_MAX_PAGES: i64 = 5
+priv const GBP_POLICY_NOTE: str = "Owner-only personal automation using your own approved Google Cloud project. Never use ekg as an indirect third-party proxy."
+
+@derive(std.Json, std.Eq)
+priv struct GoogleBusinessOptions {
+    call_to_action: str = "",
+    language_code: str = "",
+    // Stamped by ekg only after fresh preview + review_token approval so copy,
+    // media, options and destination drift are rejected before send.
+    account_name: str = "",
+    location_name: str = "",
+    subject_id: str = "",
+    binding: str = "",
+    approval_digest: str = "",
+}
+
+@derive(std.Json)
+priv struct GoogleBusinessPreview {
+    profile: str,
+    account_name: str,
+    location_name: str,
+    topic_type: str = "STANDARD",
+    call_to_action: str = "",
+    cta_url: str = "",
+    language_code: str = "",
+    summary_characters: u64 = 0,
+    summary_limit: u64 = GBP_SUMMARY_MAX_CHARS,
+    policy: str = GBP_POLICY_NOTE,
+    eligibility_note: str = "",
+}
+
+@derive(std.Json)
+priv struct GoogleBusinessLocation {
+    account_name: str,
+    account_title: str = "",
+    account_type: str = "",
+    account_role: str = "",
+    account_permission: str = "",
+    account_verification: str = "",
+    location_name: str,
+    title: str,
+    store_code: str = "",
+    place_id: str = "",
+    maps_uri: str = "",
+    open_status: str = "",
+    owner_verified: bool = false,
+    location_role: str = "",
+    has_voice_of_merchant: Option<bool> = .None,
+    has_business_authority: Option<bool> = .None,
+    eligible: bool = false,
+    eligibility_reasons: Vec<str> = [],
+    limitations: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct GoogleBusinessLocations {
+    account: str,
+    bound_account: str = "",
+    bound_location: str = "",
+    scoped_to_bound: bool = false,
+    can_bind: bool = false,
+    policy: str = GBP_POLICY_NOTE,
+    limitations: Vec<str> = [],
+    locations: Vec<GoogleBusinessLocation> = [],
+    truncated: bool = false,
+    note: str = "",
+}
+
+priv fn gbp_valid_resource_id(raw: str) -> bool {
+    !raw.is_empty() && raw.len() <= 64 && digits(raw) && raw != "0"
+}
+
+priv fn gbp_valid_account_name(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if !trimmed.starts_with("accounts/") || trimmed != raw { return false }
+    gbp_valid_resource_id(trimmed[9..trimmed.len()])
+}
+
+priv fn gbp_valid_location_name(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if !trimmed.starts_with("locations/") || trimmed != raw { return false }
+    gbp_valid_resource_id(trimmed[10..trimmed.len()])
+}
+
+priv fn gbp_valid_cta(raw: str) -> bool {
+    names("LEARN_MORE BOOK ORDER SHOP SIGN_UP CALL").contains(raw)
+}
+
+priv fn gbp_code_points(s: str) -> u64 {
+    let count: u64 = 0
+    for _ in s.chars() { count += 1 }
+    count
+}
+
+priv fn gbp_loopback_origin(a: Account) -> Option<str> {
+    // Keep managed profiles pinned strictly to official Google Business Profile hosts.
+    // Host-configured profiles may set an explicit loopback HTTP origin for local verification.
+    if !a.managed && a.base.starts_with("http://") && allowed_address(a.base) {
+        let origin = exact_origin(a.base) ?? return .None
+        return .Some(origin)
+    }
+    .None
+}
+
+priv fn gbp_account_root(a: Account) -> str {
+    if gbp_loopback_origin(a) is .Some(origin) { "$origin/v1" } else { GBP_ACCOUNT_API.clone() }
+}
+
+priv fn gbp_info_root(a: Account) -> str {
+    if gbp_loopback_origin(a) is .Some(origin) { "$origin/v1" } else { GBP_INFO_API.clone() }
+}
+
+priv fn gbp_verifications_root(a: Account) -> str {
+    if gbp_loopback_origin(a) is .Some(origin) { "$origin/v1" } else { GBP_VERIFICATIONS_API.clone() }
+}
+
+priv fn gbp_posts_root(a: Account) -> str {
+    if gbp_loopback_origin(a) is .Some(origin) { "$origin/v4" } else { GBP_POSTS_API.clone() }
+}
+
+priv fn gbp_is_bound(a: Account) -> bool {
+    gbp_valid_account_name(a.actor) && gbp_valid_location_name(a.channel)
+}
+
+priv fn gbp_identity_binding(a: Account) -> str {
+    gbp_binding_for_subject(a, a.subject_id)
+}
+
+priv fn gbp_binding_for_subject(a: Account, subject: str) -> str {
+    content_digest(launch_tuple([
+        "gbp-v1",
+        a.id.clone(),
+        a.network.clone(),
+        a.actor.clone(),
+        a.channel.clone(),
+        a.base.clone(),
+        a.version.clone(),
+        subject.clone(),
+    ]))
+}
+
+priv fn gbp_validate_profile(a: Account) fails { Invalid } {
+    if a.network != "google-business" {
+        fail Invalid { reason: "Expected a Google Business Profile account." }
+    }
+    if !a.version.is_empty() {
+        fail Invalid { reason: "Leave version empty for Google Business Profile." }
+    }
+    if a.sync_minutes > 0 {
+        fail Invalid { reason: "Google Business Profile has no account analytics in ekg. Set sync_minutes to 0." }
+    }
+    if !a.base.is_empty() {
+        if a.managed || !a.base.starts_with("http://") || !allowed_address(a.base) {
+            fail Invalid { reason: "Google Business Profile uses official Google API hosts. Leave base empty (only an explicit loopback HTTP origin is accepted in host config)." }
+        }
+        let _ = exact_origin(a.base)?
+    }
+    if !a.actor.is_empty() && !gbp_valid_account_name(a.actor) {
+        fail Invalid { reason: "Set actor to a Google Business Profile account resource name such as accounts/1234567890." }
+    }
+    if !a.channel.is_empty() && !gbp_valid_location_name(a.channel) {
+        fail Invalid { reason: "Set channel to a Google Business Profile location resource name such as locations/1234567890." }
+    }
+    if !a.channel.is_empty() && a.actor.is_empty() {
+        fail Invalid { reason: "Provide the owning accounts/ID in actor alongside the locations/ID in channel." }
+    }
+}
+
+priv fn gbp_validate_connection(a: Account) fails { Invalid } {
+    if !a.base.is_empty() {
+        fail Invalid { reason: "Google Business Profile uses fixed official Google hosts. Leave base empty." }
+    }
+    gbp_validate_profile(a)?
+}
+
+priv fn gbp_publishing_hint(a: Account) -> str {
+    if a.expired { return reconnect_hint(a) }
+    if a.read_only { return "This Google Business Profile login is read-only. Reconnect with publishing access to schedule a local update." }
+    if a.secret.is_empty() {
+        if a.managed { return "Use ekg_oauth_setup for ${a.id} or run ekg oauth --account ${a.id} with your own approved Google Cloud project before listing locations or scheduling." }
+        return "Set token_env in the host account configuration for ${a.id} before scheduling."
+    }
+    if !gbp_is_bound(a) {
+        return "List authorized locations with ekg_google_business_locations and permanently bind one eligible location with ekg_google_business_bind before scheduling."
+    }
+    "Verify Google Business Profile access before scheduling."
+}
+
+priv fn gbp_has_approval_stamp(o: GoogleBusinessOptions) -> bool {
+    !o.account_name.is_empty() || !o.location_name.is_empty() ||
+        !o.subject_id.is_empty() || !o.binding.is_empty() || !o.approval_digest.is_empty()
+}
+
+priv fn gbp_options_empty(o: GoogleBusinessOptions) -> bool {
+    o.call_to_action.is_empty() && o.language_code.is_empty() && !gbp_has_approval_stamp(o)
+}
+
+priv fn gbp_options_some(o: GoogleBusinessOptions) -> Option<GoogleBusinessOptions> {
+    if gbp_options_empty(o) { .None } else { .Some(o.clone()) }
+}
+
+priv fn gbp_clear_approval(mut m: Attachments) {
+    let Some(prev) = m.google_business else { return }
+    let clean = GoogleBusinessOptions {
+        call_to_action: prev.call_to_action.clone(),
+        language_code: prev.language_code.clone(),
+    }
+    m.google_business = gbp_options_some(clean)
+}
+
+priv fn gbp_approval_digest(binding: str, text: str, m: Attachments) -> str {
+    let clean = m.clone()
+    gbp_clear_approval(mut clean)
+    content_digest(launch_tuple([
+        "gbp-approved-v2",
+        binding.clone(),
+        text.clone(),
+        launch_media_key(clean),
+    ]))
+}
+
+priv fn gbp_options_parse(v: std.json.Value) -> Option<GoogleBusinessOptions> fails { Invalid } {
+    if v.is_null() { return .None }
+    let .Object { keys, values } = v else {
+        fail Invalid { reason: "Set google_business to a JSON object with optional call_to_action and language_code." }
+    }
+    let out = GoogleBusinessOptions {}
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if seen.contains(key) { fail Invalid { reason: "Duplicate google_business field $key." } }
+        seen.push(key.clone())
+        if key == "call_to_action" {
+            if values[i].is_null() { continue }
+            let raw = (values[i].as_str() ?? fail Invalid { reason: "google_business.call_to_action must be a string." }).trim()
+            if !raw.is_empty() {
+                if !gbp_valid_cta(raw) {
+                    fail Invalid { reason: "Use LEARN_MORE, BOOK, ORDER, SHOP, SIGN_UP or CALL for google_business.call_to_action." }
+                }
+                out.call_to_action = raw
+            }
+        } else if key == "language_code" {
+            if values[i].is_null() { continue }
+            let raw = (values[i].as_str() ?? fail Invalid { reason: "google_business.language_code must be a string." }).trim()
+            if !raw.is_empty() {
+                if !youtube_valid_bcp47(raw) {
+                    fail Invalid { reason: "Use a valid BCP-47 language tag such as en-US for google_business.language_code." }
+                }
+                out.language_code = raw
+            }
+        } else {
+            fail Invalid { reason: "Unsupported google_business field $key. Only call_to_action and language_code are accepted." }
+        }
+    }
+    gbp_options_some(out)
+}
+
+priv fn gbp_options_override(base: Option<GoogleBusinessOptions>, v: std.json.Value, _editing: bool)
+    -> Option<GoogleBusinessOptions> fails { Invalid } {
+    if v.get_view("google_business").is_none() { return base.clone() }
+    let raw = field(v, "google_business")
+    let parsed = gbp_options_parse(raw)?
+    let out = parsed ?? GoogleBusinessOptions {}
+    // Never carry prior approval stamps across option overrides or edits.
+    gbp_options_some(out)
+}
+
+priv fn gbp_stamp_approval(a: Account, text: str, mut m: Attachments) {
+    if a.network != "google-business" { return }
+    let opts = if m.google_business is .Some(prev) {
+        GoogleBusinessOptions {
+            call_to_action: prev.call_to_action.clone(),
+            language_code: prev.language_code.clone(),
+        }
+    } else {
+        GoogleBusinessOptions {}
+    }
+    opts.account_name = a.actor.clone()
+    opts.location_name = a.channel.clone()
+    opts.subject_id = a.subject_id.clone()
+    opts.binding = gbp_identity_binding(a)
+    opts.approval_digest = gbp_approval_digest(opts.binding, text, m)
+    m.google_business = .Some(opts)
+}
+
+priv fn gbp_verify_approved_post(a: Account, text: str, m: Attachments, require_stamped: bool) fails { Invalid } {
+    if a.network != "google-business" { return }
+    if !gbp_is_bound(a) {
+        fail Invalid { reason: gbp_publishing_hint(a) }
+    }
+    let Some(opts) = m.google_business else {
+        if require_stamped {
+            fail Invalid { reason: "Missing Google Business Profile approval. Preview and approve the exact copy, media, options and location first." }
+        }
+        return
+    }
+    if !gbp_has_approval_stamp(opts) {
+        if require_stamped {
+            fail Invalid { reason: "Missing Google Business Profile approval. Preview and approve the exact copy, media, options and location first." }
+        }
+        return
+    }
+    // Preconfigured profiles learn their permanent owner at first delivery.
+    // Recreate the approved snapshot, then verify the live owner in preflight.
+    let expected = gbp_binding_for_subject(a, opts.subject_id)
+    if !opts.subject_id.is_empty() && opts.subject_id != a.subject_id {
+        fail Invalid { reason: "The Google Business Profile owner changed after approval. Reconnect the original owner before publishing." }
+    }
+    if opts.account_name != a.actor || opts.location_name != a.channel || opts.binding != expected {
+        fail Invalid { reason: "Google Business Profile identity or location changed after approval (approved ${opts.account_name} · ${opts.location_name}; current ${a.actor} · ${a.channel}). Preview and approve the current location again." }
+    }
+    let expected_digest = gbp_approval_digest(expected, text, m)
+    if opts.approval_digest.is_empty() || !std.crypto.ct_eq(opts.approval_digest, expected_digest) {
+        fail Invalid { reason: "Google Business Profile copy, media, options or destination changed after approval. Preview and approve the exact update again." }
+    }
+}
+
+priv fn gbp_effective_cta(m: Attachments) -> (str, str) fails { Invalid } {
+    let link = m.link.trim()
+    let action = if m.google_business is .Some(o) { o.call_to_action.clone() } else { "" }
+    if action == "CALL" {
+        if !link.is_empty() {
+            fail Invalid { reason: "Google Business Profile CALL action uses the location's phone number and cannot include a link URL." }
+        }
+        return ("CALL", "")
+    }
+    if !action.is_empty() {
+        if link.is_empty() {
+            fail Invalid { reason: "Google Business Profile call_to_action $action requires an HTTPS link." }
+        }
+        if !link.starts_with("https://") || !allowed_address(link) || link.len() > 2048 {
+            fail Invalid { reason: "Use an HTTPS call-to-action link up to 2048 bytes for Google Business Profile." }
+        }
+        return (action, link)
+    }
+    if !link.is_empty() {
+        if !link.starts_with("https://") || !allowed_address(link) || link.len() > 2048 {
+            fail Invalid { reason: "Use an HTTPS call-to-action link up to 2048 bytes for Google Business Profile." }
+        }
+        return ("LEARN_MORE", link)
+    }
+    ("", "")
+}
+
+priv fn gbp_validate_options(network: str, m: Attachments) fails { Invalid } {
+    if m.google_business.is_none() { return }
+    if network != "google-business" || m.inbox_id != 0 {
+        fail Invalid { reason: "Use google_business options only on native Google Business Profile posts. Set google_business inside the account override for mixed audiences." }
+    }
+    let Some(opts) = m.google_business else { return }
+    if !opts.call_to_action.is_empty() && !gbp_valid_cta(opts.call_to_action) {
+        fail Invalid { reason: "Use LEARN_MORE, BOOK, ORDER, SHOP, SIGN_UP or CALL for google_business.call_to_action." }
+    }
+    if !opts.language_code.is_empty() && !youtube_valid_bcp47(opts.language_code) {
+        fail Invalid { reason: "Use a valid BCP-47 language tag such as en-US for google_business.language_code." }
+    }
+}
+
+priv fn gbp_validate_post(a: Account, d: Draft) fails { Invalid } {
+    gbp_validate_profile(a)?
+    if !gbp_is_bound(a) {
+        fail Invalid { reason: gbp_publishing_hint(a) }
+    }
+    let m = d.media
+    gbp_validate_options(a.network, m)?
+    gbp_verify_approved_post(a, d.text, m, false)?
+    if !m.reply_to.is_empty() {
+        fail Invalid { reason: "Google Business Profile does not support replies." }
+    }
+    if !m.first_comment.is_empty() {
+        fail Invalid { reason: "First comment is unsupported on google-business." }
+    }
+    if !m.visibility.is_empty() {
+        fail Invalid { reason: "Google Business Profile local updates publish publicly on the bound location. Leave visibility empty." }
+    }
+    if !m.title.trim().is_empty() {
+        fail Invalid { reason: "Google Business Profile STANDARD local updates do not use a title. Put the announcement in text." }
+    }
+    if !m.thumbnail.is_empty() {
+        fail Invalid { reason: "Google Business Profile STANDARD local updates do not use a video thumbnail." }
+    }
+    let summary = d.text.trim()
+    if summary.is_empty() {
+        fail Invalid { reason: "Write update text for the Google Business Profile STANDARD local post." }
+    }
+    if summary.contains("\u{0}") {
+        fail Invalid { reason: "Google Business Profile update text must not contain null characters." }
+    }
+    if gbp_code_points(summary) > GBP_SUMMARY_MAX_CHARS {
+        fail Invalid { reason: "Google Business Profile local post summaries allow at most 1,500 characters." }
+    }
+    let _ = gbp_effective_cta(m)?
+    if !m.media_type.is_empty() && m.media_type != "image" {
+        fail Invalid { reason: "Google Business Profile local updates support at most one photo (media_type image)." }
+    }
+    if m.urls.len() > 1 {
+        fail Invalid { reason: "Attach at most one photo for a Google Business Profile local update." }
+    }
+    if m.urls.len() == 1 {
+        let src = m.urls[0]
+        let local = src.starts_with("asset:") && slug(src[6..src.len()])
+        if !local {
+            if !src.starts_with("https://") || !allowed_address(src) {
+                fail Invalid { reason: "Use a public HTTPS photo URL or a local image asset (with EKG_ORIGIN) for Google Business Profile." }
+            }
+            if document_url(m, src) || is_video(m, src) {
+                fail Invalid { reason: "Google Business Profile local updates support JPEG or PNG photos only." }
+            }
+        }
+    }
+}
+
+priv fn gbp_file_issues(f: Asset, role: str = "attachment") -> MediaReview {
+    let r = MediaReview {
+        network: "google-business", role: role.clone(), reference: f.reference.clone(), mime: f.mime.clone(),
+        total_bytes: f.total_bytes, width: f.width, height: f.height, aspect_ratio: f.aspect_ratio,
+        duration_ms: f.duration_ms, video_codec: f.video_codec.clone(), rotation: f.rotation, frame_rate: f.frame_rate,
+    }
+    let width = f.width ?? 0
+    let height = f.height ?? 0
+    if f.stored_bytes != f.total_bytes {
+        r.issues.push("Finish uploading the file before attaching it.")
+    }
+    if f.exif_detected {
+        r.warnings.push("The original includes EXIF metadata. Remove sensitive location or camera details before sharing.")
+    }
+    if role != "attachment" {
+        r.issues.push("Google Business Profile does not use separate thumbnails or captions.")
+        r.compatible = false
+        return r
+    }
+    if !names("image/jpeg image/png").contains(f.mime) || f.animated == .Some(true) {
+        r.issues.push("Use a still JPEG or PNG photo for Google Business Profile local updates.")
+    }
+    if f.total_bytes < GBP_IMAGE_MIN_BYTES || f.total_bytes > GBP_IMAGE_MAX_BYTES {
+        r.issues.push("Use a photo between 10 KB and 5 MB for Google Business Profile.")
+    }
+    if width == 0 {
+        r.warnings.push("Image dimensions are unknown. Google Business Profile recommends at least 250×250 pixels.")
+    } else if width < 250 || height < 250 {
+        r.warnings.push("Photo is smaller than Google Business Profile's 250×250 pixel guideline and may be rejected.")
+    }
+    r.compatible = r.issues.is_empty()
+    r
+}
+
+priv fn gbp_preview_info(a: Account, copy: Draft) -> Option<GoogleBusinessPreview> {
+    if a.network != "google-business" { return .None }
+    let (cta, cta_url) = gbp_effective_cta(copy.media) ?? ("", "")
+    let lang = if copy.media.google_business is .Some(o) { o.language_code.clone() } else { "" }
+    .Some(GoogleBusinessPreview {
+        profile: a.id.clone(),
+        account_name: a.actor.clone(),
+        location_name: a.channel.clone(),
+        topic_type: "STANDARD",
+        call_to_action: cta,
+        cta_url,
+        language_code: lang,
+        summary_characters: gbp_code_points(copy.text.trim()),
+        summary_limit: GBP_SUMMARY_MAX_CHARS,
+        policy: GBP_POLICY_NOTE.clone(),
+        eligibility_note: "Target location (${a.actor} · ${a.channel}) is re-verified for owner standing and Voice of Merchant before delivery. Changing the profile or location invalidates this approval.",
+    })
+}
+
+priv fn gbp_preview_warnings(a: Account, copy: Draft) -> Vec<str> {
+    let out: Vec<str> = []
+    if a.network != "google-business" { return out }
+    out.push("Google Business Profile target · ${a.actor} · ${a.channel} (STANDARD local update). Approval binds this exact profile, location and copy.")
+    if (try gbp_effective_cta(copy.media)) is .Ok((cta, href)) {
+        if !cta.is_empty() {
+            if href.is_empty() { out.push("Call to action · $cta (uses location phone number).") }
+            else { out.push("Call to action · $cta → $href") }
+        }
+    }
+    out.push("Google moderates local posts (PROCESSING → LIVE or REJECTED). Live delivery requires an owner-approved Google Business Profile API project (#112).")
+    out
+}
+
+priv fn gbp_local_post_payload(p: Post, m: Attachments) -> str fails { Invalid } {
+    let summary = p.body.trim()
+    if summary.is_empty() || gbp_code_points(summary) > GBP_SUMMARY_MAX_CHARS {
+        fail Invalid { reason: "Google Business Profile update summary must be 1–1,500 characters." }
+    }
+    let body = std.json.object()
+    if m.google_business is .Some(o) && !o.language_code.is_empty() {
+        body.push("languageCode", quoted(o.language_code))
+    }
+    body.push("summary", quoted(summary))
+    body.push("topicType", quoted("STANDARD"))
+    let (cta_type, cta_url) = gbp_effective_cta(m)?
+    if !cta_type.is_empty() {
+        let cta = std.json.object()
+        cta.push("actionType", quoted(cta_type))
+        if !cta_url.is_empty() {
+            cta.push("url", quoted(cta_url))
+        }
+        body.push("callToAction", cta.finish())
+    }
+    if m.urls.len() == 1 {
+        let href = m.urls[0].trim()
+        if !href.starts_with("https://") || !allowed_address(href) {
+            fail Invalid { reason: "Google Business Profile photo attachment requires a public HTTPS URL (set EKG_ORIGIN for local assets)." }
+        }
+        let item = std.json.object()
+        item.push("mediaFormat", quoted("PHOTO"))
+        item.push("sourceUrl", quoted(href))
+        let list: Vec<std.json.Value> = [item.finish()]
+        body.push("media", .List(list.items))
+    }
+    body.finish().encode()
+}
+
+priv fn gbp_post_receipt(a: Account, res: Reply) -> Delivery {
+    if !accepted(res) {
+        if res.status == 401 {
+            return Delivery { state: "failed", note: "HTTP 401 · ${reconnect_hint(a)}", unauthorized: true }
+        }
+        if res.status == 403 {
+            return failed("Google Business Profile denied local post creation (HTTP 403). Verify Basic API access approval, owner role, and business.manage scope.")
+        }
+        if res.status == 404 {
+            return failed("Google Business Profile location was not found (HTTP 404). Verify the bound account and location.")
+        }
+        if res.status == 400 || res.status == 422 {
+            return failed("Google Business Profile rejected this local update (HTTP ${res.status}). Check summary length, call-to-action URL, photo URL and content policy.")
+        }
+        // Ambiguous delivery guard: timeouts, resets, 408 and 5xx on POST localPosts
+        // return uncertain (never auto-replayed) unless TCP connect failed before send.
+        let r = rejection(res, false)
+        if r.state == "uncertain" {
+            r.note = "Ambiguous Google Business Profile delivery (${r.note}). Check ${a.channel} before reconciling; ekg will not replay automatically."
+        }
+        return r
+    }
+    if res.invalid_text || res.error != 0 {
+        return uncertain("Google Business Profile returned an unreadable response. Check ${a.channel} before reconciling.")
+    }
+    let data = response_data(res)
+    if !data.is_object() {
+        return uncertain("Google Business Profile accepted the request without a readable receipt. Check ${a.channel} before reconciling.")
+    }
+    let name = get(data, "name").trim()
+    let expected_prefix = "${a.actor}/${a.channel}/localPosts/"
+    if !name.starts_with(expected_prefix) || name.len() <= expected_prefix.len() || name.len() > 512 || !no_lines(name) {
+        return uncertain("Google Business Profile returned an unexpected local post receipt. Check ${a.channel} before reconciling.")
+    }
+    let post_state = get(data, "state").trim()
+    let search_url = get(data, "searchUrl").trim()
+    let safe_url = if search_url.starts_with("https://") && allowed_address(search_url) { search_url } else { "" }
+    if post_state == "REJECTED" {
+        return Delivery {
+            state: "failed",
+            remote_id: short(name, 512),
+            link: safe_url,
+            remote_channel: a.channel.clone(),
+            note: "Google Business Profile created and immediately rejected this local update under content policy.",
+        }
+    }
+    let delivery = sent(name, safe_url)
+    delivery.remote_channel = a.channel.clone()
+    delivery.note = if post_state == "PROCESSING" {
+        "Submitted to Google Business Profile (${a.channel}; moderation PROCESSING). Check searchUrl once live."
+    } else {
+        "Published to Google Business Profile (${a.channel}${if !post_state.is_empty() { " · $post_state" } else { "" }})."
+    }
+    delivery
+}
+
+priv fn publish_google_business(_cfg: Settings, a: Account, p: Post, original: Attachments, batch: MediaBatch, t: i64) -> Delivery needs { Transport, sql.Db } {
+    gbp_validate_profile(a) catch { Invalid { reason } => return failed(reason) }
+    if a.read_only { return failed("This Google Business Profile login is read-only. Reconnect with publishing access.") }
+    if a.expired { return Delivery { state: "failed", note: reconnect_hint(a), unauthorized: true } }
+    if a.secret.is_empty() { return failed(gbp_publishing_hint(a)) }
+    if !p.remote_id.is_empty() {
+        return uncertain("This Google Business Profile update already has a delivery reference. Verify ${a.channel} before reconciling.", p.remote_id)
+    }
+    gbp_verify_approved_post(a, p.body, original, true) catch { Invalid { reason } => return failed(reason) }
+    let m = batch.media
+    if m.link != original.link || m.google_business != original.google_business || m.urls.len() != original.urls.len() {
+        return failed("Google Business Profile attachments or options diverged from the approved post. Preview and approve again.")
+    }
+    if !batch.files.is_empty() {
+        return failed("Google Business Profile requires a public HTTPS photo URL (configure EKG_ORIGIN for local assets).")
+    }
+    let payload = gbp_local_post_payload(p, m) catch { Invalid { reason } => return failed(reason) }
+
+    // Pre-send remote verification: confirm authenticated personal owner identity,
+    // location-level owner standing via locations.admins.list, and Voice of Merchant
+    // eligibility BEFORE sending POST localPosts.
+    let check = gbp_preflight_delivery(a)
+    if check.status == 401 {
+        return Delivery { state: "failed", note: "HTTP 401 · ${reconnect_hint(a)}", unauthorized: true }
+    }
+    if check.status == 429 || check.status == 503 {
+        return Delivery { state: "retry", note: check.note, backoff_s: check.backoff_s }
+    }
+    if check.status != 200 {
+        return failed(check.note)
+    }
+    if a.subject_id.is_empty() && !check.personal_name.is_empty() {
+        gbp_bind_subject(p.project, a.id, check.personal_name, t) catch {
+            Invalid { reason } => return failed("Refused to send: $reason")
+            e => return failed("Could not persist Google Business Profile owner identity before delivery ($e).")
+        }
+    }
+
+    let endpoint = "${gbp_posts_root(a)}/${a.actor}/${a.channel}/localPosts"
+    let headers = bearer(a.secret)
+    headers.push("Accept: application/json")
+    let req = json_post(endpoint, headers, payload)
+    req.timeout_ms = 30000
+    gbp_post_receipt(a, Transport.send(req))
+}
+
+priv fn gbp_integration() -> Integration {
+    Integration {
+        network: "google-business",
+        capabilities: ["publish"],
+        fields: [],
+        credential: "Google OAuth 2.0 (https://www.googleapis.com/auth/business.manage) using the owner's own approved Google Cloud project.",
+        documentation: "https://developers.google.com/my-business/content/posts-data",
+        setup: "Owner-only personal automation with your own approved Google Business Profile API project (never an indirect third-party proxy). Leave actor and channel empty for browser sign-in (OAuth subject stays bound to the individual personal account), list authorized locations with ekg_google_business_locations (verifies location-level owner access via locations.admins.list and Voice of Merchant eligibility), and permanently bind one eligible location with ekg_google_business_bind. Preview each STANDARD local update (up to 1,500 chars, optional HTTPS call-to-action link and optional single HTTPS photo) with ekg_post_preview and pass its exact review_token when scheduling, publishing, rescheduling or retrying. Live provider approval and test-location verification are tracked in #112.",
+    }
+}

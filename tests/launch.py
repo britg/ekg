@@ -110,7 +110,10 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         payload = {"resourceSpans": [{"scopeSpans": [{"spans": [span]}]}]}
         ingest_headers = {"Authorization": "Bearer " + run("key", "ingest"),
                           "Content-Type": "application/json", "Content-Encoding": "gzip"}
-        assert http_status("/v1/traces/", gzip.compress(json.dumps(payload).encode()), ingest_headers)[0] == 200
+        batch = gzip.compress(json.dumps(payload).encode())
+        code, error = http_status("/v1/traces/?project=cal", batch, {**ingest_headers, "X-Ekg-Project": "shop"})
+        assert code == 400 and json.loads(error)["code"] == 3
+        assert http_status("/v1/traces/", batch, ingest_headers)[0] == 200
 
         messages = [
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18",
@@ -155,6 +158,11 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         launch = json.loads(run("launch", "draft", "--targets", "news", "--campaign", "spring-launch",
                                 "--destination-url", "https://shop.example/launch", "--text", "Try spring checkout"))
         code = launch["items"][0]["code"]
+        planned = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
+        later = json.loads(run("launch", "get", "--id", str(launch["id"]), "--delivery", "time", "--scheduled-at", planned))
+        assert later["items"][0]["preview"]["scheduled_at"] == planned
+        assert subprocess.run([binary, "launch", "schedule", "--id", str(launch["id"]), "--delivery", "now",
+                               "--review-token", later["review_token"], "--confirm"], env=env, capture_output=True, timeout=20).returncode != 0
         run("launch", "schedule", "--id", str(launch["id"]), "--delivery", "now",
             "--review-token", launch["review_token"], "--confirm")
         site.handle_request()

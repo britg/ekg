@@ -92,7 +92,21 @@ Use the same arguments in both calls. Each copy gets a distinct `ekg_link` and t
 
 The default idempotency key is the campaign. Use a different `--idempotency-key` for a follow-up announcement. Retry a draft request with its original arguments to reopen the same posts. A change to any target, schedule slot or draft requires a fresh review. **Launches** shows each delivery and links to the campaign funnel, inbox and performance reports.
 
-Run `ekg launch get --project shop --id ID` to inspect the final copy, warnings and proposed times. After explicit approval, `ekg launch schedule` accepts the ID, `--review-token`, `--confirm` and `--delivery slots`, `--delivery time --scheduled-at TIMESTAMP` or `--delivery now`. All posts enter the queue together. Remote platforms can still accept or reject their own deliveries independently.
+Use `ekg launch get` to review the saved copies, warnings and delivery times. Choose the same delivery mode when you schedule the launch. A new mode, changed time, occupied opening or edit requires a fresh review.
+
+- `--delivery now` queues the group for immediate delivery. This is the plan returned by `launch draft` and by `launch get` without a delivery option.
+- `--delivery slots` uses each profile’s next opening. Check the local time and UTC instant for every profile.
+- `--delivery time` uses one time for everyone. Supply `--scheduled-at` with a UTC offset or pair a local time with `--timezone`.
+
+For a fixed time, replace `TIMESTAMP` with a future RFC 3339 date and time. Review the first command’s output with the owner. Only after approval, use its token in the second command.
+
+```sh
+ekg launch get --project shop --id ID --delivery time --scheduled-at TIMESTAMP
+ekg launch schedule --project shop --id ID --delivery time --scheduled-at TIMESTAMP \
+  --review-token TOKEN --confirm
+```
+
+All posts enter the queue together. Each provider can still accept or reject its own delivery independently.
 
 Once any post leaves the draft stage, `ekg launch get` and the Launches page show saved copy, the original links and the latest available receipts, including failed attempts. History remains readable after a profile disconnects or the collector origin changes. It has no scheduling token. Use `ekg post receipts` for the full attempt history and create a new launch to publish again.
 
