@@ -272,13 +272,7 @@ priv fn migrate_legacy_sync_rows(cfg: Settings, t: i64) needs { sql.Db, std.sys.
                     SELECT * FROM sync_state WHERE project=${r.project} AND account=${r.id} AND binding=''
                     """)?
                 let .Some(s) = row else { continue }
-                let secret = if cfg.home.is_empty() { "" } else { read_secret(secret_path(cfg.home, r.id)) ?? "" }
-                let profile = Account {
-                    id: r.id.clone(), network: r.network.clone(), project: r.project.clone(),
-                    actor: r.actor.clone(), channel: r.channel.clone(), base: r.base.clone(),
-                    version: r.version.clone(), managed: true, sync_minutes: r.sync_minutes,
-                }
-                load_credential(mut profile, secret)
+                let profile = managed_profile(cfg, r)
                 migrate_legacy_sync_row(mut tx, profile, s, t, r.enabled == 1)?
             }
         })?
@@ -340,13 +334,7 @@ priv fn migrate_legacy_expired_credentials(cfg: Settings) needs { sql.Db, std.sy
                     WHERE project=${r.project} AND account=${r.id} AND binding=''
                     """)?
                 if has == 0 { continue }
-                let secret = if cfg.home.is_empty() { "" } else { read_secret(secret_path(cfg.home, r.id)) ?? "" }
-                let profile = Account {
-                    id: r.id.clone(), network: r.network.clone(), project: r.project.clone(),
-                    actor: r.actor.clone(), channel: r.channel.clone(), base: r.base.clone(),
-                    version: r.version.clone(), managed: true, sync_minutes: r.sync_minutes,
-                }
-                load_credential(mut profile, secret)
+                let profile = managed_profile(cfg, r)
                 let binding = if legacy_expired_contradicted(tx, profile, r.project)? {
                     "legacy:unmatched"
                 } else {
@@ -464,18 +452,110 @@ priv fn secret_path(home: str, id: str) -> str {
     std.path.join(std.path.join(home, "secrets"), std.enc.hex_str(id))
 }
 
+priv fn managed_profile(cfg: Settings, r: Connection) -> Account needs { std.sys.Fs } {
+    let secret = if cfg.home.is_empty() { "" } else { read_secret(secret_path(cfg.home, r.id)) ?? "" }
+    let profile = Account {
+        id: r.id.clone(), network: r.network.clone(), project: r.project.clone(),
+        actor: r.actor.clone(), channel: r.channel.clone(), base: r.base.clone(),
+        version: r.version.clone(), managed: true, sync_minutes: r.sync_minutes,
+    }
+    load_credential(mut profile, secret)
+    profile
+}
+
+priv fn expired_binding_active(cfg: Settings, project: str, id: str, expired_binding: str) -> bool
+    needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if cfg.demo || expired_binding.is_empty() { return false }
+    let profile = account(cfg, project, id) ?? {
+        let conn = sql"""
+            SELECT * FROM connections WHERE enabled=1 AND project=$project AND id=$id
+            """.query_opt<Connection>()?
+        let .Some(r) = conn else { return false }
+        managed_profile(cfg, r)
+    }
+    if profile.network == "google-business" {
+        let subject = gbp_persisted_subject(project, id)?
+        if !subject.is_empty() { profile.subject_id = subject.clone() }
+    }
+    expired_binding == sync_binding(profile)
+}
+
+priv fn account_expired(cfg: Settings, project: str, id: str) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if cfg.demo { return false }
+    let blocked = sql"""
+        SELECT binding FROM expired_credentials
+        WHERE project=$project AND account=$id AND binding<>''
+        """.scalar_opt<str>()?
+    let .Some(expired_binding) = blocked else { return false }
+    expired_binding_active(cfg, project, id, expired_binding)?
+}
+
+priv struct ExpiredScanCursor {
+    active: bool = false,
+    project: str = "",
+    account: str = "",
+}
+
+priv const EXPIRED_SCAN_PAGE: i64 = 50
+
+priv fn earlier_due(cand_next: i64, cand_id: i64, cur_next: i64, cur_id: i64) -> bool {
+    cand_next < cur_next || (cand_next == cur_next && cand_id < cur_id)
+}
+
+priv fn expired_credentials_page(cursor: ExpiredScanCursor, limit: i64) -> Vec<ExpiredCredential>
+    needs { sql.Db } fails { sql.Error } {
+    if cursor.active {
+        sql"""
+            SELECT project, account, binding FROM expired_credentials
+            WHERE binding<>''
+              AND (project, account) > (${cursor.project}, ${cursor.account})
+            ORDER BY project, account
+            LIMIT $limit
+            """.query_as<ExpiredCredential>()?
+    } else {
+        sql"""
+            SELECT project, account, binding FROM expired_credentials
+            WHERE binding<>''
+            ORDER BY project, account
+            LIMIT $limit
+            """.query_as<ExpiredCredential>()?
+    }
+}
+
+priv fn stale_expired_page(cfg: Settings, mut cursor: ExpiredScanCursor) -> Vec<ExpiredCredential>
+    needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if cfg.demo { return [] }
+    let fetch_limit = EXPIRED_SCAN_PAGE + 1
+    let rows = expired_credentials_page(cursor, fetch_limit)?
+    if rows.is_empty() && cursor.active {
+        cursor = ExpiredScanCursor {}
+        rows = expired_credentials_page(cursor, fetch_limit)?
+    }
+    let has_more = rows.len().to_i64() > EXPIRED_SCAN_PAGE
+    let count = if has_more { EXPIRED_SCAN_PAGE.to_u64() } else { rows.len() }
+    if has_more {
+        let last = rows[count - 1]
+        cursor = ExpiredScanCursor { active: true, project: last.project.clone(), account: last.account.clone() }
+    } else {
+        cursor = ExpiredScanCursor {}
+    }
+    let stale: Vec<ExpiredCredential> = []
+    for i in 0..count {
+        let row = rows[i]
+        if !expired_binding_active(cfg, row.project, row.account, row.binding)? {
+            stale.push(row.clone())
+        }
+    }
+    stale
+}
+
 priv fn connected(cfg: Settings, project: str) -> Settings needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let rich = cfg.clone()
     if cfg.demo { return rich }
     let rows = sql"SELECT * FROM connections WHERE enabled=1 AND project=$project ORDER BY id".query_as<Connection>()?
     for r in rows {
         if account(cfg, project, r.id).is_some() { continue }
-        let secret = if cfg.home.is_empty() { "" } else { read_secret(secret_path(cfg.home, r.id)) ?? "" }
-        let profile=Account { id: r.id.clone(), network: r.network.clone(), project: project.clone(),
-            actor: r.actor.clone(), channel: r.channel.clone(), base: r.base.clone(), version: r.version.clone(),
-            managed: true, sync_minutes: r.sync_minutes }
-        load_credential(mut profile,secret)
-        rich.accounts.push(profile)
+        rich.accounts.push(managed_profile(cfg, r))
     }
     let failures=sql"""
         SELECT r.* FROM oauth_renewals r JOIN connections c ON c.id=r.account
