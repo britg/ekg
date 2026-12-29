@@ -101,6 +101,17 @@ ekg otel --stack node --project shop --source storefront --version v2 --environm
 ekg call ekg_diagnose '{"project":"shop","range":"24h"}'
 ```
 
+## Trace a native game or desktop action
+
+Run `ekg otel --stack rust-native --project orbit --source client --environment development` or call `ekg_otel_snippet` with the same arguments. Use a trusted development build. Keep the ingest key out of distributed clients.
+
+1. Apply the exporter settings privately. Use the actual service name and merge the returned resource attributes. Initialize the tracer provider in the process that runs the action, including test executables that bypass normal startup.
+2. Pass the returned `traceparent` as `EKG_TRACEPARENT`. Follow `recipe` to extract it and parent an internal span around a real action like opening the market. End the span and flush before the process exits.
+3. Run `verify` or call `ekg_verify_trace` with the unchanged `verify_call.arguments`. If only correlated logs arrived, check sampling and the span exporter. A log never proves a trace.
+4. To measure completed actions, send `event_example` to `/api/events` from a trusted process using ingest authorization and the project header. Use the actual action name, trace ID and a fresh opaque ID per session. Omit the automation flag for real player actions.
+
+For automated runs set `"attrs":{"game.headless":true}` or `"attrs":{"ekg.automated":true}` on each automated record. Pulse and diagnosis keep the technical signals and report automated actions separately from audience totals. Raw events remain searchable. A parented internal action can produce spans with zero inbound requests.
+
 ## Use the CLI with a remote collector
 
 After moving the collector to a server behind HTTPS, you can run ordinary CLI investigations, discovery (`ekg tools`, `ekg find-tool`, `ekg openapi`, `ekg skill`), `ekg doctor` and `ekg call` from a laptop without a local database, local collector or shell access to the server.

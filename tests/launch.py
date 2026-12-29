@@ -298,6 +298,39 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         owner_client = build_opener(ProxyHandler({}), HTTPCookieProcessor())
         login = urlencode({"token": run("key", "owner")}).encode()
         assert http_status("/login", login, {"Content-Type": "application/x-www-form-urlencoded"}, owner_client)[0] == 200
+        # A headless runner can prove tracing without generating HTTP traffic or a player.
+        game = {"project": "game"}
+        snippet = mcp_tool("ekg_otel_snippet", dict(game, stack="rust-native", source="client"))
+        assert snippet["traceparent"] in snippet["request_example"] and "EKG_TRACEPARENT" in snippet["request_example"]
+        proof = snippet["verify_call"]["arguments"]
+        resource = {"attributes": [{"key": "service.name", "value": {"stringValue": "client"}}]}
+        ids = {"traceId": proof["trace_id"], "spanId": "abcd1234" * 2}
+        log = dict(ids, timeUnixNano=str(time.time_ns()), body={"stringValue": "opening market"})
+        game_headers = {"Content-Type": "application/json", "X-Ekg-Project": "game",
+                        "Authorization": ingest_headers["Authorization"]}
+
+        def send_game(path, body):
+            response = http_status(path, json.dumps(body).encode(), game_headers)
+            assert 200 <= response[0] < 300, response
+
+        send_game("/v1/logs", {"resourceLogs": [{"resource": resource, "scopeLogs": [{"logRecords": [log]}]}]})
+        pending = mcp_tool("ekg_verify_trace", proof)
+        assert not pending["verified"] and pending["matching_logs"] == 1 and "observe profile" in pending["notes"][0]
+        action = dict(ids, name="exchange.open", kind=1, parentSpanId=snippet["traceparent"].split("-")[2],
+                      startTimeUnixNano=log["timeUnixNano"], endTimeUnixNano=str(time.time_ns()))
+        send_game("/v1/traces", {"resourceSpans": [{"resource": resource, "scopeSpans": [{"spans": [action]}]}]})
+        assert mcp_tool("ekg_verify_trace", proof)["verified"]
+        event = json.loads(snippet["event_example"])
+        send_game("/api/events", event)
+        reading = mcp_tool("ekg_diagnose", game)
+        assert reading["requests"] == reading["sessions"] == reading["events"] == 0 and reading["activity"] == "quiet"
+        assert reading["spans"] == reading["automated_actions"] == 1
+        page = http_status("/?project=game", client=owner_client)[1]
+        assert "1 automated action" in page and "1 span" in page
+        send_game("/api/events", dict(event, attrs={}, session_id="player"))
+        reading = mcp_tool("ekg_diagnose", game)
+        assert reading["sessions"] == reading["events"] == 1 and reading["activity"] == "observed"
+
         status, campaigns_html = http_status(campaigns_path, client=owner_client)
         outcomes_section, other_campaigns = campaigns_html.split("All campaigns in this project", 1)
         assert status == 200 and all(s in outcomes_section for s in (
