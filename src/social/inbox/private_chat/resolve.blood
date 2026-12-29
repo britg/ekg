@@ -1,0 +1,589 @@
+namespace ekg
+
+// Owner-only manual resolution of one uncertain private Bluesky direct-message
+// reply receipt without erasing other conversations, without resending the
+// original reply, and without storing any new private message text.
+//
+// Security and privacy invariants:
+// - Strictly owner-only and disabled in demo mode.
+// - Purely local: never contacts Bluesky, never resends or queues a reply, and
+//   never falls back to a public post.
+// - Bound to one exact unresolved receipt (`state='uncertain'` and `erased=0`),
+//   affecting only that receipt and never unlocking any other conversation.
+// - Requires explicit confirmation of a manual check in Bluesky
+//   (`manual_check=true`) plus `confirm=true` and an unexpired single-use
+//   `review_token`.
+// - Distinguishes confirmed delivery (`delivered`), verified non-delivery
+//   (`not_delivered`), and still unknown (`unknown`, keeping the lock active).
+// - Rejects stale, expired, superseded or repeated confirmations, disabled or
+//   disconnected accounts, revoked opt-in, changed credentials, expired
+//   credentials, and account or recipient identity changes.
+// - Records a minimized, redacted owner-only audit row in
+//   `bsky_chat_delivery_resolutions` with no message body or free-text input.
+
+priv fn bsky_chat_resolutions_for_delivery_in_tx(
+    tx: sql.Tx,
+    project: str,
+    delivery_id: i64,
+) -> Vec<BskyChatResolutionAudit> needs { sql.Db } fails { sql.Error } {
+    let rows = tx.query_as<BskyChatResolutionRow>(sql"""
+        SELECT * FROM bsky_chat_delivery_resolutions
+        WHERE project=$project AND delivery_id=$delivery_id
+        ORDER BY id DESC
+        LIMIT 50
+        """)?
+    let out: Vec<BskyChatResolutionAudit> = []
+    for r in rows { out.push(bsky_chat_to_resolution_audit(r)) }
+    out
+}
+
+priv fn bsky_chat_resolutions_for_delivery(
+    project: str,
+    delivery_id: i64,
+) -> Vec<BskyChatResolutionAudit> needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, { mut tx =>
+        bsky_chat_resolutions_for_delivery_in_tx(tx, project, delivery_id)?
+    })?
+}
+
+priv struct BskyChatResolveBindingInput {
+    project: str,
+    pds_origin: str,
+    chat_row: BskyChatAccountRow,
+    receipt: BskyChatDeliveryRow,
+    peer_handle: str,
+    prior_check_count: i64,
+}
+
+priv fn bsky_chat_resolve_binding_hash(a: Account, input: BskyChatResolveBindingInput) -> str {
+    let r = input.receipt
+    let c = input.chat_row
+    content_digest(launch_tuple([
+        "bsky-chat-resolve-binding-v1",
+        input.project.clone(),
+        a.id.clone(),
+        a.network.clone(),
+        input.pds_origin.clone(),
+        bsky_chat_account_binding(input.project, a),
+        bsky_chat_cred_digest(a),
+        c.cred_digest.clone(),
+        "${c.opted_in_ms}",
+        c.verified_did.clone(),
+        lower(c.verified_handle),
+        "${r.id}",
+        r.convo_id.clone(),
+        r.verified_did.clone(),
+        r.recipient_did.clone(),
+        lower(r.recipient_handle),
+        r.token_hash.clone(),
+        r.text_digest.clone(),
+        "${r.created_ms}",
+        "${r.updated_ms}",
+        r.state.clone(),
+        r.resolution_outcome.clone(),
+        "${r.resolved_ms}",
+        "${r.erased}",
+        lower(input.peer_handle),
+        "${input.prior_check_count}",
+    ]))
+}
+
+priv struct BskyChatResolveEvaluation {
+    account: Account,
+    chat_row: BskyChatAccountRow,
+    pds_origin: str,
+    receipt: BskyChatDeliveryRow,
+    recipient_handle: str,
+    recipient_display_name: str,
+    prior_checks: Vec<BskyChatResolutionAudit>,
+    prior_check_count: i64,
+    binding_hash: str,
+    warnings: Vec<str>,
+}
+
+priv fn bsky_chat_resolve_evaluate(
+    cfg: Settings,
+    project: str,
+    receipt_id: i64,
+    req_account: str,
+    req_convo_id: str,
+    t: i64,
+) -> BskyChatResolveEvaluation needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    if cfg.demo {
+        fail Invalid { reason: "Private Bluesky direct conversations are disabled in the demo." }
+    }
+    if receipt_id < 1 {
+        fail Invalid { reason: "Supply a positive uncertain receipt id from inbox_private_deliveries." }
+    }
+    if !req_account.is_empty() && !slug(req_account) {
+        fail Invalid { reason: "Invalid Bluesky account slug." }
+    }
+    if !req_convo_id.is_empty() && !bsky_chat_valid_convo_id(req_convo_id) {
+        fail Invalid { reason: "Invalid Bluesky conversation identifier." }
+    }
+
+    let receipt = sql"""
+        SELECT * FROM bsky_chat_deliveries
+        WHERE project=$project AND id=$receipt_id
+        """.query_opt<BskyChatDeliveryRow>()? ?? fail Invalid {
+            reason: "Private Bluesky reply receipt #$receipt_id was not found in project '$project'.",
+        }
+    if !req_account.is_empty() && req_account != receipt.account {
+        fail Invalid {
+            reason: "Receipt #$receipt_id belongs to account '${receipt.account}', not '$req_account'.",
+        }
+    }
+    if !req_convo_id.is_empty() && req_convo_id != receipt.convo_id {
+        fail Invalid {
+            reason: "Receipt #$receipt_id belongs to a different conversation than '$req_convo_id'.",
+        }
+    }
+    if receipt.erased != 0 || receipt.convo_id.is_empty() {
+        fail Invalid {
+            reason: "Receipt #$receipt_id belongs to an erased private conversation and no longer holds a conversation lock.",
+        }
+    }
+    if receipt.state == "sending" {
+        fail Invalid {
+            reason: "Receipt #$receipt_id is currently in progress (sending). Wait for it to finish or restart recovery before resolving.",
+        }
+    }
+    if receipt.state != "uncertain" {
+        fail Invalid {
+            reason: "Receipt #$receipt_id is already finalized (${receipt.state}) and cannot be resolved again.",
+        }
+    }
+
+    let ready = connected(cfg, project)?
+    let a = account(ready, project, receipt.account) ?? fail Invalid {
+        reason: "Account '${receipt.account}' is disabled or disconnected. Reconnect and verify it before resolving receipt #$receipt_id.",
+    }
+    if a.network != "bluesky" {
+        fail Invalid { reason: "Private Bluesky direct replies require a bluesky account." }
+    }
+    let pds_origin = bsky_chat_pds_root(a)?
+    if a.expired {
+        fail Invalid { reason: reconnect_hint(a) }
+    }
+    if a.secret.is_empty() {
+        fail Invalid {
+            reason: "Store a Bluesky app password with direct-message access using ekg secret set ${a.id} --stdin and verify with inbox_private_sync before resolving receipt #$receipt_id.",
+        }
+    }
+
+    let chat_row = sql"""
+        SELECT * FROM bsky_chat_accounts WHERE project=$project AND account=${receipt.account}
+        """.query_opt<BskyChatAccountRow>()? ?? fail Invalid {
+            reason: "Private Bluesky direct-message access is not enabled for '${receipt.account}'.",
+        }
+    if chat_row.opted_in == 0 {
+        fail Invalid {
+            reason: "Private Bluesky direct-message access is disabled for '${receipt.account}'. Re-enable and verify the account before resolving receipt #$receipt_id.",
+        }
+    }
+    if bsky_chat_binding_changed(project, a, chat_row) || bsky_chat_did_actor_mismatch(a, chat_row) {
+        let reason = "Account actor, PDS host, or configuration binding changed for '${receipt.account}' since private Bluesky opt-in. Private access was revoked; review the account before taking further action."
+        sql.tx_write({ mut tx =>
+            bsky_chat_revoke_mismatch_in_tx(tx, BskyChatMismatch {
+                project: project.clone(), account_id: receipt.account.clone(), error: reason.clone(), at_ms: t,
+            })?
+        })?
+        fail Invalid { reason }
+    }
+    if chat_row.identity_mismatch != 0 {
+        fail Invalid {
+            reason: "Private Bluesky identity mismatch is recorded for '${receipt.account}'. Erase local private state with inbox_private_purge before re-enabling.",
+        }
+    }
+    if chat_row.verified_did.is_empty() || chat_row.verified_did != receipt.verified_did {
+        fail Invalid {
+            reason: "Verified Bluesky DID for '${receipt.account}' no longer matches receipt #$receipt_id. Resolution rejected due to identity change.",
+        }
+    }
+    let raw_actor = a.actor.trim()
+    if !raw_actor.starts_with("did:") && !chat_row.verified_handle.is_empty() && lower(raw_actor) != lower(chat_row.verified_handle) {
+        fail Invalid {
+            reason: "Account handle identity changed for '${receipt.account}'. Re-verify the account before resolving receipt #$receipt_id.",
+        }
+    }
+    let live_cred = bsky_chat_cred_digest(a)
+    if chat_row.cred_digest.is_empty() || !std.crypto.ct_eq(chat_row.cred_digest, live_cred) {
+        fail Invalid {
+            reason: "Credentials changed for '${receipt.account}' since the last verified private Bluesky sync. Re-verify the account with inbox_private_sync before resolving receipt #$receipt_id.",
+        }
+    }
+
+    let convo_opt = sql"""
+        SELECT * FROM bsky_chat_convos
+        WHERE project=$project AND account=${receipt.account} AND convo_id=${receipt.convo_id}
+        """.query_opt<BskyChatConvoRow>()?
+    if convo_opt.is_none() {
+        fail Invalid {
+            reason: "Conversation '${receipt.convo_id}' is no longer cached for '${receipt.account}'. Sync private conversations or purge local state before taking further action.",
+        }
+    }
+
+    let members = bsky_chat_load_participants(project, receipt.account, receipt.convo_id)?
+    let matched_self = false
+    let matched_peer: Option<BskyChatParticipant> = .None
+    if members.len() == 2 {
+        for m in members {
+            if m.did == receipt.verified_did {
+                matched_self = true
+            } else if m.did == receipt.recipient_did {
+                matched_peer = .Some(m.clone())
+            }
+        }
+    }
+    let .Some(peer) = matched_peer else {
+        fail Invalid {
+            reason: "Conversation '${receipt.convo_id}' membership or recipient DID changed since receipt #$receipt_id was recorded. Resolution rejected.",
+        }
+    }
+    if !matched_self {
+        fail Invalid {
+            reason: "Conversation '${receipt.convo_id}' no longer matches this account's verified DID for receipt #$receipt_id. Resolution rejected.",
+        }
+    }
+    if !receipt.recipient_handle.is_empty() && !peer.handle.is_empty() && lower(peer.handle) != lower(receipt.recipient_handle) {
+        fail Invalid {
+            reason: "Recipient handle changed from @${receipt.recipient_handle} to @${peer.handle} since receipt #$receipt_id was recorded. Resolution rejected due to identity change.",
+        }
+    }
+
+    let prior_checks = bsky_chat_resolutions_for_delivery(project, receipt.id)?
+    let prior_check_count = sql"""
+        SELECT count(*) FROM bsky_chat_delivery_resolutions
+        WHERE project=$project AND delivery_id=${receipt.id}
+        """.scalar<i64>()?
+    let recipient_handle = first(peer.handle, receipt.recipient_handle)
+    let recipient_display_name = peer.display_name.clone()
+    let binding_hash = bsky_chat_resolve_binding_hash(a, BskyChatResolveBindingInput {
+        project: project.clone(),
+        pds_origin: pds_origin.clone(),
+        chat_row: chat_row.clone(),
+        receipt: receipt.clone(),
+        peer_handle: recipient_handle.clone(),
+        prior_check_count,
+    })
+
+    let warnings: Vec<str> = []
+    if prior_check_count > 0 {
+        warnings.push("This receipt already has ${counted(prior_check_count, "prior manual check")} recorded as unknown. Re-check Bluesky before choosing a definitive outcome.")
+    }
+
+    BskyChatResolveEvaluation {
+        account: a,
+        chat_row,
+        pds_origin,
+        receipt,
+        recipient_handle,
+        recipient_display_name,
+        prior_checks,
+        prior_check_count,
+        binding_hash,
+        warnings,
+    }
+}
+
+priv fn bsky_chat_resolve_preview(
+    cfg: Settings,
+    project: str,
+    v: std.json.Value,
+    t: i64,
+    scope: ToolScope,
+) -> BskyChatResolvePreview needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, Invalid } {
+    bsky_chat_require_owner(scope, "Previewing uncertain private Bluesky reply resolution")?
+    let receipt_id = integer(v, "id", 0)
+    let req_account = get(v, "account").trim()
+    let req_convo_id = get(v, "convo_id").trim()
+    let eval = bsky_chat_resolve_evaluate(cfg, project, receipt_id, req_account, req_convo_id, t)?
+
+    let raw_token = token() ?? fail Invalid { reason: "Could not issue an uncertain-reply resolution review token." }
+    let token_hash = content_digest(raw_token)
+    let deadline = t + BSKY_CHAT_RESOLVE_PREVIEW_TTL_MS
+    sql.tx_write({ mut tx =>
+        let _ = tx.exec(sql"DELETE FROM bsky_chat_resolve_reviews WHERE expires_ms<=$t")?
+        let _ = tx.exec(sql"""
+            INSERT INTO bsky_chat_resolve_reviews(
+                token_hash, project, delivery_id, account, convo_id,
+                verified_did, recipient_did, binding_hash, created_ms, expires_ms
+            ) VALUES(
+                $token_hash, $project, ${eval.receipt.id}, ${eval.account.id}, ${eval.receipt.convo_id},
+                ${eval.receipt.verified_did}, ${eval.receipt.recipient_did}, ${eval.binding_hash}, $t, $deadline
+            )
+            """)?
+    })?
+
+    BskyChatResolvePreview {
+        project: project.clone(),
+        receipt_id: eval.receipt.id,
+        account: eval.account.id.clone(),
+        pds_origin: eval.pds_origin,
+        verified_did: eval.receipt.verified_did.clone(),
+        verified_handle: eval.chat_row.verified_handle.clone(),
+        convo_id: eval.receipt.convo_id.clone(),
+        recipient_did: eval.receipt.recipient_did.clone(),
+        recipient_handle: eval.recipient_handle,
+        recipient_display_name: eval.recipient_display_name,
+        sent_at_ms: eval.receipt.created_ms,
+        sent_at: if eval.receipt.created_ms > 0 { stamp(eval.receipt.created_ms) } else { "" },
+        updated_ms: eval.receipt.updated_ms,
+        updated_at: if eval.receipt.updated_ms > 0 { stamp(eval.receipt.updated_ms) } else { "" },
+        char_count: eval.receipt.char_count,
+        byte_count: eval.receipt.byte_count,
+        http_status: eval.receipt.http_status,
+        state: eval.receipt.state.clone(),
+        resolution_outcome: eval.receipt.resolution_outcome.clone(),
+        receipt_note: eval.receipt.note.clone(),
+        allowed_outcomes: ["delivered", "not_delivered", "unknown"],
+        can_resolve: true,
+        blockers: [],
+        warnings: eval.warnings,
+        review_token: raw_token,
+        expires_ms: deadline,
+        expires_at: stamp(deadline),
+        prior_checks: eval.prior_checks,
+        note: "Owner-only review bound to receipt #${eval.receipt.id} only. Manually check this conversation in Bluesky before calling inbox_private_resolve with outcome=delivered, not_delivered, or unknown, manual_check=true, confirm=true and this review_token within ten minutes. Recording an outcome never resends the original reply, stores no new private text, and never unlocks any other conversation.",
+    }
+}
+
+priv fn bsky_chat_resolve_execute(
+    cfg: Settings,
+    project: str,
+    v: std.json.Value,
+    t: i64,
+    scope: ToolScope,
+) -> BskyChatResolveResult needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Invalid } {
+    bsky_chat_require_owner(scope, "Resolving an uncertain private Bluesky reply")?
+    if cfg.demo {
+        fail Invalid { reason: "Private Bluesky direct conversations are disabled in the demo." }
+    }
+    if !(field(v, "manual_check").as_bool() is .Some(true)) {
+        fail Invalid {
+            reason: "Confirm that you manually checked this conversation in Bluesky (manual_check=true) before recording an outcome.",
+        }
+    }
+    if !(field(v, "confirm").as_bool() is .Some(true)) {
+        fail Invalid {
+            reason: "Preview with inbox_private_resolve_preview and set confirm=true only after manually checking Bluesky.",
+        }
+    }
+    let receipt_id = integer(v, "id", 0)
+    let req_account = get(v, "account").trim()
+    let req_convo_id = get(v, "convo_id").trim()
+    let outcome = lower(get(v, "outcome").trim())
+    if !names("delivered not_delivered unknown").contains(outcome) {
+        fail Invalid { reason: "Choose outcome delivered, not_delivered or unknown after checking Bluesky." }
+    }
+    let supplied_msg_id = get(v, "message_id").trim()
+    if !supplied_msg_id.is_empty() {
+        if outcome != "delivered" {
+            fail Invalid { reason: "Only supply message_id when confirming outcome=delivered." }
+        }
+        if !bsky_chat_valid_msg_id(supplied_msg_id) {
+            fail Invalid { reason: "Supply a valid single-line Bluesky message_id without spaces or control characters." }
+        }
+    }
+    let raw_token = get(v, "review_token").trim()
+    if raw_token.len() != 64 || !slug(raw_token) {
+        fail Invalid { reason: "Invalid or missing review_token. Run inbox_private_resolve_preview first." }
+    }
+    let token_hash = content_digest(raw_token)
+
+    // Fast-fail on unknown, already-used, superseded, or expired review tokens.
+    let saved_review = sql"""
+        SELECT * FROM bsky_chat_resolve_reviews
+        WHERE token_hash=$token_hash AND project=$project AND delivery_id=$receipt_id
+        """.query_opt<BskyChatResolveReviewRow>()?
+    let review = saved_review ?? fail Invalid {
+        reason: "Review token is unknown, already used, superseded, or belongs to a different project or receipt. Run inbox_private_resolve_preview again.",
+    }
+    if review.expires_ms <= t {
+        let _ = sql"DELETE FROM bsky_chat_resolve_reviews WHERE token_hash=$token_hash".exec()?
+        fail Invalid { reason: "Uncertain-reply resolution preview expired. Run inbox_private_resolve_preview again." }
+    }
+    if !req_account.is_empty() && req_account != review.account {
+        fail Invalid { reason: "Account does not match the reviewed receipt. Run inbox_private_resolve_preview again." }
+    }
+    if !req_convo_id.is_empty() && req_convo_id != review.convo_id {
+        fail Invalid { reason: "Conversation does not match the reviewed receipt. Run inbox_private_resolve_preview again." }
+    }
+
+    // Revalidate account, opt-in, credentials, identity, membership and receipt state.
+    let eval = bsky_chat_resolve_evaluate(cfg, project, receipt_id, req_account, req_convo_id, t)?
+    if !std.crypto.ct_eq(review.binding_hash, eval.binding_hash) ||
+       review.account != eval.account.id ||
+       review.convo_id != eval.receipt.convo_id ||
+       review.verified_did != eval.receipt.verified_did ||
+       review.recipient_did != eval.receipt.recipient_did {
+        fail Invalid {
+            reason: "Account, credentials, identity, conversation or receipt state changed after preview. Run inbox_private_resolve_preview again.",
+        }
+    }
+
+    let resolve_t = std.num.max<i64>(t, now())
+    let expected_binding = bsky_chat_account_binding(project, eval.account)
+    let expected_cred = bsky_chat_cred_digest(eval.account)
+    let definitive = outcome == "delivered" || outcome == "not_delivered"
+    let next_state = match outcome {
+        "delivered" => "delivered"
+        "not_delivered" => "not_delivered"
+        _ => "uncertain"
+    }
+    let unlocked_i: i64 = if definitive { 1 } else { 0 }
+    let next_msg_id = if outcome == "delivered" {
+        if !supplied_msg_id.is_empty() { supplied_msg_id.clone() } else { eval.receipt.message_id.clone() }
+    } else if outcome == "not_delivered" {
+        ""
+    } else {
+        eval.receipt.message_id.clone()
+    }
+    let receipt_note = match outcome {
+        "delivered" => "Owner manually confirmed delivery in Bluesky. Conversation unlocked; original reply was not resent."
+        "not_delivered" => "Owner manually verified non-delivery in Bluesky. Conversation unlocked; original reply was not resent automatically."
+        _ => "Owner manually checked Bluesky; delivery outcome remains unknown. Conversation stays locked; no automatic retry or public fallback."
+    }
+    let audit_summary = match outcome {
+        "delivered" => "Manual check in Bluesky confirmed delivery; conversation unlocked without resending."
+        "not_delivered" => "Manual check in Bluesky verified non-delivery; conversation unlocked without automatic resend."
+        _ => "Manual check in Bluesky was inconclusive; outcome remains unknown and conversation stays locked."
+    }
+    let evidence_digest = content_digest(launch_tuple([
+        "bsky-chat-resolution-evidence-v1",
+        project.clone(),
+        "${eval.receipt.id}",
+        eval.account.id.clone(),
+        eval.receipt.convo_id.clone(),
+        eval.receipt.verified_did.clone(),
+        eval.receipt.recipient_did.clone(),
+        "${eval.receipt.created_ms}",
+        outcome.clone(),
+        next_state.clone(),
+        next_msg_id.clone(),
+        "$resolve_t",
+    ]))
+
+    let (updated_row, audit_row, all_resolutions) = sql.tx_write({ mut tx =>
+        let acct_row = tx.query_opt<BskyChatAccountRow>(sql"""
+            SELECT * FROM bsky_chat_accounts WHERE project=$project AND account=${eval.account.id}
+            """)? ?? fail Invalid { reason: "Private Bluesky opt-in was removed before confirmation." }
+        if acct_row.opted_in == 0 || acct_row.identity_mismatch != 0 ||
+           acct_row.opted_in_ms != eval.chat_row.opted_in_ms ||
+           acct_row.verified_did != eval.receipt.verified_did ||
+           !std.crypto.ct_eq(acct_row.account_binding, expected_binding) ||
+           !std.crypto.ct_eq(acct_row.cred_digest, expected_cred) {
+            fail Invalid { reason: "Private Bluesky consent, account binding, identity or credentials changed before confirmation." }
+        }
+        if eval.account.managed {
+            let conn_ok = tx.scalar<i64>(sql"""
+                SELECT count(*) FROM connections
+                WHERE project=$project AND id=${eval.account.id} AND enabled=1
+                  AND network='bluesky' AND actor=${eval.account.actor} AND base=${eval.account.base}
+                """)?
+            if conn_ok != 1 {
+                fail Invalid { reason: "Account was disabled, changed or disconnected before confirmation." }
+            }
+        }
+        let exp_count = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM expired_credentials
+            WHERE project=$project AND account=${eval.account.id}
+            """)?
+        if exp_count > 0 {
+            fail Invalid { reason: "Account credential was marked expired before confirmation." }
+        }
+        let convo_exists = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM bsky_chat_convos
+            WHERE project=$project AND account=${eval.account.id} AND convo_id=${eval.receipt.convo_id}
+            """)?
+        if convo_exists != 1 {
+            fail Invalid { reason: "Conversation '${eval.receipt.convo_id}' is no longer cached locally." }
+        }
+        let cur_receipt = tx.query_opt<BskyChatDeliveryRow>(sql"""
+            SELECT * FROM bsky_chat_deliveries
+            WHERE id=$receipt_id AND project=$project AND account=${eval.account.id}
+              AND convo_id=${eval.receipt.convo_id} AND state='uncertain' AND erased=0
+            """)? ?? fail Invalid {
+                reason: "Receipt #$receipt_id is no longer unresolved. Run inbox_private_deliveries to inspect its current state.",
+            }
+        if cur_receipt.updated_ms != eval.receipt.updated_ms || cur_receipt.resolved_ms != eval.receipt.resolved_ms {
+            fail Invalid {
+                reason: "Receipt #$receipt_id changed after preview. Run inbox_private_resolve_preview again.",
+            }
+        }
+        let cur_checks = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM bsky_chat_delivery_resolutions
+            WHERE project=$project AND delivery_id=$receipt_id
+            """)?
+        if cur_checks != eval.prior_check_count {
+            fail Invalid {
+                reason: "Another manual check was recorded for receipt #$receipt_id after preview. Run inbox_private_resolve_preview again.",
+            }
+        }
+
+        let consumed = tx.exec(sql"""
+            DELETE FROM bsky_chat_resolve_reviews
+            WHERE token_hash=$token_hash AND project=$project AND delivery_id=$receipt_id
+              AND account=${eval.account.id} AND convo_id=${eval.receipt.convo_id}
+              AND verified_did=${eval.receipt.verified_did} AND recipient_did=${eval.receipt.recipient_did}
+              AND binding_hash=${eval.binding_hash} AND expires_ms>$resolve_t
+            """)?
+        if consumed != 1 {
+            fail Invalid {
+                reason: "Uncertain-reply resolution preview expired, was already used, or no longer matches. Run inbox_private_resolve_preview again.",
+            }
+        }
+        // Invalidate sibling resolution previews for this receipt only.
+        let _ = tx.exec(sql"""
+            DELETE FROM bsky_chat_resolve_reviews
+            WHERE project=$project AND delivery_id=$receipt_id
+            """)?
+
+        let updated = tx.returning_opt<BskyChatDeliveryRow>(sql"""
+            UPDATE bsky_chat_deliveries
+            SET state=$next_state,
+                resolution_outcome=$outcome,
+                resolved_ms=$resolve_t,
+                message_id=$next_msg_id,
+                note=$receipt_note,
+                updated_ms=$resolve_t
+            WHERE id=$receipt_id AND project=$project AND account=${eval.account.id}
+              AND convo_id=${eval.receipt.convo_id} AND state='uncertain' AND erased=0
+            RETURNING *
+            """)? ?? fail Invalid {
+                reason: "Receipt #$receipt_id was already finalized or modified concurrently.",
+            }
+
+        let audit = tx.returning_one<BskyChatResolutionRow>(sql"""
+            INSERT INTO bsky_chat_delivery_resolutions(
+                project, delivery_id, account, convo_id, verified_did, recipient_did,
+                previous_state, outcome, resulting_state, manual_check_confirmed,
+                conversation_unlocked, message_id, evidence_digest, summary, erased, created_ms
+            ) VALUES(
+                $project, $receipt_id, ${eval.account.id}, ${eval.receipt.convo_id},
+                ${eval.receipt.verified_did}, ${eval.receipt.recipient_did},
+                'uncertain', $outcome, $next_state, 1,
+                $unlocked_i, $next_msg_id, $evidence_digest, $audit_summary, 0, $resolve_t
+            )
+            RETURNING *
+            """)?
+        let history = bsky_chat_resolutions_for_delivery_in_tx(tx, project, receipt_id)?
+        (updated, audit, history)
+    })?
+
+    let audit = bsky_chat_to_resolution_audit(audit_row)
+    let receipt = bsky_chat_to_delivery_receipt(updated_row, all_resolutions)
+    BskyChatResolveResult {
+        project: project.clone(),
+        receipt_id: receipt.id,
+        account: receipt.account.clone(),
+        convo_id: receipt.convo_id.clone(),
+        outcome: outcome.clone(),
+        definitive,
+        unlocked: definitive,
+        still_locked: !definitive,
+        receipt,
+        audit,
+        note: receipt_note,
+    }
+}
