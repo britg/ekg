@@ -10,7 +10,7 @@ Start with the [source guide](src/README.md). Put Blood files in the folder for 
 
 1. Pick a ready [issue](https://github.com/britg/ekg/issues) or open one with an observable outcome, acceptance criteria and a way to verify it. Move it to **In progress**.
 2. Branch from `main`. Use a separate branch and pull request for each independent change, including work by agents. Keep secrets, live credentials and private paths out of commits and review notes.
-3. Verify the result from the user’s perspective. For code changes run `make check test` using the [build prerequisites](README.md#build-from-source). Exercise the built binary through its CLI, HTTP, MCP or dashboard with disposable state and local destinations. Keep these journeys small. Do not add unit tests, call internal functions or inspect database tables. For documentation, follow the instructions and check the links.
+3. Verify the result from the user’s perspective. For code changes run `make check test` using the [build prerequisites](docs/setup.md#build-from-source). Exercise the built binary through its CLI, HTTP, MCP or dashboard with disposable state and local destinations. Keep these journeys small. Do not add unit tests, call internal functions or inspect database tables. For documentation, follow the instructions and check the links.
 4. Open a pull request to `main` using the [template](.github/pull_request_template.md). Include `Closes #123` with the actual issue number. Move the issue to **In review**.
 
 ## Review and merge

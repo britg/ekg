@@ -1,0 +1,77 @@
+[ekg](../README.md) / [Guides](../README.md#find-a-workflow)
+
+# Connect social accounts
+
+Watch a public profile, authorize publishing, renew credentials or disconnect an account.
+
+- [Watch an audience](#watch-an-audience)
+- [Connect in the browser](#connect-in-the-browser)
+- [Existing OAuth credentials](#existing-oauth-credentials)
+- [Disconnect Google and remove imported data](#disconnect-google-and-remove-imported-data)
+
+## Watch an audience
+
+No credentials are needed to read a public GitHub repository, Bluesky handle or Hacker News search. Measurements are snapshots. The first sample establishes a baseline.
+
+```sh
+ekg accounts add --project shop --account repo --network github --actor britg/ekg
+ekg accounts sync --project shop --account repo
+ekg social --project shop --range 24h
+```
+
+Check `ekg integrations` for private networks. Register the account first. Pipe credentials from a secret manager into `ekg secret set ACCOUNT --stdin` on the collector host. They are stored in owner-only files and omitted from the database and tool responses. Use `ekg accounts remove --account ACCOUNT` to disconnect and `ekg secret remove ACCOUNT` to erase the local credential.
+
+## Connect in the browser
+
+For a managed profile with `can_login`, open **Accounts → Sign in** or use `ekg_oauth_setup` in MCP. For example, replace the instance, start the collector and run these commands in a separate terminal.
+
+```sh
+ekg accounts add --project shop --account studio --network mastodon --base https://mastodon.social
+ekg oauth --project shop --account studio
+```
+
+Open `connect_url` as the owner. Check the requested permissions. Start with read-only access. Enable publishing only if requested. Finish authorization in the same browser. Verify the returned handle and provider ID, then confirm or discard. Check `ekg accounts --project shop` and try `ekg accounts sync --project shop --account studio`. Reconnecting a profile retains its scheduled posts. Review the queue before granting write access.
+
+- Mastodon registers ekg when you start. Use an instance that supports [authorization code with PKCE](https://docs.joinmastodon.org/spec/oauth/).
+- For [X](https://docs.x.com/fundamentals/authentication/oauth-2-0/user-access-token) and [YouTube](https://developers.google.com/identity/protocols/oauth2/native-app), register the exact `redirect_uri` shown by ekg. Pipe the client JSON into `ekg secret set ACCOUNT --kind client --stdin` on your collector. Include `client_id` and `client_secret`, or just the ID for public X clients. Google’s downloaded Desktop or Web client JSON also works. Enable YouTube Data API v3 and use a channel ID or @handle as the profile actor. Use a desktop client for loopback or a web client for HTTPS.
+- [Google Search Console](analytics.md#follow-search-visits-to-goals-and-errors) verifies one exact property with read-only access.
+- For a [LinkedIn member](https://learn.microsoft.com/en-us/linkedin/shared/authentication/authorization-code-flow), enable Sign In with LinkedIn using OpenID Connect. Add Share on LinkedIn for publishing. Set up an HTTPS callback with the client ID and secret. [Approved native clients](https://learn.microsoft.com/en-us/linkedin/shared/authentication/authorization-code-flow-native) can use the loopback callback with the client ID alone. The read-only choice verifies identity. Organization reporting needs a separate profile with an organization URN and its own grant.
+- For a [Facebook Page](https://developers.facebook.com/docs/pages-api/getting-started/), use `ekg accounts add --account updates --network facebook --actor 123456789` with the exact numeric Page ID. Set `EKG_ORIGIN` to the HTTPS origin. Register the callback shown by `ekg oauth --account updates`, then store the Meta App ID and App Secret as `client_id` and `client_secret`. Sign in as a Page manager. Start with `pages_show_list` and `pages_read_engagement`. Publishing adds `pages_manage_posts`. Choose a mode that includes comments for inbox reads (`pages_read_user_content`) or first comments and replies (also `pages_manage_engagement`). Access depends on Page tasks and app approval. Check the Page name and ID before saving. ekg discards both user tokens and keeps the [long-lived Page token](https://developers.facebook.com/docs/facebook-login/guides/access-tokens/get-long-lived/) on the collector. Reconnect if access changes. Manual Page tokens still work through `ekg secret set updates --stdin`.
+- For [Threads](https://developers.facebook.com/docs/threads/get-started/get-access-tokens-and-permissions) or [Instagram professional accounts](https://developers.facebook.com/docs/instagram-platform/instagram-api-with-instagram-login/business-login), register the exact HTTPS callback. Pipe that product’s app ID and secret as `client_id` and `client_secret` with `--kind client`. Check the requested permissions, app mode and review requirements. Instagram through Facebook Login uses an explicit actor and a separate credential.
+- For LinkedIn members, Threads and Instagram Login, leave `--actor` unset to verify the destination in your browser. For example, run `ekg accounts add --project shop --account author --network linkedin` and `ekg oauth --project shop --account author`. The first confirmed provider ID stays bound to the profile even after you erase a credential. Choose a fresh account name for a different identity.
+- For [TikTok Login Kit](https://developers.tiktok.com/doc/login-kit-web/), supply `client_key` and `client_secret` through private client registration. Use a desktop client for loopback or a web client for HTTPS. Choose `--channel inbox --sync-minutes 0` for a handoff to the creator, or `--channel direct` for a separate Direct Post profile. Enable the required publishing product. Request profile stats and video reads only when needed.
+- For [Pinterest](https://developers.pinterest.com/docs/getting-started/set-up-authentication-and-authorization/), register an app with the exact HTTPS or loopback callback. Use `client_id` and `client_secret`. For a sandbox client use `--version sandbox` at profile creation. After authorization run `ekg pinterest boards --project shop --account pins`. Check the public board and bind its ID using `ekg pinterest bind --project shop --account pins --board-id ID --confirm`. The board stays bound to this profile. Create a separate profile to publish elsewhere.
+- For [Google Business Profile](https://developers.google.com/my-business/content/policies), use your own approved Google Cloud project for owner-only personal automation (never an indirect third-party proxy). Enable the Account Management, Business Information, Verifications and Local Posts APIs and sign in with `business.manage`; the OAuth subject stays bound to the authenticated personal account even when binding or reconnecting to a location group. Run `ekg google-business locations --project shop --account gbp` to inspect authorized locations, location-level owner standing (`locations.admins.list`), Voice of Merchant eligibility and limitations, then permanently bind one eligible location with `ekg google-business bind --project shop --account gbp --location-account accounts/ID --location locations/ID --confirm`. Preview each `STANDARD` update (up to 1,500 characters, optional HTTPS call-to-action or `CALL`, optional single HTTPS photo) with `ekg post preview` and pass its exact `review_token` whenever queueing, publishing, rescheduling or retrying. Live provider verification is tracked separately under #112.
+- For a remote collector, set `EKG_ORIGIN` to its HTTPS origin and preserve the Host header at the reverse proxy. Keep callback query strings out of access logs. The default loopback link works in a browser on the collector machine.
+- The browser request and review each expire after ten minutes. Discarding an authorization leaves the old credential in place locally. Revoke unwanted grants at the provider. `ekg secret remove ACCOUNT --kind client` removes the client registration from this collector. The active access credential is separate.
+
+## Existing OAuth credentials
+
+For renewable grants from X, YouTube, Search Console, TikTok and eligible LinkedIn applications, pipe one JSON object to `ekg secret set ACCOUNT --kind oauth --stdin`. Include `client_id` (or TikTok's `client_key`), `access_token`, `refresh_token`, and `client_secret` if the client requires it. Provide `expires_in` in seconds at issue time or `expires_at_ms` for an existing token. Set `refresh_expires_at_ms` if known. The collector renews on demand near expiry or once after a 401. Store rotated credentials only on the host. Use the provider's authorization flow to get the first grant.
+
+To restrict a manual grant to reads, add `"read_only": true`. LinkedIn access-only grants require an expiry. Reconnect those before the deadline. For [Threads](https://developers.facebook.com/docs/threads/get-started/long-lived-tokens) and Instagram browser connections, ekg exchanges short tokens for long-lived ones. With background jobs enabled, ekg attempts renewal around day 45 of a 60-day grant, even with sync off. Check **Accounts** for a retry time after a failed renewal. Keep the collector running. Once access has expired, sign in again.
+
+If authorization fails, inspect `ekg accounts`. A rejected credential pauses automatic requests. Replace it with `ekg secret set`. For host-configured profiles, update the secret in your environment, restart and run `ekg secret resume ACCOUNT`. Check the next sync before retrying any posts.
+
+## Disconnect Google and remove imported data
+
+Open `/privacy` on the collector to review where data goes. Set `EKG_PRIVACY_URL` to your public HTTPS privacy or contact page without credentials, a query or a fragment. The person connecting a Google account reviews the terms and requested access in their browser. Agents must leave that step to the account owner.
+
+**Disable on this collector** in Accounts stops scheduled access and clears cached YouTube Analytics or Search Console reports. It keeps the local grant. To disconnect a managed YouTube or Search Console profile and delete imported data, preview on the collector host.
+
+```sh
+ekg secret revoke studio --project shop
+# Review the account, impact, shared clients and scope before confirming.
+ekg secret revoke studio --project shop --review-token TOKEN --confirm
+```
+
+- [Google revocation](https://developers.google.com/identity/protocols/oauth2/web-server#tokenrevoke) can affect **all OAuth clients in the same Google Cloud project** for this Google user. The matching local client list cannot identify every affected app. Use `--local-only` on **both** commands for a local purge without contacting Google. Use this for an API key and manage the key in Google Cloud. Add `--remove-client` on both commands to discard the profile’s local client registration too.
+- Resolve outstanding posts and changes and let active digests finish first. A review expires after ten minutes. If the impact or credential changes, preview again. Confirmation first disables the profile, clears imported observations, inbox items, tracked metrics and reports, and pauses dependent rules and digests. It keeps the profile binding, authored material, delivery history and backups. Published content stays on the platform.
+- Check `revoked` and `remote` separately from local cleanup. If Google cannot confirm revocation, ekg keeps the profile disabled and retains the credential for a fresh review and retry. If Google reports an invalid token, local cleanup completes. Check [Google Account connections](https://myaccount.google.com/connections) for remaining grants. Host-configured accounts must be managed at their source.
+- With jobs running, saved YouTube Analytics reports expire within seven days. Imported YouTube counters, titles and comment text age out after 30 days even on a longer retention setting. Seven days of continuous credential rejection or removal on a managed YouTube profile trigger cleanup of imported channel data. Run the explicit command for immediate removal. See the [YouTube developer policies](https://developers.google.com/youtube/terms/developer-policies) and [Google API Services User Data Policy](https://developers.google.com/terms/api-services-user-data-policy) before hosting for others.
+
+## Related guides
+
+- [Plan a launch](publishing.md)
+- [Manage your inbox](inbox.md)
+- [Measure a launch](outcomes.md)
