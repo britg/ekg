@@ -1,0 +1,653 @@
+namespace ekg
+
+priv fn inbox_purge_conversation_signals_where(project: str, account_id: str) -> sql.Query {
+    sql"""
+        project=$project AND kind='conversation' AND source=$account_id
+        AND json_valid(attrs)
+        AND json_type(attrs,'$$.inbox_id')='integer'
+        AND json_extract(attrs,'$$.inbox_id')>0
+        """
+}
+
+priv fn inbox_purge_conversation_rules_ids(project: str, account_id: str) -> sql.Query {
+    sql"""
+        SELECT r.id AS id FROM rules r JOIN rule_scopes s ON r.id=s.rule_id
+        WHERE r.project=$project AND r.metric='conversations' AND (
+            s.source=$account_id
+            OR s.track_id IN (SELECT id FROM tracked_posts WHERE project=$project AND account=$account_id)
+        )
+        """
+}
+
+priv fn inbox_purge_post_is_active(state: str) -> bool {
+    names("queued sending retry processing waiting_parent awaiting_creator").contains(state)
+}
+
+priv fn inbox_purge_post_is_preserved(row: InboxPurgeReplyPostRow) -> bool {
+    names("sent simulated unpublished uncertain").contains(row.state)
+        || row.attempts > 0
+        || row.has_receipts > 0
+        || row.has_retry_guard > 0
+        || row.has_live_changes > 0
+        || row.has_origin > 0
+        || row.has_thread_or_launch > 0
+}
+
+priv fn inbox_purge_post_needs_minimize(row: InboxPurgeReplyPostRow) -> bool {
+    if !row.body.is_empty() || row.in_suggestions > 0 || row.note.starts_with("Suggested by keyword rule") {
+        return true
+    }
+    let decoded = try std.json.decode<Attachments>(row.media)
+    let .Ok(m) = decoded else { return true }
+    m.inbox_id > 0
+        || !m.reply_to.is_empty()
+        || !m.inbox_root.is_empty()
+        || !m.root_uri.is_empty()
+        || !m.root_cid.is_empty()
+        || !m.parent_cid.is_empty()
+        || !m.parent_required
+        || m.inbox_platform.is_empty()
+}
+
+priv fn inbox_purge_counts_clean(c: InboxPurgeRemoveCounts) -> bool {
+    c.inbox_items == 0
+        && c.expired_inbox_tombstones == 0
+        && c.author_records == 0
+        && c.author_salts == 0
+        && c.inbox_feeds == 0
+        && c.inbox_sync_states == 0
+        && c.backfill_markers == 0
+        && c.reply_suggestions == 0
+        && c.suggested_reply_drafts == 0
+        && c.manual_reply_drafts == 0
+        && c.reply_receipts_minimized == 0
+        && c.live_change_payloads_minimized == 0
+        && c.conversation_signals == 0
+        && c.inbox_notices == 0
+        && c.conversation_rules_paused == 0
+        && c.conversation_rule_checks == 0
+        && c.inbox_rules_paused == 0
+        && c.inbox_rules_binding_cleared == 0
+}
+
+priv fn inbox_purge_credential_present(cfg: Settings, account_id: str) -> bool needs { std.sys.Fs } {
+    if cfg.home.is_empty() { return false }
+    std.sys.Fs.exists(secret_path(cfg.home, account_id)) ?? false
+}
+
+priv fn inbox_purge_load_reply_posts(tx: sql.Tx, project: str, account_id: str) -> Vec<InboxPurgeReplyPostRow>
+    needs { sql.Db } fails { sql.Error } {
+    tx.query_as<InboxPurgeReplyPostRow>(sql"""
+        SELECT
+            p.id, p.state, p.attempts, p.body, p.media, p.note,
+            EXISTS(
+                SELECT 1 FROM inbox_reply_suggestions s
+                WHERE s.project=$project AND s.account=$account_id AND s.post_id=p.id
+            ) AS in_suggestions,
+            EXISTS(SELECT 1 FROM delivery_receipts d WHERE d.post_id=p.id) AS has_receipts,
+            EXISTS(SELECT 1 FROM post_retry_limits l WHERE l.post_id=p.id) AS has_retry_guard,
+            EXISTS(SELECT 1 FROM live_changes c WHERE c.post_id=p.id) AS has_live_changes,
+            EXISTS(SELECT 1 FROM post_origins o WHERE o.post_id=p.id) AS has_origin,
+            (
+                EXISTS(SELECT 1 FROM thread_parts tp WHERE tp.post_id=p.id)
+                OR EXISTS(SELECT 1 FROM launch_items li WHERE li.post_id=p.id)
+            ) AS has_thread_or_launch
+        FROM posts p
+        WHERE p.project=$project AND p.target=$account_id AND (
+            EXISTS(
+                SELECT 1 FROM inbox_reply_suggestions s
+                WHERE s.project=$project AND s.account=$account_id AND s.post_id=p.id
+            )
+            OR (
+                json_valid(p.media) AND (
+                    coalesce(json_extract(p.media,'$$.inbox_id'),0)>0
+                    OR (
+                        coalesce(json_extract(p.media,'$$.parent_required'),0)=1
+                        AND coalesce(json_extract(p.media,'$$.inbox_platform'),'')<>''
+                    )
+                )
+            )
+        )
+        ORDER BY p.id ASC
+        """)?
+}
+
+priv fn inbox_purge_snapshot_in_tx(
+    tx: sql.Tx,
+    cfg: Settings,
+    project: str,
+    account_id: str,
+    t: i64,
+) -> InboxPurgeSnapshot needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let host_acct: Option<Account> = if account(cfg, project, account_id) is .Some(a) && !a.managed {
+        .Some(a)
+    } else { .None }
+    let conn = tx.query_opt<Connection>(sql"""
+        SELECT * FROM connections WHERE id=$account_id AND project=$project
+        """)?
+    let managed = host_acct.is_none() && conn.is_some()
+    let connected = host_acct.is_some() || (conn is .Some(c) && c.enabled == 1)
+    let network = if host_acct is .Some(a) { a.network.clone() }
+                  else if conn is .Some(c) { c.network.clone() }
+                  else { "" }
+    let actor = if host_acct is .Some(a) { a.actor.clone() }
+                else if conn is .Some(c) { c.actor.clone() }
+                else { "" }
+    let conn_fingerprint = if host_acct is .Some(a) {
+        launch_tuple(["host", a.network.clone(), a.actor.clone(), a.channel.clone(), a.base.clone(), a.version.clone()])
+    } else if conn is .Some(c) {
+        launch_tuple(["managed", "${c.enabled}", c.network.clone(), c.actor.clone(), c.channel.clone(), c.base.clone(), c.version.clone()])
+    } else {
+        "none"
+    }
+
+    let item_stats = tx.query_one<InboxPurgeIdStats>(sql"""
+        SELECT count(*) AS total, coalesce(max(id),0) AS max_id, coalesce(sum(id),0) AS sum_id
+        FROM inbox_items WHERE project=$project AND account=$account_id
+        """)?
+    let unread_items = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_items WHERE project=$project AND account=$account_id AND state='unread'
+        """)?
+    let read_items = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_items WHERE project=$project AND account=$account_id AND state='read'
+        """)?
+    let archived_items = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_items WHERE project=$project AND account=$account_id AND state='archived'
+        """)?
+    let expired_tombstones = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_items WHERE project=$project AND account=$account_id AND state='expired'
+        """)?
+    let non_expired_items = item_stats.total - expired_tombstones
+
+    let author_records = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_item_authors WHERE project=$project AND account=$account_id
+        """)?
+    let salt_row = tx.query_opt<InboxAuthorSalt>(sql"""
+        SELECT salt, self_key, binding FROM inbox_author_salts WHERE project=$project AND account=$account_id
+        """)?
+    let author_salts: i64 = if salt_row.is_some() { 1 } else { 0 }
+    let salt_digest = if salt_row is .Some(s) {
+        content_digest(launch_tuple([s.salt, s.self_key, s.binding]))
+    } else { "" }
+
+    let feed_stats = tx.query_one<InboxPurgeIdStats>(sql"""
+        SELECT count(*) AS total, coalesce(max(id),0) AS max_id, coalesce(sum(id),0) AS sum_id
+        FROM inbox_feeds WHERE project=$project AND account=$account_id
+        """)?
+    let sync_states = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_sync_state WHERE project=$project AND account=$account_id
+        """)?
+    let partial_sync_feeds = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_feeds f
+        LEFT JOIN inbox_sync_state s ON s.feed_id=f.id
+        WHERE f.project=$project AND f.account=$account_id AND (
+            f.truncated<>0
+            OR (coalesce(s.cursor_kind,'')<>'' AND (coalesce(s.cursor_token,'')<>'' OR coalesce(s.cursor_page,0)>0))
+            OR coalesce(s.continuation,'') IN ('paused','incomplete')
+        )
+        """)?
+    let active_inbox_syncs = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_feeds f
+        LEFT JOIN inbox_sync_state s ON s.feed_id=f.id
+        WHERE f.project=$project AND f.account=$account_id AND f.status=-1
+          AND (CASE
+                WHEN coalesce(s.claim_token,'')<>'' THEN coalesce(s.claim_until_ms,0)
+                ELSE f.checked_ms + $INBOX_CLAIM_TTL
+              END) > $t
+        """)?
+    let backfill_markers = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_backfill_seen
+        WHERE inbox_id IN (SELECT id FROM inbox_items WHERE project=$project AND account=$account_id)
+           OR feed_id IN (SELECT id FROM inbox_feeds WHERE project=$project AND account=$account_id)
+        """)?
+
+    let sug_stats = tx.query_one<InboxPurgeIdStats>(sql"""
+        SELECT count(*) AS total, coalesce(max(id),0) AS max_id, coalesce(sum(id),0) AS sum_id
+        FROM inbox_reply_suggestions WHERE project=$project AND account=$account_id
+        """)?
+
+    let reply_posts = inbox_purge_load_reply_posts(tx, project, account_id)?
+    let pending_reply_deliveries: i64 = 0
+    let suggested_reply_drafts: i64 = 0
+    let manual_reply_drafts: i64 = 0
+    let reply_receipts_minimized: i64 = 0
+    let sent_reply_receipts: i64 = 0
+    let ambiguous_reply_deliveries: i64 = 0
+    let attempted_failed_replies: i64 = 0
+    let delete_post_ids: Vec<i64> = []
+    let minimize_posts: Vec<InboxPurgeReplyPostRow> = []
+    let preserved_post_ids: Vec<i64> = []
+    let reply_post_fp: Vec<str> = []
+
+    for row in reply_posts {
+        reply_post_fp.push("${row.id}:${row.state}:${row.attempts}:${row.in_suggestions}:${row.has_receipts}:${row.has_retry_guard}:${content_digest(row.body)}:${content_digest(row.media)}")
+        if inbox_purge_post_is_active(row.state) {
+            pending_reply_deliveries += 1
+        } else if inbox_purge_post_is_preserved(row) {
+            preserved_post_ids.push(row.id)
+            if names("sent simulated unpublished").contains(row.state) {
+                sent_reply_receipts += 1
+            } else if row.state == "uncertain" || row.has_retry_guard > 0 {
+                ambiguous_reply_deliveries += 1
+            } else {
+                attempted_failed_replies += 1
+            }
+            if inbox_purge_post_needs_minimize(row) {
+                reply_receipts_minimized += 1
+                minimize_posts.push(row.clone())
+            }
+        } else {
+            delete_post_ids.push(row.id)
+            if row.in_suggestions > 0 {
+                suggested_reply_drafts += 1
+            } else {
+                manual_reply_drafts += 1
+            }
+        }
+    }
+
+    let pending_live_changes: i64 = 0
+    let live_change_payloads_minimized: i64 = 0
+    let delivery_receipts_preserved: i64 = 0
+    let retry_guards_preserved: i64 = 0
+    if !preserved_post_ids.is_empty() {
+        pending_live_changes = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM live_changes
+            WHERE project=$project AND post_id IN ${sql.list<i64>(preserved_post_ids)}
+              AND state IN ('pending','sending')
+            """)?
+        live_change_payloads_minimized = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM live_changes
+            WHERE project=$project AND post_id IN ${sql.list<i64>(preserved_post_ids)}
+              AND state NOT IN ('pending','sending')
+              AND (before_json<>'{}' OR after_json<>'{}')
+            """)?
+        delivery_receipts_preserved = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM delivery_receipts
+            WHERE project=$project AND post_id IN ${sql.list<i64>(preserved_post_ids)}
+            """)?
+        retry_guards_preserved = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM post_retry_limits
+            WHERE post_id IN ${sql.list<i64>(preserved_post_ids)}
+            """)?
+    }
+
+    let total_account_posts = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM posts WHERE project=$project AND target=$account_id
+        """)?
+    let unrelated_posts = std.num.max<i64>(0, total_account_posts - reply_posts.len().to_i64())
+
+    let sig_where = inbox_purge_conversation_signals_where(project, account_id)
+    let sig_stats = tx.query_one<InboxPurgeIdStats>(sql"""
+        SELECT count(*) AS total, coalesce(max(id),0) AS max_id, coalesce(sum(id),0) AS sum_id
+        FROM signals WHERE $sig_where
+        """)?
+
+    let notice_stats = tx.query_one<InboxPurgeIdStats>(sql"""
+        SELECT count(*) AS total, coalesce(max(id),0) AS max_id, coalesce(sum(id),0) AS sum_id
+        FROM social_notices WHERE project=$project AND topic='inbox' AND subject=$account_id
+        """)?
+    let sending_inbox_notices = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM social_notices
+        WHERE project=$project AND topic='inbox' AND subject=$account_id AND state='sending'
+        """)?
+
+    let conv_rules = inbox_purge_conversation_rules_ids(project, account_id)
+    let conversation_rules_paused = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM rules WHERE id IN ($conv_rules) AND active=1
+        """)?
+    let conversation_rule_checks = tx.scalar<i64>(sql"""
+        SELECT
+            (SELECT count(*) FROM rule_checks WHERE rule_id IN ($conv_rules)) +
+            (SELECT count(*) FROM rule_state WHERE rule_id IN ($conv_rules))
+        """)?
+
+    let inbox_rules_kept = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_reply_rules WHERE project=$project AND account=$account_id AND state<>'removed'
+        """)?
+    let inbox_rules_paused = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_reply_rules WHERE project=$project AND account=$account_id AND state='active'
+        """)?
+    let inbox_rules_binding_cleared = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_reply_rules
+        WHERE project=$project AND account=$account_id AND state<>'removed' AND binding<>''
+        """)?
+    let inbox_rules_rev_sum = tx.scalar<i64>(sql"""
+        SELECT coalesce(sum(revision),0) FROM inbox_reply_rules
+        WHERE project=$project AND account=$account_id AND state<>'removed'
+        """)?
+
+    let login_in_progress = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM login_flows
+        WHERE project=$project AND account=$account_id AND phase<>'discard' AND expires_ms>$t
+        """)?
+
+    let other_accounts_inbox_items = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_items WHERE project=$project AND account<>$account_id AND state<>'expired'
+        """)?
+
+    if network.is_empty() {
+        let fallback = tx.query_opt<NetworkPlatformRow>(sql"""
+            SELECT network, platform FROM inbox_items WHERE project=$project AND account=$account_id
+            ORDER BY id DESC LIMIT 1
+            """)?
+        if fallback.is_none() {
+            fallback = tx.query_opt<NetworkPlatformRow>(sql"""
+                SELECT network, platform FROM inbox_reply_suggestions WHERE project=$project AND account=$account_id
+                ORDER BY id DESC LIMIT 1
+                """)?
+        }
+        if fallback.is_none() {
+            fallback = tx.query_opt<NetworkPlatformRow>(sql"""
+                SELECT network, platform FROM inbox_reply_rules WHERE project=$project AND account=$account_id
+                ORDER BY id DESC LIMIT 1
+                """)?
+        }
+        if fallback.is_none() {
+            fallback = tx.query_opt<NetworkPlatformRow>(sql"""
+                SELECT network, platform FROM tracked_posts WHERE project=$project AND account=$account_id
+                ORDER BY id DESC LIMIT 1
+                """)?
+        }
+        if fallback is .Some(np) {
+            network = np.network.clone()
+        }
+    }
+
+    let prior_purges = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_purge_runs WHERE project=$project AND account=$account_id
+        """)?
+    let tracked_count = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM tracked_posts WHERE project=$project AND account=$account_id
+        """)?
+
+    let remove = InboxPurgeRemoveCounts {
+        inbox_items: non_expired_items,
+        unread_inbox_items: unread_items,
+        read_inbox_items: read_items,
+        archived_inbox_items: archived_items,
+        expired_inbox_tombstones: expired_tombstones,
+        author_records,
+        author_salts,
+        inbox_feeds: feed_stats.total,
+        inbox_sync_states: sync_states,
+        partial_sync_feeds,
+        backfill_markers,
+        reply_suggestions: sug_stats.total,
+        suggested_reply_drafts,
+        manual_reply_drafts,
+        reply_receipts_minimized,
+        live_change_payloads_minimized,
+        conversation_signals: sig_stats.total,
+        inbox_notices: notice_stats.total,
+        conversation_rules_paused,
+        conversation_rule_checks,
+        inbox_rules_paused,
+        inbox_rules_binding_cleared,
+        pending_digest_payloads_cleared: 0,
+    }
+    let already_clean = inbox_purge_counts_clean(remove)
+    if !already_clean && (non_expired_items > 0 || expired_tombstones > 0 || sig_stats.total > 0) {
+        remove.pending_digest_payloads_cleared = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM digest_notices WHERE project=$project AND payload<>'' AND state='pending'
+            """)?
+    }
+
+    let preserved = InboxPurgePreservedCounts {
+        sent_reply_receipts,
+        ambiguous_reply_deliveries,
+        attempted_failed_replies,
+        delivery_receipts: delivery_receipts_preserved,
+        retry_guards: retry_guards_preserved,
+        unrelated_posts,
+        inbox_rules: inbox_rules_kept,
+        other_accounts_inbox_items,
+    }
+
+    let known = host_acct.is_some()
+        || conn.is_some()
+        || !already_clean
+        || pending_reply_deliveries > 0
+        || pending_live_changes > 0
+        || active_inbox_syncs > 0
+        || login_in_progress > 0
+        || sent_reply_receipts > 0
+        || ambiguous_reply_deliveries > 0
+        || attempted_failed_replies > 0
+        || unrelated_posts > 0
+        || inbox_rules_kept > 0
+        || tracked_count > 0
+        || prior_purges > 0
+
+    let blockers: Vec<str> = []
+    if connected {
+        if host_acct.is_some() {
+            blockers.push("Account is still configured on the collector host. Remove it from host account configuration and restart ekg before purging its imported conversation content.")
+        } else {
+            blockers.push("Account is still connected. Disconnect it first with account_remove (or ekg accounts remove) before purging its imported conversation content.")
+        }
+    }
+    if login_in_progress > 0 {
+        blockers.push("A sign-in flow is active for this account. Discard or finish it before purging imported conversation content.")
+    }
+    if active_inbox_syncs > 0 {
+        blockers.push("An inbox sync lease is still active ($active_inbox_syncs feed(s)). Wait for the in-flight sync to release before purging.")
+    }
+    if pending_reply_deliveries > 0 {
+        blockers.push("Cancel $pending_reply_deliveries queued or retrying reply delivery(ies) and wait for in-flight sends before purging.")
+    }
+    if pending_live_changes > 0 {
+        blockers.push("Wait for $pending_live_changes pending live change(s) on reply posts before purging.")
+    }
+    if sending_inbox_notices > 0 {
+        blockers.push("Wait for $sending_inbox_notices in-flight inbox alert notification(s) to finish before purging.")
+    }
+
+    let credential_file_present = managed && inbox_purge_credential_present(cfg, account_id)
+    let warnings: Vec<str> = []
+    if credential_file_present {
+        warnings.push("A local credential file still exists on the collector host. Remove it with ekg secret remove $account_id (or ekg secret revoke $account_id for Google profiles).")
+    }
+    if partial_sync_feeds > 0 {
+        warnings.push("Saved pagination cursors and partial backfill progress for $partial_sync_feeds feed(s) will be erased.")
+    }
+    if ambiguous_reply_deliveries > 0 {
+        warnings.push("$ambiguous_reply_deliveries ambiguous (uncertain) reply delivery(ies) will keep only minimal delivery and duplicate-prevention state while erasing third-party comment identifiers and reply text. Verify at the provider and record the outcome with post_reconcile if needed.")
+    }
+    if !already_clean && inbox_rules_kept > 0 {
+        warnings.push("$inbox_rules_kept saved keyword reply rule(s) will remain paused with stale bindings cleared; reconnecting requires explicit owner verification and resume.")
+    }
+
+    let state_fingerprint = content_digest(launch_tuple([
+        conn_fingerprint,
+        "${item_stats.total}:${item_stats.max_id}:${item_stats.sum_id}",
+        "${unread_items}:${read_items}:${archived_items}:${expired_tombstones}",
+        "${author_records}:${author_salts}:$salt_digest",
+        "${feed_stats.total}:${feed_stats.max_id}:${feed_stats.sum_id}:${sync_states}:${partial_sync_feeds}:${backfill_markers}:${active_inbox_syncs}",
+        "${sug_stats.total}:${sug_stats.max_id}:${sug_stats.sum_id}",
+        "${pending_reply_deliveries}:${pending_live_changes}:${live_change_payloads_minimized}:${sending_inbox_notices}:${login_in_progress}",
+        "${sig_stats.total}:${sig_stats.max_id}:${sig_stats.sum_id}",
+        "${notice_stats.total}:${notice_stats.max_id}:${notice_stats.sum_id}",
+        "${conversation_rules_paused}:${conversation_rule_checks}",
+        "${inbox_rules_kept}:${inbox_rules_paused}:${inbox_rules_binding_cleared}:${inbox_rules_rev_sum}",
+        "${remove.pending_digest_payloads_cleared}",
+        content_digest(launch_tuple(reply_post_fp)),
+    ]))
+
+    InboxPurgeSnapshot {
+        project: project.clone(),
+        account: account_id.clone(),
+        network,
+        actor,
+        managed,
+        connected,
+        known,
+        credential_file_present,
+        already_clean,
+        blocked: !blockers.is_empty(),
+        blockers,
+        warnings,
+        remove,
+        preserved,
+        delete_post_ids,
+        minimize_posts,
+        preserved_post_ids,
+        state_fingerprint,
+    }
+}
+
+priv fn inbox_purge_review_token(issued: i64, cfg: Settings, snap: InboxPurgeSnapshot) -> str {
+    if snap.blocked { return "" }
+    let digest = content_digest(launch_tuple([
+        "inbox-purge-v1",
+        cfg.owner_key.clone(),
+        "$issued",
+        snap.project.clone(),
+        snap.account.clone(),
+        snap.state_fingerprint.clone(),
+    ]))
+    "$issued.$digest"
+}
+
+priv fn inbox_purge_token_issued(token: str, t: i64) -> i64 fails { Invalid } {
+    if token.is_empty() || token.len() > 96 || !no_lines(token) {
+        fail Invalid { reason: "Invalid review_token. Run inbox_purge_preview again before confirming." }
+    }
+    let parts = token.split(".")
+    if parts.len() != 2 || parts[0].is_empty() || !digits(parts[0]) || !scheduled_edit_hex64(parts[1]) {
+        fail Invalid { reason: "Invalid review_token. Run inbox_purge_preview again before confirming." }
+    }
+    let issued = std.num.parse_i64(parts[0]) ?? 0
+    if issued < 1 || issued > t {
+        fail Invalid { reason: "Invalid review_token timestamp. Run inbox_purge_preview again before confirming." }
+    }
+    if t - issued >= INBOX_PURGE_PREVIEW_TTL_MS {
+        fail Invalid { reason: "Preview expired after ten minutes. Run inbox_purge_preview again before confirming." }
+    }
+    issued
+}
+
+priv fn inbox_purge_preview(
+    cfg: Settings,
+    project: str,
+    v: std.json.Value,
+    t: i64,
+    scope: ToolScope,
+) -> InboxPurgePreview needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    if scope.read_only {
+        fail Invalid { reason: "Previewing disconnected inbox cleanup requires owner access." }
+    }
+    if cfg.demo {
+        fail Invalid { reason: "Disconnecting and purging live accounts is disabled in the demo." }
+    }
+    let account_id = get(v, "account").trim()
+    if !slug(account_id) {
+        fail Invalid { reason: "Choose an account slug in this project." }
+    }
+    let snap = sql.tx_with(.ReadOnly, { mut tx =>
+        inbox_purge_snapshot_in_tx(tx, cfg, project, account_id, t)?
+    })?
+    if !snap.known {
+        fail Invalid { reason: "No disconnected account or imported conversation data found for '$account_id' in project '$project'." }
+    }
+    let review_token = if snap.blocked { "" } else { inbox_purge_review_token(t, cfg, snap) }
+    let expires_ms: i64 = if review_token.is_empty() { 0 } else { t + INBOX_PURGE_PREVIEW_TTL_MS }
+    let effect = if snap.blocked {
+        "Cleanup is blocked until the reported condition(s) are resolved. Run a fresh preview afterward."
+    } else if snap.already_clean {
+        "No imported conversation content, author identifiers, sync cursors, staged suggestions or unsent reply drafts remain for this disconnected account. Confirming is a safe idempotent no-op."
+    } else {
+        "Erase imported comments, expired tombstones, author identifiers and salts, sync cursors and partial backfill state, conversation signals, inbox alert notices, staged keyword suggestions and unsent reply drafts for this disconnected account, pause dependent rules, and minimize preserved reply receipts."
+    }
+    let kept = "Unrelated accounts, other projects, authored posts, paused keyword rule definitions and minimal safe delivery or duplicate-prevention receipts remain intact. No live provider is contacted and no remote content is deleted."
+    InboxPurgePreview {
+        preview_only: true,
+        project: snap.project,
+        account: snap.account,
+        network: snap.network,
+        actor: snap.actor,
+        managed: snap.managed,
+        connected: snap.connected,
+        credential_file_present: snap.credential_file_present,
+        already_clean: snap.already_clean,
+        blocked: snap.blocked,
+        blockers: snap.blockers,
+        warnings: snap.warnings,
+        remove: snap.remove,
+        preserved: snap.preserved,
+        review_token,
+        review_expires_ms: expires_ms,
+        review_expires_at: if expires_ms > 0 { stamp(expires_ms) } else { "" },
+        effect,
+        kept,
+    }
+}
+
+priv fn disconnected_inbox_accounts(cfg: Settings, project: str, t: i64) -> Vec<DisconnectedInboxSummary>
+    needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if cfg.demo { return [] }
+    sql.tx_with(.ReadOnly, { mut tx =>
+        let rows = tx.query_as<InboxPurgeAccountName>(sql"""
+            SELECT account FROM (
+                SELECT id AS account FROM connections WHERE project=$project AND enabled=0
+                UNION SELECT DISTINCT account FROM inbox_items WHERE project=$project
+                UNION SELECT DISTINCT account FROM inbox_feeds WHERE project=$project
+                UNION SELECT DISTINCT account FROM inbox_item_authors WHERE project=$project
+                UNION SELECT DISTINCT account FROM inbox_author_salts WHERE project=$project
+                UNION SELECT DISTINCT account FROM inbox_reply_suggestions WHERE project=$project
+                UNION SELECT DISTINCT account FROM inbox_reply_rules WHERE project=$project AND state<>'removed'
+                UNION SELECT DISTINCT source AS account FROM signals
+                    WHERE project=$project AND kind='conversation'
+                      AND json_valid(attrs) AND json_type(attrs,'$$.inbox_id')='integer'
+                      AND json_extract(attrs,'$$.inbox_id')>0
+                UNION SELECT DISTINCT subject AS account FROM social_notices
+                    WHERE project=$project AND topic='inbox'
+                UNION SELECT DISTINCT target AS account FROM posts
+                    WHERE project=$project AND json_valid(media) AND (
+                        coalesce(json_extract(media,'$$.inbox_id'),0)>0
+                        OR (coalesce(json_extract(media,'$$.parent_required'),0)=1
+                            AND coalesce(json_extract(media,'$$.inbox_platform'),'')<>'')
+                    )
+                UNION SELECT DISTINCT account FROM inbox_purge_runs WHERE project=$project
+            )
+            WHERE account<>''
+              AND account NOT IN (SELECT id FROM connections WHERE project=$project AND enabled=1)
+            ORDER BY account ASC
+            LIMIT 100
+            """)?
+        let out: Vec<DisconnectedInboxSummary> = []
+        for r in rows {
+            if account(cfg, project, r.account).is_some() { continue }
+            let snap = inbox_purge_snapshot_in_tx(tx, cfg, project, r.account, t)?
+            if snap.connected { continue }
+            let last_purged_ms = tx.scalar<i64>(sql"""
+                SELECT coalesce(max(completed_ms),0) FROM inbox_purge_runs
+                WHERE project=$project AND account=${r.account}
+                """)?
+            let c = snap.remove.clone()
+            let other = c.expired_inbox_tombstones + c.author_records + c.author_salts + c.inbox_feeds
+                + c.inbox_sync_states + c.backfill_markers + c.reply_receipts_minimized
+                + c.live_change_payloads_minimized + c.inbox_notices
+                + c.conversation_rules_paused + c.conversation_rule_checks
+                + c.inbox_rules_paused + c.inbox_rules_binding_cleared
+            let preserved_receipts = snap.preserved.sent_reply_receipts
+                + snap.preserved.ambiguous_reply_deliveries
+                + snap.preserved.attempted_failed_replies
+            out.push(DisconnectedInboxSummary {
+                account: snap.account,
+                network: snap.network,
+                actor: snap.actor,
+                managed: snap.managed,
+                inbox_items: c.inbox_items,
+                reply_drafts_and_suggestions: c.reply_suggestions + c.manual_reply_drafts,
+                conversation_signals: c.conversation_signals,
+                partial_sync_feeds: c.partial_sync_feeds,
+                other_removable: other,
+                preserved_receipts,
+                already_clean: snap.already_clean,
+                last_purged_ms,
+            })
+        }
+        out
+    })?
+}
