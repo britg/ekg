@@ -19,23 +19,35 @@ priv layer SnapshotPool:Snapshots needs {sql.Db} {
     fn rollback(id:u64) fails {sql.Error} {sql.Db.rollback(id)?}
 }
 
-// Each pool has one transaction connection. Use a second read-only pool
-// when a report is already running so reading a chart cannot stall concurrent
-// diagnosis. The driver queues additional reports on the first pool.
+// Each pool owns one transaction connection. A waiting report takes the
+// next available reader, even when the other reader has a much longer query.
 priv const EXTRA_SNAPSHOT:u64 = 0x4000000000000000
 
-priv layer ConcurrentSnapshots(busy:std.sync.Atomic<u8>):Snapshots needs {sql.Db,Snapshots} {
+@derive(Copy)
+priv enum ReportReader { Primary, Extra }
+
+priv fn report_readers() -> std.sync.Channel<ReportReader> {
+    let free=std.sync.Channel.new<ReportReader>(2)
+    let _=free.try_send(.Primary)
+    let _=free.try_send(.Extra)
+    free
+}
+
+priv layer ConcurrentSnapshots(free:std.sync.Channel<ReportReader>):Snapshots needs {sql.Db,Snapshots} {
     fn begin() -> u64 fails {sql.Error} {
-        if busy.swap(1u8,std.sync.Ordering.AcqRel)!=0u8 {
+        let reader=match free.recv_timeout(sql.sqlite.DEFAULT_BUSY_TIMEOUT_MS*1_000_000) {
+            .Ok(slot) => slot
+            .Err(.Timeout) => fail sql.Error.Busy
+            .Err(.Closed) => fail sql.Error.Transaction
+        }
+        errdefer {let _=free.try_send(reader)}
+        if reader is .Primary {
             let id=Snapshots.begin()?
             if id>=EXTRA_SNAPSHOT {Snapshots.rollback(id)?;fail sql.Error.Transaction}
             return id
         }
-        let claimed=false
-        defer {if !claimed {busy.store(0u8,std.sync.Ordering.Release)}}
         let id=sql.Db.begin(.ReadOnly)?
         if id>=EXTRA_SNAPSHOT {sql.Db.rollback(id)?;fail sql.Error.Transaction}
-        claimed=true
         EXTRA_SNAPSHOT+id
     }
     fn read(id:u64,statement:str,params:[sql.Val],key:u64) -> sql.BatchOut fails {sql.Error} {
@@ -43,14 +55,15 @@ priv layer ConcurrentSnapshots(busy:std.sync.Atomic<u8>):Snapshots needs {sql.Db
         sql.Db.run(.In(id-EXTRA_SNAPSHOT),.Query,statement,params,key)?
     }
     fn commit(id:u64) fails {sql.Error} {
-        if id<EXTRA_SNAPSHOT {Snapshots.commit(id)?;return}
-        sql.Db.commit(id-EXTRA_SNAPSHOT)?
-        busy.store(0u8,std.sync.Ordering.Release)
+        // sql.tx_with rolls back failed commits, so release only on success.
+        if id<EXTRA_SNAPSHOT {Snapshots.commit(id)?}
+        else {sql.Db.commit(id-EXTRA_SNAPSHOT)?}
+        let _=free.try_send(if id<EXTRA_SNAPSHOT {.Primary} else {.Extra})
     }
     fn rollback(id:u64) fails {sql.Error} {
-        if id<EXTRA_SNAPSHOT {Snapshots.rollback(id)?;return}
-        defer busy.store(0u8,std.sync.Ordering.Release)
-        sql.Db.rollback(id-EXTRA_SNAPSHOT)?
+        defer {let _=free.try_send(if id<EXTRA_SNAPSHOT {.Primary} else {.Extra})}
+        if id<EXTRA_SNAPSHOT {Snapshots.rollback(id)?}
+        else {sql.Db.rollback(id-EXTRA_SNAPSHOT)?}
     }
 }
 
