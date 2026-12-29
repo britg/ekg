@@ -68,4 +68,6 @@ The archives include `deploy/`. Pinning a checksum inside the archive it describ
 
 Once the new assets are public, update the two URLs, SHA-256 pins and version label in [release/Dockerfile](release/Dockerfile) and the [deployment guide](README.md#docker-from-a-release) in a follow-up PR. Use the verified public digests for `ekg-linux-x86_64.tar.gz` and `ekg-linux-arm64.tar.gz`. Review the Ubuntu image index pin when a base update is due.
 
+After merging the release Dockerfile, update the standalone guide with its immutable commit URL and the SHA-256 digest of the Dockerfile itself. Run the documented commands outside the checkout.
+
 Build each supported platform with `docker buildx build --platform linux/amd64 --load -t ekg:release-amd64 deploy/release` and the equivalent `arm64` command. Verify `ekg version`, then run the [local HTTPS rehearsal](README.md#local-https-rehearsal) with the release override and check a reader MCP request across a restart.
