@@ -1,0 +1,371 @@
+namespace ekg
+
+priv fn prepare_issue_uncombine_tx(
+    tx: sql.Tx,
+    project: str,
+    w: Window,
+    range: str,
+    v: std.json.Value,
+    t: i64,
+) -> UncombinePlanInternal needs { sql.Db } fails { sql.Error, Invalid } {
+    if !slug(project) {
+        fail Invalid { reason: "Use a project slug of 1–64 letters, digits, dots, dashes or underscores" }
+    }
+    let note = sanitize_combine_note(get(v, "note"))?
+    let combine_id = integer(v, "combine_id", 0)
+    let key_arg = get(v, "issue_key").trim()
+    if combine_id < 0 || (combine_id == 0 && key_arg.is_empty()) || (combine_id > 0 && !key_arg.is_empty()) {
+        fail Invalid { reason: "Provide either a positive combine_id or an issue_key of an active combined group." }
+    }
+    let requested_members: Vec<str> = []
+    if v.get_view("member_issue_keys") is .Some(raw) {
+        if !raw.is_array() { fail Invalid { reason: "Expected an array of 64-character member_issue_keys." } }
+        for item in items(raw.to_owned()) {
+            let mk = (item.as_str() ?? fail Invalid { reason: "Each entry in member_issue_keys must be a 64-character string." }).trim()
+            check_issue_key(mk)?
+            if !requested_members.contains(mk) { requested_members.push(mk) }
+        }
+    }
+
+    let source = ""
+    let primary_key = ""
+    let target_members: Vec<IssueCombineMemberRow> = []
+    if combine_id > 0 {
+        let row = tx.query_opt<IssueCombineRow>(sql"""
+            SELECT * FROM issue_combines WHERE id=$combine_id AND project=$project
+            """)? ?? fail Invalid { reason: "Combine #$combine_id was not found in project $project." }
+        source = row.source.clone()
+        primary_key = row.primary_key.clone()
+        target_members = tx.query_as<IssueCombineMemberRow>(sql"""
+            SELECT * FROM issue_combine_members
+            WHERE combine_id=$combine_id AND project=$project AND undone_ms=0
+            ORDER BY member_key
+            """)?
+        if target_members.is_empty() {
+            fail Invalid { reason: "Combine #$combine_id has already been undone." }
+        }
+    } else {
+        check_issue_key(key_arg)?
+        let as_member = tx.query_opt<IssueCombineMemberRow>(sql"""
+            SELECT * FROM issue_combine_members
+            WHERE project=$project AND member_key=$key_arg AND undone_ms=0 LIMIT 1
+            """)?
+        if as_member is .Some(m) {
+            source = m.source.clone()
+            primary_key = m.primary_key.clone()
+            if requested_members.is_empty() {
+                target_members.push(m)
+            } else {
+                target_members = tx.query_as<IssueCombineMemberRow>(sql"""
+                    SELECT * FROM issue_combine_members
+                    WHERE project=$project AND source=$source AND primary_key=$primary_key AND undone_ms=0
+                    ORDER BY member_key
+                    """)?
+            }
+        } else {
+            let active = tx.query_as<IssueCombineMemberRow>(sql"""
+                SELECT * FROM issue_combine_members
+                WHERE project=$project AND primary_key=$key_arg AND undone_ms=0
+                ORDER BY member_key
+                """)?
+            if active.is_empty() {
+                fail Invalid { reason: "Error group ${short(key_arg,12)} has no active combined members in project $project." }
+            }
+            source = active[0].source.clone()
+            primary_key = key_arg.clone()
+            target_members = active
+        }
+    }
+
+    if !requested_members.is_empty() {
+        let filtered: Vec<IssueCombineMemberRow> = []
+        for want in requested_members {
+            let matched: Option<IssueCombineMemberRow> = for m in target_members {
+                if m.member_key == want { break .Some(m.clone()) }
+            } else { .None }
+            let row = matched ?? fail Invalid {
+                reason: "Fingerprint ${short(want,12)} is not an active member of this combine.",
+            }
+            filtered.push(row)
+        }
+        target_members = filtered
+    }
+    target_members.sort_by { a, b => a.member_key.cmp(b.member_key) }
+
+    let all_active = active_member_keys_tx(tx, project, source, primary_key)?
+    all_active.sort_by { a, b => a.cmp(b) }
+    let detaching_keys: Vec<str> = []
+    let combine_ids: Vec<i64> = []
+    for m in target_members {
+        detaching_keys.push(m.member_key.clone())
+        if !combine_ids.contains(m.combine_id) { combine_ids.push(m.combine_id) }
+    }
+    combine_ids.sort_by { a, b => a.cmp(b) }
+
+    let remaining_keys: Vec<str> = []
+    for k in all_active {
+        if !detaching_keys.contains(k) { remaining_keys.push(k.clone()) }
+    }
+    remaining_keys.sort_by { a, b => a.cmp(b) }
+
+    let before_keys: Vec<str> = [primary_key.clone()]
+    for k in all_active { before_keys.push(k.clone()) }
+    let primary_after_keys: Vec<str> = [primary_key.clone()]
+    for k in remaining_keys { primary_after_keys.push(k.clone()) }
+
+    let (before_state, before_changed, before_through, before_watch) =
+        raw_group_state_tx(tx, project, source, primary_key, t, before_keys)?
+    let before_win = key_stats_tx(tx, project, source, before_keys, w.start, w.end)?
+    let before_all = key_stats_tx(tx, project, source, before_keys, 0, MAX_TIME)?
+
+    let primary_meta = load_group_meta_tx(tx, project, primary_key)?
+    let (primary_after_state, _, _, primary_watch) =
+        raw_group_state_tx(tx, project, source, primary_key, t, primary_after_keys)?
+    let primary_win = key_stats_tx(tx, project, source, primary_after_keys, w.start, w.end)?
+    let primary_all = key_stats_tx(tx, project, source, primary_after_keys, 0, MAX_TIME)?
+    let primary_samples = key_sample_traces_tx(tx, project, source, primary_after_keys, w, range, 3)?
+    let primary_hist = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM issue_actions
+        WHERE project=$project AND source=$source AND issue_key=$primary_key
+        """)?
+
+    let after_groups: Vec<UncombineGroupSummary> = []
+    let display_source = sanitize_issue_text(source, 256)
+    let safe_p_watch: Option<IssueWatch> = if primary_watch is .Some(pw) {
+        .Some(IssueWatch { source: display_source.clone(), ..pw.clone() })
+    } else { .None }
+    after_groups.push(UncombineGroupSummary {
+        issue_key: primary_key.clone(),
+        fingerprint: short(primary_key, 12),
+        role: "primary",
+        summary: sanitize_issue_text(primary_meta.summary, 360),
+        restored_state: primary_after_state.clone(),
+        restored_watch: safe_p_watch,
+        window_occurrences: primary_win.occurrences,
+        overall_occurrences: primary_all.occurrences,
+        first_seen_ms: primary_win.first_seen_ms,
+        last_seen_ms: primary_win.last_seen_ms,
+        distinct_traces: primary_win.distinct_traces,
+        sample_traces: primary_samples,
+        history_entries: primary_hist,
+    })
+
+    let token_parts: Vec<str> = [
+        "issue-uncombine-v3",
+        review_period(v, range),
+        "history:$primary_hist",
+        project.clone(),
+        source.clone(),
+        primary_key.clone(),
+        note.clone(),
+        "$before_state:$before_changed:$before_through:$primary_after_state",
+    ]
+    if before_watch is .Some(bw) {
+        token_parts.push(watch_token_fragment("bw", bw))
+    }
+    if primary_watch is .Some(pw) {
+        token_parts.push(watch_token_fragment("pw", pw))
+    }
+    for rk in remaining_keys {
+        token_parts.push("r:$rk")
+    }
+    let member_after_states = std.Map.new<str, str>()
+    let warnings: Vec<str> = []
+    let restored_watches: i64 = 0
+    let state_diverged = false
+    for m in target_members {
+        let mk = m.member_key
+        let meta = load_group_meta_tx(tx, project, mk)?
+        let (m_state, m_changed, m_through, m_watch) =
+            raw_group_state_tx(tx, project, source, mk, t, [mk.clone()])?
+        member_after_states.insert(mk.clone(), m_state.clone())
+        if m_state != before_state { state_diverged = true }
+        if m_watch.is_some() { restored_watches += 1 }
+        let m_win = key_stats_tx(tx, project, source, [mk.clone()], w.start, w.end)?
+        let m_all = key_stats_tx(tx, project, source, [mk.clone()], 0, MAX_TIME)?
+        let m_samples = key_sample_traces_tx(tx, project, source, [mk.clone()], w, range, 3)?
+        let m_hist = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM issue_actions
+            WHERE project=$project AND source=$source AND issue_key=$mk
+            """)?
+        let safe_mw: Option<IssueWatch> = if m_watch is .Some(mw) {
+            .Some(IssueWatch { source: display_source.clone(), ..mw.clone() })
+        } else { .None }
+        after_groups.push(UncombineGroupSummary {
+            issue_key: mk.clone(),
+            fingerprint: short(mk, 12),
+            role: "restored",
+            summary: sanitize_issue_text(meta.summary, 360),
+            restored_state: m_state.clone(),
+            restored_watch: safe_mw,
+            window_occurrences: m_win.occurrences,
+            overall_occurrences: m_all.occurrences,
+            first_seen_ms: m_win.first_seen_ms,
+            last_seen_ms: m_win.last_seen_ms,
+            distinct_traces: m_win.distinct_traces,
+            sample_traces: m_samples,
+            history_entries: m_hist,
+        })
+        token_parts.push("d:${m.combine_id}:$mk:$m_state:$m_changed:$m_through:$m_hist")
+        if m_watch is .Some(mw) {
+            token_parts.push(watch_token_fragment("mw", mw))
+        }
+    }
+    if before_state == "regressed" && primary_after_state != "regressed" && primary_watch.is_some() {
+        warnings.push("Detaching these fingerprints removes the member failure that triggered verification regression; the primary watch will return to $primary_after_state.")
+    } else if before_watch is .Some(bw) && primary_watch is .Some(pw) && bw.regressed_id > 0 && pw.regressed_id > 0 && bw.regressed_id != pw.regressed_id {
+        warnings.push("Detaching these fingerprints removes the earliest verification regression; the primary watch will keep the next remaining matching failure.")
+    }
+    if state_diverged {
+        warnings.push("Restored fingerprints resume their own preserved triage states independently; triage actions recorded on the primary while combined remain on the primary group.")
+    }
+    if restored_watches > 0 {
+        warnings.push("${counted(restored_watches,"preserved member verification or snooze watch")} will resume.")
+    }
+    let review_token = content_digest(std.text.join(token_parts, "\n"))
+    let preview = IssueUncombinePreview {
+        preview: true,
+        project: project.clone(),
+        source: display_source,
+        primary_issue_key: primary_key.clone(),
+        primary_fingerprint: short(primary_key, 12),
+        primary_summary: sanitize_issue_text(primary_meta.summary, 360),
+        combine_ids,
+        detaching_keys,
+        remaining_member_keys: remaining_keys.clone(),
+        window: w,
+        range: range.clone(),
+        before_state: before_state.clone(),
+        before_window_occurrences: before_win.occurrences,
+        before_overall_occurrences: before_all.occurrences,
+        before_distinct_traces: before_win.distinct_traces,
+        after_groups,
+        alerts_note: "Environments already notified before or during the combine remain suppressed against duplicate first-seen alerts. Future arrivals and regressions evaluate per restored fingerprint.",
+        warnings,
+        note,
+        review_token,
+    }
+    UncombinePlanInternal {
+        source,
+        primary_key,
+        members: target_members,
+        all_active_before: all_active,
+        remaining_keys,
+        before_state,
+        primary_after_state,
+        member_after_states,
+        preview,
+    }
+}
+
+priv fn preview_issue_uncombine(project: str, w: Window, v: std.json.Value, t: i64)
+    -> IssueUncombinePreview needs { sql.Db } fails { sql.Error, Invalid } {
+    let (win, range) = combine_window(w, v)?
+    sql.tx_with(.ReadOnly, { mut tx =>
+        prepare_issue_uncombine_tx(tx, project, win, range, v, t)?.preview
+    })?
+}
+
+priv fn apply_issue_uncombine(project: str, w: Window, v: std.json.Value, t: i64)
+    -> IssueUncombineResult needs { sql.Db } fails { sql.Error, Invalid } {
+    let confirmed = field(v, "confirm").as_bool() ?? false
+    if !confirmed {
+        fail Invalid { reason: "Preview with ekg_issue_uncombine_preview and set confirm=true with the returned review_token." }
+    }
+    let supplied = get(v, "review_token").trim()
+    if supplied.is_empty() {
+        fail Invalid { reason: "Supply the exact review_token returned by ekg_issue_uncombine_preview." }
+    }
+    let (win, range) = combine_window(w, v)?
+    sql.tx_write({ mut tx =>
+        let plan = prepare_issue_uncombine_tx(tx, project, win, range, v, t)?
+        if plan.preview.review_token != supplied {
+            fail Invalid { reason: "Combined group membership, reporting period or state changed. Run ekg_issue_uncombine_preview again and confirm the new review_token." }
+        }
+        let primary_key = plan.primary_key
+        let source = plan.source
+        let note = plan.preview.note
+        let all_before: Vec<str> = [primary_key.clone()]
+        for k in plan.all_active_before { all_before.push(k.clone()) }
+        sync_first_seen_evidence_tx(tx, project, source, all_before, all_before, t)?
+
+        let primary_through = tx.scalar<i64>(sql"""
+            SELECT coalesce(max(id),0) FROM signal_issues
+            WHERE project=$project AND issue_key=$primary_key AND source=$source
+            """)?
+        for m in plan.members {
+            let _ = tx.exec(sql"""
+                UPDATE issue_combine_members SET undone_ms=$t,undo_note=$note
+                WHERE combine_id=${m.combine_id} AND project=$project AND member_key=${m.member_key} AND undone_ms=0
+                """)?
+            let m_after = plan.member_after_states.get_cloned(m.member_key) ?? "open"
+            let m_through = tx.scalar<i64>(sql"""
+                SELECT coalesce(max(id),0) FROM signal_issues
+                WHERE project=$project AND issue_key=${m.member_key} AND source=$source
+                """)?
+            let m_detail = format_uncombine_member_detail(m.combine_id, primary_key, note)
+            let _ = tx.exec(sql"""
+                INSERT INTO issue_actions(project,source,issue_key,kind,action,from_state,to_state,at_ms,signal_id,through_id,detail)
+                VALUES($project,$source,${m.member_key},'uncombine','uncombined',${plan.before_state},$m_after,$t,${m.combine_id},$m_through,$m_detail)
+                """)?
+        }
+        for cid in plan.preview.combine_ids {
+            let remaining = tx.scalar<i64>(sql"""
+                SELECT count(*) FROM issue_combine_members
+                WHERE combine_id=$cid AND project=$project AND undone_ms=0
+                """)?
+            if remaining == 0 {
+                let _ = tx.exec(sql"""
+                    UPDATE issue_combines SET undone_ms=$t,undo_note=$note
+                    WHERE id=$cid AND project=$project AND undone_ms=0
+                    """)?
+            }
+        }
+        let primary_after_keys: Vec<str> = [primary_key.clone()]
+        for k in plan.remaining_keys { primary_after_keys.push(k.clone()) }
+        sync_primary_watch_tx(tx, project, source, primary_key, primary_after_keys, t)?
+        recompute_primary_notice_groups_tx(
+            tx, project, source, primary_key, primary_after_keys, plan.preview.detaching_keys
+        )?
+        let _ = revalidate_primary_notices_on_undo_tx(tx, project, primary_key, t)?
+        let action_cid: i64 = if plan.preview.combine_ids.len() == 1 {
+            plan.preview.combine_ids[0]
+        } else { 0 }
+        let primary_detail = format_uncombine_primary_detail(
+            plan.preview.combine_ids, plan.preview.detaching_keys, note
+        )
+        let _ = tx.exec(sql"""
+            INSERT INTO issue_actions(project,source,issue_key,kind,action,from_state,to_state,at_ms,signal_id,through_id,detail)
+            VALUES($project,$source,$primary_key,'uncombine','uncombine',${plan.before_state},${plan.primary_after_state},$t,$action_cid,$primary_through,$primary_detail)
+            """)?
+        let latest_id = tx.scalar<i64>(sql"""
+            SELECT coalesce(max(id),0) FROM signal_issues
+            WHERE project=$project AND source=$source
+              AND issue_key IN (
+                  SELECT $primary_key
+                  UNION ALL
+                  SELECT member_key FROM issue_combine_members
+                  WHERE project=$project AND source=$source AND primary_key=$primary_key AND undone_ms=0
+              )
+            """)?
+        let dashboard_path = if latest_id > 0 {
+            "/issues?project=${url(project)}&range=${url(range)}&id=$latest_id"
+        } else {
+            "/issues?project=${url(project)}&range=${url(range)}&issue_key=$primary_key"
+        }
+        IssueUncombineResult {
+            project: project.clone(),
+            source: sanitize_issue_text(source, 256),
+            primary_issue_key: primary_key.clone(),
+            primary_fingerprint: short(primary_key, 12),
+            combine_ids: plan.preview.combine_ids.clone(),
+            detached_keys: plan.preview.detaching_keys.clone(),
+            remaining_member_keys: plan.remaining_keys.clone(),
+            undone_ms: t,
+            note,
+            after_groups: plan.preview.after_groups.clone(),
+            dashboard_path,
+            permalink: "/issues?project=${url(project)}&range=${url(range)}&issue_key=$primary_key",
+        }
+    })?
+}
