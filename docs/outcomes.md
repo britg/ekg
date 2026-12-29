@@ -123,7 +123,7 @@ ekg link outcomes --project shop --post-id 42 --goal checkout_complete --site st
 
 In **Campaigns**, choose a goal event and a time range. Open **Sessions** to see which visits converted, **Requests** for browser errors, or **Failed trace** to inspect a linked backend span. Use **Link outcomes** to return to the same link. Published launch posts also have a **Visits and conversions** link in the calendar.
 
-Try it offline with `ekg demo`. In **Campaigns**, compare the two simulated Uncommon Rares announcements for the `steam_click` goal. Follow the Bluesky post to the failed market preview request and check the status code.
+Try it offline with `ekg demo`. In **Campaigns**, compare the simulated Uncommon Rares posts on X, YouTube Shorts, Instagram Reels and TikTok for the `steam_click` goal. Follow the X post to the failed market preview request and check the status code.
 
 Each row represents one standalone link or a confirmed launch delivery. The report counts a visit only after a tagged page view on the destination site. Repeat goals in one session increase `goal_events` once per event and `goal_sessions` once per session. A direct link has no redirect counter, so `clicks` is null. Zero observed sessions leaves the conversion rate unknown.
 

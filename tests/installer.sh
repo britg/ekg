@@ -57,8 +57,16 @@ cmp ./ekg "$EKG_INSTALL_DIR/ekg"
     grep -qF 'href="/demo/trace"' dist/demo.html
     grep -qF 'Uncommon Rares' dist/demo.html
     grep -qF 'Fictional data' dist/demo.html
+    for channel in X 'YouTube Shorts' 'Instagram Reels' TikTok; do
+        grep -qF ">$channel</strong>" dist/demo/publishing.html
+        grep -qF ">$channel</strong>" dist/demo/impact.html
+    done
     grep -qF 'steam_click' dist/demo/impact.html
     grep -qF 'GET /api/market/preview' dist/demo/trace.html
+    grep -qF 'Steam playtest' dist/demo/inbox.html
+    grep -qF '504 Gateway Timeout' dist/demo/inbox.html
+    grep -qF 'href="/demo/trace#market-trace"' dist/demo/inbox.html
+    grep -qF 'id="market-trace"' dist/demo/trace.html
     grep -qF 'items:byId' dist/demo/trace.html
 )
 cmp skills/ekg/SKILL.md "$tmp/dist/SKILL.md"
