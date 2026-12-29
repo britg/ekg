@@ -1,0 +1,687 @@
+namespace ekg
+
+// SQLite persistence, consent binding, tombstone privacy, retention expiry
+// and recovery primitives for owner-only private Bluesky direct conversations.
+
+priv fn bsky_chat_require_owner(scope: ToolScope, action_label: str) fails { Invalid } {
+    if scope.read_only {
+        fail Invalid { reason: "$action_label requires owner access." }
+    }
+}
+
+priv fn bsky_chat_retention_cutoff(t: i64, retention_days: i64) -> i64 {
+    t - DAY * retention_days
+}
+
+priv fn bsky_chat_account_binding(project: str, a: Account) -> str {
+    let mg = if a.managed { "1" } else { "0" }
+    let root = bsky_chat_pds_root_or_raw(a)
+    let raw_actor = a.actor.trim()
+    let actor_norm = if raw_actor.starts_with("did:") { raw_actor } else { lower(raw_actor) }
+    content_digest(launch_tuple([
+        "bsky-chat-bind-v2", project.clone(), a.id.clone(), a.network.clone(),
+        actor_norm, root, mg,
+    ]))
+}
+
+priv fn bsky_chat_cred_digest(a: Account) -> str {
+    content_digest(launch_tuple(["bsky-chat-cred-v1", a.id.clone(), a.secret.clone()]))
+}
+
+priv fn bsky_chat_binding_changed(project: str, a: Account, row: BskyChatAccountRow) -> bool {
+    row.account_binding.is_empty() || !std.crypto.ct_eq(row.account_binding, bsky_chat_account_binding(project, a))
+}
+
+priv fn bsky_chat_did_actor_mismatch(a: Account, row: BskyChatAccountRow) -> bool {
+    let raw_actor = a.actor.trim()
+    !row.verified_did.is_empty() && raw_actor.starts_with("did:") && raw_actor != row.verified_did
+}
+
+priv fn bsky_chat_trim_leading_zeros(raw: str) -> str {
+    let i: u64 = 0
+    while i + 1 < raw.len() && raw.byte(i) == '0' { i += 1 }
+    raw[i..raw.len()].clone()
+}
+
+// Compare revision strings (ATProto fixed-width TIDs are lexicographically
+// ordered; numeric or prefix+number fixture revisions compare numerically).
+priv fn bsky_chat_rev_compare(a: str, b: str) -> i64 {
+    if a == b { return 0 }
+    let ai = a.len()
+    while ai > 0 && a.byte(ai - 1) >= '0' && a.byte(ai - 1) <= '9' { ai -= 1 }
+    let bi = b.len()
+    while bi > 0 && b.byte(bi - 1) >= '0' && b.byte(bi - 1) <= '9' { bi -= 1 }
+    if ai < a.len() && bi < b.len() && a[0..ai] == b[0..bi] {
+        let an = bsky_chat_trim_leading_zeros(a[ai..a.len()].clone())
+        let bn = bsky_chat_trim_leading_zeros(b[bi..b.len()].clone())
+        if an.len() != bn.len() {
+            return if an.len() < bn.len() { -1 } else { 1 }
+        }
+        if an != bn {
+            return if an < bn { -1 } else { 1 }
+        }
+    }
+    if a < b { -1 } else { 1 }
+}
+
+priv fn clear_bsky_chat_cursors(tx: sql.Tx, account_id: str, project: str, t: i64) needs { sql.Db } fails { sql.Error } {
+    let scope = sql"account=$account_id AND ($project='' OR project=$project)"
+    let _ = tx.exec(sql"""
+        UPDATE bsky_chat_accounts SET
+            convo_cursor='', convo_seen_cursors='[]', log_cursor='', log_more=0,
+            claim_token='', claim_until_ms=0, updated_ms=$t
+        WHERE $scope
+        """)?
+    let _ = tx.exec(sql"""
+        UPDATE bsky_chat_convos SET
+            msg_cursor='', msg_seen_cursors='[]', msg_pending_head_id='', updated_ms=$t
+        WHERE $scope
+        """)?
+}
+
+priv fn disable_bsky_chat_for_account(tx: sql.Tx, project: str, account_id: str, t: i64) needs { sql.Db } fails { sql.Error } {
+    let scope = sql"account=$account_id AND ($project='' OR project=$project)"
+    let _ = tx.exec(sql"""
+        UPDATE bsky_chat_accounts SET
+            opted_in=0, convo_cursor='', convo_seen_cursors='[]', log_cursor='', log_more=0,
+            claim_token='', claim_until_ms=0, updated_ms=$t
+        WHERE $scope
+        """)?
+    let _ = tx.exec(sql"""
+        UPDATE bsky_chat_convos SET
+            msg_cursor='', msg_seen_cursors='[]', msg_pending_head_id='', updated_ms=$t
+        WHERE $scope
+        """)?
+}
+
+priv fn recover_bsky_chat_syncs() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx =>
+        let _ = tx.exec(sql"""
+            UPDATE bsky_chat_accounts SET
+                claim_token='', claim_until_ms=0,
+                last_warning=CASE
+                    WHEN convo_cursor<>'' OR log_more<>0 OR EXISTS(
+                        SELECT 1 FROM bsky_chat_convos c
+                        WHERE c.project=bsky_chat_accounts.project AND c.account=bsky_chat_accounts.account
+                          AND (c.msg_cursor<>'' OR c.msg_catchup_needed<>0)
+                    ) THEN 'Interrupted mid-sync; saved cursor can resume on the next refresh.'
+                    ELSE last_warning
+                END
+            WHERE claim_token<>''
+            """)?
+    })?
+}
+
+priv fn expire_bsky_chat_messages(t: i64, retention_days: i64) needs { sql.Db } fails { sql.Error } {
+    let cutoff = bsky_chat_retention_cutoff(t, retention_days)
+    sql.tx_write({ mut tx =>
+        let _ = tx.exec(sql"""
+            UPDATE bsky_chat_messages SET expired=1, body='', sender_did='', rev=''
+            WHERE id IN (
+                SELECT id FROM bsky_chat_messages
+                WHERE expired=0 AND (imported_ms<$cutoff OR (sent_at_ms>0 AND sent_at_ms<$cutoff))
+                LIMIT 5000
+            )
+            """)?
+    })?
+}
+
+priv fn bsky_chat_counts_in_tx(tx: sql.Tx, project: str, account_id: str, cutoff: i64 = 0) -> BskyChatPurgeCounts
+    needs { sql.Db } fails { sql.Error } {
+    let accounts = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM bsky_chat_accounts WHERE project=$project AND account=$account_id
+        """)?
+    let convos = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM bsky_chat_convos WHERE project=$project AND account=$account_id
+        """)?
+    let members = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM bsky_chat_members WHERE project=$project AND account=$account_id
+        """)?
+    let messages = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM bsky_chat_messages
+        WHERE project=$project AND account=$account_id AND deleted=0 AND expired=0
+          AND ($cutoff=0 OR (imported_ms>=$cutoff AND (sent_at_ms=0 OR sent_at_ms>=$cutoff)))
+        """)?
+    let deleted_messages = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM bsky_chat_messages WHERE project=$project AND account=$account_id AND deleted=1
+        """)?
+    let expired_messages = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM bsky_chat_messages
+        WHERE project=$project AND account=$account_id AND deleted=0 AND (
+            expired=1 OR ($cutoff>0 AND (imported_ms<$cutoff OR (sent_at_ms>0 AND sent_at_ms<$cutoff)))
+        )
+        """)?
+    BskyChatPurgeCounts { accounts, convos, members, messages, deleted_messages, expired_messages }
+}
+
+priv fn bsky_chat_active_sync_in_tx(tx: sql.Tx, project: str, account_id: str, t: i64) -> bool
+    needs { sql.Db } fails { sql.Error } {
+    let n = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM bsky_chat_accounts
+        WHERE project=$project AND account=$account_id AND claim_token<>'' AND claim_until_ms>$t
+        """)?
+    n > 0
+}
+
+priv fn bsky_chat_erase_in_tx(tx: sql.Tx, project: str, account_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM bsky_chat_messages WHERE project=$project AND account=$account_id")?
+    let _ = tx.exec(sql"DELETE FROM bsky_chat_members WHERE project=$project AND account=$account_id")?
+    let _ = tx.exec(sql"DELETE FROM bsky_chat_convos WHERE project=$project AND account=$account_id")?
+    let _ = tx.exec(sql"DELETE FROM bsky_chat_accounts WHERE project=$project AND account=$account_id")?
+}
+
+priv fn bsky_chat_verify_claim(tx: sql.Tx, project: str, account_id: str, lease: str, t: i64) -> bool
+    needs { sql.Db } fails { sql.Error } {
+    let n = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM bsky_chat_accounts
+        WHERE project=$project AND account=$account_id AND opted_in=1 AND claim_token=$lease AND claim_until_ms>$t
+        """)?
+    n == 1
+}
+
+priv struct BskyChatRelease {
+    project: str,
+    account_id: str,
+    lease: str,
+    error: str = "",
+    status: i64 = 0,
+    at_ms: i64 = 0,
+}
+
+priv fn bsky_chat_release_claim(r: BskyChatRelease)
+    needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx =>
+        let _ = tx.exec(sql"""
+            UPDATE bsky_chat_accounts SET
+                claim_token='', claim_until_ms=0,
+                last_status=CASE WHEN ${r.status}<>0 THEN ${r.status} ELSE last_status END,
+                last_error=CASE WHEN ${r.error}<>'' THEN ${r.error} ELSE last_error END,
+                updated_ms=${r.at_ms}
+            WHERE project=${r.project} AND account=${r.account_id} AND claim_token=${r.lease}
+            """)?
+    })?
+}
+
+priv struct BskyChatMismatch {
+    project: str,
+    account_id: str,
+    lease: str = "",
+    error: str,
+    at_ms: i64,
+}
+
+// Revoke opt-in and record mismatch while keeping verified_did, verified_handle
+// and the original account_binding intact as identity proof.
+priv fn bsky_chat_revoke_mismatch_in_tx(
+    tx: sql.Tx,
+    m: BskyChatMismatch,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        UPDATE bsky_chat_accounts SET
+            opted_in=0, identity_mismatch=1,
+            convo_cursor='', convo_seen_cursors='[]', log_cursor='', log_more=0,
+            last_status=403, last_error=${m.error},
+            claim_token='', claim_until_ms=0, updated_ms=${m.at_ms}
+        WHERE project=${m.project} AND account=${m.account_id} AND (${m.lease}='' OR claim_token=${m.lease})
+        """)?
+    let _ = tx.exec(sql"""
+        UPDATE bsky_chat_convos SET
+            msg_cursor='', msg_seen_cursors='[]', msg_pending_head_id='', msg_catchup_needed=0, updated_ms=${m.at_ms}
+        WHERE project=${m.project} AND account=${m.account_id}
+        """)?
+}
+
+priv fn bsky_chat_access(
+    cfg: Settings,
+    project: str,
+    v: std.json.Value,
+    t: i64,
+    scope: ToolScope,
+) -> BskyChatAccessResult needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    bsky_chat_require_owner(scope, "Changing private Bluesky conversation opt-in")?
+    if cfg.demo { fail Invalid { reason: "Private Bluesky direct conversations are disabled in the demo." } }
+    if !(field(v, "confirm").as_bool() is .Some(true)) {
+        fail Invalid { reason: "Explicit owner confirmation (confirm=true) is required to change private Bluesky direct-message access." }
+    }
+    let account_id = get(v, "account").trim()
+    if !slug(account_id) { fail Invalid { reason: "Choose a connected Bluesky account slug in this project." } }
+    let action = lower(get(v, "action").trim())
+    if action != "enable" && action != "disable" {
+        fail Invalid { reason: "Choose action enable or disable." }
+    }
+
+    let ready = connected(cfg, project)?
+    let existing = sql"""
+        SELECT * FROM bsky_chat_accounts WHERE project=$project AND account=$account_id
+        """.query_opt<BskyChatAccountRow>()?
+
+    if action == "disable" {
+        let acct = account(ready, project, account_id)
+        if acct.is_none() && existing.is_none() {
+            fail Invalid { reason: "Unknown account '$account_id' in project '$project'." }
+        }
+        if acct is .Some(a) && a.network != "bluesky" {
+            fail Invalid { reason: "Private Bluesky direct conversations apply only to bluesky accounts." }
+        }
+        let row = sql.tx_write({ mut tx =>
+            disable_bsky_chat_for_account(tx, project, account_id, t)?
+            tx.query_opt<BskyChatAccountRow>(sql"""
+                SELECT * FROM bsky_chat_accounts WHERE project=$project AND account=$account_id
+                """)?
+        })?
+        let actor = if acct is .Some(a) { a.actor.clone() } else { "" }
+        let pinned = if row is .Some(r) { !r.verified_did.is_empty() } else { false }
+        let handle = if row is .Some(r) { r.verified_handle.clone() } else { "" }
+        let mismatch = if row is .Some(r) { r.identity_mismatch != 0 } else { false }
+        return BskyChatAccessResult {
+            project: project.clone(),
+            account: account_id.clone(),
+            network: "bluesky",
+            actor,
+            opted_in: false,
+            opted_in_ms: 0,
+            opted_in_at: "",
+            verified_did_pinned: pinned,
+            verified_handle: handle,
+            identity_mismatch: mismatch,
+            note: "Private Bluesky direct-message access is disabled for '$account_id' and active sync cursors were cleared. Local opt-in state and any cached private conversations remain local until erased.",
+            next_step: "Run ekg inbox private-purge-preview --account $account_id (or ekg_inbox_private_purge_preview) to preview and erase local private state.",
+        }
+    }
+
+    let a = account(ready, project, account_id) ?? fail Invalid { reason: "Connect the Bluesky account first before opting into private conversations." }
+    if a.network != "bluesky" {
+        fail Invalid { reason: "Private Bluesky direct conversations require a bluesky account." }
+    }
+    let _ = bsky_chat_pds_root(a)?
+    if a.expired {
+        fail Invalid { reason: reconnect_hint(a) }
+    }
+    if a.secret.is_empty() {
+        fail Invalid { reason: "Store a Bluesky app password with direct-message access on the collector host using ekg secret set ${a.id} --stdin before opting in." }
+    }
+    let binding = bsky_chat_account_binding(project, a)
+    let cred = bsky_chat_cred_digest(a)
+    let saved = sql.tx_write({ mut tx =>
+        let cur = tx.query_opt<BskyChatAccountRow>(sql"""
+            SELECT * FROM bsky_chat_accounts WHERE project=$project AND account=$account_id
+            """)?
+        if cur is .Some(prev) {
+            if !prev.claim_token.is_empty() && prev.claim_until_ms > t {
+                fail Invalid { reason: "A private conversation sync is currently running for '$account_id'. Wait for it to finish." }
+            }
+            if bsky_chat_did_actor_mismatch(a, prev) {
+                fail Invalid { reason: "This account is pinned to a different verified Bluesky DID. Erase local private conversations with inbox_private_purge before switching accounts." }
+            }
+            let next_mismatch: i64 = if prev.verified_did.is_empty() { 0 } else { prev.identity_mismatch }
+            let bind_changed = bsky_chat_binding_changed(project, a, prev)
+            let _ = tx.exec(sql"""
+                UPDATE bsky_chat_accounts SET
+                    opted_in=1, opted_in_ms=$t, account_binding=$binding, cred_digest=$cred,
+                    identity_mismatch=$next_mismatch,
+                    convo_cursor='', convo_seen_cursors='[]', log_cursor='', log_more=0,
+                    last_error='', last_warning='', updated_ms=$t
+                WHERE project=$project AND account=$account_id
+                """)?
+            if bind_changed {
+                let _ = tx.exec(sql"""
+                    UPDATE bsky_chat_convos SET
+                        msg_cursor='', msg_seen_cursors='[]', msg_pending_head_id='', updated_ms=$t
+                    WHERE project=$project AND account=$account_id
+                    """)?
+            }
+        } else {
+            let _ = tx.exec(sql"""
+                INSERT INTO bsky_chat_accounts(
+                    project, account, opted_in, opted_in_ms, account_binding, cred_digest, updated_ms
+                ) VALUES($project, $account_id, 1, $t, $binding, $cred, $t)
+                """)?
+        }
+        tx.query_one<BskyChatAccountRow>(sql"""
+            SELECT * FROM bsky_chat_accounts WHERE project=$project AND account=$account_id
+            """)?
+    })?
+
+    BskyChatAccessResult {
+        project: project.clone(),
+        account: account_id.clone(),
+        network: "bluesky",
+        actor: a.actor.clone(),
+        opted_in: true,
+        opted_in_ms: saved.opted_in_ms,
+        opted_in_at: stamp(saved.opted_in_ms),
+        verified_did_pinned: !saved.verified_did.is_empty(),
+        verified_handle: saved.verified_handle.clone(),
+        identity_mismatch: saved.identity_mismatch != 0,
+        note: "Private Bluesky direct-message read access is enabled for '$account_id' (owner-only, read-only, no sends). The app password must have 'Allow access to your direct messages' enabled, and actor/host binding plus DID verification run before chat access.",
+        next_step: "Run ekg inbox private-sync --account $account_id (or ekg_inbox_private_sync) to import a bounded batch of direct conversations.",
+    }
+}
+
+priv fn bsky_chat_upsert_members(
+    tx: sql.Tx,
+    project: str,
+    account_id: str,
+    convo_id: str,
+    members: Vec<BskyChatMemberInput>,
+    self_did: str,
+    t: i64,
+) needs { sql.Db } fails { sql.Error } {
+    for m in members {
+        let disabled: i64 = if m.chat_disabled { 1 } else { 0 }
+        let is_self: i64 = if m.did == self_did { 1 } else { 0 }
+        let _ = tx.exec(sql"""
+            INSERT INTO bsky_chat_members(
+                project, account, convo_id, did, handle, display_name, chat_disabled, is_self, updated_ms
+            ) VALUES($project, $account_id, $convo_id, ${m.did}, ${m.handle}, ${m.display_name}, $disabled, $is_self, $t)
+            ON CONFLICT(project, account, convo_id, did) DO UPDATE SET
+                handle=CASE WHEN excluded.handle<>'' THEN excluded.handle ELSE handle END,
+                display_name=CASE WHEN excluded.display_name<>'' THEN excluded.display_name ELSE display_name END,
+                chat_disabled=excluded.chat_disabled,
+                is_self=excluded.is_self,
+                updated_ms=$t
+            """)?
+    }
+}
+
+// Upsert one chat message into bsky_chat_messages (single source of truth for
+// private text). Deleted and retention-expired rows are immutable tombstones
+// with empty body and empty sender_did and can never be resurrected by stale input.
+// Returns (added_count, deletion_applied_count).
+priv fn bsky_chat_upsert_message(
+    tx: sql.Tx,
+    project: str,
+    account_id: str,
+    convo_id: str,
+    msg: BskyChatMessageInput,
+    t: i64,
+    cutoff: i64,
+) -> (i64, i64) needs { sql.Db } fails { sql.Error } {
+    let existing = tx.query_opt<BskyChatMessageRow>(sql"""
+        SELECT * FROM bsky_chat_messages
+        WHERE project=$project AND account=$account_id AND convo_id=$convo_id AND message_id=${msg.message_id}
+        """)?
+    let input_expired = msg.sent_at_ms > 0 && msg.sent_at_ms < cutoff
+    let del_flag: i64 = if msg.deleted { 1 } else { 0 }
+
+    if existing is .Some(prev) {
+        let prev_expired = prev.expired != 0 || prev.imported_ms < cutoff ||
+            (prev.sent_at_ms > 0 && prev.sent_at_ms < cutoff) || input_expired
+        let exp_flag: i64 = if prev_expired { 1 } else { 0 }
+        if msg.deleted {
+            let newly_deleted: i64 = if prev.deleted == 0 || !prev.body.is_empty() || !prev.sender_did.is_empty() { 1 } else { 0 }
+            let next_rev = if prev_expired { "" }
+                else if !msg.rev.is_empty() && (prev.rev.is_empty() || bsky_chat_rev_compare(msg.rev, prev.rev) > 0) { msg.rev.clone() }
+                else { prev.rev.clone() }
+            let _ = tx.exec(sql"""
+                UPDATE bsky_chat_messages SET
+                    deleted=1, expired=$exp_flag, body='', sender_did='',
+                    rev=$next_rev,
+                    sent_at_ms=CASE WHEN sent_at_ms=0 THEN ${msg.sent_at_ms} ELSE sent_at_ms END
+                WHERE id=${prev.id}
+                """)?
+            return (0, newly_deleted)
+        }
+        // Never resurrect deleted or retention-expired tombstones.
+        if prev.deleted != 0 || prev_expired {
+            if prev_expired && (prev.expired == 0 || !prev.body.is_empty() || !prev.sender_did.is_empty() || !prev.rev.is_empty()) {
+                let _ = tx.exec(sql"""
+                    UPDATE bsky_chat_messages SET expired=1, body='', sender_did='', rev=''
+                    WHERE id=${prev.id}
+                    """)?
+            } else if prev.deleted != 0 && (!prev.body.is_empty() || !prev.sender_did.is_empty()) {
+                let _ = tx.exec(sql"""
+                    UPDATE bsky_chat_messages SET body='', sender_did=''
+                    WHERE id=${prev.id}
+                    """)?
+            }
+            return (0, 0)
+        }
+        let next_rev = if !msg.rev.is_empty() && (prev.rev.is_empty() || bsky_chat_rev_compare(msg.rev, prev.rev) > 0) {
+            msg.rev.clone()
+        } else { prev.rev.clone() }
+        let _ = tx.exec(sql"""
+            UPDATE bsky_chat_messages SET
+                rev=$next_rev,
+                sender_did=CASE WHEN sender_did='' THEN ${msg.sender_did} ELSE sender_did END,
+                sent_at_ms=CASE WHEN sent_at_ms=0 THEN ${msg.sent_at_ms} ELSE sent_at_ms END
+            WHERE id=${prev.id}
+            """)?
+        return (0, 0)
+    }
+
+    if input_expired {
+        let _ = tx.exec(sql"""
+            INSERT INTO bsky_chat_messages(
+                project, account, convo_id, message_id, rev, sender_did, body, deleted, expired, sent_at_ms, imported_ms
+            ) VALUES($project, $account_id, $convo_id, ${msg.message_id}, '', '', '', $del_flag, 1, ${msg.sent_at_ms}, $t)
+            """)?
+        return (0, if msg.deleted { 1 } else { 0 })
+    }
+
+    let body = if msg.deleted { "" } else { msg.body.clone() }
+    let sender = if msg.deleted { "" } else { msg.sender_did.clone() }
+    let _ = tx.exec(sql"""
+        INSERT INTO bsky_chat_messages(
+            project, account, convo_id, message_id, rev, sender_did, body, deleted, expired, sent_at_ms, imported_ms
+        ) VALUES($project, $account_id, $convo_id, ${msg.message_id}, ${msg.rev}, $sender, $body, $del_flag, 0, ${msg.sent_at_ms}, $t)
+        """)?
+    (1, if msg.deleted { 1 } else { 0 })
+}
+
+priv fn bsky_chat_mark_deleted_in_tx(
+    tx: sql.Tx,
+    project: str,
+    account_id: str,
+    convo_id: str,
+    msg: BskyChatMessageInput,
+    t: i64,
+    cutoff: i64,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    let forced = BskyChatMessageInput {
+        message_id: msg.message_id.clone(),
+        rev: msg.rev.clone(),
+        sender_did: "",
+        body: "",
+        deleted: true,
+        sent_at_ms: msg.sent_at_ms,
+    }
+    let (_, applied) = bsky_chat_upsert_message(tx, project, account_id, convo_id, forced, t, cutoff)?
+    applied
+}
+
+// Upsert conversation metadata (no duplicate stored message body). Older convo
+// snapshots never overwrite newer state, never restore deleted messages, and
+// never suppress a pending sync or mid-backfill catch-up.
+// Returns (needs_message_sync, messages_added, deletions_applied).
+priv fn bsky_chat_upsert_convo(
+    tx: sql.Tx,
+    project: str,
+    account_id: str,
+    convo: BskyChatConvoInput,
+    self_did: str,
+    t: i64,
+    cutoff: i64,
+) -> (bool, i64, i64) needs { sql.Db } fails { sql.Error } {
+    let prev = tx.query_opt<BskyChatConvoRow>(sql"""
+        SELECT * FROM bsky_chat_convos
+        WHERE project=$project AND account=$account_id AND convo_id=${convo.convo_id}
+        """)?
+    let muted: i64 = if convo.muted { 1 } else { 0 }
+    let lm_id = ""
+    let lm_at: i64 = 0
+    if convo.last_message is .Some(lm) {
+        lm_id = lm.message_id.clone()
+        lm_at = lm.sent_at_ms
+    }
+    let added: i64 = 0
+    let deletions: i64 = 0
+
+    if prev is .Some(p) {
+        let rev_cmp: i64 = if !p.rev.is_empty() && !convo.rev.is_empty() {
+            bsky_chat_rev_compare(convo.rev, p.rev)
+        } else if !convo.rev.is_empty() && p.rev.is_empty() {
+            1
+        } else {
+            0
+        }
+        let is_older_rev = rev_cmp < 0
+        let is_newer_rev = rev_cmp > 0
+        let lm_unseen = !lm_id.is_empty() && lm_id != p.msg_head_id && lm_id != p.msg_pending_head_id
+
+        if is_older_rev {
+            bsky_chat_upsert_members(tx, project, account_id, convo.convo_id, convo.members, self_did, t)?
+            if convo.last_message is .Some(lm) && lm.deleted {
+                deletions += bsky_chat_mark_deleted_in_tx(tx, project, account_id, convo.convo_id, lm, t, cutoff)?
+            }
+            let pending = p.msg_synced_ms == 0 || !p.msg_cursor.is_empty() || p.msg_catchup_needed != 0
+            return (pending, added, deletions)
+        }
+
+        let needs_catchup = !p.msg_cursor.is_empty() && (is_newer_rev || lm_unseen)
+        let catchup_flag: i64 = if needs_catchup || p.msg_catchup_needed != 0 { 1 } else { 0 }
+        let next_rev = if !convo.rev.is_empty() { convo.rev.clone() } else { p.rev.clone() }
+        let next_at = if lm_at > p.last_message_at_ms { lm_at } else { p.last_message_at_ms }
+        let _ = tx.exec(sql"""
+            UPDATE bsky_chat_convos SET
+                rev=$next_rev,
+                status=${convo.status},
+                muted=$muted,
+                unread_count=${convo.unread_count},
+                last_message_at_ms=$next_at,
+                msg_catchup_needed=$catchup_flag,
+                updated_ms=$t
+            WHERE project=$project AND account=$account_id AND convo_id=${convo.convo_id}
+            """)?
+        bsky_chat_upsert_members(tx, project, account_id, convo.convo_id, convo.members, self_did, t)?
+        if convo.last_message is .Some(lm) {
+            if lm.deleted {
+                deletions += bsky_chat_mark_deleted_in_tx(tx, project, account_id, convo.convo_id, lm, t, cutoff)?
+            } else {
+                let (ins, del) = bsky_chat_upsert_message(tx, project, account_id, convo.convo_id, lm, t, cutoff)?
+                added += ins
+                deletions += del
+            }
+        }
+        let changed = is_newer_rev || p.msg_synced_ms == 0 || !p.msg_cursor.is_empty() || catchup_flag != 0 || lm_unseen
+        return (changed, added, deletions)
+    }
+
+    let _ = tx.exec(sql"""
+        INSERT INTO bsky_chat_convos(
+            project, account, convo_id, rev, status, muted, unread_count,
+            last_message_at_ms, updated_ms
+        ) VALUES(
+            $project, $account_id, ${convo.convo_id}, ${convo.rev}, ${convo.status}, $muted, ${convo.unread_count},
+            $lm_at, $t
+        )
+        """)?
+    bsky_chat_upsert_members(tx, project, account_id, convo.convo_id, convo.members, self_did, t)?
+    if convo.last_message is .Some(lm) {
+        if lm.deleted {
+            deletions += bsky_chat_mark_deleted_in_tx(tx, project, account_id, convo.convo_id, lm, t, cutoff)?
+        } else {
+            let (ins, del) = bsky_chat_upsert_message(tx, project, account_id, convo.convo_id, lm, t, cutoff)?
+            added += ins
+            deletions += del
+        }
+    }
+    (true, added, deletions)
+}
+
+// Apply one getLog event. Unknown and skipped group conversations are excluded
+// from storage (except leave_convo cleanup of any already-known conversation).
+// Returns (convos_left, messages_received, messages_added, deletions_applied).
+priv fn bsky_chat_apply_log_event_in_tx(
+    tx: sql.Tx,
+    project: str,
+    account_id: str,
+    self_did: str,
+    ev: BskyChatLogEvent,
+    t: i64,
+    cutoff: i64,
+) -> (i64, i64, i64, i64) needs { sql.Db } fails { sql.Error } {
+    if ev.kind == "leave_convo" {
+        let removed = tx.exec(sql"""
+            DELETE FROM bsky_chat_convos WHERE project=$project AND account=$account_id AND convo_id=${ev.convo_id}
+            """)?
+        let _ = tx.exec(sql"""
+            DELETE FROM bsky_chat_members WHERE project=$project AND account=$account_id AND convo_id=${ev.convo_id}
+            """)?
+        let _ = tx.exec(sql"""
+            DELETE FROM bsky_chat_messages WHERE project=$project AND account=$account_id AND convo_id=${ev.convo_id}
+            """)?
+        return (if removed > 0 { 1 } else { 0 }, 0, 0, 0)
+    }
+
+    let convo_opt = tx.query_opt<BskyChatConvoRow>(sql"""
+        SELECT * FROM bsky_chat_convos
+        WHERE project=$project AND account=$account_id AND convo_id=${ev.convo_id}
+        """)?
+    let .Some(convo) = convo_opt else {
+        // Keep group and unknown-conversation log payloads out of storage.
+        return (0, 0, 0, 0)
+    }
+
+    let rev_newer = !ev.rev.is_empty() && (convo.rev.is_empty() || bsky_chat_rev_compare(ev.rev, convo.rev) > 0)
+    let rev_not_older = ev.rev.is_empty() || convo.rev.is_empty() || bsky_chat_rev_compare(ev.rev, convo.rev) >= 0
+    let next_rev = if rev_newer { ev.rev.clone() } else { convo.rev.clone() }
+
+    if ev.kind == "mute_convo" || ev.kind == "unmute_convo" {
+        if rev_not_older {
+            let flag: i64 = if ev.kind == "mute_convo" { 1 } else { 0 }
+            let _ = tx.exec(sql"""
+                UPDATE bsky_chat_convos SET muted=$flag, rev=$next_rev, updated_ms=$t
+                WHERE project=$project AND account=$account_id AND convo_id=${ev.convo_id}
+                """)?
+        }
+        return (0, 0, 0, 0)
+    }
+    if ev.kind == "accept_convo" {
+        if rev_not_older {
+            let _ = tx.exec(sql"""
+                UPDATE bsky_chat_convos SET status='accepted', rev=$next_rev, updated_ms=$t
+                WHERE project=$project AND account=$account_id AND convo_id=${ev.convo_id}
+                """)?
+        }
+        return (0, 0, 0, 0)
+    }
+    if ev.kind == "read_convo" || ev.kind == "begin_convo" {
+        if rev_newer {
+            let _ = tx.exec(sql"""
+                UPDATE bsky_chat_convos SET rev=$next_rev, updated_ms=$t
+                WHERE project=$project AND account=$account_id AND convo_id=${ev.convo_id}
+                """)?
+        }
+        return (0, 0, 0, 0)
+    }
+    if ev.kind == "delete_message" {
+        let applied: i64 = if ev.message is .Some(m) {
+            bsky_chat_mark_deleted_in_tx(tx, project, account_id, ev.convo_id, m, t, cutoff)?
+        } else { 0 }
+        if rev_newer {
+            let _ = tx.exec(sql"""
+                UPDATE bsky_chat_convos SET rev=$next_rev, updated_ms=$t
+                WHERE project=$project AND account=$account_id AND convo_id=${ev.convo_id}
+                """)?
+        }
+        return (0, 0, 0, applied)
+    }
+    if ev.kind == "create_message" {
+        if !ev.related_profiles.is_empty() {
+            bsky_chat_upsert_members(tx, project, account_id, ev.convo_id, ev.related_profiles, self_did, t)?
+        }
+        if ev.message is .Some(m) {
+            let (ins, del) = bsky_chat_upsert_message(tx, project, account_id, ev.convo_id, m, t, cutoff)?
+            let next_at = if m.sent_at_ms > convo.last_message_at_ms { m.sent_at_ms } else { convo.last_message_at_ms }
+            let catchup_flag: i64 = if !convo.msg_cursor.is_empty() || convo.msg_catchup_needed != 0 { 1 } else { 0 }
+            let _ = tx.exec(sql"""
+                UPDATE bsky_chat_convos SET
+                    rev=$next_rev, last_message_at_ms=$next_at, msg_catchup_needed=$catchup_flag, updated_ms=$t
+                WHERE project=$project AND account=$account_id AND convo_id=${ev.convo_id}
+                """)?
+            return (0, 1, ins, del)
+        }
+    }
+    (0, 0, 0, 0)
+}
