@@ -91,10 +91,10 @@ priv fn profile_page(cfg: Settings, c: Panel) -> str needs { sql.Db, std.sys.Fs 
         if a.renewal_status>0 && a.token_state!="expired" {
             renewal.push("<p class=\"warn\">Renewal failed (${a.renewal_status}). Next attempt after ${date_time(a.renewal_retry_ms)} UTC.</p>")
         }
-        let verified=if a.subject_id.is_empty() { "" } else {
-            "<br><small>${esc(a.subject_handle)} · ${if a.read_only { "Read only" } else { "Publishing" }}</small>"
-        }
         let token_state = if c.demo { "simulated" } else { a.token_state.clone() }
+        let verified=if a.subject_id.is_empty() || token_state=="missing" { "" } else {
+            "<br><small>${esc(first(a.subject_handle, a.subject_id))} · ${if a.read_only { "Read only" } else { "Publishing" }}</small>"
+        }
         rows.push("""
             <tr><td><b>${esc(a.id)}</b><br><small>${esc(a.actor)}</small></td><td>${esc(a.network)}</td><td>$caps</td>
             <td>${badge(token_state)}$verified$renewal$error</td><td>${ago(c.t,a.last_sync_ms)}<br><small>$interval</small></td><td><div class="row">$actions</div></td></tr>
@@ -378,7 +378,8 @@ priv fn post_actions(cfg:Settings,c: Panel, p: Post) -> str {
     }
     if gbp && names("draft queued cancelled retry failed").contains(p.state) {
         let href=filtered(c,"calendar","review","${p.id}")
-        actions.push(anchor("$href&timezone=${url(first(param(c.pairs,"timezone"),"UTC"))}","Review to publish"))
+        let label=if p.state=="failed" {"Review to retry"} else {"Review to publish"}
+        actions.push(anchor("$href&timezone=${url(first(param(c.pairs,"timezone"),"UTC"))}",label))
     }
     if !direct && !gbp && names("draft queued cancelled retry").contains(p.state) {
         let controls = """
@@ -410,6 +411,7 @@ priv fn gbp_review_post_page(cfg: Settings, c: Panel, id: i64) -> str needs { sq
     if a.network != "google-business" {
         return box("Review unavailable · #$id", "<div class=\"stack pad\"><p>Use Calendar actions for non-Google Business Profile posts.</p>$back</div>")
     }
+    let is_failed = p.state == "failed"
     let raw_at = param(c.pairs, "scheduled_at").trim()
     let d = post_copy(p)?
     gbp_clear_approval(mut d.media)
@@ -417,19 +419,29 @@ priv fn gbp_review_post_page(cfg: Settings, c: Panel, id: i64) -> str needs { sq
     d.draft = false
     d.next_slot = false
     let when_ms: i64 = 0
+    let timing_warning = ""
     if !raw_at.is_empty() {
-        when_ms = local_schedule(raw_at, tz)?
-        if when_ms + MINUTE < c.t {
-            fail Invalid { reason: "Schedule a future time or clear the schedule time to publish immediately." }
+        if is_failed {
+            timing_warning = "<p class=\"warn\">Failed posts retry immediately after you check for duplicates. Choose Edit as draft to change copy or schedule a future time.</p>"
+        } else {
+            when_ms = local_schedule(raw_at, tz)?
+            if when_ms + MINUTE < c.t {
+                fail Invalid { reason: "Schedule a future time or clear the schedule time to publish immediately." }
+            }
+            d.due_ms = when_ms
+            d.local = raw_at.clone()
+            d.timezone = tz.clone()
         }
-        d.due_ms = when_ms
-        d.local = raw_at.clone()
-        d.timezone = tz.clone()
     }
     let rows = previews(cfg, c.project, d, c.t)?
     let card = preview_card(c, d, rows)?
     let token = if rows.is_empty() { "" } else { rows[0].review_token.clone() }
-    let schedule_preview = """
+    let media_ready = !rows.is_empty() && rows[0].media_ready
+    let edit_link = anchor(filtered(c, "compose", "edit", "$id"), "Edit as draft")
+    let schedule_preview = if is_failed {
+        "<div class=\"stack\">$timing_warning<p>Check Google Business Profile for duplicates before retrying, or return this post to drafts to edit or schedule a future time.</p><div class=\"row\">$edit_link$back</div></div>"
+    } else {
+        """
         <form method="get" action="/calendar" class="stack">
         ${hidden("project", c.project)}${hidden("range", c.range)}${hidden("review", "$id")}
         <div class="split-time">
@@ -438,15 +450,20 @@ priv fn gbp_review_post_page(cfg: Settings, c: Panel, id: i64) -> str needs { sq
         </div>
         <div class="row"><button>Preview timing</button>$back</div></form>
         """
+    }
     let approval = if token.is_empty() || (!cfg.demo && !publish_capable(a)) {
         "<p class=\"warn\">${esc(gbp_publishing_hint(a))}</p>"
+    } else if !media_ready {
+        "<p class=\"warn\">Attachment preflight failed. Choose Edit as draft to fix the media before queueing.</p>"
+    } else if is_failed && !p.remote_id.is_empty() {
+        "<p class=\"warn\">This rejected post already has a Google Business Profile receipt (<code>${esc(p.remote_id)}</code>). Choose Edit as draft to revise the update and submit a fresh post.</p>"
     } else if when_ms > 0 {
         """
         ${form_open(c, "post_reschedule")}${hidden("id", "$id")}${hidden("scheduled_at", raw_at)}${hidden("timezone", tz)}${hidden("review_token", token)}
         <div class="stack"><label class="target"><input type="checkbox" name="confirm" required value="true"> I approve this copy, media, options, timing and Google Business Profile location.</label>
         <button class="primary">Confirm schedule</button></div></form>
         """
-    } else if p.state == "failed" {
+    } else if is_failed || p.state == "retry" {
         """
         ${form_open(c, "post_retry")}${hidden("id", "$id")}${hidden("review_token", token)}
         <div class="stack"><label class="target"><input type="checkbox" name="confirm" required value="true"> I checked for duplicates and approve retrying this exact copy and location.</label>
@@ -514,7 +531,12 @@ priv fn calendar(cfg: Settings, c: Panel) -> str needs { sql.Db, std.sys.Fs } fa
         let fallback_summary = if erased_reply_receipt(media) {
             "Reply receipt (content erased)"
         } else { "Media post" }
-        let details = std.json.format_pretty(p.media) ?? p.media.clone()
+        let details_raw = if media.google_business is .Some(o) && gbp_has_approval_stamp(o) {
+            let clean = media.clone()
+            gbp_clear_approval(mut clean)
+            std.json.encode(clean)
+        } else { p.media.clone() }
+        let details = std.json.format_pretty(details_raw) ?? details_raw
         rows.push("""
             <tr id="post-${p.id}"><td>$date<br><small>#${p.id}</small></td><td>${esc(p.target)}</td><td class="event">
             <details><summary>${esc(first(short(p.body,95),fallback_summary))}</summary><p class="message">${esc(p.body)}</p>

@@ -17,6 +17,48 @@ priv struct GbpPreflight {
     status: i64,
     note: str = "",
     backoff_s: i64 = 0,
+    personal_name: str = "",
+}
+
+@derive(sql.Row)
+priv struct GbpSubjectRow {
+    account: str,
+    subject_id: str,
+}
+
+priv fn gbp_persisted_subject(project: str, account: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT subject_id FROM google_business_subjects
+        WHERE project=$project AND account=$account
+        """.scalar_opt<str>()? ?? ""
+}
+
+priv fn gbp_bind_subject_tx(mut tx: sql.Tx, project: str, account: str, subject_id: str, t: i64)
+    needs { sql.Db } fails { sql.Error, Invalid } {
+    if !gbp_valid_account_name(subject_id) {
+        fail Invalid { reason: "Invalid Google Business Profile personal owner identity." }
+    }
+    let existing = tx.scalar_opt<str>(sql"""
+        SELECT subject_id FROM google_business_subjects
+        WHERE project=$project AND account=$account
+        """)? ?? ""
+    if !existing.is_empty() {
+        if existing != subject_id {
+            fail Invalid { reason: "This Google Business Profile is permanently bound to a different personal owner identity. Reconnect with the original owner account or add a separate profile." }
+        }
+        return
+    }
+    let _ = tx.exec(sql"""
+        INSERT INTO google_business_subjects(project, account, subject_id, bound_ms)
+        VALUES($project, $account, $subject_id, $t)
+        """)?
+}
+
+priv fn gbp_bind_subject(project: str, account: str, subject_id: str, t: i64)
+    needs { sql.Db } fails { sql.Error, Invalid } {
+    sql.tx_write({ mut tx =>
+        gbp_bind_subject_tx(mut tx, project, account, subject_id, t)?
+    })?
 }
 
 priv fn gbp_oauth_scopes() -> str {
@@ -88,7 +130,7 @@ priv fn gbp_resolve_caller_personal(a: Account, token: str) -> (Option<GbpAccoun
         fail Invalid { reason: "This Google login does not hold valid personal Business Profile owner standing." }
     }
     if !a.subject_id.is_empty() && personal.name != a.subject_id {
-        fail Invalid { reason: "Authenticated Google Business Profile personal account (${personal.name}) does not match the bound owner identity (${a.subject_id}). Reconnect with the original owner account or add a separate profile." }
+        fail Invalid { reason: "Authenticated Google Business Profile personal account (${personal.name}) does not match this profile's permanently bound owner identity. Reconnect with the original owner account or add a separate profile." }
     }
     (.Some(personal), accounts, truncated, res)
 }
@@ -134,27 +176,32 @@ priv fn gbp_check_location_owner(a: Account, token: str, personal: GbpAccountMet
         loc.eligibility_reasons.push("Google did not return a location admins array. Failing closed until owner standing is verified.")
         return (200, 0)
     }
-    let personal_id = personal.name[9..personal.name.len()]
-    let acct_id = acct.name[9..acct.name.len()]
     let direct_owner = false
     let group_owner = false
     let non_owner_role = ""
     let pending_match = false
     let owner_role = ""
+    let saw_unlinked_admin = false
 
     for row in items(rows) {
         if !row.is_object() { continue }
         let admin_name = get(row, "name").trim()
         let admin_id = gbp_location_admin_id(loc.location_name, admin_name)
+        if admin_id.is_empty() { continue }
         let ref_account = get(row, "account").trim()
         if !ref_account.is_empty() && !gbp_valid_account_name(ref_account) { continue }
-        if admin_id.is_empty() && ref_account.is_empty() { continue }
+        if ref_account.is_empty() {
+            saw_unlinked_admin = true
+            continue
+        }
         let role = gbp_clean_text(get(row, "role"), 32)
-        let pending = field(row, "pendingInvitation").as_bool() ?? false
+        let pending_val = field(row, "pendingInvitation")
+        let pending = if pending_val.is_null() { false } else { pending_val.as_bool() ?? true }
 
-        // Match strictly by immutable Google account/admin resource ID, never by display name.
-        let matches_personal = ref_account == personal.name || (ref_account.is_empty() && admin_id == personal_id)
-        let matches_group = acct.kind != "PERSONAL" && (ref_account == acct.name || (ref_account.is_empty() && admin_id == acct_id))
+        // Match strictly by the documented immutable Admin.account resource
+        // (accounts/{account}), never by display name or opaque admin_id suffix.
+        let matches_personal = ref_account == personal.name
+        let matches_group = acct.kind != "PERSONAL" && ref_account == acct.name
         if !matches_personal && !matches_group { continue }
 
         if pending {
@@ -191,13 +238,16 @@ priv fn gbp_check_location_owner(a: Account, token: str, personal: GbpAccountMet
     }
 
     if !loc.owner_verified {
+        let target_label = if acct.kind == "PERSONAL" { personal.name.clone() } else { "${acct.name} or ${personal.name}" }
         if !non_owner_role.is_empty() {
             loc.location_role = non_owner_role.clone()
             loc.eligibility_reasons.push("Owner-only policy: authenticated user has location role $non_owner_role on ${loc.location_name}, not PRIMARY_OWNER or OWNER.")
         } else if pending_match {
             loc.eligibility_reasons.push("Owner-only policy: owner invitation for ${loc.location_name} is still pending acceptance.")
+        } else if saw_unlinked_admin {
+            loc.eligibility_reasons.push("Owner-only policy: locations.admins.list for ${loc.location_name} returned no immutable Admin.account binding matching $target_label. Opaque admin IDs and display names are not documented immutable account bindings; failing closed until verifiable owner proof is returned.")
         } else {
-            loc.eligibility_reasons.push("Owner-only policy: could not verify location-level PRIMARY_OWNER or OWNER access for ${personal.name} on ${loc.location_name}.")
+            loc.eligibility_reasons.push("Owner-only policy: could not verify location-level PRIMARY_OWNER or OWNER access via immutable Admin.account for $target_label on ${loc.location_name}.")
         }
     }
     (200, 0)
@@ -315,37 +365,52 @@ priv fn gbp_oauth_subject(a: Connection, access: str) -> (str, str) needs { Tran
 }
 
 priv fn gbp_apply_vom(mut loc: GoogleBusinessLocation, res: Reply) -> i64 {
+    loc.has_voice_of_merchant = .None
+    loc.has_business_authority = .None
     if res.status == 401 { return 401 }
     if res.status == 429 || res.status == 0 || res.status == 408 || res.status >= 500 {
         return if res.status == 429 { 429 } else { 503 }
     }
     if res.status == 403 {
         loc.has_voice_of_merchant = .Some(false)
+        loc.has_business_authority = .Some(false)
         loc.eligibility_reasons.push("Google denied Voice of Merchant verification status for this location (HTTP 403).")
         return 200
     }
     if res.status == 404 {
         loc.has_voice_of_merchant = .Some(false)
+        loc.has_business_authority = .Some(false)
         loc.eligibility_reasons.push("Location was not found by the Google Business Profile Verifications API (HTTP 404).")
         return 200
     }
     if !accepted(res) {
         loc.has_voice_of_merchant = .Some(false)
+        loc.has_business_authority = .Some(false)
         loc.eligibility_reasons.push("Google Business Profile verification check failed (HTTP ${res.status}).")
         return 200
     }
     let data = response_data(res)
     if !data.is_object() {
         loc.has_voice_of_merchant = .Some(false)
+        loc.has_business_authority = .Some(false)
         loc.eligibility_reasons.push("Google Business Profile returned an unreadable verification state.")
         return 200
     }
+    // Require explicit boolean true for both hasVoiceOfMerchant and hasBusinessAuthority
+    // from the verification endpoint; never inherit stale location metadata.
     let vom = field(data, "hasVoiceOfMerchant").as_bool()
     let authority = field(data, "hasBusinessAuthority").as_bool()
-    if vom is .Some(v) { loc.has_voice_of_merchant = .Some(v) }
-    if authority is .Some(v) { loc.has_business_authority = .Some(v) }
+    loc.has_voice_of_merchant = vom
+    loc.has_business_authority = authority
+    if vom == .Some(false) {
+        loc.eligibility_reasons.push("Location does not currently have Voice of Merchant standing (hasVoiceOfMerchant=false).")
+    } else if vom.is_none() {
+        loc.eligibility_reasons.push("VoiceOfMerchantState did not return boolean hasVoiceOfMerchant=true (omitted or non-boolean).")
+    }
     if authority == .Some(false) {
-        loc.eligibility_reasons.push("Location does not currently have Google Maps business authority (Voice of Merchant state).")
+        loc.eligibility_reasons.push("Location does not currently have Google Maps business authority (hasBusinessAuthority=false).")
+    } else if authority.is_none() {
+        loc.eligibility_reasons.push("VoiceOfMerchantState did not return boolean hasBusinessAuthority=true (omitted or non-boolean).")
     }
     if field(data, "verify").is_object() {
         let pending = field(field(data, "verify"), "hasPendingVerification").as_bool() ?? false
@@ -381,7 +446,6 @@ priv fn gbp_evaluate_location(acct: GbpAccountMeta, row: std.json.Value) -> Opti
     let place_id = gbp_clean_text(get(meta, "placeId"), 128)
     let raw_maps = get(meta, "mapsUri").trim()
     let maps_uri = if raw_maps.starts_with("https://") && allowed_address(raw_maps) && raw_maps.len() <= 512 { raw_maps } else { "" }
-    let meta_vom = field(meta, "hasVoiceOfMerchant").as_bool()
 
     let loc = GoogleBusinessLocation {
         account_name: acct.name.clone(),
@@ -396,7 +460,6 @@ priv fn gbp_evaluate_location(acct: GbpAccountMeta, row: std.json.Value) -> Opti
         place_id,
         maps_uri,
         open_status: open_status.clone(),
-        has_voice_of_merchant: meta_vom,
     }
 
     if !gbp_account_owner_ok(acct) {
@@ -428,12 +491,21 @@ priv fn gbp_finalize_eligibility(mut loc: GoogleBusinessLocation) {
         }
     }
     if loc.has_voice_of_merchant != .Some(true) {
-        let already = loc.eligibility_reasons.any({ r => r.contains("Voice of Merchant") || r.contains("verification") || r.contains("guidelines") || r.contains("ownership") })
+        let already = loc.eligibility_reasons.any({ r => r.contains("hasVoiceOfMerchant") || r.contains("Voice of Merchant") || r.contains("verification") || r.contains("guidelines") || r.contains("ownership") })
         if !already {
             loc.eligibility_reasons.push("Location does not have confirmed Voice of Merchant standing (hasVoiceOfMerchant is not true).")
         }
     }
-    loc.eligible = loc.owner_verified && loc.has_voice_of_merchant == .Some(true) && loc.eligibility_reasons.is_empty()
+    if loc.has_business_authority != .Some(true) {
+        let already = loc.eligibility_reasons.any({ r => r.contains("hasBusinessAuthority") || r.contains("business authority") })
+        if !already {
+            loc.eligibility_reasons.push("Location does not have confirmed Google Maps business authority (hasBusinessAuthority is not true).")
+        }
+    }
+    loc.eligible = loc.owner_verified &&
+        loc.has_voice_of_merchant == .Some(true) &&
+        loc.has_business_authority == .Some(true) &&
+        loc.eligibility_reasons.is_empty()
 }
 
 priv fn gbp_check_location_eligibility(a: Account, token: str, personal: GbpAccountMeta, acct: GbpAccountMeta, mut loc: GoogleBusinessLocation)
@@ -566,7 +638,7 @@ priv fn gbp_preflight_delivery(a: Account) -> GbpPreflight needs { Transport } {
         let detail = std.text.join(loc.eligibility_reasons, " ")
         return GbpPreflight { status: 403, note: "Refused to send: ${a.channel} is not eligible for Local Posts. $detail" }
     }
-    GbpPreflight { status: 200 }
+    GbpPreflight { status: 200, personal_name: personal.name.clone() }
 }
 
 priv fn gbp_standard_limitations() -> Vec<str> {
@@ -826,17 +898,27 @@ priv fn gbp_bind(cfg: Settings, project: str, v: std.json.Value, t: i64) -> Acco
         let latest = read_secret(secret_path(cfg.home, id))?
         let profile = Account { id: id.clone(), network: "google-business", actor: a.actor.clone(), channel: a.channel.clone(), managed: true }
         load_credential(mut profile, latest)
+        let persisted = gbp_persisted_subject(project, id)?
+        if !persisted.is_empty() {
+            if !profile.subject_id.is_empty() && profile.subject_id != persisted {
+                fail Invalid { reason: "Google Business Profile owner identity changed. Review authorized locations again." }
+            }
+            profile.subject_id = persisted
+        }
         if profile.secret != a.secret || profile.subject_id != a.subject_id {
             fail Invalid { reason: "Google Business Profile access changed. Review authorized locations again." }
         }
-        let changed = sql"""
-            UPDATE connections SET actor=$acct_name, channel=$loc_name
-            WHERE id=$id AND project=$project AND enabled=1 AND network='google-business'
-              AND (actor='' OR actor=$acct_name) AND channel=''
-            """.exec()?
-        if changed != 1 {
-            fail Invalid { reason: "The profile changed. Review the destination under Accounts." }
-        }
+        sql.tx_write({ mut tx =>
+            gbp_bind_subject_tx(mut tx, project, id, personal.name, t)?
+            let changed = tx.exec(sql"""
+                UPDATE connections SET actor=$acct_name, channel=$loc_name
+                WHERE id=$id AND project=$project AND enabled=1 AND network='google-business'
+                  AND (actor='' OR actor=$acct_name) AND channel=''
+                """)?
+            if changed != 1 {
+                fail Invalid { reason: "The profile changed. Review the destination under Accounts." }
+            }
+        })?
     } catch {
         std.sys.IoError { .. } => fail Invalid { reason: "Cannot verify Google Business Profile access. Try again." }
         err => fail err
