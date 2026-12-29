@@ -2,6 +2,8 @@
 
 One ekg process runs the collector, private dashboard, MCP server and workers. The optional [Compose file](compose.yaml) builds that process from this checkout, stores its data in a named volume and adds [Caddy](https://caddyserver.com/docs/running#docker-compose) for HTTPS. A standalone [systemd user service](ekg.service) is also included. If you are moving an existing OpenTelemetry project from Maple, follow the [reversible Maple cutover guide](from-maple.md).
 
+Before a busy launch, [measure ingestion, report latency and disk usage together](capacity.md). The guide includes a disposable collector exercise and two reference workloads.
+
 ## Public HTTPS with Docker Compose
 
 Use a Linux host with Docker Compose v2 or later, a hostname with DNS pointing to this host and inbound TCP ports 80 and 443. Forward UDP 443 for HTTP/3 if desired. Choose a dedicated hostname. Caddy manages its [certificates and redirects](https://caddyserver.com/docs/automatic-https/). Only the proxy publishes host ports.
