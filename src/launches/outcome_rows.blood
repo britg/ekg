@@ -6,13 +6,55 @@ priv struct RedirectCount {code:str,source:str,campaign:str,clicks:i64}
 @derive(sql.Row)
 priv struct OutcomeEvent {
     id:i64,at_ms:i64,site:str,origin:str,session_id:str,kind:str,name:str,level:str,
-    code:str,campaign:str,channel:str,
+    code:str,campaign:str,channel:str,identified:i64,
+}
+
+@derive(sql.Row)
+priv struct SiteWindowCounts {
+    site:str,pageviews:i64,sessions:i64,events:i64,goal_events:i64,goal_sessions:i64,identified_sessions:i64,
+}
+
+@derive(Copy,sql.Row)
+priv struct ProjectUserCounts {
+    project_users:i64,non_browser_users:i64,
+}
+
+priv fn browser_opaque_attr_sql(path:str) -> sql.Query {
+    sql"""
+        (json_type(s.attrs,$path) IN ('text','integer')
+         AND CAST(json_extract(s.attrs,$path) AS TEXT)<>''
+         AND length(CAST(json_extract(s.attrs,$path) AS BLOB))<=256
+         AND substr(CAST(json_extract(s.attrs,$path) AS TEXT),1,1) NOT IN ('[','{')
+         AND instr(CAST(json_extract(s.attrs,$path) AS TEXT),'@')=0
+         AND instr(CAST(json_extract(s.attrs,$path) AS TEXT),' ')=0
+         AND instr(CAST(json_extract(s.attrs,$path) AS TEXT),char(9))=0
+         AND instr(CAST(json_extract(s.attrs,$path) AS TEXT),char(10))=0
+         AND instr(CAST(json_extract(s.attrs,$path) AS TEXT),char(13))=0
+         AND instr(CAST(json_extract(s.attrs,$path) AS TEXT),char(0))=0)
+        """
+}
+
+// Explicit opaque browser identity only (user.id, group.id or consented visitor.id).
+// Masked or redacted records and anonymous session IDs never count as identified.
+priv fn browser_identified_sql() -> sql.Query {
+    sql"""
+        (json_type(s.attrs,'$$."ekg.identity.masked"') IS NULL AND (
+            ${browser_opaque_attr_sql("$.\"user.id\"")}
+            OR ${browser_opaque_attr_sql("$.user_id")}
+            OR ${browser_opaque_attr_sql("$.\"visitor.id\"")}
+            OR ${browser_opaque_attr_sql("$.visitor_id")}
+            OR ${browser_opaque_attr_sql("$.\"group.id\"")}
+            OR ${browser_opaque_attr_sql("$.group_id")}
+        ))
+        """
 }
 
 priv fn tagged_visits(project:str,w:Window,codes:sql.Query,q:OutcomeQuery) -> sql.Query {
     let scope=sql"""
         s.project=$project AND s.at_ms>=${w.start} AND s.at_ms<${w.end} AND s.session_id<>''
-        AND s.kind IN ('pageview','event','request','log') AND s.source LIKE 'browser.%'
+        AND s.kind IN ('pageview','event','request','log','metric')
+        AND (s.kind<>'metric' OR ${browser_identified_sql()})
+        AND s.source LIKE 'browser.%'
         AND json_extract(s.attrs,'$$.ekg_link') IN ($codes)
         """
     if !q.site.is_empty() {scope=sql"$scope AND s.source=${"browser.${q.site}"}"}
@@ -23,7 +65,8 @@ priv fn outcome_events(tx:sql.Tx,scope:sql.Query) -> Vec<OutcomeEvent> needs {sq
     let rows=tx.query_as<OutcomeEvent>(sql"""
         SELECT s.id,s.at_ms,b.code AS site,b.origin,s.session_id,s.kind,s.name,s.level,
             json_extract(s.attrs,'$$.ekg_link') AS code,s.campaign,
-            coalesce(CAST(json_extract(s.attrs,'$$.utm_source') AS TEXT),'') AS channel
+            coalesce(CAST(json_extract(s.attrs,'$$.utm_source') AS TEXT),'') AS channel,
+            CASE WHEN ${browser_identified_sql()} THEN 1 ELSE 0 END AS identified
         FROM signals s JOIN browser_sites b ON b.code=json_extract(s.attrs,'$$."browser.site"')
             AND b.project=s.project AND s.source='browser.'||b.code
         WHERE $scope
@@ -31,4 +74,46 @@ priv fn outcome_events(tx:sql.Tx,scope:sql.Query) -> Vec<OutcomeEvent> needs {sq
         """)?
     if rows.len()>100000 {fail Invalid {reason:"Over 100,000 tagged events. Narrow the range or choose a link code."}}
     rows
+}
+
+priv fn outcome_browser_sites(tx:sql.Tx,project:str) -> Vec<BrowserSite> needs {sql.Db} fails {sql.Error} {
+    tx.query_as<BrowserSite>(sql"SELECT * FROM browser_sites WHERE project=$project ORDER BY code")?
+}
+
+priv fn outcome_site_counts(tx:sql.Tx,project:str,w:Window,goal:str) -> Vec<SiteWindowCounts> needs {sql.Db} fails {sql.Error} {
+    tx.query_as<SiteWindowCounts>(sql"""
+        SELECT b.code AS site,
+            count(*) FILTER (WHERE s.kind='pageview' AND s.session_id<>'') AS pageviews,
+            count(DISTINCT nullif(s.session_id,'')) FILTER (WHERE s.kind='pageview') AS sessions,
+            count(*) FILTER (WHERE s.kind='event' AND s.session_id<>'') AS events,
+            count(*) FILTER (WHERE s.kind='event' AND s.session_id<>'' AND s.name=$goal) AS goal_events,
+            count(DISTINCT nullif(s.session_id,'')) FILTER (WHERE s.kind='event' AND s.name=$goal) AS goal_sessions,
+            count(DISTINCT nullif(s.session_id,'')) FILTER (WHERE s.session_id<>'' AND ${browser_identified_sql()}) AS identified_sessions
+        FROM signals s
+        JOIN browser_sites b ON b.project=s.project AND s.source='browser.'||b.code
+            AND b.code=json_extract(s.attrs,'$$."browser.site"')
+        WHERE s.project=$project AND s.at_ms>=${w.start} AND s.at_ms<${w.end}
+          AND s.kind IN ('pageview','event','request','log','metric') AND s.source LIKE 'browser.%'
+        GROUP BY b.code
+        """)?
+}
+
+priv fn outcome_non_browser_goals(tx:sql.Tx,project:str,w:Window,goal:str) -> i64 needs {sql.Db} fails {sql.Error} {
+    tx.scalar<i64>(sql"""
+        SELECT count(*) FROM signals
+        WHERE project=$project AND kind='event' AND at_ms>=${w.start} AND at_ms<${w.end}
+          AND name=$goal AND source NOT LIKE 'browser.%'
+        """)?
+}
+
+priv fn outcome_project_users(tx:sql.Tx,project:str,w:Window) -> ProjectUserCounts needs {sql.Db} fails {sql.Error} {
+    tx.query_one<ProjectUserCounts>(sql"""
+        SELECT
+            count(DISTINCT u.uid) AS project_users,
+            count(DISTINCT u.uid) FILTER (WHERE s.source NOT LIKE 'browser.%') AS non_browser_users
+        FROM signal_users u
+        JOIN signals s ON s.id=u.signal_id
+        WHERE u.project=$project AND u.at_ms>=${w.start} AND u.at_ms<${w.end}
+          AND json_type(s.attrs,'$$."ekg.identity.masked"') IS NULL
+        """)?
 }
