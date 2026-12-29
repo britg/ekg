@@ -102,6 +102,7 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
                              "--review-token", fixed["review_token"], "--confirm"))
         assert imp["created_count"] == 2 and rep["idempotent_replay"] and rep["created_count"] == 0
         assert json.loads(run("posts", "--project", "cal", "--state", "draft"))["count"] == 3
+        assert not json.loads(run("posts", "--project", "cal", "--read-only"))["items"]
         assert json.loads(run("posts", "--project", "cal", "--state", "queued"))["count"] == 0 and not site.received
 
         now = time.time_ns()
@@ -158,6 +159,9 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         launch = json.loads(run("launch", "draft", "--targets", "news", "--campaign", "spring-launch",
                                 "--destination-url", "https://shop.example/launch", "--text", "Try spring checkout"))
         code = launch["items"][0]["code"]
+        activity, = json.loads(run("posts", "--read-only"))["items"]
+        assert activity["id"] == receipt["id"] and activity["state"] == "sent"
+        assert {"body", "media", "note", "url"}.isdisjoint(activity)
         planned = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
         later = json.loads(run("launch", "get", "--id", str(launch["id"]), "--delivery", "time", "--scheduled-at", planned))
         assert later["items"][0]["preview"]["scheduled_at"] == planned
