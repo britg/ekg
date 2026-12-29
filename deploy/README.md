@@ -11,11 +11,11 @@ Use this path to run ekg on a small Linux host without compiling Blood. It requi
 For a private first run, start in the repository root. Replace `orbit` with your project.
 
 ```sh
-docker build -t ekg:release deploy/release
+docker build -t ekg:0.16.0 deploy/release
 docker volume create ekg-data
 docker run -d --name ekg --read-only --cap-drop ALL \
   --security-opt no-new-privileges --tmpfs /tmp:mode=1777,noexec,nosuid,size=64m \
-  -e EKG_PROJECT=orbit -p 127.0.0.1:7331:7331 -v ekg-data:/data ekg:release
+  -e EKG_PROJECT=orbit -p 127.0.0.1:7331:7331 -v ekg-data:/data ekg:0.16.0
 docker exec ekg ekg version
 docker exec ekg ekg doctor --json
 ```
@@ -27,14 +27,19 @@ For a public hostname, **use the Compose instructions below instead of starting 
 Before replacing a standalone container, stop it and keep a private copy of its volume. The commands below keep the old container stopped.
 
 ```sh
-docker stop ekg
-umask 077
-backup=$(mktemp ./ekg-backup.XXXXXXXX)
-docker run --rm --network none -v ekg-data:/data:ro --entrypoint tar ekg:release -C /data -czf - . > "$backup"
-tar -tzf "$backup" >/dev/null
+(
+  set -eu
+  umask 077
+  mkdir -p "$HOME/ekg-backups"
+  backup=$(mktemp "$HOME/ekg-backups/ekg-XXXXXXXX")
+  docker stop ekg
+  docker run --rm --network none -v ekg-data:/data:ro --entrypoint tar ekg:0.16.0 -C /data -czf - . > "$backup"
+  tar -tzf "$backup" >/dev/null
+  printf 'Backed up to %s\n' "$backup"
+)
 ```
 
-For Compose, follow the [Compose backup steps](#docker-compose-volume-archives) instead. Keep the previous image and matching configuration, and review the new release notes. Verify the pinned version before replacing the container. Start with `EKG_PAUSE_JOBS=1` to review pending work. To roll back after a migration, stop the new process and restore the matching backup to a fresh volume with the earlier image. Reconcile deliveries before resuming jobs.
+For Compose, follow the [Compose backup steps](#docker-compose-volume-archives) instead. Keep the previous version tag, checkout and matching configuration. For Compose, save the current image with `docker tag "$(docker compose images -q ekg)" "ekg:rollback-$(date +%Y%m%d-%H%M%S)"` in `deploy` before rebuilding. Use the previous checkout if you need to rebuild the previous version. Review the release notes and verify the pinned version before replacing the container. Start with `EKG_PAUSE_JOBS=1` to review pending work. To roll back after a migration, stop the new process and restore the matching backup to a fresh volume with the earlier image. Reconcile deliveries before resuming jobs.
 
 ## Public HTTPS with Docker Compose
 

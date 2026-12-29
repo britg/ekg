@@ -19,9 +19,9 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && install -d -m 0700 -o 10001 -g 10001 /data
 RUN --mount=type=bind,from=archive,target=/package \
     mkdir -p /usr/share/doc/ekg \
-    && tar -xzf /package/ekg.tar.gz -C /usr/local/bin ekg \
-    && tar -xzf /package/ekg.tar.gz -C /usr/share/doc/ekg LICENSE licenses \
-    && chown root:root /usr/local/bin/ekg && chmod 0755 /usr/local/bin/ekg
+    && tar --no-same-owner -xzf /package/ekg.tar.gz -C /usr/local/bin ekg \
+    && tar --no-same-owner -xzf /package/ekg.tar.gz -C /usr/share/doc/ekg LICENSE licenses \
+    && chmod 0755 /usr/local/bin/ekg
 WORKDIR /data
 USER 10001:10001
 ENV EKG_HOME=/data/.ekg EKG_LISTEN=0.0.0.0 EKG_DB=/data/ekg.sqlite
