@@ -247,6 +247,10 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         assert http_status("/api/posts", b'{"targets":["news"],"text":"nope"}',
                            {"Authorization": f"Bearer {reader_key}", "Content-Type": "application/json"})[0] == 401
 
+        assert {"ekg_inbox", "ekg_inbox_suggestions", "ekg_inbox_suggestion_preview"}.isdisjoint(listed)
+        activity = mcp_tool("ekg_inbox_feeds", {"project": "shop"})["public_activity"]
+        assert activity["total"] == 0 and not activity["private_direct_messages_included"]
+
         outcomes = mcp_tool("ekg_link_outcomes", {"project": "shop", "campaign": "spring-launch", "goal": "signup"})
         assert outcomes["coverage"]["browser_sessions"] == 3 and outcomes["coverage"]["browser_goal_events"] == 2
         outcome, = outcomes["items"]
