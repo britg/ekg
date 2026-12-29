@@ -1,0 +1,668 @@
+namespace ekg
+
+priv fn draft_schedule_batch_collisions(
+    i: u64,
+    cand_win: DeliveryWindow,
+    mut candidates: Vec<DraftScheduleCandidate>,
+    mut conflicts: Vec<DraftScheduleConflict>,
+) {
+    let id = candidates[i].post.id
+    let target = candidates[i].post.target.clone()
+    let new_min = cand_win.start_ms / MINUTE
+    for j in 0..candidates.len() {
+        if i == j || candidates[j].post.target != target { continue }
+        let other_due = candidates[j].new_due_ms
+        if other_due <= 0 || other_due > MAX_TIME { continue }
+        if other_due / MINUTE == new_min {
+            let other_id = candidates[j].post.id
+            draft_schedule_add_conflict(
+                mut conflicts, mut candidates[i].warnings, mut candidates[i].ready,
+                id, target, "same_account_batch", true, other_id,
+                "Draft #$id and draft #$other_id both target $target in the same minute (${short(stamp(cand_win.start_ms), 16)} UTC). Choose distinct times or use missing_time=stagger / next_slot.",
+            )
+        }
+    }
+}
+
+priv fn check_draft_schedule_conflicts(
+    tx: sql.Tx,
+    project: str,
+    batch_ids: Vec<i64>,
+    mut candidates: Vec<DraftScheduleCandidate>,
+    mut conflicts: Vec<DraftScheduleConflict>,
+) needs { sql.Db } fails { sql.Error } {
+    for i in 0..candidates.len() {
+        let new_due = candidates[i].new_due_ms
+        if new_due <= 0 || new_due > MAX_TIME { continue }
+        let target = candidates[i].post.target.clone()
+        let id = candidates[i].post.id
+        let acct_network = if candidates[i].account is .Some(a) { a.network.clone() } else { "" }
+        let cand_win = DeliveryWindow { start_ms: new_due, end_ms: new_due, parts: 1, thread_id: 0 }
+        let new_min = new_due / MINUTE
+
+        // 1. Same-account collisions within this selected batch.
+        draft_schedule_batch_collisions(i, cand_win, mut candidates, mut conflicts)
+
+        // 2. Existing scheduled/active/sent posts around [new_due - 24h, new_due + 24h].
+        let lo_ms = new_due - DAY
+        let hi_ms = new_due + DAY
+        let lo_q = lo_ms - HOUR
+        let existing = tx.query_as<OccupiedPost>(sql"""
+            SELECT id, target, due_ms, sent_ms, state, media FROM posts
+            WHERE project=$project AND target=$target
+              AND state IN ('queued','retry','processing','sending','awaiting_creator','sent','simulated','unpublished')
+              AND ((state IN ('sent','simulated','unpublished') AND sent_ms>0 AND sent_ms>=$lo_q AND sent_ms<=$hi_ms)
+                OR ((state NOT IN ('sent','simulated','unpublished') OR sent_ms<=0) AND due_ms>=$lo_q AND due_ms<=$hi_ms))
+            ORDER BY id
+            """)?
+
+        let events: Vec<RollingLimitEvent> = []
+        for row in existing {
+            if batch_ids.contains(row.id) { continue }
+            if row.state == "unpublished" && row.sent_ms <= 0 { continue }
+            let row_media = std.json.decode<Attachments>(row.media) ?? Attachments {}
+            let row_win = existing_delivery_window(tx, row, row_media, acct_network)?
+            let row_step = thread_step_ms(first(row_media.thread_network, acct_network))
+
+            append_window_events(mut events, row_win, row_step, lo_ms, hi_ms)
+            if row.state == "unpublished" { continue }
+
+            if row_win.start_ms / MINUTE == new_min {
+                let kind = if row_win.parts > 1 || row_win.thread_id > 0 { "thread_order" } else { "same_account_existing" }
+                draft_schedule_add_conflict(
+                    mut conflicts, mut candidates[i].warnings, mut candidates[i].ready,
+                    id, target, kind, true, row.id,
+                    "Slot collision: minute ${short(stamp(new_due), 16)} UTC on $target is already occupied by ${row.state} post #${row.id}.",
+                )
+            } else if row_win.parts > 1 && windows_overlap(cand_win, row_win) {
+                draft_schedule_add_conflict(
+                    mut conflicts, mut candidates[i].warnings, mut candidates[i].ready,
+                    id, target, "thread_order", true, row.id,
+                    "Draft #$id falls inside existing ${row.state} thread #${row_win.thread_id}'s sequential delivery window on $target.",
+                )
+            }
+        }
+
+        // 3. Rolling 24-hour provider daily cap across existing posts and this batch.
+        if candidates[i].account is .Some(a) {
+            let platform = post_platform(a)
+            let cap = provider_daily_limit(platform)
+            if cap > 0 {
+                for j in 0..candidates.len() {
+                    if candidates[j].post.target != target { continue }
+                    let j_due = candidates[j].new_due_ms
+                    if j_due <= 0 || j_due > MAX_TIME { continue }
+                    if j_due >= lo_ms && j_due <= hi_ms {
+                        events.push(RollingLimitEvent { time_ms: j_due, weight: 1 })
+                    }
+                }
+                let peak = peak_rolling_24h_count(mut events, cand_win)
+                if peak > cap {
+                    draft_schedule_add_conflict(
+                        mut conflicts, mut candidates[i].warnings, mut candidates[i].ready,
+                        id, target, "provider_limit", true, 0,
+                        "$platform allows at most $cap posts per 24 hours on $target ($peak scheduled/sent in rolling 24h window including ${short(stamp(new_due), 16)} UTC).",
+                    )
+                }
+            }
+        }
+    }
+}
+
+priv fn draft_schedule_reserve_minute(
+    mut accounts: Vec<str>,
+    mut taken: Vec<std.Set<i64>>,
+    tx: sql.Tx,
+    project: str,
+    target: str,
+    batch_ids: Vec<i64>,
+    t: i64,
+    due_ms: i64,
+) -> u64 needs { sql.Db } fails { sql.Error } {
+    let idx: Option<u64> = .None
+    for k in 0..accounts.len() {
+        if accounts[k] == target { idx = .Some(k); break }
+    }
+    let pos = if idx is .Some(k) { k } else {
+        accounts.push(target.clone())
+        taken.push(occupied_minutes_excluding(tx, project, target, batch_ids, t)?)
+        accounts.len() - 1
+    }
+    if due_ms > 0 && due_ms <= MAX_TIME {
+        let _ = taken[pos].insert(due_ms / MINUTE)
+    }
+    pos
+}
+
+priv fn draft_schedule_assign_times(
+    tx: sql.Tx,
+    project: str,
+    input: DraftScheduleInput,
+    batch_ids: Vec<i64>,
+    t: i64,
+    mut candidates: Vec<DraftScheduleCandidate>,
+    mut conflicts: Vec<DraftScheduleConflict>,
+) needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    let slot_accounts: Vec<str> = []
+    let slot_taken: Vec<std.Set<i64>> = []
+
+    // Pass 1: apply explicit per-draft overrides and preserved future dates first,
+    // reserving their minutes per account so fallback next_slot assignments never collide with them.
+    for i in 0..candidates.len() {
+        let p = candidates[i].post
+        let item_tz = if input.has_timezone { input.timezone.clone() } else { account_default_zone(tx, project, p.target)? }
+        candidates[i].timezone = item_tz
+        let saved_status = draft_schedule_saved_status(p, t)
+        candidates[i].saved_time_status = saved_status.clone()
+
+        if draft_schedule_override_for(input.times, p.id) is .Some(ov_ms) {
+            candidates[i].new_due_ms = ov_ms
+            candidates[i].time_source = "override"
+            if ov_ms < t + DRAFT_SCHEDULE_LEAD_MS || ov_ms > MAX_TIME {
+                draft_schedule_add_conflict(
+                    mut conflicts, mut candidates[i].warnings, mut candidates[i].ready,
+                    p.id, p.target, "past_or_missing_time", true, 0,
+                    "Override time ${stamp(ov_ms)} for draft #${p.id} must be at least 60 seconds in the future (avoiding immediate sends).",
+                )
+            } else {
+                let _ = draft_schedule_reserve_minute(mut slot_accounts, mut slot_taken, tx, project, p.target, batch_ids, t, ov_ms)?
+            }
+        } else if saved_status == "future" {
+            candidates[i].new_due_ms = p.due_ms
+            candidates[i].time_source = "preserved"
+            let _ = draft_schedule_reserve_minute(mut slot_accounts, mut slot_taken, tx, project, p.target, batch_ids, t, p.due_ms)?
+        }
+    }
+
+    // Validate explicit fallback time if provided.
+    let fallback_valid = true
+    if input.has_fallback_time && (input.fallback_due_ms < t + DRAFT_SCHEDULE_LEAD_MS || input.fallback_due_ms > MAX_TIME) {
+        fallback_valid = false
+    }
+
+    // Pass 2: resolve drafts with missing, past or too-soon saved dates using missing_time policy.
+    let stagger_idx: i64 = 0
+    for i in 0..candidates.len() {
+        if candidates[i].time_source != "unset" { continue }
+        let p = candidates[i].post
+        let saved_status = candidates[i].saved_time_status.clone()
+
+        if input.missing_time == "reject" {
+            let reason = match saved_status {
+                "too_soon" => "Draft #${p.id} saved time (${stamp(p.due_ms)}) is within 60 seconds of now and will not be sent early. Pass times, missing_time=next_slot, missing_time=time or missing_time=stagger with a future schedule."
+                "past" => "Draft #${p.id} saved time (${stamp(p.due_ms)}) is in the past and will not be sent now. Pass times, missing_time=next_slot, missing_time=time or missing_time=stagger with a future schedule."
+                _ => "Draft #${p.id} has no future scheduled time. Pass times, missing_time=next_slot, missing_time=time or missing_time=stagger with a future schedule."
+            }
+            draft_schedule_add_conflict(
+                mut conflicts, mut candidates[i].warnings, mut candidates[i].ready,
+                p.id, p.target, "past_or_missing_time", true, 0, reason,
+            )
+            continue
+        }
+
+        if input.missing_time == "next_slot" {
+            let windows = slots_for_account(tx, project, p.target)?
+            if windows.is_empty() {
+                draft_schedule_add_conflict(
+                    mut conflicts, mut candidates[i].warnings, mut candidates[i].ready,
+                    p.id, p.target, "no_slot", true, 0,
+                    "Add a recurring publishing slot for ${p.target} before using missing_time=next_slot (or pass explicit times).",
+                )
+                continue
+            }
+            let pos = draft_schedule_reserve_minute(mut slot_accounts, mut slot_taken, tx, project, p.target, batch_ids, t, 0)?
+            let min_start = t + DRAFT_SCHEDULE_LEAD_MS
+            let (picked_ms, picked_slot) = pick_reflow_slot(windows, slot_taken[pos], min_start)?
+            if picked_ms == 0 || picked_ms < min_start || picked_ms > MAX_TIME {
+                draft_schedule_add_conflict(
+                    mut conflicts, mut candidates[i].warnings, mut candidates[i].ready,
+                    p.id, p.target, "no_slot", true, 0,
+                    "No free future recurring slot for ${p.target} in the next year.",
+                )
+                continue
+            }
+            let _ = slot_taken[pos].insert(picked_ms / MINUTE)
+            candidates[i].new_due_ms = picked_ms
+            candidates[i].time_source = "next_slot"
+            if !input.has_timezone {
+                candidates[i].timezone = canonical_zone(picked_slot.timezone)
+            }
+            continue
+        }
+
+        // missing_time == "time" or "stagger"
+        let assigned_ms = if input.missing_time == "stagger" {
+            input.fallback_due_ms + stagger_idx * input.spacing_minutes * MINUTE
+        } else {
+            input.fallback_due_ms
+        }
+        stagger_idx += 1
+        candidates[i].new_due_ms = assigned_ms
+        candidates[i].time_source = if input.missing_time == "stagger" { "stagger" } else { "fallback_time" }
+        if !fallback_valid || assigned_ms < t + DRAFT_SCHEDULE_LEAD_MS || assigned_ms > MAX_TIME {
+            draft_schedule_add_conflict(
+                mut conflicts, mut candidates[i].warnings, mut candidates[i].ready,
+                p.id, p.target, "past_or_missing_time", true, 0,
+                "Fallback schedule time ${stamp(assigned_ms)} for draft #${p.id} must be at least 60 seconds in the future.",
+            )
+        }
+    }
+
+    // Even if all drafts had preserved future dates, still reject an invalid past fallback time if supplied.
+    if input.has_fallback_time && !fallback_valid {
+        fail Invalid { reason: "Fallback scheduled_at / due_ms (${stamp(input.fallback_due_ms)}) must be at least 60 seconds in the future." }
+    }
+}
+
+priv fn plan_drafts_schedule(
+    tx: sql.Tx,
+    cfg: Settings,
+    project: str,
+    input: DraftScheduleInput,
+    t: i64,
+    issued: i64,
+) -> DraftSchedulePlan needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    if t < 1 || t > MAX_TIME || issued < 1 || issued > t {
+        fail Invalid { reason: "Invalid timestamp." }
+    }
+
+    let posts: Vec<Post> = []
+    for id in input.post_ids {
+        let p = tx.query_opt<Post>(sql"SELECT * FROM posts WHERE project=$project AND id=$id")? ??
+            fail Invalid { reason: "Unknown draft #$id in project $project." }
+        check_draft_untouched_in_tx(tx, p)?
+        posts.push(p)
+    }
+
+    let bkey = binding_secret_in_tx(tx)?
+    let batch_ids = input.post_ids.clone()
+    let conflicts: Vec<DraftScheduleConflict> = []
+    let top_warnings: Vec<str> = []
+    if cfg.jobs_paused {
+        top_warnings.push("Background publishing is paused globally. Queued drafts wait until jobs resume.")
+    }
+
+    let paused_accounts: Vec<str> = []
+    let candidates: Vec<DraftScheduleCandidate> = []
+    let workflow_ok_flags: Vec<bool> = []
+
+    for p in posts {
+        let id = p.id
+        let dedupe = tx.scalar<str>(sql"SELECT coalesce(dedupe,'') FROM posts WHERE project=$project AND id=$id")?
+        let is_up = tx.scalar<i64>(sql"SELECT count(*) FROM upload_post_imports WHERE project=$project AND post_id=$id")? > 0
+        let origin = if is_up {
+            "upload_post"
+        } else if dedupe.starts_with("cal-v1:") {
+            "calendar_import"
+        } else {
+            "draft"
+        }
+        let item_warnings: Vec<str> = []
+        let item_ready = true
+        let media = Attachments {}
+        let media_decoded = true
+        match decode_draft_schedule_attachments(p.media) {
+            .Ok(m) => { media = m }
+            .Err(reason) => {
+                media_decoded = false
+                draft_schedule_add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "unsupported_workflow", true, 0, reason)
+            }
+        }
+        let workflow_ok = if media_decoded {
+            validate_draft_workflow(tx, project, p, dedupe, media, mut conflicts, mut item_warnings, mut item_ready)?
+        } else {
+            false
+        }
+        workflow_ok_flags.push(workflow_ok)
+
+        if origin == "upload_post" {
+            item_warnings.push("Imported from Upload-Post. Confirm the original Upload-Post scheduled job is cancelled before confirming so it cannot publish twice.")
+        }
+
+        let pause = queue_pause_in(tx, project, p.target)?
+        let queue_paused = pause.is_some()
+        let pause_reason = if pause is .Some(qp) { qp.reason.clone() } else { "" }
+        let paused_since_ms = if pause is .Some(qp) { qp.paused_ms } else { 0 }
+        if queue_paused {
+            if !paused_accounts.contains(p.target) { paused_accounts.push(p.target.clone()) }
+            let detail = if pause_reason.is_empty() {
+                "Queue paused for ${p.target}. Scheduled drafts wait for an approved resume."
+            } else {
+                "Queue paused for ${p.target} ($pause_reason). Scheduled drafts wait for an approved resume."
+            }
+            item_warnings.push(detail)
+        }
+
+        let asset_fps = draft_schedule_asset_fingerprints(tx, project, media)?
+        let acct = account(cfg, project, p.target)
+        let item_revision = draft_schedule_item_revision(p, dedupe, origin)
+
+        candidates.push(DraftScheduleCandidate {
+            post: p.clone(),
+            origin,
+            dedupe,
+            media,
+            account: acct,
+            item_revision,
+            delivery_key: post_key(p),
+            asset_fingerprints: asset_fps,
+            queue_paused,
+            pause_reason,
+            paused_since_ms,
+            warnings: item_warnings,
+            ready: item_ready,
+        })
+    }
+
+    // Assign times (preserved future dates, explicit overrides, or missing_time policy).
+    draft_schedule_assign_times(tx, project, input, batch_ids, t, mut candidates, mut conflicts)?
+
+    // Revalidate account identity, publish capability, provider approvals, copy and media preflight.
+    for i in 0..candidates.len() {
+        let p = candidates[i].post.clone()
+        let media = candidates[i].media.clone()
+        let new_due = candidates[i].new_due_ms
+        let acct = candidates[i].account.clone()
+        let wf_ok = workflow_ok_flags[i]
+        validate_draft_account_and_copy(tx, cfg, project, bkey, p, media, new_due, wf_ok, acct, mut candidates[i], mut conflicts)?
+    }
+
+    // Check slot collisions (same account same minute within batch & existing) and rolling 24h provider caps.
+    check_draft_schedule_conflicts(tx, project, batch_ids, mut candidates, mut conflicts)?
+
+    let review_items: Vec<DraftScheduleItem> = []
+    let all_ready = true
+    let blocking_conflicts: u64 = 0
+    for cf in conflicts {
+        if cf.blocking { blocking_conflicts += 1 }
+    }
+    if blocking_conflicts > 0 { all_ready = false }
+
+    let earliest_due: i64 = 0
+    let token_parts: Vec<str> = [
+        "draft-schedule-v1",
+        "$issued",
+        project.clone(),
+        draft_schedule_request_digest(project, input),
+        if cfg.jobs_paused { "1" } else { "0" },
+    ]
+
+    for c in candidates {
+        if !c.ready { all_ready = false }
+        let zone = load_zone(c.timezone)?
+        let has_saved = c.post.due_ms > 0 && c.post.due_ms <= MAX_TIME
+        let saved_utc = if has_saved { stamp(c.post.due_ms) } else { "" }
+        let saved_local = if has_saved { format_local_rfc3339(zone, c.post.due_ms) } else { "" }
+        let has_new = c.new_due_ms > 0 && c.new_due_ms <= MAX_TIME
+        let scheduled_at = if has_new { stamp(c.new_due_ms) } else { "" }
+        let local_time = if has_new { format_local_rfc3339(zone, c.new_due_ms) } else { "" }
+        let utc_offset = if has_new { format_utc_offset(offset_at(zone, c.new_due_ms / 1000)) } else { "" }
+        if has_new && (earliest_due == 0 || c.new_due_ms < earliest_due) {
+            earliest_due = c.new_due_ms
+        }
+
+        let item_warnings = c.warnings.clone()
+        if has_new {
+            let now_off = offset_at(zone, t / 1000)
+            let due_off = offset_at(zone, c.new_due_ms / 1000)
+            if now_off != due_off {
+                let dst_note = "UTC offset in ${c.timezone} at delivery is ${format_utc_offset(due_off)} (current offset ${format_utc_offset(now_off)})."
+                if !item_warnings.contains(dst_note) { item_warnings.push(dst_note) }
+            }
+        }
+
+        let network = if c.account is .Some(a) { a.network.clone() } else { "unknown" }
+        let platform = if c.account is .Some(a) { post_platform(a) } else { "unknown" }
+        let actor = if c.account is .Some(a) { first(a.subject_handle, a.actor) } else { "" }
+        let channel = if c.account is .Some(a) { a.channel.clone() } else { "" }
+        let acct_binding = if c.account is .Some(a) {
+            launch_tuple([
+                scheduled_edit_account_binding(cfg, a),
+                post_binding_value_with_key(bkey, a),
+                if a.network == "google-business" { gbp_identity_binding(a) } else { "" },
+            ])
+        } else { "" }
+
+        let display_media = c.media.clone()
+        gbp_clear_approval(mut display_media)
+
+        token_parts.push(launch_tuple([
+            "${c.post.id}",
+            c.origin.clone(),
+            c.post.target.clone(),
+            network.clone(),
+            "${c.post.created_ms}",
+            c.post.state.clone(),
+            "${c.post.attempts}",
+            "${c.post.sent_ms}",
+            "${c.post.due_ms}",
+            "${c.post.next_ms}",
+            "${c.new_due_ms}",
+            c.time_source.clone(),
+            c.timezone.clone(),
+            local_time.clone(),
+            utc_offset.clone(),
+            c.post.campaign.clone(),
+            c.dedupe.clone(),
+            c.delivery_key.clone(),
+            c.item_revision.clone(),
+            std.text.join(c.asset_fingerprints, ","),
+            if c.queue_paused { "1" } else { "0" },
+            c.pause_reason.clone(),
+            "${c.paused_since_ms}",
+            acct_binding,
+            std.json.encode(c.media_checks),
+        ]))
+
+        review_items.push(DraftScheduleItem {
+            post_id: c.post.id,
+            origin: c.origin.clone(),
+            target: c.post.target.clone(),
+            network,
+            platform,
+            actor,
+            channel,
+            state: c.post.state.clone(),
+            campaign: c.post.campaign.clone(),
+            dedupe: c.dedupe.clone(),
+            delivery_key: c.delivery_key.clone(),
+            item_revision: c.item_revision.clone(),
+            text: c.post.body.clone(),
+            rendered_text: c.rendered_text.clone(),
+            title: display_media.title.clone(),
+            first_comment: display_media.first_comment.clone(),
+            link: display_media.link.clone(),
+            visibility: display_media.visibility.clone(),
+            media_type: display_media.media_type.clone(),
+            media: display_media.urls.clone(),
+            alt: display_media.alt.clone(),
+            alt_texts: display_media.alt_texts.clone(),
+            thumbnail: display_media.thumbnail.clone(),
+            attachments: display_media,
+            characters: c.characters,
+            suggested_limit: c.suggested_limit,
+            comment_characters: c.comment_characters,
+            comment_limit: c.comment_limit,
+            media_ready: c.media_ready,
+            media_checks: c.media_checks.clone(),
+            bluesky_card: c.bluesky_card.clone(),
+            bluesky_facets: c.bluesky_facets.clone(),
+            comment_facets: c.comment_facets.clone(),
+            google_business: c.google_business.clone(),
+            saved_due_ms: c.post.due_ms,
+            saved_utc,
+            saved_local,
+            saved_time_status: c.saved_time_status.clone(),
+            time_source: c.time_source.clone(),
+            due_ms: c.new_due_ms,
+            scheduled_at,
+            local_time,
+            timezone: c.timezone.clone(),
+            utc_offset,
+            queue_paused: c.queue_paused,
+            pause_reason: c.pause_reason.clone(),
+            paused_since_ms: c.paused_since_ms,
+            ready: c.ready,
+            warnings: item_warnings,
+        })
+    }
+
+    token_parts.push(std.json.encode(conflicts))
+    let token = if all_ready { "$issued.${content_digest(launch_tuple(token_parts))}" } else { "" }
+    let expires_ms = if all_ready {
+        let ttl_end = issued + DRAFT_SCHEDULE_TTL_MS
+        if earliest_due > DRAFT_SCHEDULE_LEAD_MS {
+            std.num.min<i64>(ttl_end, earliest_due - DRAFT_SCHEDULE_LEAD_MS)
+        } else {
+            ttl_end
+        }
+    } else { 0 }
+    let expires_at = if expires_ms > 0 { stamp(expires_ms) } else { "" }
+    let display_timezone = if input.has_timezone { input.timezone.clone() } else { "per-account" }
+
+    let guidance = if all_ready {
+        "All ${review_items.len()} draft(s) are ready to queue atomically. Review exact copy, media, provider settings, destinations, local times and UTC times with the owner, then repeat these exact inputs with review_token and confirm=true in ekg_post_drafts_schedule before $expires_at."
+    } else {
+        "$blocking_conflicts blocking issue(s) found across ${review_items.len()} selected draft(s). Resolve the reported blockers (or remove unsupported drafts from post_ids) and run ekg_post_drafts_schedule_preview again. Nothing was queued."
+    }
+
+    let next: Vec<AuditStep> = [
+        calendar_next_step(project, "ekg_posts_list", std.json.Value.parse(r#"{"state":"draft"}"#) ?? .Null, "Inspect private drafts in this project."),
+        calendar_next_step(project, "ekg_posts_list", std.json.Value.parse(r#"{"state":"queued"}"#) ?? .Null, "Inspect currently queued posts and verify no drafts were queued during preview."),
+    ]
+
+    let review = DraftScheduleReview {
+        project: project.clone(),
+        display_timezone,
+        missing_time_policy: input.missing_time.clone(),
+        count: review_items.len(),
+        ready: all_ready,
+        jobs_paused: cfg.jobs_paused,
+        paused_accounts,
+        conflict_count: conflicts.len(),
+        blocking_conflicts,
+        conflicts,
+        warnings: top_warnings,
+        items: review_items,
+        review_token: token,
+        expires_ms,
+        expires_at,
+        guidance,
+        next,
+    }
+    DraftSchedulePlan { candidates, review }
+}
+
+priv fn preview_drafts_schedule(cfg: Settings, project: str, v: std.json.Value, t: i64)
+    -> DraftScheduleReview needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    let input = read_draft_schedule_input(project, v, false)?
+    sql.tx({ mut tx =>
+        plan_drafts_schedule(tx, cfg, project, input, t, t)?.review
+    })?
+}
+
+priv fn apply_drafts_schedule(cfg: Settings, project: str, v: std.json.Value, t: i64)
+    -> DraftScheduleResult needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Invalid } {
+    let input = read_draft_schedule_input(project, v, true)?
+    if t < 1 || t > MAX_TIME { fail Invalid { reason: "Invalid timestamp." } }
+    let issued = draft_schedule_parse_token(input.review_token)?
+    let token_hash = content_digest(input.review_token)
+    let req_digest = draft_schedule_request_digest(project, input)
+
+    sql.tx_write({ mut tx =>
+        // Safe idempotent replay when the exact approved review_token already committed.
+        let prior = tx.query_opt<DraftScheduleRunRow>(sql"""
+            SELECT request_digest, applied_ms, result_json
+            FROM draft_schedule_runs
+            WHERE project=$project AND review_token_hash=$token_hash
+            """)?
+        if prior is .Some(prev) {
+            if !std.crypto.ct_eq(prev.request_digest, req_digest) {
+                fail Invalid { reason: "This review_token was already applied with different scheduling inputs. Run ekg_post_drafts_schedule_preview again." }
+            }
+            let replayed = std.json.decode<DraftScheduleResult>(prev.result_json) ??
+                fail Invalid { reason: "This review_token was already applied. Check ekg_posts_list before taking further action." }
+            replayed.idempotent_replay = true
+            replayed.guidance = "Idempotent replay: all ${replayed.queued_count} reviewed draft(s) were already queued at ${replayed.applied_at}. No duplicate posts or extra writes occurred."
+            return replayed
+        }
+
+        let commit_t = std.num.max<i64>(t, now())
+        draft_schedule_check_token_ttl(issued, commit_t)?
+
+        let plan = plan_drafts_schedule(tx, cfg, project, input, commit_t, issued)?
+        if !plan.review.ready {
+            let reason = if !plan.review.conflicts.is_empty() {
+                "Draft batch scheduling blocked: ${plan.review.conflicts[0].detail}"
+            } else {
+                "Draft batch scheduling is blocked. Resolve reported issues and run ekg_post_drafts_schedule_preview again."
+            }
+            fail Invalid { reason }
+        }
+        if plan.review.review_token.is_empty() || !std.crypto.ct_eq(plan.review.review_token, input.review_token) {
+            fail Invalid { reason: "One or more drafts, media assets, destinations, pauses or slot conflicts changed since preview. Run ekg_post_drafts_schedule_preview again and approve the new review_token." }
+        }
+        if commit_t > plan.review.expires_ms {
+            fail Invalid { reason: "Review expired before confirmation (or within 60 seconds of the earliest delivery). Run ekg_post_drafts_schedule_preview again." }
+        }
+
+        for i in 0..plan.candidates.len() {
+            let c = plan.candidates[i]
+            let p = c.post
+            if c.new_due_ms < commit_t + DRAFT_SCHEDULE_LEAD_MS || c.new_due_ms > MAX_TIME {
+                fail Invalid { reason: "Scheduled time for draft #${p.id} is no longer at least 60 seconds in the future. Run ekg_post_drafts_schedule_preview again." }
+            }
+            let next_media_obj = c.media.clone()
+            let a = c.account ?? fail Invalid { reason: "Account ${p.target} unavailable for this project." }
+            if a.network == "google-business" {
+                gbp_stamp_approval(a, p.body, mut next_media_obj)
+            }
+            let next_media = std.json.encode(next_media_obj)
+            let updated = tx.returning_opt<Post>(sql"""
+                UPDATE posts
+                SET state='queued', due_ms=${c.new_due_ms}, next_ms=${c.new_due_ms}, media=$next_media, note=''
+                WHERE project=$project AND id=${p.id}
+                  AND state='draft' AND attempts=0 AND sent_ms=0
+                  AND remote_id='' AND url=''
+                  AND due_ms=${p.due_ms} AND next_ms=${p.next_ms}
+                  AND body=${p.body} AND media=${p.media}
+                  AND target=${p.target} AND campaign=${p.campaign}
+                  AND coalesce(dedupe,'')=${c.dedupe}
+                RETURNING *
+                """)?
+            let saved = updated ?? fail Invalid { reason: "Draft #${p.id} changed concurrently before scheduling. No drafts were queued; preview again." }
+            if a.network == "google-business" {
+                record_post_binding(tx, saved.id, a)?
+            }
+            plan.review.items[i].state = saved.state.clone()
+        }
+
+        let next: Vec<AuditStep> = [
+            calendar_next_step(project, "ekg_posts_list", std.json.Value.parse(r#"{"state":"queued"}"#) ?? .Null, "Verify all scheduled drafts appear in the delivery queue with exact future times."),
+            calendar_next_step(project, "ekg_posts_list", std.json.Value.parse(r#"{"state":"draft"}"#) ?? .Null, "Confirm unrelated drafts remain private and unscheduled."),
+        ]
+        let result = DraftScheduleResult {
+            project: plan.review.project,
+            display_timezone: plan.review.display_timezone,
+            missing_time_policy: plan.review.missing_time_policy,
+            review_token: plan.review.review_token,
+            idempotent_replay: false,
+            applied_ms: commit_t,
+            applied_at: stamp(commit_t),
+            queued_count: plan.review.count,
+            jobs_paused: plan.review.jobs_paused,
+            paused_accounts: plan.review.paused_accounts,
+            warnings: plan.review.warnings,
+            items: plan.review.items,
+            guidance: "Queued ${plan.review.count} reviewed draft(s) atomically for future delivery. Unrelated drafts remain unchanged. Exact retries with this review_token replay safely without duplicates.",
+            next,
+        }
+        let encoded = std.json.encode(result)
+        let _ = tx.exec(sql"DELETE FROM draft_schedule_runs WHERE applied_ms < ${commit_t - 30 * DAY}")?
+        let _ = tx.exec(sql"""
+            INSERT INTO draft_schedule_runs(project, review_token_hash, request_digest, applied_ms, result_json)
+            VALUES($project, $token_hash, $req_digest, $commit_t, $encoded)
+            """)?
+        result
+    })?
+}
