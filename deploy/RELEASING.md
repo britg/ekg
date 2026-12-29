@@ -69,3 +69,23 @@ The archives include `deploy/`. Pinning a checksum inside the archive it describ
 Once the new assets are public, update the two URLs, SHA-256 pins and version label in [release/Dockerfile](release/Dockerfile) and the [deployment guide](README.md#docker-from-a-release) in a follow-up PR. Use the verified public digests for `ekg-linux-x86_64.tar.gz` and `ekg-linux-arm64.tar.gz`. Review the Ubuntu image index pin when a base update is due.
 
 Build each supported platform with `docker buildx build --platform linux/amd64 --load -t ekg:release-amd64 deploy/release` and the equivalent `arm64` command. Verify `ekg version`, then run the [local HTTPS rehearsal](README.md#local-https-rehearsal) with the release override and check a reader MCP request across a restart.
+
+## Publish the website
+
+The GitHub repository stays at `britg/ekg`. Production is the `ekg` project in Vercel's `tavernpunk` team. From a clean checkout of the merged commit, generate and deploy only the static site.
+
+```sh
+(
+  set -eu
+  make build site-assets
+  ./ekg site
+  diff -u skills/ekg/SKILL.md dist/SKILL.md
+  cd dist
+  vercel link --yes --scope tavernpunk --project ekg
+  vercel deploy --prod --yes --scope tavernpunk
+  curl -fsS https://ekg.sh/SKILL.md | diff -u SKILL.md -
+  curl -fsS https://ekg.sh/install.sh | diff -u install.sh -
+)
+```
+
+Check the [homepage](https://ekg.sh/), [demo](https://ekg.sh/demo) and the setup prompt. Preserve existing Vercel aliases for older installers and agent instructions.

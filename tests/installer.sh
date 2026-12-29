@@ -49,7 +49,7 @@ cmp ./ekg "$EKG_INSTALL_DIR/ekg"
     HOME="$tmp" "$EKG_INSTALL_DIR/ekg" skill > installed-skill.md
     cmp installed-skill.md dist/SKILL.md
     first_prompt=$(grep -m 1 'data-bw-copy=' dist/index.html)
-    printf '%s\n' "$first_prompt" | grep -qF 'data-bw-copy="Set up ekg for my project using https://ekg-blood.vercel.app/SKILL.md'
+    printf '%s\n' "$first_prompt" | grep -qF 'data-bw-copy="Set up ekg for my project using https://ekg.sh/SKILL.md'
     grep -qF 'mcp --profile setup' dist/mcp.html
     grep -qF 'ekg_setup_status' dist/mcp.html
     grep -qF 'href="/install.sh"' dist/docs.html

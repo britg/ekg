@@ -1,6 +1,6 @@
 # Verify setup with an agent
 
-Give your coding agent the [setup prompt](https://ekg-blood.vercel.app/) from your application directory. The first useful result is a trace from a request you made. If you connect a public repository, you’ll also see the first audience reading alongside it.
+Give your coding agent the [setup prompt](https://ekg.sh/) from your application directory. The first useful result is a trace from a request you made. If you connect a public repository, you’ll also see the first audience reading alongside it.
 
 Use an existing collector when one is running. For a release check, start with an empty directory in a clean shell. These settings keep the installation and data separate from your usual collector. Pick an unused port and keep this shell open.
 
@@ -8,7 +8,7 @@ Use an existing collector when one is running. For a release check, start with a
 export EKG_HOME="$PWD/collector data" EKG_INSTALL_DIR="$PWD/bin"
 export EKG_PORT=17476 EKG_PROJECT=pilot
 export PATH="$EKG_INSTALL_DIR:$PATH"
-curl -fsSL https://ekg-blood.vercel.app/install.sh -o install.sh
+curl -fsSL https://ekg.sh/install.sh -o install.sh
 less install.sh
 sh install.sh
 ekg version
@@ -16,7 +16,7 @@ ekg skill
 ekg init --project "$EKG_PROJECT" --json
 ```
 
-Check that `ekg skill` matches the [published skill](https://ekg-blood.vercel.app/SKILL.md) for the current release. The installed binary describes the tools it actually supports.
+Check that `ekg skill` matches the [published skill](https://ekg.sh/SKILL.md) for the current release. The installed binary describes the tools it actually supports.
 
 ## Connect one client
 
