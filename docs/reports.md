@@ -10,7 +10,7 @@ Separate setup traffic from audience activity, compare launches and schedule a d
 
 ## Read the evidence
 
-Ask “Does my project have life?” or call `ekg_diagnose` for the project and range. Check `coverage` before treating activity as demand. Non-production tags and loopback website activity are labeled separately. One session shows observed activity. Two distinct sessions with events, views or tracked clicks, or an incoming conversation, count as active. A session alone cannot establish a returning person.
+Ask “Does my project have a pulse?” or call `ekg_diagnose` for the project and range. Check `coverage` before treating activity as demand. Non-production tags and loopback website activity are labeled separately. One session shows observed activity. Two distinct sessions with events, views or tracked clicks, or an incoming conversation, count as active. A session alone cannot establish a returning person.
 
 A failing request, check or open incident takes priority over a positive service label. Some signals only confirm instrumentation. Without errors, a period with fewer than 20 requests and fewer than two checks is early evidence. A period with logs or metrics alone is observed. A small sample can put one slow request at p95. Missing uptime and empty prior windows remain explicit. These labels summarize the selected data and provide no guarantee of availability.
 
