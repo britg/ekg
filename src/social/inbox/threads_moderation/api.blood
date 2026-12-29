@@ -17,10 +17,14 @@ priv struct ThreadsModLiveCheck {
     verified_owner_id: str = "",
     verified_username: str = "",
     grant_verified: bool = false,
+    grant_secret_digest: str = "",
+    grant_expires_ms: i64 = 0,
     parent_verified: bool = false,
     parent_not_found: bool = false,
     reply_verified: bool = false,
     reply_not_found: bool = false,
+    observed_root_remote_id: str = "",
+    observed_replied_to_remote_id: str = "",
     current_hide_status: str = "",
     current_visibility: str = "unknown",
     has_replies: bool = false,
@@ -30,6 +34,12 @@ priv struct ThreadsModLiveCheck {
     live_reply_text: str = "",
     blockers: Vec<str> = [],
     warnings: Vec<str> = [],
+}
+
+priv struct ThreadsModGrantResult {
+    ok: bool = false,
+    renewed: bool = false,
+    profile: Account,
 }
 
 priv struct ThreadsModPostOutcome {
@@ -162,13 +172,14 @@ priv fn threads_mod_verify_grant(
     a: Account,
     expected_owner_id: str,
     t: i64,
+    reject_rotation: bool,
     mut out: ThreadsModLiveCheck,
-) -> bool needs { sql.Db, std.sys.Fs, Transport } fails { sql.Error } {
+) -> ThreadsModGrantResult needs { sql.Db, std.sys.Fs, Transport } fails { sql.Error } {
     let access = refresh_access(cfg, a, t, false)
     if access.problem == 401 {
         deactivate_key(cfg, project, access.profile, t)?
         threads_mod_push_blocker(mut out, "credential_unauthorized", reconnect_hint(a))
-        return false
+        return ThreadsModGrantResult { ok: false, renewed: access.renewed, profile: access.profile }
     }
     if access.problem == 429 {
         threads_mod_push_blocker(
@@ -176,7 +187,7 @@ priv fn threads_mod_verify_grant(
             "provider_rate_limited",
             "Threads rate limited credential verification. Wait before retrying.",
         )
-        return false
+        return ThreadsModGrantResult { ok: false, renewed: access.renewed, profile: access.profile }
     }
     if access.problem != 0 {
         threads_mod_push_blocker(
@@ -184,12 +195,26 @@ priv fn threads_mod_verify_grant(
             "provider_unavailable",
             "Could not refresh or verify Threads moderation grant.",
         )
-        return false
+        return ThreadsModGrantResult { ok: false, renewed: access.renewed, profile: access.profile }
     }
     let authorized = access.profile
+    let rotated = access.renewed
+        || !std.crypto.ct_eq(authorized.secret, a.secret)
+        || authorized.grant_identity != a.grant_identity
+        || authorized.subject_id != a.subject_id
+        || authorized.read_only != a.read_only
+        || authorized.expires_ms != a.expires_ms
+    if reject_rotation && rotated {
+        threads_mod_push_blocker(
+            mut out,
+            "credential_rotated",
+            "Threads credential rotated before execution. Run a fresh preview and review with the new credential before moderating this reply.",
+        )
+        return ThreadsModGrantResult { ok: false, renewed: true, profile: authorized }
+    }
     if authorized.secret.is_empty() || !no_lines(authorized.secret) {
         threads_mod_push_blocker(mut out, "missing_credential", "Store a Threads credential on the collector host before moderating replies.")
-        return false
+        return ThreadsModGrantResult { ok: false, renewed: rotated, profile: authorized }
     }
 
     let inspector = authorized.secret.clone()
@@ -228,7 +253,7 @@ priv fn threads_mod_verify_grant(
                 "Threads rejected app-level grant verification for /debug_token (HTTP 401). Verify the saved Threads OAuth client credentials.",
             )
         }
-        return false
+        return ThreadsModGrantResult { ok: false, renewed: rotated, profile: authorized }
     }
     if threads_mod_is_permission_error(res) {
         threads_mod_push_blocker(
@@ -236,7 +261,7 @@ priv fn threads_mod_verify_grant(
             "missing_permission",
             "Threads denied moderation grant verification (HTTP ${res.status}). Reconnect with threads_basic, threads_read_replies and threads_manage_replies.",
         )
-        return false
+        return ThreadsModGrantResult { ok: false, renewed: rotated, profile: authorized }
     }
     if res.status == 429 {
         threads_mod_push_blocker(
@@ -244,7 +269,7 @@ priv fn threads_mod_verify_grant(
             "provider_rate_limited",
             "Threads rate limited moderation grant verification (HTTP 429). Wait for cooldown before retrying.",
         )
-        return false
+        return ThreadsModGrantResult { ok: false, renewed: rotated, profile: authorized }
     }
     if res.status == 0 || res.error != 0 || res.status == 408 || res.status >= 500 {
         threads_mod_push_blocker(
@@ -252,7 +277,7 @@ priv fn threads_mod_verify_grant(
             "provider_unavailable",
             "Threads moderation grant verification (/debug_token) is temporarily unavailable (HTTP ${res.status}). Moderation authority cannot be issued without live grant proof.",
         )
-        return false
+        return ThreadsModGrantResult { ok: false, renewed: rotated, profile: authorized }
     }
     if !accepted(res) || res.invalid_text || facebook_oauth_parse_error(res).is_some() {
         threads_mod_push_blocker(
@@ -260,7 +285,7 @@ priv fn threads_mod_verify_grant(
             "grant_unverified",
             "Threads could not verify granted scopes via /debug_token (HTTP ${res.status}). Moderation authority requires affirmative live proof of threads_manage_replies.",
         )
-        return false
+        return ThreadsModGrantResult { ok: false, renewed: rotated, profile: authorized }
     }
     let body = response_data(res)
     let data = field(body, "data")
@@ -270,14 +295,14 @@ priv fn threads_mod_verify_grant(
             "grant_unverified",
             "Threads /debug_token returned an unreadable grant payload; moderation authority cannot be issued.",
         )
-        return false
+        return ThreadsModGrantResult { ok: false, renewed: rotated, profile: authorized }
     }
     match field(data, "is_valid").as_bool() {
         .Some(true) => {}
         .Some(false) => {
             deactivate_key(cfg, project, authorized, t)?
             threads_mod_push_blocker(mut out, "credential_unauthorized", reconnect_hint(a))
-            return false
+            return ThreadsModGrantResult { ok: false, renewed: rotated, profile: authorized }
         }
         .None => {
             threads_mod_push_blocker(
@@ -285,7 +310,7 @@ priv fn threads_mod_verify_grant(
                 "grant_unverified",
                 "Threads /debug_token did not affirmatively confirm is_valid=true.",
             )
-            return false
+            return ThreadsModGrantResult { ok: false, renewed: rotated, profile: authorized }
         }
     }
     let token_type = lower(get(data, "type").trim())
@@ -295,7 +320,7 @@ priv fn threads_mod_verify_grant(
             "grant_unverified",
             "Threads /debug_token reported a non-user token type ($token_type).",
         )
-        return false
+        return ThreadsModGrantResult { ok: false, renewed: rotated, profile: authorized }
     }
     let token_uid = inbox_json_id(data, "user_id").trim()
     if token_uid.is_empty() {
@@ -304,7 +329,7 @@ priv fn threads_mod_verify_grant(
             "grant_unverified",
             "Threads /debug_token did not return user_id to bind the moderation grant to this account.",
         )
-        return false
+        return ThreadsModGrantResult { ok: false, renewed: rotated, profile: authorized }
     }
     if !social_comment_pos_digits(token_uid, 64) || token_uid != expected_owner_id {
         threads_mod_push_blocker(
@@ -312,7 +337,7 @@ priv fn threads_mod_verify_grant(
             "credential_identity_mismatch",
             "Threads /debug_token user_id conflicts with the verified Threads profile identity.",
         )
-        return false
+        return ThreadsModGrantResult { ok: false, renewed: rotated, profile: authorized }
     }
     if !expected_app_id.is_empty() {
         let token_app = inbox_json_id(data, "app_id").trim()
@@ -322,18 +347,18 @@ priv fn threads_mod_verify_grant(
                 "credential_identity_mismatch",
                 "Threads /debug_token app_id conflicts with the saved Threads OAuth client.",
             )
-            return false
+            return ThreadsModGrantResult { ok: false, renewed: rotated, profile: authorized }
         }
     }
     let exp_ms = threads_mod_debug_expiry_ms(data, "expires_at")
     if exp_ms > 0 && exp_ms <= t {
         threads_mod_push_blocker(mut out, "account_expired", reconnect_hint(a))
-        return false
+        return ThreadsModGrantResult { ok: false, renewed: rotated, profile: authorized }
     }
     let data_exp_ms = threads_mod_debug_expiry_ms(data, "data_access_expires_at")
     if data_exp_ms > 0 && data_exp_ms <= t {
         threads_mod_push_blocker(mut out, "account_expired", reconnect_hint(a))
-        return false
+        return ThreadsModGrantResult { ok: false, renewed: rotated, profile: authorized }
     }
     let scopes_val = field(data, "scopes")
     if !scopes_val.is_array() {
@@ -342,7 +367,7 @@ priv fn threads_mod_verify_grant(
             "grant_unverified",
             "Threads /debug_token did not return a granted scopes list; cannot prove threads_manage_replies.",
         )
-        return false
+        return ThreadsModGrantResult { ok: false, renewed: rotated, profile: authorized }
     }
     let granted = std.Set.new<str>()
     for entry in items(scopes_val) {
@@ -363,10 +388,10 @@ priv fn threads_mod_verify_grant(
             "missing_permission",
             "Threads grant is missing required moderation permission(s): ${std.text.join(missing, ", ")}. Reconnect with full reply-management permissions.",
         )
-        return false
+        return ThreadsModGrantResult { ok: false, renewed: rotated, profile: authorized }
     }
     out.grant_verified = true
-    true
+    ThreadsModGrantResult { ok: true, renewed: rotated, profile: authorized }
 }
 
 priv fn threads_mod_verify_cascade(
@@ -380,7 +405,7 @@ priv fn threads_mod_verify_cascade(
     mut out: ThreadsModLiveCheck,
 ) needs { sql.Db, std.sys.Fs, Transport } fails { sql.Error } {
     let descendants: Vec<ThreadsModCascadeNode> = []
-    let seen_ids = std.Set.new<str>()
+    let seen_index = std.Map.new<str, u64>()
     let seen_cursors = std.Set.new<str>()
     let cursor = ""
     let truncated = false
@@ -426,6 +451,14 @@ priv fn threads_mod_verify_cascade(
                 return
             }
             let croot = threads_mod_extract_ref_id(item, "root_post")
+            if !field(item, "root_post").is_null() && croot.is_empty() {
+                threads_mod_push_blocker(
+                    mut out,
+                    "cascade_conflict",
+                    "A nested reply ($cid) under $reply_remote_id returned a malformed root_post reference.",
+                )
+                return
+            }
             if !croot.is_empty() && croot != parent_remote_id {
                 threads_mod_push_blocker(
                     mut out,
@@ -435,20 +468,52 @@ priv fn threads_mod_verify_cascade(
                 return
             }
             let creplied = threads_mod_extract_ref_id(item, "replied_to")
-            if !creplied.is_empty() && !social_comment_pos_digits(creplied, 64) {
+            if creplied.is_empty() {
                 threads_mod_push_blocker(
                     mut out,
-                    "cascade_conflict",
-                    "A nested reply under $reply_remote_id returned a malformed replied_to reference.",
+                    "cascade_unverified",
+                    "Nested reply $cid under $reply_remote_id omitted its replied_to parent reference; cannot verify complete cascade scope.",
                 )
                 return
             }
-            let chs = threads_hide_status_normalize(get(item, "hide_status"))
-            if seen_ids.insert(cid.clone()) {
+            if !social_comment_pos_digits(creplied, 64) || creplied == cid || creplied == parent_remote_id {
+                threads_mod_push_blocker(
+                    mut out,
+                    "cascade_conflict",
+                    "Nested reply $cid under $reply_remote_id returned an invalid, cyclic or root replied_to reference ($creplied).",
+                )
+                return
+            }
+            let raw_hs = get(item, "hide_status").trim()
+            let chs = threads_hide_status_normalize(raw_hs)
+            if !raw_hs.is_empty() && chs.is_empty() {
+                threads_mod_push_blocker(
+                    mut out,
+                    "cascade_conflict",
+                    "Nested reply $cid under $reply_remote_id returned an unrecognized hide_status.",
+                )
+                return
+            }
+            if seen_index.get_cloned(cid) is .Some(prev_idx) {
+                let prev = descendants[prev_idx]
+                if prev.replied_to_remote_id != creplied ||
+                   (!prev.hide_status.is_empty() && !chs.is_empty() && prev.hide_status != chs) {
+                    threads_mod_push_blocker(
+                        mut out,
+                        "cascade_conflict",
+                        "Threads returned conflicting duplicate evidence for nested reply $cid under $reply_remote_id.",
+                    )
+                    return
+                }
+                if prev.hide_status.is_empty() && !chs.is_empty() {
+                    descendants[prev_idx].hide_status = chs
+                }
+            } else {
                 if descendants.len() >= THREADS_MOD_MAX_CASCADE_REPLIES {
                     truncated = true
                     break
                 }
+                seen_index.insert(cid.clone(), descendants.len())
                 descendants.push(ThreadsModCascadeNode {
                     remote_id: cid,
                     replied_to_remote_id: creplied,
@@ -513,6 +578,55 @@ priv fn threads_mod_verify_cascade(
         return
     }
 
+    // Verify every descendant forms a finite, acyclic parent chain terminating at
+    // reply_remote_id with no omitted or unreachable intermediate parents.
+    for d in descendants {
+        let visited = std.Set.new<str>()
+        let _ = visited.insert(d.remote_id.clone())
+        let curr = d.replied_to_remote_id.clone()
+        while curr != reply_remote_id {
+            if !visited.insert(curr.clone()) {
+                threads_mod_push_blocker(
+                    mut out,
+                    "cascade_conflict",
+                    "Nested replies under reply $reply_remote_id contain a cyclic parent chain involving $curr.",
+                )
+                return
+            }
+            if seen_index.get_cloned(curr) is .Some(p_idx) {
+                curr = descendants[p_idx].replied_to_remote_id.clone()
+            } else {
+                threads_mod_push_blocker(
+                    mut out,
+                    "cascade_unverified",
+                    "Nested reply ${d.remote_id} references parent $curr, which is missing or unreachable in the live cascade under $reply_remote_id.",
+                )
+                return
+            }
+        }
+    }
+
+    // Reject live cascade evidence that contradicts stronger non-root parent links
+    // already observed locally for any descendant.
+    if !descendants.is_empty() {
+        let conflict = sql.tx_with(.ReadOnly, { mut tx =>
+            for d in descendants {
+                let saved = tx.scalar_opt<str>(sql"""
+                    SELECT replied_to_remote_id FROM inbox_threads_reply_state
+                    WHERE project=$project AND account=${a.id} AND reply_remote_id=${d.remote_id}
+                    """)? ?? ""
+                if !saved.is_empty() && saved != d.remote_id && saved != parent_remote_id && saved != d.replied_to_remote_id {
+                    return "Nested reply ${d.remote_id} reported replied_to=${d.replied_to_remote_id}, conflicting with previously verified parent $saved."
+                }
+            }
+            ""
+        })?
+        if !conflict.is_empty() {
+            threads_mod_push_blocker(mut out, "cascade_conflict", conflict)
+            return
+        }
+    }
+
     let entries: Vec<str> = []
     for d in descendants {
         entries.push("${d.remote_id}:${d.replied_to_remote_id}")
@@ -558,15 +672,29 @@ priv fn threads_mod_verify_live(
     out.verified_username = short(get(me, "username").replace("\u{0}", "").trim(), 128)
 
     // 2. For preview/apply, require affirmative live proof of moderation scopes via /debug_token.
+    let active_a = a.clone()
+    if active_a.managed {
+        if account(connected(cfg, project)?, project, active_a.id) is .Some(latest) {
+            active_a = latest
+        } else {
+            threads_mod_push_blocker(mut out, "account_expired", "Account was disconnected during live verification.")
+            return out
+        }
+    }
     if !for_reconcile {
-        let _ = threads_mod_verify_grant(cfg, project, a, owner_id, t, mut out)?
+        let grant = threads_mod_verify_grant(cfg, project, active_a, owner_id, t, false, mut out)?
+        if grant.ok {
+            out.grant_secret_digest = content_digest(grant.profile.secret)
+            out.grant_expires_ms = grant.profile.expires_ms
+            active_a = grant.profile
+        }
     }
 
     // 3. Verify the parent Threads post exists, is owned by the verified user, and is affirmatively a root post.
     let parent_res = threads_mod_get(
         cfg,
         project,
-        a,
+        active_a,
         "${url(parent_remote_id)}?fields=id,owner,is_reply,media_product_type,permalink,timestamp,root_post,replied_to",
         t,
     )?
@@ -638,7 +766,7 @@ priv fn threads_mod_verify_live(
     let reply_res = threads_mod_get(
         cfg,
         project,
-        a,
+        active_a,
         "${url(reply_remote_id)}?fields=$reply_fields",
         t,
     )?
@@ -678,6 +806,9 @@ priv fn threads_mod_verify_live(
     }
 
     let root_id = threads_mod_extract_ref_id(reply, "root_post")
+    if !root_id.is_empty() && social_comment_pos_digits(root_id, 64) {
+        out.observed_root_remote_id = root_id.clone()
+    }
     if root_id.is_empty() {
         reply_shape_ok = false
         threads_mod_push_blocker(
@@ -695,6 +826,9 @@ priv fn threads_mod_verify_live(
     }
 
     let replied_to_id = threads_mod_extract_ref_id(reply, "replied_to")
+    if !replied_to_id.is_empty() && social_comment_pos_digits(replied_to_id, 64) && replied_to_id != reply_remote_id {
+        out.observed_replied_to_remote_id = replied_to_id.clone()
+    }
     if replied_to_id.is_empty() {
         reply_shape_ok = false
         threads_mod_push_blocker(
@@ -806,7 +940,7 @@ priv fn threads_mod_verify_live(
             .Some(hr) => {
                 out.has_replies = hr
                 if out.reply_verified {
-                    threads_mod_verify_cascade(cfg, project, a, parent_remote_id, reply_remote_id, hr, t, mut out)?
+                    threads_mod_verify_cascade(cfg, project, active_a, parent_remote_id, reply_remote_id, hr, t, mut out)?
                 }
             }
             .None => {
