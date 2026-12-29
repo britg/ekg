@@ -423,47 +423,22 @@ priv fn service_entry_sampling_rows(
     bucket_count: i64,
     all_services: bool,
 ) -> Vec<ServiceEntrySamplingRow> needs { sql.Db } fails { sql.Error } {
-    let selected = if all_services { sql"1=1" } else { sql"s.source=$source" }
     let span = std.num.max<i64>(1, w.end - w.start)
     let slot_expr = if bucket_count <= 1 { sql"0" } else { sql"((at_ms - ${w.start}) * $bucket_count) / $span" }
+    let evidence = sql"""
+        CASE WHEN instr(s.attrs,'"otel.sampling"')>0
+             THEN coalesce(CAST(json_extract(s.attrs,'$$."otel.sampling"') AS TEXT),'')
+             ELSE '' END AS sampling_json
+        """
     tx.query_as<ServiceEntrySamplingRow>(sql"""
-        WITH candidates AS (
-            SELECT s.id,s.source,s.trace_id,s.parent_id FROM signals s
-            WHERE s.project=$project AND $selected AND s.kind='span'
-              AND s.at_ms>=${w.start} AND s.at_ms<${w.end}
-              AND s.parent_id<>'' AND s.parent_id<>s.span_id AND s.trace_id<>''
-              AND ${is_server_span_sql("s")}
-        ), parents AS (
-            SELECT c.id AS child_id,max(p.source=c.source) AS internal
-            FROM candidates c CROSS JOIN signals p
-              ON p.project=$project AND p.kind='span'
-             AND p.trace_id=c.trace_id AND p.span_id=c.parent_id
-             AND p.trace_id<>'' AND p.span_id<>''
-            GROUP BY c.id
-        ), entry_raw AS (
-            SELECT s.id,s.source,s.at_ms,s.level,s.trace_id,s.span_id,
-                CASE WHEN instr(s.attrs,'"otel.sampling"')>0
-                     THEN coalesce(CAST(json_extract(s.attrs,'$$."otel.sampling"') AS TEXT),'')
-                     ELSE '' END AS sampling_json,
-                CASE WHEN s.trace_id='' OR s.span_id='' THEN s.id ELSE 0 END AS unique_key
-            FROM signals s LEFT JOIN parents p ON p.child_id=s.id
-            WHERE s.project=$project AND $selected AND s.kind='span'
-              AND s.at_ms>=${w.start} AND s.at_ms<${w.end}
-              AND (${request_root("s")} OR (s.parent_id<>'' AND s.parent_id<>s.span_id AND ${is_server_span_sql("s")} AND coalesce(p.internal,0)=0))
-        ), entry_groups AS (
-            SELECT source,trace_id,span_id,unique_key,
-                count(*) AS export_count,
-                count(DISTINCT sampling_json) AS distinct_sampling
+        WITH ${service_entry_rows_sql(project, source, w.start, w.end, all_services, evidence)},
+        entry_ranked AS (
+            SELECT source,at_ms,level,sampling_json,
+                count(*) OVER retries - 1 AS duplicate_exports,
+                min(sampling_json) OVER retries <> max(sampling_json) OVER retries AS retry_ambiguous,
+                row_number() OVER (retries ORDER BY at_ms,id) AS dedup_rn
             FROM entry_raw
-            GROUP BY source,trace_id,span_id,unique_key
-        ), entry_ranked AS (
-            SELECT r.id,r.source,r.at_ms,r.level,r.sampling_json,
-                g.export_count-1 AS duplicate_exports,
-                CASE WHEN g.distinct_sampling>1 THEN 1 ELSE 0 END AS retry_ambiguous,
-                row_number() OVER (PARTITION BY r.source,r.trace_id,r.span_id,r.unique_key ORDER BY r.at_ms,r.id) AS dedup_rn
-            FROM entry_raw r
-            JOIN entry_groups g
-              ON g.source=r.source AND g.trace_id=r.trace_id AND g.span_id=r.span_id AND g.unique_key=r.unique_key
+            WINDOW retries AS (PARTITION BY source,trace_id,span_id,unique_key)
         )
         SELECT source,$slot_expr AS slot,
             CASE WHEN level IN ('error','fatal') THEN 1 ELSE 0 END AS failed,
