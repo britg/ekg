@@ -216,14 +216,106 @@ Review all relevant projects. Reconcile any deliveries made since the snapshot w
 
 ## Standalone Linux service
 
-Install the native Linux binary at `$HOME/.local/bin/ekg`. This [user service](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html) binds loopback and uses the same user data directory as the CLI. Configure nonsecret settings such as `EKG_PROJECT` in `~/.config/ekg/service.env`. If you already run an HTTPS proxy, point it at loopback port 7331 and set `EKG_ORIGIN` to your exact external origin.
+Install the native Linux binary at `$HOME/.local/bin/ekg` and generate a reviewable, secret-free loopback plan with `ekg deploy plan`. The command checks path conflicts, active database locks and occupied loopback ports, writes private `0600` files (`service.env`, `ekg.service`, and an optional `Caddyfile` when `--host` is set) without shell interpolation, refuses to overwrite edited files, and makes no automatic `systemctl` changes.
 
 ```sh
-mkdir -p "$HOME/.config/systemd/user"
-install -m 0644 deploy/ekg.service "$HOME/.config/systemd/user/ekg.service"
-systemctl --user daemon-reload
-systemctl --user enable --now ekg.service
-"$HOME/.local/bin/ekg" doctor --json
+"$HOME/.local/bin/ekg" deploy plan \
+  --to "$HOME/ekg-host-plan" \
+  --project orbit \
+  --data-dir "$HOME/.ekg" \
+  --port 7331 \
+  --json
 ```
 
-For unattended operation, configure the host to keep the user service running after logout. Stop it before running `ekg backup create` or making a cold copy of `EKG_HOME` and any separate `EKG_DB` path. Keep those settings consistent across the service, MCP and CLI processes.
+Repeating the exact command reports `matching` for unchanged files and `edited` (exiting `2` without overwriting) if any generated file was modified. Add `--host ekg.example.org` (and optional `--grpc-port 4317`) to include `EKG_ORIGIN=https://ekg.example.org` and an offline-reviewable `Caddyfile` that terminates TLS in front of loopback `127.0.0.1:7331`.
+
+### Review, start and verify
+
+1. **Initialize private storage and review the generated files** (`service.env` and `ekg.service` contain no secrets; keys remain in `EKG_HOME`):
+
+   ```sh
+   EKG_HOME="$HOME/.ekg" EKG_DB="$HOME/.ekg/ekg.sqlite" EKG_PORT=7331 EKG_PROJECT=orbit \
+     "$HOME/.local/bin/ekg" init --project orbit --json
+   ```
+
+2. **Install and start the user service** (the standalone [unit template](ekg.service) is also kept in this directory):
+
+   ```sh
+   (umask 077 && mkdir -p "$HOME/.config/ekg" "$HOME/.config/systemd/user")
+   install -m 0600 "$HOME/ekg-host-plan/service.env" "$HOME/.config/ekg/service.env"
+   install -m 0600 "$HOME/ekg-host-plan/ekg.service" "$HOME/.config/systemd/user/ekg.service"
+   systemctl --user enable "$HOME/.config/systemd/user/ekg.service"
+   systemctl --user daemon-reload
+   systemctl --user start ekg.service
+   ```
+
+   With a custom unit path, match the filename to the service name. For example, pair `--service-name shop` with `--unit-file "$HOME/services/shop.service"`. Enable the absolute path so systemd can find the unit. Use trusted directories for both files. The commands create private directories and preserve permissions on existing ones. Check for local edits before installing.
+
+   Without systemd (or before enabling the unit), verify the same configuration in the foreground using the `verification.foreground_command` returned by `ekg deploy plan`.
+
+3. **Verify health and a scoped read-only MCP connection**:
+
+   ```sh
+   curl --noproxy 127.0.0.1 --fail http://127.0.0.1:7331/healthz
+   EKG_HOME="$HOME/.ekg" EKG_DB="$HOME/.ekg/ekg.sqlite" EKG_PORT=7331 EKG_PROJECT=orbit \
+     "$HOME/.local/bin/ekg" doctor --project orbit --json
+   ```
+
+   Check `running` and `listener.same_database`. Connect a read-only agent via `verification.mcp_stdio_command` (`--profile pulse --read-only`) or `http://127.0.0.1:7331/mcp/pulse` (or `https://ekg.example.org/mcp/pulse` behind the optional proxy) using a reader key from `ekg key reader` in a private terminal or a `0600` token file. Keep keys out of chat, unit files and command arguments.
+
+4. **Verify restart, backup and rollback**:
+
+   ```sh
+   systemctl --user restart ekg.service
+   systemctl --user is-active ekg.service
+   EKG_HOME="$HOME/.ekg" EKG_DB="$HOME/.ekg/ekg.sqlite" EKG_PORT=7331 EKG_PROJECT=orbit \
+     "$HOME/.local/bin/ekg" doctor --project orbit --json
+   ```
+
+   Before upgrades or host changes, stop the user service and capture a cold backup using the same `EKG_HOME`, `EKG_DB`, `EKG_PORT` and `EKG_PROJECT` with `--config "$HOME/.config/ekg/service.env"`:
+
+   ```sh
+   systemctl --user stop ekg.service
+   EKG_HOME="$HOME/.ekg" EKG_DB="$HOME/.ekg/ekg.sqlite" EKG_PORT=7331 EKG_PROJECT=orbit \
+     "$HOME/.local/bin/ekg" backup create --to "$HOME/ekg-backups/pre-upgrade" \
+     --config "$HOME/.config/ekg/service.env" --project orbit --json
+   "$HOME/.local/bin/ekg" backup preflight --from "$HOME/ekg-backups/pre-upgrade" --json
+   EKG_HOME="$HOME/.ekg" EKG_DB="$HOME/.ekg/ekg.sqlite" EKG_PORT=7331 EKG_PROJECT=orbit \
+     "$HOME/.local/bin/ekg" backup restore --from "$HOME/ekg-backups/pre-upgrade" \
+     --to "$HOME/ekg-rehearsal" --port 7332 --project orbit --json
+   systemctl --user start ekg.service
+   ```
+
+   To roll back, stop `ekg.service`, restore the previous verified binary at `"$HOME/.local/bin/ekg"` if rolling back an upgrade, restore the cold backup into a fresh private directory (`"$HOME/ekg-rollback"`), review queued posts and receipts while paused (`EKG_PAUSE_JOBS=1`), release the restore hold on that restored directory, regenerate and install `service.env` and `ekg.service` pointing at the restored `EKG_HOME` and `EKG_DB` (so restored keys, secrets, media and re-keyed heartbeat headers match), then reload, start and verify with `doctor`:
+
+   ```sh
+   systemctl --user stop ekg.service
+   EKG_HOME="$HOME/.ekg" EKG_DB="$HOME/.ekg/ekg.sqlite" EKG_PORT=7331 EKG_PROJECT=orbit \
+     "$HOME/.local/bin/ekg" backup restore --from "$HOME/ekg-backups/pre-upgrade" \
+     --to "$HOME/ekg-rollback" --port 7332 --project orbit --json
+   EKG_HOME="$HOME/ekg-rollback" EKG_DB="$HOME/ekg-rollback/ekg.sqlite" EKG_PORT=7332 EKG_PROJECT=orbit EKG_PAUSE_JOBS=1 \
+     "$HOME/.local/bin/ekg" up --json
+   EKG_HOME="$HOME/ekg-rollback" EKG_DB="$HOME/ekg-rollback/ekg.sqlite" EKG_PORT=7332 EKG_PROJECT=orbit EKG_PAUSE_JOBS=1 \
+     "$HOME/.local/bin/ekg" doctor --project orbit --json
+   EKG_HOME="$HOME/ekg-rollback" EKG_DB="$HOME/ekg-rollback/ekg.sqlite" EKG_PORT=7332 EKG_PROJECT=orbit EKG_PAUSE_JOBS=1 \
+     "$HOME/.local/bin/ekg" posts
+   EKG_HOME="$HOME/ekg-rollback" EKG_DB="$HOME/ekg-rollback/ekg.sqlite" EKG_PORT=7332 EKG_PROJECT=orbit EKG_PAUSE_JOBS=1 \
+     "$HOME/.local/bin/ekg" post receipts
+   EKG_HOME="$HOME/ekg-rollback" EKG_DB="$HOME/ekg-rollback/ekg.sqlite" EKG_PORT=7332 EKG_PROJECT=orbit EKG_PAUSE_JOBS=1 \
+     "$HOME/.local/bin/ekg" down --json
+   EKG_HOME="$HOME/ekg-rollback" EKG_DB="$HOME/ekg-rollback/ekg.sqlite" EKG_PROJECT=orbit \
+     "$HOME/.local/bin/ekg" backup cutover --project orbit --confirm --json
+   "$HOME/.local/bin/ekg" deploy plan --to "$HOME/ekg-rollback-plan" \
+     --binary "$HOME/.local/bin/ekg" --data-dir "$HOME/ekg-rollback" \
+     --db "$HOME/ekg-rollback/ekg.sqlite" --project orbit --port 7331 \
+     --config-file "$HOME/.config/ekg/service.env" \
+     --unit-file "$HOME/.config/systemd/user/ekg.service" --json
+   install -m 0600 "$HOME/ekg-rollback-plan/service.env" "$HOME/.config/ekg/service.env"
+   install -m 0600 "$HOME/ekg-rollback-plan/ekg.service" "$HOME/.config/systemd/user/ekg.service"
+   systemctl --user daemon-reload
+   systemctl --user start ekg.service
+   EKG_HOME="$HOME/ekg-rollback" EKG_DB="$HOME/ekg-rollback/ekg.sqlite" EKG_PORT=7331 EKG_PROJECT=orbit \
+     "$HOME/.local/bin/ekg" doctor --project orbit --json
+   ```
+
+For unattended operation, configure the host to keep the user service running after logout (for example `loginctl enable-linger "$USER"` where host policy permits). Keep `EKG_HOME`, `EKG_DB`, `EKG_PORT` and `EKG_PROJECT` consistent across the service, MCP and CLI processes. If you add an HTTPS reverse proxy, keep `EKG_LISTEN=127.0.0.1`, validate the `Caddyfile` offline (`caddy validate --config "$HOME/ekg-host-plan/Caddyfile" --adapter caddyfile`) before reloading Caddy, and confirm `curl --fail https://ekg.example.org/healthz`.
