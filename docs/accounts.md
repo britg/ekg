@@ -67,7 +67,7 @@ ekg post draft --project shop --to rd --title 'Release notes' --text 'What we sh
 ekg post reddit-review --project shop --id ID
 ```
 
-Check the account, community, title, content, flair and timing with the owner. Only after approval, run `ekg post reddit-submit --project shop --id ID --review-token TOKEN --confirm` within ten minutes. If delivery is `uncertain`, inspect Reddit for the receipt before considering another submission. [Live verification in an approved private community](https://github.com/britg/ekg/issues/111) is pending.
+For a future delivery, pass the same `--scheduled-at` timestamp with an explicit UTC offset to both review and submit. Check the account, community, rules, title, content, flair and timing with the owner. If any of these change before approval, repeat the review. Only after approval, run `ekg post reddit-submit --project shop --id ID --review-token TOKEN --confirm` within ten minutes. If delivery is `uncertain`, inspect Reddit for the receipt before considering another submission. [Live verification in an approved private community](https://github.com/britg/ekg/issues/111) is pending.
 
 ## Existing OAuth credentials
 
