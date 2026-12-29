@@ -57,6 +57,8 @@ ekg inbox private-messages --project shop --account bsky --convo-id CONVO_ID
 
 ### Reply to an existing Bluesky conversation
 
+If you enabled private messages before upgrading, run `ekg inbox private-sync --project shop --account bsky` once for each account before replying or reviewing an uncertain delivery. This verifies the current login and chat access. Existing receipts stay in place and you need a fresh preview to send a reply.
+
 Owner-only private replies target only **existing synced 1:1 direct conversations** via `chat.bsky.convo.getConvo` and `chat.bsky.convo.sendMessage` (`atproto-proxy: did:web:api.bsky.chat#bsky_chat`). ekg refuses new unsolicited conversations (`getConvoForMembers` is never called), group chats, disabled or blocked recipients, and unverified user or membership changes.
 
 ```sh
