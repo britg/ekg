@@ -120,6 +120,7 @@ ekg browser replay-policy --project shop --code store --mode off --revision 1 --
 ### Ingest contract (`POST /b/{code}/replay`)
 
 - **Authorization & privacy gates**: Requires an active registered site, an enabled `masked_geometry` replay policy, an exact `Origin` header match (`403` on mismatch or disabled policy), `Sec-GPC: 1` / `DNT: 1` suppression (`204` without storing), uncompressed `text/plain` or `application/json` body (`415` otherwise), body size within `max_payload_bytes` (`413` otherwise), `consent: true` (`400` otherwise) and exact `policy_revision` (`409` on stale revision).
+- **Sampling** uses the first eight hex digits of the random browser session ID. Treat them as an unsigned integer and divide by 4,294,967,296. Include the whole session when that fraction is less than `sample_pct / 100`. The collector returns `204` without storing frames for excluded sessions. Quotas apply independently.
 - **Zero arbitrary strings**: Unknown fields at any nesting depth are rejected (`400`). No HTML, DOM text, URLs, paths, CSS selectors, attributes or input values are accepted. Only exact 32-character lowercase hex `session` IDs (stored as `b_<hex>` to align on clock with `signals.session_id`), bounded integers, booleans and closed vocabularies are permitted:
   - `kind`: `snapshot`, `interaction`, `viewport`, `navigation`, `gap`
   - `pointer.state`: `move`, `down`, `up`, `click`, `touch`, `leave`
@@ -127,6 +128,8 @@ ekg browser replay-policy --project shop --code store --mode off --revision 1 --
   - `rects[].role` / `interaction.target_role`: `page`, `header`, `nav`, `main`, `section`, `article`, `aside`, `footer`, `heading`, `text_block`, `list`, `card`, `modal`, `banner`, `form`, `input`, `button`, `link`, `media`, `table`, `masked_block` (`input` and `masked_block` require `masked: true`, as does `input_activity`)
   - `gap_reason` (allowed only on `kind: "gap"`): `hidden`, `throttled`, `sampled_out`, `masked_zone`, `consent_paused`, `quota`
 - **Ordering, deduplication & quotas**: Frames are scoped to `(project, site_code, session_id)` and stored keyed by `seq` (`0..1000000`). Out-of-order frames are returned in ascending `seq` order. Duplicate `seq` values are ignored idempotently (`duplicates` in the `202` receipt). Exceeding `max_frames_per_minute`, `max_sessions_per_hour`, `max_frames_per_session` or `max_stored_bytes` returns `429`.
+
+Use current Unix millisecond timestamps for both `at_ms` fields when sending this example. Set `policy_revision` to the current revision from `replay-get`.
 
 ```json
 {
