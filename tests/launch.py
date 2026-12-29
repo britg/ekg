@@ -110,7 +110,10 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         payload = {"resourceSpans": [{"scopeSpans": [{"spans": [span]}]}]}
         ingest_headers = {"Authorization": "Bearer " + run("key", "ingest"),
                           "Content-Type": "application/json", "Content-Encoding": "gzip"}
-        assert http_status("/v1/traces/", gzip.compress(json.dumps(payload).encode()), ingest_headers)[0] == 200
+        batch = gzip.compress(json.dumps(payload).encode())
+        code, error = http_status("/v1/traces/?project=cal", batch, {**ingest_headers, "X-Ekg-Project": "shop"})
+        assert code == 400 and json.loads(error)["code"] == 3
+        assert http_status("/v1/traces/", batch, ingest_headers)[0] == 200
 
         messages = [
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18",
