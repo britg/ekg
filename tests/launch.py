@@ -2,6 +2,7 @@
 import gzip
 import json
 import os
+import re
 import select
 import shutil
 import signal
@@ -249,12 +250,12 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
 
         assert {"ekg_inbox", "ekg_inbox_suggestions", "ekg_inbox_suggestion_preview"}.isdisjoint(listed)
         prompts = {p["name"]: p for p in mcp_call("prompts/list")["result"]["prompts"]}
-        assert prompts["status"]["title"] == "Review published status page"
-        assert "without saving drafts" in prompts["announce"]["description"]
-        assert "without scheduling delivery" in prompts["digest"]["description"]
-        status_prompt = mcp_call("prompts/get", {"name": "status", "arguments": {"project": "shop"}})["result"]
-        assert status_prompt["description"] == prompts["status"]["description"]
-        assert "owner connection" in status_prompt["messages"][0]["content"]["text"]
+        for name in ("status", "announce", "digest"):
+            prompt = mcp_call("prompts/get", {"name": name, "arguments": {"project": "shop"}})["result"]
+            assert prompt["description"] == prompts[name]["description"]
+            tools = set(re.findall(r"\bekg_\w+", prompt["messages"][0]["content"]["text"]))
+            assert tools and tools <= listed
+        assert not mcp_tool("ekg_status_get", {"project": "shop"})["visible"]
         activity = mcp_tool("ekg_inbox_feeds", {"project": "shop"})["public_activity"]
         assert activity["total"] == 0 and not activity["private_direct_messages_included"]
 
