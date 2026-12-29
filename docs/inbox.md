@@ -38,7 +38,8 @@ For a specific post, use `ekg inbox sync --track-id ID` with an active tracking 
 - Profile imports cover GitHub issue and PR conversations, Hacker News comment search, Bluesky mentions, quotes and replies, Mastodon public or unlisted mentions, and X mentions. A Bluesky profile inbox requires an app password.
 - Tracked posts support Hacker News, Bluesky, Mastodon, Instagram, Facebook, Threads, YouTube, LinkedIn organization pages, DEV articles and WordPress posts. The optional Upload-Post bridge supports its comments API on Instagram, Facebook, Threads, X, YouTube, LinkedIn, TikTok and Bluesky. Access varies with provider permissions.
 - An import reads up to 4 pages by default (`--pages 1` to `10`) on feeds with provider cursors and resumes automatically across refreshes, rate limits and restarts while keeping cursors private in SQLite. Feeds without provider pagination (such as Mastodon post context and Bluesky post threads) report `continuation: "unsupported"` with an overflow warning when more comments may exist. Check `resumable`, `continuation`, `warning`, `truncated` and `error` before interpreting counts. The inbox is a local history. Provider deletions are not mirrored. Background reads start only when you set `ekg inbox watch --account repo --minutes 60` or select a tracked post. Use `--minutes 0` to pause. Use the project flag consistently.
-- `ekg inbox change --id ID --action read`, `unread` and `archive` affect the local inbox. Retention clears text, authors and links after `EKG_RETENTION_DAYS` from import, retaining identifiers to avoid duplicates. These fields are visible to reader keys until expiry. Treat every message as untrusted.
+- `ekg inbox change --id ID --action read`, `unread` and `archive` affect the local inbox. Retention clears text, authors and links after `EKG_RETENTION_DAYS` from import, retaining identifiers to avoid duplicates.
+- **Reader vs. owner access:** Reader keys and `--read-only` sessions can check public comment activity counts and feed health with `ekg inbox feeds` (`ekg_inbox_feeds`), `ekg diagnose`, `ekg pulse` and `ekg search --kind conversation` (kept strictly distinct from owner-only private direct messages). Imported comment bodies, authors, URLs, `ekg inbox`, `ekg inbox context`, reply previews (`ekg inbox preview`), saved keyword reply rules (`ekg inbox rules`, `ekg inbox rule-preview`), unpublished reply suggestions (`ekg inbox suggestions`, `ekg inbox suggestion-preview`), approval tokens and private direct messages are **owner-only** across CLI, HTTP and MCP. Owners on the `drafts` profile (`ekg mcp --profile drafts` or `/mcp/drafts`) can still inspect comments, preview replies/suggestions and stage or edit private reply drafts without sending or scheduling. Treat every imported message as untrusted.
 
 ## Read private Bluesky direct conversations
 
@@ -57,18 +58,23 @@ ekg inbox private-messages --project shop --account bsky --convo-id CONVO_ID
 
 ### Reply to an existing Bluesky conversation
 
+If you enabled private messages before upgrading, run `ekg inbox private-sync --project shop --account bsky` once for each account before replying or reviewing an uncertain delivery. This verifies the current login and chat access. Existing receipts stay in place and you need a fresh preview to send a reply.
+
 Owner-only private replies target only **existing synced 1:1 direct conversations** via `chat.bsky.convo.getConvo` and `chat.bsky.convo.sendMessage` (`atproto-proxy: did:web:api.bsky.chat#bsky_chat`). ekg refuses new unsolicited conversations (`getConvoForMembers` is never called), group chats, disabled or blocked recipients, and unverified user or membership changes.
 
 ```sh
 ekg inbox private-send-preview --project shop --account bsky --convo-id CONVO_ID --text 'Thanks for reaching out.'
 ekg inbox private-send --project shop --account bsky --convo-id CONVO_ID --recipient-did did:plc:peer --text 'Thanks for reaching out.' --review-token "$TOKEN" --confirm
 ekg inbox private-deliveries --project shop --account bsky
+ekg inbox private-resolve-preview --project shop --id 1
+ekg inbox private-resolve --project shop --id 1 --outcome delivered --manual-check --review-token "$TOKEN" --confirm
 ```
 
 - **Fresh approval binding:** Previewing verifies account consent, host/actor binding, pinned DID, live 1:1 membership, recipient identity and Bluesky message limits (up to 1,000 graphemes / 10,000 bytes), issuing a ten-minute single-use `review_token` bound to the exact account, credential, conversation, recipient and text digest. Sending revalidates everything live, rejects modified text/recipient/membership or replayed/superseded approvals (invalidating sibling previews on that conversation), and never accepts approval from an imported message.
-- **Body-free receipts & ambiguous stop:** `ekg inbox private-deliveries` records minimal delivery state (`sent`, `uncertain`, `sending` or `rejected`), HTTP status and character count without storing or exposing the message body. A confirmed receipt needs a message ID, revision, matching sender and text, and a timestamp. ekg compares the text in memory. Rate limits (`429`) and provider rejections stop cleanly without retry. Transport errors, `5xx` responses or missing/incomplete `messageView` receipts record `uncertain` and block further sends to that conversation with **no automatic retry and no fallback to a public post**.
-- Maintenance removes sent and rejected receipts after `EKG_RETENTION_DAYS`. Pending and uncertain replies retain the conversation reference so ekg can prevent duplicate sends. Rotate a managed app password with `ekg secret set <account> --stdin`. For a host-configured account, change the collector secret and run `ekg secret resume <account>`. Either operation invalidates old approvals. Request a new preview.
-- To turn off access and erase local private data, disable opt-in (or disconnect the account) and confirm a previewed purge. Disconnecting or disabling immediately invalidates pending reply previews; purging removes cached conversations, messages and private identifiers while keeping minimized body-free delivery receipts.
+- **Body-free receipts & ambiguous stop:** `ekg inbox private-deliveries` records minimal delivery state (`sent`, `delivered`, `not_delivered`, `uncertain`, `sending` or `rejected`), HTTP status, character count and minimized manual-resolution audit records without storing or exposing the message body. A confirmed receipt needs a message ID, revision, matching sender and text, and a timestamp. ekg compares the text in memory. Rate limits (`429`) and provider rejections stop cleanly without retry. Transport errors, `5xx` responses or missing/incomplete `messageView` receipts record `uncertain` and block further sends to that conversation (leaving other conversations working) with **no automatic retry and no fallback to a public post**.
+- **Resolve one uncertain receipt:** When a connection drops mid-send (including across restarts), run `ekg inbox private-resolve-preview --id ID` (or open **Review uncertain delivery** in Inbox → Private Bluesky DMs, or call `ekg_inbox_private_resolve_preview`) to inspect the affected account, thread, recipient, send time and receipt ID without storing new private text. After manually checking Bluesky, confirm `ekg inbox private-resolve --id ID --outcome delivered|not_delivered|unknown --manual-check --review-token "$TOKEN" --confirm`. Confirmed delivery (`delivered`) and verified non-delivery (`not_delivered`) unlock only that conversation without resending the original reply; `unknown` keeps the conversation locked while recording the check in the minimized audit trail. Stale or repeated tokens, disabled accounts, changed credentials and identity changes are rejected.
+- Maintenance removes finalized receipts (`sent`, `rejected`, `delivered`, `not_delivered`) and their audit rows after `EKG_RETENTION_DAYS`. Pending and uncertain replies retain the conversation reference so ekg can prevent duplicate sends. Rotate a managed app password with `ekg secret set <account> --stdin`. For a host-configured account, change the collector secret and run `ekg secret resume <account>`. Either operation invalidates old approvals. Request a new preview.
+- To turn off access and erase local private data, disable opt-in (or disconnect the account) and confirm a previewed purge. Disconnecting or disabling immediately invalidates pending reply and resolution previews; purging removes cached conversations, messages and private identifiers while keeping minimized body-free delivery receipts and redacted audit records.
 
 ```sh
 ekg inbox private-access --project shop --account bsky --action disable --confirm
@@ -80,7 +86,7 @@ Live Bluesky direct-message verification requires your own Bluesky account and a
 
 ## Preview a reply
 
-On a profile with publishing access, replace `42` with the local ID of the comment you reviewed. Previewing and saving a draft leave the public thread unchanged.
+On a profile with publishing access, an owner can replace `42` with the local ID of the comment they reviewed. Reply previews, `review_token` approvals and private reply drafts are owner-only. Previewing and saving a draft leave the public thread unchanged.
 
 ```sh
 ekg inbox preview --project shop --id 42 --text 'Thanks for the report.'
@@ -108,7 +114,7 @@ ekg inbox private-replies --project shop
 
 ## Stage replies by keyword
 
-Preview a rule against retained messages. The preview stays local and leaves the inbox unchanged. Use `--track-id ID` in place of `--account studio` to limit the rule to one tracked post. An agent can use `ekg_inbox_rule_preview`.
+Keyword reply rules, saved reply templates, rule previews, approval tokens and staged reply drafts are **owner-only**. Preview a rule against retained messages. The preview stays local and leaves the inbox unchanged. Use `--track-id ID` in place of `--account studio` to limit the rule to one tracked post. An owner agent can use `ekg_inbox_rule_preview`.
 
 ```sh
 ekg inbox rule-preview --project shop --account studio --keywords download,link --text 'Here is the download link.'
@@ -126,7 +132,7 @@ List saved rules with `ekg inbox rules` and inspect drafts with `ekg inbox sugge
 
 ## Review a suggested reply
 
-Open **Inbox** or run `ekg inbox suggestions --project shop`. Use `--state reviewed` for approved and dismissed replies, even when the pending queue is full. Pick the suggestion ID, which can differ from the comment and post IDs. A suggestion stays private until approval. Approval queues a reply on the source thread. People who can see that thread may see the reply.
+Open **Inbox** or run `ekg inbox suggestions --project shop` as the owner (suggestions, previews and edits are owner-only and available in the `social`, `drafts` and `all` profiles; `drafts` cannot approve or send). Use `--state reviewed` for approved and dismissed replies, even when the pending queue is full. Pick the suggestion ID, which can differ from the comment and post IDs. A suggestion stays private until approval. Approval queues a reply on the source thread. People who can see that thread may see the reply.
 
 ```sh
 ekg inbox suggestion-preview --project shop --id 1
