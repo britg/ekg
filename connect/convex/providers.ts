@@ -132,6 +132,9 @@ export async function exchange(name: Network, request: Exchange) {
   const id = clientId(name);
   const secret = process.env[name.toUpperCase() + "_CLIENT_SECRET"]!;
   const headers = new Headers({ Accept: "application/json" });
+  // TikTok rejects the charset suffix that fetch adds for URLSearchParams.
+  if (name === "tiktok")
+    headers.set("Content-Type", "application/x-www-form-urlencoded");
   const fields = name === "instagram" ? new FormData() : new URLSearchParams();
   if (name === "x")
     headers.set("Authorization", "Basic " + btoa(id + ":" + secret));
