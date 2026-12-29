@@ -36,17 +36,17 @@ Call `ekg_diagnose` and `ekg_pulse` with an explicit `project` and `range`. Sepa
 
 ## 5. Load task guides on demand
 
-Read only the guide needed for a follow-up task:
+Choose a topic to open its guide.
 
 | Topic | Covers | How to open |
 | --- | --- | --- |
-| `incidents` | Incidents, errors, slowdowns and traces | `ekg://guides/incidents` · `ekg skill incidents` · [references/incidents.md](references/incidents.md) · [web](https://ekg-blood.vercel.app/guides/incidents.md) |
-| `monitoring` | Alerts, SLOs, monitors, heartbeats and status pages | `ekg://guides/monitoring` · `ekg skill monitoring` · [references/monitoring.md](references/monitoring.md) · [web](https://ekg-blood.vercel.app/guides/monitoring.md) |
-| `website` | Websites, identity, retention, replay and Search Console | `ekg://guides/website` · `ekg skill website` · [references/website.md](references/website.md) · [web](https://ekg-blood.vercel.app/guides/website.md) |
-| `accounts` | Social accounts, OAuth, provider limits and Google disconnect | `ekg://guides/accounts` · `ekg skill accounts` · [references/accounts.md](references/accounts.md) · [web](https://ekg-blood.vercel.app/guides/accounts.md) |
-| `publishing` | Drafts, launches, scheduling, calendars and Upload-Post migration | `ekg://guides/publishing` · `ekg skill publishing` · [references/publishing.md](references/publishing.md) · [web](https://ekg-blood.vercel.app/guides/publishing.md) |
-| `inbox` | Public comments, keyword rules, reply drafts and private messages | `ekg://guides/inbox` · `ekg skill inbox` · [references/inbox.md](references/inbox.md) · [web](https://ekg-blood.vercel.app/guides/inbox.md) |
-| `outcomes` | Launch outcomes, attribution and before/after comparisons | `ekg://guides/outcomes` · `ekg skill outcomes` · [references/outcomes.md](references/outcomes.md) · [web](https://ekg-blood.vercel.app/guides/outcomes.md) |
-| `ai-costs` | AI/MCP usage and approved project spending | `ekg://guides/ai-costs` · `ekg skill ai-costs` · [references/ai-costs.md](references/ai-costs.md) · [web](https://ekg-blood.vercel.app/guides/ai-costs.md) |
+| [`incidents`](references/incidents.md) | Incidents, errors, slowdowns and traces | `ekg://guides/incidents` · `ekg skill incidents` |
+| [`monitoring`](references/monitoring.md) | Alerts, SLOs, monitors, heartbeats and status pages | `ekg://guides/monitoring` · `ekg skill monitoring` |
+| [`website`](references/website.md) | Websites, identity, retention, replay and Search Console | `ekg://guides/website` · `ekg skill website` |
+| [`accounts`](references/accounts.md) | Social accounts, OAuth, provider limits and Google disconnect | `ekg://guides/accounts` · `ekg skill accounts` |
+| [`publishing`](references/publishing.md) | Drafts, launches, scheduling, calendars and Upload-Post migration | `ekg://guides/publishing` · `ekg skill publishing` |
+| [`inbox`](references/inbox.md) | Public comments, keyword rules, reply drafts and private messages | `ekg://guides/inbox` · `ekg skill inbox` |
+| [`outcomes`](references/outcomes.md) | Launch outcomes, attribution and before/after comparisons | `ekg://guides/outcomes` · `ekg skill outcomes` |
+| [`ai-costs`](references/ai-costs.md) | AI/MCP usage and approved project spending | `ekg://guides/ai-costs` · `ekg skill ai-costs` |
 
 Run `ekg skill --list` to list topics from any local or remote collector. Also see `ekg://profiles`, `ekg://guides`, `ekg://integrations`, `ekg://dashboards`, the [MCP reference](https://ekg-blood.vercel.app/mcp) and [workflow guides](https://github.com/britg/ekg#find-a-workflow).
