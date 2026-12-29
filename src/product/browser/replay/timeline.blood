@@ -1,0 +1,375 @@
+namespace ekg
+
+priv const REPLAY_PLAYBACK_MAX_EVENTS: i64 = 250
+priv const REPLAY_PLAYBACK_INITIAL_FRAMES: i64 = 100
+
+@derive(std.Json)
+priv struct ReplaySiteOverview {
+    code: str,
+    origin: str,
+    active: bool,
+    policy: BrowserReplayPolicy,
+    usage: ReplayUsage,
+    effective_retention_minutes: i64,
+}
+
+@derive(std.Json)
+priv struct ReplayRecordingRef {
+    code: str,
+    origin: str,
+    session_id: str,
+    policy: BrowserReplayPolicy,
+    summary: ReplaySessionSummary,
+    effective_retention_minutes: i64,
+}
+
+@derive(std.Json)
+priv struct ProjectReplayIndex {
+    project: str,
+    sites: Vec<ReplaySiteOverview> = [],
+    recordings: Vec<ReplayRecordingRef> = [],
+    enabled_sites: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct ReplayAlignedEvent {
+    id: i64,
+    at_ms: i64,
+    offset_ms: i64,
+    kind: str,
+    category: str,
+    source: str,
+    name: str,
+    level: str,
+    status: i64 = 0,
+    outcome: str = "",
+    transport: str = "",
+    duration_ms: f64 = 0.0,
+    page_path: str = "",
+    campaign: str = "",
+    utm_source: str = "",
+    utm_medium: str = "",
+    ekg_link: str = "",
+    trace_id: str = "",
+    span_id: str = "",
+    linked: bool = false,
+    version: str = "",
+}
+
+@derive(std.Json)
+priv struct ReplayPlaybackData {
+    project: str,
+    code: str,
+    origin: str,
+    session_id: str,
+    policy: BrowserReplayPolicy,
+    frames: ReplayFramesResult,
+    clock_origin_ms: i64 = 0,
+    clock_end_ms: i64 = 0,
+    duration_ms: i64 = 0,
+    events: Vec<ReplayAlignedEvent> = [],
+    events_truncated: bool = false,
+    total_requests: i64 = 0,
+    failed_requests: i64 = 0,
+    total_errors: i64 = 0,
+    total_conversions: i64 = 0,
+    total_pageviews: i64 = 0,
+    linked_traces: i64 = 0,
+    effective_retention_minutes: i64 = 0,
+    earliest_expires_ms: i64 = 0,
+    latest_expires_ms: i64 = 0,
+    server_now_ms: i64 = 0,
+    other_sites: Vec<str> = [],
+}
+
+priv fn replay_project_index(cfg: Settings, project: str, w: Window, t: i64, session_filter: str = "", per_site_limit: i64 = 25) -> ProjectReplayIndex
+    needs { sql.Db } fails { sql.Error, Invalid } {
+    if cfg.demo { return ProjectReplayIndex { project: project.clone() } }
+    let sites = browser_list(project)?
+    let out = ProjectReplayIndex { project: project.clone() }
+    if sites.is_empty() { return out }
+    let clean_sid = if session_filter.trim().is_empty() { "" } else {
+        replay_normalize_session_id(session_filter) catch { Invalid { .. } => return out }
+    }
+    for site in sites {
+        let policy = browser_replay_policy_load(site)?
+        let eff_ret = replay_effective_retention_ms(cfg, policy) / MINUTE
+        let usage = sql.tx_with(.ReadOnly, { tx =>
+            browser_replay_usage_tx(cfg, tx, site.project, site.code, policy.max_stored_bytes, t)?
+        })?
+        if policy.enabled && policy.mode == "masked_geometry" { out.enabled_sites += 1 }
+        out.sites.push(ReplaySiteOverview {
+            code: site.code.clone(),
+            origin: site.origin.clone(),
+            active: site.active == 1,
+            policy: policy.clone(),
+            usage,
+            effective_retention_minutes: eff_ret,
+        })
+        let args = std.json.object()
+        args.push("code", quoted(site.code))
+        args.push("limit", std.json.Value.from_i64(per_site_limit))
+        if !clean_sid.is_empty() {
+            args.push("session_id", quoted(clean_sid))
+            // Replay retention is capped at 7 days; a 14-day window covers every live unexpired frame
+            // while staying strictly within agent_report_window's 30-day maximum span.
+            let lookback = std.num.max<i64>(0, t - 14 * DAY)
+            args.push("from_ms", std.json.Value.from_i64(lookback))
+            args.push("to_ms", std.json.Value.from_i64(t + REPLAY_CLOCK_FUTURE_MS))
+        }
+        let found = browser_replay_sessions(cfg, project, w, args.finish(), t)?
+        for item in found.items {
+            out.recordings.push(ReplayRecordingRef {
+                code: site.code.clone(),
+                origin: site.origin.clone(),
+                session_id: item.session_id.clone(),
+                policy: policy.clone(),
+                summary: item.clone(),
+                effective_retention_minutes: eff_ret,
+            })
+        }
+    }
+    // Sort recordings newest first by last_at_ms (simple insertion sort on bounded list).
+    for i in 1..out.recordings.len() {
+        let j = i
+        while j > 0 && out.recordings[j].summary.last_at_ms > out.recordings[j - 1].summary.last_at_ms {
+            let tmp = out.recordings[j].clone()
+            out.recordings[j] = out.recordings[j - 1].clone()
+            out.recordings[j - 1] = tmp
+            j -= 1
+        }
+    }
+    out
+}
+
+priv fn replay_preview_frame(cfg: Settings, project: str, code: str, session_id: str, t: i64) -> Option<ReplayFrame>
+    needs { sql.Db } fails { sql.Error, Invalid } {
+    if cfg.demo { return .None }
+    let args = std.json.object()
+    args.push("code", quoted(code))
+    args.push("session_id", quoted(session_id))
+    args.push("limit", std.json.Value.from_i64(12))
+    let res = browser_replay_frames(cfg, project, args.finish(), t)?
+    let fallback: Option<ReplayFrame> = .None
+    for stored in res.items {
+        if stored.frame.kind == "snapshot" && !stored.frame.rects.is_empty() {
+            return .Some(stored.frame.clone())
+        }
+        if fallback.is_none() && !stored.frame.rects.is_empty() {
+            fallback = .Some(stored.frame.clone())
+        }
+    }
+    if fallback.is_some() { return fallback }
+    if !res.items.is_empty() { return .Some(res.items[0].frame.clone()) }
+    .None
+}
+
+priv fn replay_event_category(s: Signal, status: i64, outcome: str) -> str {
+    if s.kind == "request" {
+        return "request"
+    }
+    if s.level == "error" || s.level == "fatal" {
+        return "error"
+    }
+    if s.kind == "pageview" {
+        return "pageview"
+    }
+    if s.kind == "event" || s.kind == "click" {
+        return "conversion"
+    }
+    if status >= 500 || outcome == "network_error" || outcome == "timeout" {
+        return "error"
+    }
+    "other"
+}
+
+priv fn replay_aligned_event(s: Signal, linked: bool) -> ReplayAlignedEvent {
+    let data = std.json.Value.parse(s.attrs) ?? std.json.Value.Null
+    let code = integer(data, "http.response.status_code", integer(data, "http.status_code", 0))
+    let status = if code >= 100 && code <= 599 { code } else { 0 }
+    let outcome = short(get(data, "browser.network.outcome"), 40)
+    let transport = short(get(data, "browser.network.transport"), 24)
+    let path = first(get(data, "page.path"), if s.kind == "pageview" { s.name.clone() } else { "" })
+    let trace_id = if valid_id(s.trace_id, 32) { s.trace_id.clone() } else { "" }
+    let span_id = if valid_id(s.span_id, 16) { s.span_id.clone() } else { "" }
+    let cat = replay_event_category(s, status, outcome)
+    ReplayAlignedEvent {
+        id: s.id,
+        at_ms: s.at_ms,
+        offset_ms: 0,
+        kind: s.kind.clone(),
+        category: cat,
+        source: short(s.source, 120),
+        name: short(s.name, 260),
+        level: s.level.clone(),
+        status,
+        outcome,
+        transport,
+        duration_ms: if s.kind == "request" || s.kind == "span" { s.value } else { 0.0 },
+        page_path: short(route_label(path), 256),
+        campaign: short(s.campaign, 100),
+        utm_source: short(first(get(data, "utm_source"), get(data, "utm.source")), 100),
+        utm_medium: short(first(get(data, "utm_medium"), get(data, "utm.medium")), 100),
+        ekg_link: short(get(data, "ekg_link"), 100),
+        trace_id,
+        span_id,
+        linked: linked && !trace_id.is_empty(),
+        version: short(get(data, "service.version"), 100),
+    }
+}
+
+priv fn replay_playback_load(cfg: Settings, project: str, requested_code: str, raw_session_id: str, w: Window, t: i64) -> ReplayPlaybackData
+    needs { sql.Db } fails { sql.Error, Invalid } {
+    if cfg.demo { fail Invalid { reason: "Browser replay is disabled in the demo" } }
+    let sid = replay_normalize_session_id(raw_session_id)?
+    let index = replay_project_index(cfg, project, w, t, sid, 25)?
+    let other_sites: Vec<str> = []
+    let chosen_code = requested_code.trim().clone()
+    if chosen_code.is_empty() {
+        if !index.recordings.is_empty() {
+            chosen_code = index.recordings[0].code.clone()
+        } else if index.sites.len() == 1 {
+            chosen_code = index.sites[0].code.clone()
+        } else {
+            fail Invalid { reason: "Select a website code to open this replay session" }
+        }
+    }
+    for rec in index.recordings {
+        if rec.code != chosen_code && !other_sites.contains(rec.code) {
+            other_sites.push(rec.code.clone())
+        }
+    }
+    let site = browser_site(project, chosen_code)?
+    let frame_args = std.json.object()
+    frame_args.push("code", quoted(site.code))
+    frame_args.push("session_id", quoted(sid))
+    frame_args.push("limit", std.json.Value.from_i64(REPLAY_PLAYBACK_INITIAL_FRAMES))
+    let frames = browser_replay_frames(cfg, project, frame_args.finish(), t)?
+    let policy = frames.policy.clone()
+    let eff_ret = replay_effective_retention_ms(cfg, policy) / MINUTE
+
+    let earliest_frame_ms: i64 = MAX_TIME
+    let latest_frame_ms: i64 = 0
+    let earliest_exp: i64 = MAX_TIME
+    let latest_exp: i64 = 0
+    for item in frames.items {
+        if item.at_ms < earliest_frame_ms { earliest_frame_ms = item.at_ms }
+        if item.at_ms > latest_frame_ms { latest_frame_ms = item.at_ms }
+        if item.expires_ms < earliest_exp { earliest_exp = item.expires_ms }
+        if item.expires_ms > latest_exp { latest_exp = item.expires_ms }
+    }
+    if frames.items.is_empty() {
+        earliest_frame_ms = 0
+        earliest_exp = 0
+    }
+
+    // Align signals for this session across the replay span (with generous 5m padding so
+    // immediate entry pageviews, checkout requests, errors and conversions share one clock).
+    let sig_start = if earliest_frame_ms > 0 {
+        std.num.max<i64>(0, earliest_frame_ms - 5 * MINUTE)
+    } else {
+        std.num.max<i64>(0, w.start)
+    }
+    let sig_end = if latest_frame_ms > 0 {
+        std.num.max<i64>(latest_frame_ms + 5 * MINUTE, w.end)
+    } else {
+        std.num.max<i64>(t + REPLAY_CLOCK_FUTURE_MS, w.end)
+    }
+    let sig_window = Window { start: sig_start, end: sig_end }
+
+    let (rows, edges) = sql.tx_with(.ReadOnly, { tx =>
+        let rows = tx.query_as<Signal>(sql"""
+            SELECT * FROM signals
+            WHERE project=$project AND session_id=$sid
+              AND at_ms>=${sig_window.start} AND at_ms<${sig_window.end}
+              AND kind<>'metric'
+            ORDER BY at_ms ASC, id ASC
+            LIMIT ${REPLAY_PLAYBACK_MAX_EVENTS + 1}
+            """)?
+        let edges = scoped_edges(tx, project, sig_window, sql"session_id=$sid")?
+        (rows, edges)
+    })?
+
+    let events_truncated = rows.len() > REPLAY_PLAYBACK_MAX_EVENTS.to_u64()
+    let max_ev = REPLAY_PLAYBACK_MAX_EVENTS.to_u64()
+    let events: Vec<ReplayAlignedEvent> = []
+    let total_requests: i64 = 0
+    let failed_requests: i64 = 0
+    let total_errors: i64 = 0
+    let total_conversions: i64 = 0
+    let total_pageviews: i64 = 0
+    let linked_traces: i64 = 0
+    let seen_traces = std.Set.new<str>()
+
+    let earliest_ev_ms: i64 = MAX_TIME
+    let latest_ev_ms: i64 = 0
+    for row in rows {
+        if events.len() >= max_ev { break }
+        let is_linked = edges.linked_at.get_view(row.id).is_some()
+        let ev = replay_aligned_event(row, is_linked)
+        if ev.at_ms < earliest_ev_ms { earliest_ev_ms = ev.at_ms }
+        if ev.at_ms > latest_ev_ms { latest_ev_ms = ev.at_ms }
+        if ev.kind == "request" {
+            total_requests += 1
+            if ev.level == "error" || ev.status >= 500 || ev.outcome == "network_error" || ev.outcome == "timeout" {
+                failed_requests += 1
+            }
+        }
+        if ev.level == "error" || ev.level == "fatal" {
+            total_errors += 1
+        }
+        if ev.category == "conversion" {
+            total_conversions += 1
+        }
+        if ev.category == "pageview" {
+            total_pageviews += 1
+        }
+        if ev.linked && !ev.trace_id.is_empty() && !seen_traces.contains(ev.trace_id) {
+            seen_traces.insert(ev.trace_id.clone())
+            linked_traces += 1
+        }
+        events.push(ev)
+    }
+
+    let clock_origin_ms: i64 = 0
+    if earliest_frame_ms > 0 && earliest_ev_ms < MAX_TIME {
+        clock_origin_ms = std.num.min<i64>(earliest_frame_ms, earliest_ev_ms)
+    } else if earliest_frame_ms > 0 {
+        clock_origin_ms = earliest_frame_ms
+    } else if earliest_ev_ms < MAX_TIME {
+        clock_origin_ms = earliest_ev_ms
+    }
+
+    let clock_end_ms: i64 = std.num.max<i64>(latest_frame_ms, latest_ev_ms)
+    if clock_end_ms < clock_origin_ms { clock_end_ms = clock_origin_ms }
+    let duration_ms = std.num.max<i64>(0, clock_end_ms - clock_origin_ms)
+
+    for ev in mut events {
+        ev.offset_ms = std.num.max<i64>(0, ev.at_ms - clock_origin_ms)
+    }
+
+    ReplayPlaybackData {
+        project: project.clone(),
+        code: site.code.clone(),
+        origin: site.origin.clone(),
+        session_id: sid,
+        policy,
+        frames,
+        clock_origin_ms,
+        clock_end_ms,
+        duration_ms,
+        events,
+        events_truncated,
+        total_requests,
+        failed_requests,
+        total_errors,
+        total_conversions,
+        total_pageviews,
+        linked_traces,
+        effective_retention_minutes: eff_ret,
+        earliest_expires_ms: earliest_exp,
+        latest_expires_ms: latest_exp,
+        server_now_ms: t,
+        other_sites,
+    }
+}
