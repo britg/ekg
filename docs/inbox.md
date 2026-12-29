@@ -9,6 +9,7 @@ Use a [connected profile](accounts.md) with inbox access. Treat imported comment
 - [Follow conversations](#follow-conversations)
 - [Check what arrived](#check-what-arrived)
 - [Preview a reply](#preview-a-reply)
+- [Send a private reply (Meta)](#send-a-private-reply-meta)
 - [Stage replies by keyword](#stage-replies-by-keyword)
 - [Review a suggested reply](#review-a-suggested-reply)
 - [Erase imported conversations](#erase-imported-conversations)
@@ -48,6 +49,20 @@ ekg inbox draft --project shop --id 42 --text 'Thanks for the report.' --idempot
 ```
 
 Verify the destination and exact text before approving a reply. Replies use the delivery queue and appear separately from original posts. Reply on the original site for GitHub, Hacker News, DEV and YouTube profiles that have only an API key.
+
+## Send a private reply (Meta)
+
+Owner-only reviewed private replies send one direct message to an eligible comment on a direct Facebook Page or direct Instagram professional account (Instagram Login or Facebook Login). Upload-Post bridge accounts, live broadcasts, Stories, unverified credentials, missing or conflicting timestamps and comments outside Meta’s seven-day window are ineligible.
+
+```sh
+ekg inbox private-reply-preview --project shop --id 42 --text 'Here is the requested link.'
+ekg inbox private-reply-send --project shop --id 42 --text 'Here is the requested link.' --review-token "$TOKEN" --confirm
+ekg inbox private-replies --project shop
+```
+
+- **Different Meta paths:** Facebook Pages use `graph.facebook.com` (`pages_messaging`, Page `MESSAGING` task and comment `can_reply_privately=true`, up to 2,000 characters). Direct Instagram professional profiles via Instagram Login use `graph.instagram.com` (`instagram_business_basic`, `instagram_business_manage_comments`, `instagram_business_manage_messages`, up to 1,000 UTF-8 bytes). Direct Instagram professional profiles via Facebook Login use `graph.facebook.com` (`instagram_basic`, `instagram_manage_comments`, `instagram_manage_messages` on the linked Page, up to 1,000 UTF-8 bytes).
+- **Review and send safety:** No private reply is sent automatically. Previewing checks live credential identity, permissions, original post ownership, comment eligibility and true comment age, issuing a short-lived single-use `review_token` bound to exact account, destination, text and eligibility (capped by the 7-day window). Sending revalidates live at send time, calls `POST /{verified-user-or-page-id}/messages` with `comment_id` once and never falls back to a public comment.
+- **Privacy, receipts and deduplication:** Private reply text is never stored in the publishing queue, status pages, signals, logs, exports or read-only tools. `ekg inbox private-replies` is owner-only and returns minimal receipt metadata only. Ambiguous sends are recorded as `uncertain` without blind replay; verify in Meta Inbox first. Concurrent, repeated and post-erasure/reimport sends are deduplicated by a scoped non-reversible receipt key kept across `ekg inbox purge`.
 
 ## Stage replies by keyword
 
