@@ -1,0 +1,754 @@
+namespace ekg
+
+// Direct Meta Graph API verification and private reply delivery for:
+// 1. Facebook Page:
+//    Host: https://graph.facebook.com/<ver> (or host-configured loopback)
+//    OAuth grant permissions: pages_read_engagement, pages_read_user_content, pages_messaging
+//                             (plus pages_show_list during Facebook Login)
+//    Comment eligibility: can_reply_privately == true, non-live (checked via Post
+//                         attachments/Video.live_status and Comment.live_broadcast_timestamp), <= 7 days
+//    Send: POST /<verified-page-id>/messages with {"recipient":{"comment_id":...},"message":{"text":...}}
+// 2. Direct Instagram Professional via Instagram Login:
+//    Host: https://graph.instagram.com/<ver> (or host-configured loopback)
+//    OAuth grant permissions: instagram_business_basic, instagram_business_manage_comments,
+//                             instagram_business_manage_messages
+//    Account: professional (BUSINESS / MEDIA_CREATOR / CREATOR), explicit FEED/REELS/AD media, <= 7 days
+//    Send: POST /<verified-ig-user-id>/messages with {"recipient":{"comment_id":...},"message":{"text":...}}
+// 3. Direct Instagram Professional via Facebook Login:
+//    Host: https://graph.facebook.com/<ver> (or host-configured loopback)
+//    OAuth grant permissions: instagram_basic, instagram_manage_comments, instagram_manage_messages,
+//                             pages_read_engagement (plus pages_show_list during Facebook Login)
+//    Account: linked Facebook Page with instagram_business_account.id == actor, explicit FEED/REELS/AD media, <= 7 days
+//    Send: POST /<verified-ig-user-id>/messages with {"recipient":{"comment_id":...},"message":{"text":...}}
+//
+// Private reply permissions are verified at OAuth grant time and persisted in the
+// OAuth grant across renewals (cleared on credential replacement). Unproven manual
+// tokens remain ineligible. Never calls GET /me/permissions on Page or Instagram
+// tokens, and never falls back to public comment replies.
+
+priv struct MetaPrivateReplyCheck {
+    ok: bool = false,
+    verified_owner_id: str = "",
+    verified_target_id: str = "",
+    verified_handle: str = "",
+    verified_permissions: Vec<str> = [],
+    comment_created_ms: i64 = 0,
+    window_expires_ms: i64 = 0,
+    blockers: Vec<str> = [],
+    warnings: Vec<str> = [],
+}
+
+priv struct MetaPrivateReplyPostOutcome {
+    state: str,
+    message_id: str = "",
+    http_status: i64 = 0,
+    note: str = "",
+    unauthorized: bool = false,
+}
+
+priv fn meta_private_reply_path(a: Account) -> str {
+    if a.network == "facebook" && a.channel.is_empty() { return "facebook_page" }
+    if a.network == "instagram" && a.channel.is_empty() { return "instagram_login" }
+    if a.network == "instagram" && a.channel == "facebook" { return "instagram_facebook_login" }
+    ""
+}
+
+priv fn meta_private_reply_required_permissions(path: str) -> Vec<str> {
+    match path {
+        "facebook_page" => [
+            "pages_read_engagement",
+            "pages_read_user_content",
+            "pages_messaging",
+        ]
+        "instagram_login" => [
+            "instagram_business_basic",
+            "instagram_business_manage_comments",
+            "instagram_business_manage_messages",
+        ]
+        "instagram_facebook_login" => [
+            "instagram_basic",
+            "instagram_manage_comments",
+            "instagram_manage_messages",
+            "pages_read_engagement",
+        ]
+        _ => []
+    }
+}
+
+priv fn meta_private_reply_grant_scopes_valid(path: str, scopes: Vec<str>) -> bool {
+    let required = meta_private_reply_required_permissions(path)
+    if required.is_empty() { return false }
+    let granted = std.Set.new<str>()
+    for raw in scopes {
+        let perm = lower(raw.trim())
+        if !perm.is_empty() && no_lines(perm) && !perm.contains(" ") {
+            granted.insert(perm)
+        }
+    }
+    for req in required {
+        if !granted.contains(req) { return false }
+    }
+    true
+}
+
+priv fn meta_private_reply_grant_proven(a: Account, path: str) -> bool {
+    if path.is_empty() || !a.managed || a.grant_identity.is_empty() { return false }
+    if !social_comment_pos_digits(a.actor, 64) { return false }
+    if a.subject_id.is_empty() || a.subject_id != a.actor { return false }
+    if !a.private_replies { return false }
+    if path == "facebook_page" && !a.page_comments { return false }
+    meta_private_reply_grant_scopes_valid(path, a.private_reply_scopes)
+}
+
+priv fn meta_private_reply_account_ready(a: Account) -> bool {
+    let path = meta_private_reply_path(a)
+    if path.is_empty() || a.expired || a.secret.is_empty() { return false }
+    meta_private_reply_grant_proven(a, path)
+}
+
+priv fn meta_private_reply_host(a: Account) -> str {
+    let root = graph_root(a)
+    let parts = root.split("/")
+    if parts.len() >= 3 { "${parts[0]}//${parts[2]}" } else { root }
+}
+
+priv fn meta_private_reply_status(res: Reply) -> i64 {
+    if res.status <= 0 || res.status >= 500 || res.status == 408 { return res.status }
+    facebook_oauth_classify_status(res)
+}
+
+priv fn meta_fb_comment_id_ok(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 128 || !no_lines(raw) || raw != raw.trim() || raw.contains(" ") {
+        return false
+    }
+    let parts = raw.split("_")
+    if parts.is_empty() || parts.len() > 3 { return false }
+    for part in parts {
+        if !social_comment_pos_digits(part, 64) { return false }
+    }
+    true
+}
+
+priv fn meta_ig_comment_id_ok(raw: str) -> bool {
+    social_comment_pos_digits(raw, 64)
+}
+
+priv fn meta_fb_object_matches(post_id: str, candidate: str, page_id: str) -> bool {
+    if candidate.is_empty() || post_id.is_empty() { return false }
+    if candidate == post_id { return true }
+    if !page_id.is_empty() {
+        if "${page_id}_$candidate" == post_id || "${page_id}_$post_id" == candidate { return true }
+    }
+    let post_parts = post_id.split("_")
+    if post_parts.len() == 2 && post_parts[0] == page_id && post_parts[1] == candidate {
+        return true
+    }
+    false
+}
+
+priv fn meta_private_reply_push_blocker(mut out: MetaPrivateReplyCheck, code: str, warning: str) {
+    if !out.blockers.contains(code) { out.blockers.push(code.clone()) }
+    if !warning.is_empty() && !out.warnings.contains(warning) { out.warnings.push(warning.clone()) }
+}
+
+priv fn meta_private_reply_get(
+    cfg: Settings,
+    project: str,
+    a: Account,
+    path: str,
+    t: i64,
+) -> Reply needs { sql.Db, std.sys.Fs, Transport } fails { sql.Error } {
+    read_authorized(cfg, project, a, t) { authorized =>
+        let res = Transport.send(Outgoing {
+            address: "${graph_root(authorized)}/$path",
+            headers: ["Authorization: Bearer ${authorized.secret}", "Accept: application/json"],
+            timeout_ms: 10000,
+        })
+        res.status = meta_private_reply_status(res)
+        res
+    }?
+}
+
+priv fn meta_private_reply_inspect_fb_attachment(
+    att: std.json.Value,
+    mut video_ids: Vec<str>,
+    mut target_ids: Vec<str>,
+    mut has_live: bool,
+    mut has_unverified_video: bool,
+) {
+    if !att.is_object() {
+        has_unverified_video = true
+        return
+    }
+    let att_type = lower(get(att, "type").trim())
+    let media_type = lower(get(att, "media_type").trim())
+    let att_url = lower(get(att, "url").split("?")[0])
+    if att_type.contains("live") || media_type.contains("live") || att_url.contains("/live/") {
+        has_live = true
+    }
+    let tid = facebook_oauth_extract_id(field(att, "target"))
+    if !tid.is_empty() && !target_ids.contains(tid) {
+        target_ids.push(tid.clone())
+    }
+    if media_type == "video" || att_type.contains("video") {
+        if social_comment_pos_digits(tid, 64) {
+            if !video_ids.contains(tid) { video_ids.push(tid.clone()) }
+        } else {
+            has_unverified_video = true
+        }
+    }
+    let children = field(att, "subattachments")
+    let subs = field(children, "data")
+    if !get(field(children, "paging"), "next").is_empty()
+        || (!children.is_null() && !subs.is_array())
+        || ((att_type == "album" || att_type == "multiple") && items(subs).is_empty()) {
+        has_unverified_video = true
+    }
+    if subs.is_array() {
+        for sub in items(subs) {
+            meta_private_reply_inspect_fb_attachment(sub, mut video_ids, mut target_ids, mut has_live, mut has_unverified_video)
+        }
+    }
+}
+
+priv fn meta_private_reply_verify_fb_video_node(
+    cfg: Settings,
+    project: str,
+    a: Account,
+    video_id: str,
+    t: i64,
+    mut out: MetaPrivateReplyCheck,
+) -> bool needs { sql.Db, std.sys.Fs, Transport } fails { sql.Error } {
+    let v_res = meta_private_reply_get(cfg, project, a, "${url(video_id)}?fields=id,live_status", t)?
+    if !accepted(v_res) || facebook_oauth_parse_error(v_res).is_some() {
+        let code = if v_res.status == 401 { "credential_unauthorized" } else if v_res.status == 403 { "missing_permissions" } else if v_res.status == 429 { "provider_rate_limited" } else { "provider_unavailable" }
+        meta_private_reply_push_blocker(mut out, code, "Could not verify live_status on Facebook Video node $video_id (HTTP ${v_res.status}).")
+        return false
+    }
+    let video = response_data(v_res)
+    let returned_id = facebook_oauth_extract_id(video)
+    if returned_id != video_id {
+        meta_private_reply_push_blocker(mut out, "post_owner_mismatch", "Facebook returned a different Video ID while checking live broadcast status.")
+        return false
+    }
+    let live_status = lower(get(video, "live_status").trim())
+    if !live_status.is_empty() {
+        meta_private_reply_push_blocker(mut out, "live_broadcast_unsupported", "Comments on Facebook Live broadcasts (live_status=$live_status) are ineligible for reviewed private replies.")
+        return false
+    }
+    true
+}
+
+priv fn meta_private_reply_check_timestamp(
+    live_created_ms: i64,
+    stored_created_ms: i64,
+    t: i64,
+    mut out: MetaPrivateReplyCheck,
+) -> bool {
+    if stored_created_ms <= 0 {
+        meta_private_reply_push_blocker(mut out, "missing_or_unreliable_timestamp", "Imported comment is missing a reliable creation timestamp.")
+        return false
+    }
+    if stored_created_ms > t + PRIVATE_REPLY_MAX_CLOCK_SKEW_MS {
+        meta_private_reply_push_blocker(mut out, "missing_or_unreliable_timestamp", "Imported comment timestamp is in the future and cannot be verified.")
+        return false
+    }
+    if live_created_ms <= 0 {
+        meta_private_reply_push_blocker(mut out, "missing_or_unreliable_timestamp", "Meta did not return a valid creation timestamp for this comment.")
+        return false
+    }
+    if live_created_ms > t + PRIVATE_REPLY_MAX_CLOCK_SKEW_MS {
+        meta_private_reply_push_blocker(mut out, "missing_or_unreliable_timestamp", "Meta returned a future timestamp for this comment.")
+        return false
+    }
+    let drift = if live_created_ms >= stored_created_ms {
+        live_created_ms - stored_created_ms
+    } else {
+        stored_created_ms - live_created_ms
+    }
+    if drift > PRIVATE_REPLY_MAX_CLOCK_SKEW_MS {
+        meta_private_reply_push_blocker(mut out, "missing_or_unreliable_timestamp", "Live comment timestamp disagrees with the imported inbox record.")
+        return false
+    }
+    let effective = std.num.min<i64>(live_created_ms, stored_created_ms)
+    let deadline = effective + PRIVATE_REPLY_WINDOW_MS
+    out.comment_created_ms = effective
+    out.window_expires_ms = deadline
+    if t >= deadline {
+        meta_private_reply_push_blocker(mut out, "comment_expired_window", "Comment is outside Meta's 7-day private reply window.")
+        return false
+    }
+    true
+}
+
+priv fn meta_private_reply_verify_facebook_page(
+    cfg: Settings,
+    project: str,
+    a: Account,
+    post_id: str,
+    comment_id: str,
+    stored_created_ms: i64,
+    t: i64,
+    mut out: MetaPrivateReplyCheck,
+) needs { sql.Db, std.sys.Fs, Transport } fails { sql.Error } {
+    if !meta_fb_comment_id_ok(comment_id) {
+        meta_private_reply_push_blocker(mut out, "invalid_comment_id", "Facebook private replies require a valid Facebook comment ID.")
+        return
+    }
+    if !meta_private_reply_grant_proven(a, "facebook_page") {
+        meta_private_reply_push_blocker(mut out, "missing_oauth_consent", "Facebook Page private replies require a verified Facebook Login OAuth grant with pages_read_engagement, pages_read_user_content and pages_messaging.")
+        return
+    }
+    // 1. Verify Page Access Token identity via /me.
+    let me_res = meta_private_reply_get(cfg, project, a, "me?fields=id,name", t)?
+    if !accepted(me_res) || facebook_oauth_parse_error(me_res).is_some() {
+        let code = if me_res.status == 401 { "credential_unauthorized" } else if me_res.status == 429 { "provider_rate_limited" } else { "credential_unverified" }
+        meta_private_reply_push_blocker(mut out, code, "Could not verify Facebook Page token identity against /me (HTTP ${me_res.status}).")
+        return
+    }
+    let me = response_data(me_res)
+    let page_id = facebook_oauth_extract_id(me)
+    if !facebook_oauth_page_id(page_id) || page_id != a.actor || page_id != a.subject_id {
+        meta_private_reply_push_blocker(mut out, "credential_identity_mismatch", "The access token does not belong to the configured Facebook Page (${a.actor}).")
+        return
+    }
+    let page_name = (field(me, "name").as_str() ?? "").replace("\u{0}", "").trim()
+    out.verified_owner_id = page_id.clone()
+    out.verified_target_id = page_id.clone()
+    out.verified_handle = first(page_name, page_id)
+    out.verified_permissions = meta_private_reply_required_permissions("facebook_page")
+
+    // Only compound IDs identify a Post unambiguously. A Page upload can instead
+    // return a Video or Photo ID, where Post-only fields make the query invalid.
+    let post_parts = post_id.split("_")
+    if post_parts.len() == 2 && post_parts[0] != page_id {
+        meta_private_reply_push_blocker(mut out, "post_owner_mismatch", "The original post does not belong to this verified Facebook Page.")
+        return
+    }
+    let node_type = "post"
+    if post_parts.len() == 1 {
+        let info = meta_private_reply_get(cfg, project, a, "${url(post_id)}?fields=id&metadata=1", t)?
+        let data = response_data(info)
+        if !accepted(info) || facebook_oauth_parse_error(info).is_some() || facebook_oauth_extract_id(data) != post_id {
+            meta_private_reply_push_blocker(mut out, "post_unavailable", "Facebook could not verify the original Page object.")
+            return
+        }
+        node_type = lower(get(field(data, "metadata"), "type").trim())
+    }
+    let selection = match node_type {
+        "post" => "id,from,status_type,is_expired,attachments%7Btype,media_type,target%7Bid%7D,url,subattachments%7Btype,media_type,target%7Bid%7D,url%7D%7D"
+        "video" => "id,from,live_status"
+        "photo" => "id,from"
+        _ => {
+            meta_private_reply_push_blocker(mut out, "unsupported_post_type", "The Page object must be a verified Post, Photo or Video.")
+            return
+        }
+    }
+    let post_res = meta_private_reply_get(cfg, project, a, "${url(post_id)}?fields=$selection", t)?
+    if !accepted(post_res) || facebook_oauth_parse_error(post_res).is_some() {
+        let code = if post_res.status == 401 { "credential_unauthorized" } else if post_res.status == 403 { "missing_permissions" } else if post_res.status == 404 { "post_unavailable" } else { "provider_unavailable" }
+        meta_private_reply_push_blocker(mut out, code, "Could not verify the original Facebook Page post (HTTP ${post_res.status}).")
+        return
+    }
+    let post = response_data(post_res)
+    let returned_post_id = facebook_oauth_extract_id(post)
+    if !meta_fb_object_matches(post_id, returned_post_id, page_id) {
+        meta_private_reply_push_blocker(mut out, "post_owner_mismatch", "Facebook returned a different post ID while verifying post ownership.")
+        return
+    }
+    let post_owner_id = facebook_oauth_extract_id(field(post, "from"))
+    if !facebook_oauth_page_id(post_owner_id) || post_owner_id != page_id {
+        meta_private_reply_push_blocker(mut out, "post_owner_mismatch", "Refused: the original Facebook post is not owned by this verified Page.")
+        return
+    }
+    let status_type = lower(get(post, "status_type").trim())
+    if status_type.contains("live") || !get(post, "live_status").trim().is_empty() {
+        meta_private_reply_push_blocker(mut out, "live_broadcast_unsupported", "Comments on live broadcasts are ineligible for reviewed private replies.")
+        return
+    }
+    if field(post, "is_expired").as_bool() is .Some(true) {
+        meta_private_reply_push_blocker(mut out, "unsupported_post_type", "Expired Facebook posts are ineligible for private replies.")
+        return
+    }
+    let video_ids: Vec<str> = []
+    let attachment_target_ids: Vec<str> = []
+    let has_live_attachment = false
+    let attachments = field(post, "attachments")
+    let att_data = field(attachments, "data")
+    let has_unverified_video = !get(field(attachments, "paging"), "next").is_empty()
+        || (!attachments.is_null() && !att_data.is_array())
+    if att_data.is_array() {
+        for att in items(att_data) {
+            meta_private_reply_inspect_fb_attachment(att, mut video_ids, mut attachment_target_ids, mut has_live_attachment, mut has_unverified_video)
+        }
+    }
+    if has_live_attachment {
+        meta_private_reply_push_blocker(mut out, "live_broadcast_unsupported", "Comments on Facebook Live broadcasts are ineligible for reviewed private replies.")
+        return
+    }
+    if has_unverified_video || video_ids.len() > 10 || (status_type == "added_video" && video_ids.is_empty()) {
+        meta_private_reply_push_blocker(mut out, "media_unverified", "Could not verify the complete set of Page attachments and videos.")
+        return
+    }
+    for vid in video_ids {
+        if !meta_private_reply_verify_fb_video_node(cfg, project, a, vid, t, mut out)? {
+            return
+        }
+    }
+
+    // 3. Verify live comment eligibility using official Comment fields only.
+    let c_res = meta_private_reply_get(cfg, project, a, "${url(comment_id)}?fields=id,created_time,from,can_reply_privately,private_reply_conversation,parent,object,live_broadcast_timestamp,is_hidden", t)?
+    if !accepted(c_res) || facebook_oauth_parse_error(c_res).is_some() {
+        let code = if c_res.status == 401 { "credential_unauthorized" } else if c_res.status == 403 { "missing_permissions" } else if c_res.status == 404 { "comment_unavailable" } else { "provider_unavailable" }
+        meta_private_reply_push_blocker(mut out, code, "Could not verify live Facebook comment eligibility (HTTP ${c_res.status}).")
+        return
+    }
+    let comment = response_data(c_res)
+    if facebook_oauth_extract_id(comment) != comment_id {
+        meta_private_reply_push_blocker(mut out, "comment_unavailable", "Facebook returned a different comment ID during verification.")
+        return
+    }
+    let obj = field(comment, "object")
+    if obj.is_object() {
+        let obj_id = facebook_oauth_extract_id(obj)
+        let matches_post = meta_fb_object_matches(post_id, obj_id, page_id) || attachment_target_ids.contains(obj_id)
+        if !matches_post {
+            meta_private_reply_push_blocker(mut out, "comment_post_mismatch", "This comment does not belong to the verified Page post.")
+            return
+        }
+        let obj_owner = facebook_oauth_extract_id(field(obj, "from"))
+        if !obj_owner.is_empty() && obj_owner != page_id {
+            meta_private_reply_push_blocker(mut out, "post_owner_mismatch", "This comment's parent object is not owned by the verified Page.")
+            return
+        }
+    } else {
+        let c_parts = comment_id.split("_")
+        if c_parts.len() < 2 || !meta_fb_object_matches(post_id, std.text.join(c_parts.slice(0, c_parts.len() - 1), "_"), page_id) {
+            meta_private_reply_push_blocker(mut out, "comment_post_mismatch", "Facebook did not confirm this comment belongs to the verified Page post.")
+            return
+        }
+    }
+    let from_id = facebook_oauth_extract_id(field(comment, "from"))
+    if !from_id.is_empty() && from_id == page_id {
+        meta_private_reply_push_blocker(mut out, "self_comment", "Cannot send a private reply to the Page's own comment.")
+        return
+    }
+    let broadcast_time = get(comment, "live_broadcast_timestamp").trim()
+    if !broadcast_time.is_empty() && broadcast_time != "0" {
+        meta_private_reply_push_blocker(mut out, "live_broadcast_unsupported", "Comments on live broadcasts are ineligible for private replies.")
+        return
+    }
+    if field(comment, "is_hidden").as_bool() is .Some(true) {
+        meta_private_reply_push_blocker(mut out, "comment_hidden", "Hidden comments are ineligible for private replies.")
+        return
+    }
+    let pr_conv = field(comment, "private_reply_conversation")
+    if pr_conv.is_object() || !(pr_conv.as_str() ?? "").trim().is_empty() {
+        meta_private_reply_push_blocker(mut out, "already_sent", "Facebook reports a private_reply_conversation already exists for this comment.")
+        return
+    }
+    match field(comment, "can_reply_privately").as_bool() {
+        .Some(true) => {}
+        .Some(false) => {
+            meta_private_reply_push_blocker(mut out, "can_reply_privately_false", "Facebook reports can_reply_privately=false for this comment. A private reply may already exist, the window may have expired, or the comment is ineligible.")
+            return
+        }
+        .None => {
+            meta_private_reply_push_blocker(mut out, "can_reply_privately_missing", "Facebook did not confirm can_reply_privately=true for this comment. Check Page messaging permissions and eligibility.")
+            return
+        }
+    }
+    let live_created = provider_time(get(comment, "created_time"))
+    if !meta_private_reply_check_timestamp(live_created, stored_created_ms, t, mut out) {
+        return
+    }
+    out.ok = out.blockers.is_empty()
+}
+
+priv fn meta_private_reply_verify_instagram(
+    cfg: Settings,
+    project: str,
+    a: Account,
+    provider_path: str,
+    post_id: str,
+    comment_id: str,
+    stored_created_ms: i64,
+    t: i64,
+    mut out: MetaPrivateReplyCheck,
+) needs { sql.Db, std.sys.Fs, Transport } fails { sql.Error } {
+    if !meta_ig_comment_id_ok(comment_id) {
+        meta_private_reply_push_blocker(mut out, "invalid_comment_id", "Instagram private replies require a numeric Instagram comment ID.")
+        return
+    }
+    if !meta_private_reply_grant_proven(a, provider_path) {
+        let reqs = std.text.join(meta_private_reply_required_permissions(provider_path), ", ")
+        meta_private_reply_push_blocker(mut out, "missing_oauth_consent", "Instagram private replies require a verified OAuth grant with $reqs.")
+        return
+    }
+    let via_fb = provider_path == "instagram_facebook_login"
+    let me_app_id = ""
+    let verified_ig_id = ""
+    let verified_target_id = ""
+    let verified_username = ""
+
+    // 1. Verify live credential identity separately for Instagram Login vs Facebook Login.
+    //    Both Instagram routes send to POST /{verified_ig_id}/messages (professional account ID).
+    if via_fb {
+        let me_res = meta_private_reply_get(cfg, project, a, "me?fields=id,name,instagram_business_account%7Bid,username%7D", t)?
+        if !accepted(me_res) || facebook_oauth_parse_error(me_res).is_some() {
+            let code = if me_res.status == 401 { "credential_unauthorized" } else if me_res.status == 429 { "provider_rate_limited" } else { "credential_unverified" }
+            meta_private_reply_push_blocker(mut out, code, "Could not verify the linked Facebook Page token for this Instagram account (HTTP ${me_res.status}).")
+            return
+        }
+        let me = response_data(me_res)
+        let page_id = facebook_oauth_extract_id(me)
+        let ig_acct = field(me, "instagram_business_account")
+        let ig_id = facebook_oauth_extract_id(ig_acct)
+        if !facebook_oauth_page_id(page_id) || !social_comment_pos_digits(ig_id, 64) {
+            meta_private_reply_push_blocker(mut out, "credential_identity_mismatch", "Instagram via Facebook Login requires a Page Access Token linked to this Instagram professional account.")
+            return
+        }
+        if ig_id != a.actor || ig_id != a.subject_id {
+            meta_private_reply_push_blocker(mut out, "credential_identity_mismatch", "The linked Instagram professional account does not match this profile (${a.actor}).")
+            return
+        }
+        verified_ig_id = ig_id.clone()
+        verified_target_id = ig_id.clone()
+        verified_username = (field(ig_acct, "username").as_str() ?? "").replace("\u{0}", "").trim()
+    } else {
+        let me_res = meta_private_reply_get(cfg, project, a, "me?fields=user_id,id,username,account_type", t)?
+        if !accepted(me_res) || facebook_oauth_parse_error(me_res).is_some() {
+            let code = if me_res.status == 401 { "credential_unauthorized" } else if me_res.status == 429 { "provider_rate_limited" } else { "credential_unverified" }
+            meta_private_reply_push_blocker(mut out, code, "Could not verify Instagram Login identity against /me (HTTP ${me_res.status}).")
+            return
+        }
+        let me = response_data(me_res)
+        let ig_user_id = inbox_json_id(me, "user_id")
+        me_app_id = inbox_json_id(me, "id")
+        if !social_comment_pos_digits(ig_user_id, 64) {
+            meta_private_reply_push_blocker(mut out, "credential_unverified", "Instagram Login did not return a verified professional user_id.")
+            return
+        }
+        if ig_user_id != a.actor || ig_user_id != a.subject_id {
+            meta_private_reply_push_blocker(mut out, "credential_identity_mismatch", "The Instagram Login token does not belong to the configured professional account (${a.actor}).")
+            return
+        }
+        let acct_type = lower(get(me, "account_type").trim())
+        if !names("business media_creator creator").contains(acct_type) {
+            meta_private_reply_push_blocker(mut out, "account_not_professional", "Instagram private replies require a verified Instagram Business or Creator professional account.")
+            return
+        }
+        verified_ig_id = ig_user_id.clone()
+        verified_target_id = ig_user_id.clone()
+        verified_username = (field(me, "username").as_str() ?? "").replace("\u{0}", "").trim()
+    }
+    out.verified_owner_id = verified_ig_id.clone()
+    out.verified_target_id = verified_target_id.clone()
+    out.verified_handle = first(verified_username, verified_ig_id)
+    out.verified_permissions = meta_private_reply_required_permissions(provider_path)
+
+    // 2. Verify original media owner and explicit non-live, non-Story media classification on BOTH routes.
+    let media_res = meta_private_reply_get(cfg, project, a, "${url(post_id)}?fields=id,owner,username,media_type,media_product_type,timestamp,permalink", t)?
+    if !accepted(media_res) || facebook_oauth_parse_error(media_res).is_some() {
+        let code = if media_res.status == 401 { "credential_unauthorized" } else if media_res.status == 403 { "missing_permissions" } else if media_res.status == 404 { "post_unavailable" } else { "provider_unavailable" }
+        meta_private_reply_push_blocker(mut out, code, "Could not verify the original Instagram media (HTTP ${media_res.status}).")
+        return
+    }
+    let media = response_data(media_res)
+    if facebook_oauth_extract_id(media) != post_id {
+        meta_private_reply_push_blocker(mut out, "post_owner_mismatch", "Instagram returned a different media ID while verifying post ownership.")
+        return
+    }
+    let owner_id = facebook_oauth_extract_id(field(media, "owner"))
+    let owner_ok = !owner_id.is_empty() && (owner_id == verified_ig_id || (!via_fb && !me_app_id.is_empty() && owner_id == me_app_id))
+    if !owner_ok {
+        meta_private_reply_push_blocker(mut out, "post_owner_mismatch", "Refused: the original Instagram media is not owned by this verified professional account.")
+        return
+    }
+    let media_username = (field(media, "username").as_str() ?? "").replace("\u{0}", "").trim()
+    if !media_username.is_empty() && !verified_username.is_empty() && lower(media_username) != lower(verified_username) {
+        meta_private_reply_push_blocker(mut out, "post_owner_mismatch", "The original Instagram media username conflicts with the verified account.")
+        return
+    }
+    let mtype = lower(get(media, "media_type").trim())
+    let mprod = lower(get(media, "media_product_type").trim())
+    let plink = lower(get(media, "permalink").split("?")[0])
+    if mtype == "live" || mtype == "live_video" || mtype == "broadcast" ||
+       mprod == "live" || mprod == "broadcast" || plink.contains("/live/") {
+        meta_private_reply_push_blocker(mut out, "live_broadcast_unsupported", "Comments on Instagram Live broadcasts are ineligible for reviewed private replies.")
+        return
+    }
+    if mtype == "story" || mprod == "story" || mprod == "stories" || plink.contains("/stories/") {
+        meta_private_reply_push_blocker(mut out, "unsupported_media_type", "Instagram Stories are not supported for inbox private replies.")
+        return
+    }
+    if !names("image video carousel_album").contains(mtype) {
+        meta_private_reply_push_blocker(mut out, "unsupported_media_type", "Unclassified or unsupported Instagram media_type for private replies.")
+        return
+    }
+    if !names("feed reels ad").contains(mprod) {
+        meta_private_reply_push_blocker(mut out, "unsupported_media_type", "Unclassified or unsupported Instagram media_product_type; only FEED, REELS and AD media are eligible for reviewed private replies.")
+        return
+    }
+
+    // 3. Verify live IG Comment eligibility, ownership & true comment age.
+    let c_res = meta_private_reply_get(cfg, project, a, "${url(comment_id)}?fields=id,timestamp,from,media,parent_id,hidden", t)?
+    if !accepted(c_res) || facebook_oauth_parse_error(c_res).is_some() {
+        let code = if c_res.status == 401 { "credential_unauthorized" } else if c_res.status == 403 { "missing_permissions" } else if c_res.status == 404 { "comment_unavailable" } else { "provider_unavailable" }
+        meta_private_reply_push_blocker(mut out, code, "Could not verify live Instagram comment eligibility (HTTP ${c_res.status}).")
+        return
+    }
+    let comment = response_data(c_res)
+    if facebook_oauth_extract_id(comment) != comment_id {
+        meta_private_reply_push_blocker(mut out, "comment_unavailable", "Instagram returned a different comment ID during verification.")
+        return
+    }
+    let comment_media = field(comment, "media")
+    let comment_media_id = facebook_oauth_extract_id(comment_media)
+    if comment_media_id != post_id {
+        meta_private_reply_push_blocker(mut out, "comment_post_mismatch", "This Instagram comment does not belong to the verified media post.")
+        return
+    }
+    let comment_mprod = lower(get(comment_media, "media_product_type").trim())
+    if !comment_mprod.is_empty() {
+        if comment_mprod == "live" || comment_mprod == "broadcast" {
+            meta_private_reply_push_blocker(mut out, "live_broadcast_unsupported", "Comments on Instagram Live broadcasts are ineligible for reviewed private replies.")
+            return
+        }
+        if !names("feed reels ad").contains(comment_mprod) || comment_mprod != mprod {
+            meta_private_reply_push_blocker(mut out, "unsupported_media_type", "Instagram comment media_product_type is unsupported or disagrees with the media object.")
+            return
+        }
+    }
+    let from = field(comment, "from")
+    let from_id = facebook_oauth_extract_id(from)
+    let from_user = (field(from, "username").as_str() ?? "").replace("\u{0}", "").trim()
+    if (!from_id.is_empty() && (from_id == verified_ig_id || (!via_fb && !me_app_id.is_empty() && from_id == me_app_id))) ||
+       (!from_user.is_empty() && !verified_username.is_empty() && lower(from_user) == lower(verified_username)) {
+        meta_private_reply_push_blocker(mut out, "self_comment", "Cannot send a private reply to this account's own comment.")
+        return
+    }
+    if field(comment, "hidden").as_bool() is .Some(true) {
+        meta_private_reply_push_blocker(mut out, "comment_hidden", "Hidden Instagram comments are ineligible for private replies.")
+        return
+    }
+    let live_created = provider_time(get(comment, "timestamp"))
+    if !meta_private_reply_check_timestamp(live_created, stored_created_ms, t, mut out) {
+        return
+    }
+    out.ok = out.blockers.is_empty()
+}
+
+priv fn meta_private_reply_verify_live(
+    cfg: Settings,
+    project: str,
+    a: Account,
+    provider_path: str,
+    post_id: str,
+    comment_id: str,
+    stored_created_ms: i64,
+    t: i64,
+) -> MetaPrivateReplyCheck needs { sql.Db, std.sys.Fs, Transport } fails { sql.Error } {
+    let out = MetaPrivateReplyCheck {}
+    match provider_path {
+        "facebook_page" => meta_private_reply_verify_facebook_page(cfg, project, a, post_id, comment_id, stored_created_ms, t, mut out)?
+        "instagram_login" | "instagram_facebook_login" => meta_private_reply_verify_instagram(cfg, project, a, provider_path, post_id, comment_id, stored_created_ms, t, mut out)?
+        _ => meta_private_reply_push_blocker(mut out, "unsupported_provider", "Private replies are supported only on direct Facebook Page and direct Instagram professional accounts.")
+    }
+    out
+}
+
+priv fn meta_private_reply_message_id_ok(raw: str) -> bool {
+    !raw.is_empty() && raw.len() <= 512 && no_lines(raw) && raw == raw.trim() && !raw.contains(" ")
+}
+
+priv struct MetaPrivateReplyPostSpec {
+    provider_path: str,
+    verified_target_id: str,
+    comment_id: str,
+    text: str,
+}
+
+// Single direct POST /{verified-user-or-page-id}/messages with comment_id.
+// Never retries automatically and never falls back to a public comment reply.
+priv fn meta_private_reply_post(
+    a: Account,
+    spec: MetaPrivateReplyPostSpec,
+) -> MetaPrivateReplyPostOutcome needs { Transport } {
+    let endpoint = "${graph_root(a)}/${url(spec.verified_target_id)}/messages"
+    let payload = """
+        {"recipient":{"comment_id":${j(spec.comment_id)}},"message":{"text":${j(spec.text)}}}
+        """
+    let headers = bearer(a.secret)
+    headers.push("Accept: application/json")
+    let req = json_post(endpoint, headers, payload)
+    req.timeout_ms = 15000
+    let res = Transport.send(req)
+    let raw_status = res.status
+    let status = meta_private_reply_status(res)
+    if res.status == 0 || res.error != 0 || status == 408 || status == 409 || status >= 500 {
+        return MetaPrivateReplyPostOutcome {
+            state: "uncertain",
+            http_status: status,
+            note: "Private reply delivery outcome is uncertain (HTTP $status). Check Meta Inbox before taking any further action; ekg did not replay or fall back to a public comment.",
+        }
+    }
+    if status == 401 {
+        return MetaPrivateReplyPostOutcome {
+            state: "rejected",
+            http_status: 401,
+            note: "Meta rejected the access token while sending the private reply. Reconnect this account before running a fresh preview.",
+            unauthorized: true,
+        }
+    }
+    if status == 403 {
+        return MetaPrivateReplyPostOutcome {
+            state: "rejected",
+            http_status: 403,
+            note: "Meta denied private reply access (HTTP 403). Verify messaging permissions, Page tasks and app review status before a fresh preview.",
+        }
+    }
+    if status == 429 {
+        return MetaPrivateReplyPostOutcome {
+            state: "rejected",
+            http_status: 429,
+            note: "Meta rate limited private replies (HTTP 429). Wait before running a fresh preview.",
+        }
+    }
+    if !accepted(res) || facebook_oauth_parse_error(res).is_some() {
+        return MetaPrivateReplyPostOutcome {
+            state: "rejected",
+            http_status: if status > 0 { status } else { raw_status },
+            note: "Meta rejected this private reply (HTTP $status). The comment may be outside the 7-day window, already replied to, or ineligible. No public fallback was attempted.",
+        }
+    }
+    if res.invalid_text {
+        return MetaPrivateReplyPostOutcome {
+            state: "uncertain",
+            http_status: raw_status,
+            note: "Meta accepted the request with an unreadable response body. Check Meta Inbox before taking any further action; ekg did not replay or fall back to a public comment.",
+        }
+    }
+    let data = response_data(res)
+    if !data.is_object() {
+        return MetaPrivateReplyPostOutcome {
+            state: "uncertain",
+            http_status: raw_status,
+            note: "Meta accepted the request without a valid JSON receipt. Check Meta Inbox before taking any further action; ekg did not replay or fall back to a public comment.",
+        }
+    }
+    let message_id = (field(data, "message_id").as_str() ?? "").trim()
+    if !meta_private_reply_message_id_ok(message_id) {
+        return MetaPrivateReplyPostOutcome {
+            state: "uncertain",
+            http_status: raw_status,
+            note: "Meta accepted the request without returning a valid message_id. Check Meta Inbox before taking any further action; ekg did not replay or fall back to a public comment.",
+        }
+    }
+    MetaPrivateReplyPostOutcome {
+        state: "sent",
+        message_id,
+        http_status: raw_status,
+        note: "Private reply sent once via Meta (${spec.provider_path}). Further messages require the commenter to reply first.",
+    }
+}
