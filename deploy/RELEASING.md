@@ -17,6 +17,15 @@ A normal checkout uses repository documentation and the GitHub release installer
 
 These addresses become public in the artifacts. Keep provider credentials in the service. The build never needs those credentials.
 
+### Optional website analytics
+
+Leave `EKG_BROWSER_ORIGIN` and `EKG_BROWSER_CODE` unset to build the site without analytics. To enable the choice, [register the exact site origin](../docs/web.md#connect-a-website) on your own collector. Use the default memory storage and leave request tracing and replay off. Set both variables for the website export only.
+
+- `EKG_BROWSER_ORIGIN` is the collector’s bare HTTPS DNS origin. The exported site permits scripts and event posts to that exact origin.
+- `EKG_BROWSER_CODE` is the public site code from registration. Use 1–23 ASCII letters, digits, underscores, dots or dashes, excluding `.` and `..`. Never supply an access key.
+
+Check that a fresh visit and **Decline** make no requests to the collector. Choose **Allow** and confirm a page view with `ekg browser report --project PROJECT --code "$EKG_BROWSER_CODE"`. Visitors can change their choice in the footer. Do Not Track and Global Privacy Control take precedence.
+
 ## Package a release
 
 Start at the reviewed, merged commit on an Apple Silicon Mac with Xcode Command Line Tools, Python 3.9+ and a local Docker engine supporting Linux arm64 and amd64. OrbStack works. Verify the version bump in `package.blood`, `src/runtime/common.blood` and `site/install.sh` first.

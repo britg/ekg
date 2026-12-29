@@ -31,6 +31,12 @@ def main():
     args = parser.parse_args()
     site = origin("EKG_SITE_ORIGIN")
     connect = origin("EKG_CONNECT_ORIGIN")
+    code = os.environ.get("EKG_BROWSER_CODE")
+    browser = ""
+    if code is not None or "EKG_BROWSER_ORIGIN" in os.environ:
+        browser = origin("EKG_BROWSER_ORIGIN")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,23}", code or "") or code in (".", ".."):
+            raise SystemExit("EKG_BROWSER_CODE must be a public browser site code")
 
     root = Path(__file__).resolve().parents[1]
     dest = args.destination.resolve()
@@ -42,6 +48,11 @@ def main():
 
     replace_once(dest / "src/site/site.blood", "priv const SITE: str = REPO",
                  f'priv const SITE: str = "{site}"')
+    if browser:
+        replace_once(dest / "src/site/site_analytics.blood", 'priv const BROWSER_SCRIPT: str = ""',
+                     f'priv const BROWSER_SCRIPT: str = "{browser}/b/{code}/v1.js"')
+        replace_once(dest / "site/vercel.json", "script-src 'self';",
+                     f"script-src 'self' {browser}; connect-src {browser};")
     pairing = dest / "src/social/oauth/pairing.blood"
     if pairing.exists():
         replace_once(pairing, 'priv const CONNECT_ORIGIN:str=""',
