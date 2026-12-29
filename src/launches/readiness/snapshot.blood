@@ -1,14 +1,77 @@
 namespace ekg
 
-// Scoped technical signal summary and environment breakdown using the same
-// real entry-request definitions as pulse (project-wide) and diagnose_service
-// (per-service deduplicated entry spans). Monitor checks never carry a
-// deployment.environment attribute, so they are always read separately.
-priv fn readiness_scoped_signals(tx: sql.Tx, project: str, w: Window, source: str, environment: str)
-    -> (ScopedSignalSummary, Vec<EnvironmentSample>) needs { sql.Db } fails { sql.Error } {
+// Observed raw deployment.environment tags and latest qualifying entry request
+// timestamps in the active scope, using the same entry-request definitions as
+// pulse (project-wide) and diagnose_service (per-service deduplicated entries).
+priv fn readiness_observed_envs(tx: sql.Tx, project: str, w: Window, source: str, environment: str)
+    -> Vec<ReadinessObservedEnv> needs { sql.Db } fails { sql.Error } {
     let env_filter = if environment.is_empty() { sql"1=1" } else { sql"${release_environment()}=$environment" }
     if source.is_empty() {
-        let summary = tx.query_one<ScopedSignalSummary>(sql"""
+        return tx.query_as<ReadinessObservedEnv>(sql"""
+            WITH ${local_server_children_cte_sql(project, w.start, w.end)}, observations AS (
+                SELECT ${release_environment()} AS raw_env,
+                    lower(trim(${release_environment()})) AS tag,
+                    CASE WHEN s.level IN ('error','fatal') THEN 1 ELSE 0 END AS failed,
+                    s.at_ms
+                FROM signals s
+                LEFT JOIN local_children lc ON lc.child_id=s.id
+                WHERE s.project=$project AND s.at_ms>=${w.start} AND s.at_ms<${w.end}
+                  AND ${project_entry_request_sql("s")} AND ($env_filter)
+            )
+            SELECT raw_env,
+                CASE
+                    WHEN tag IN ('prod','production') THEN 'production'
+                    WHEN tag IN ('dev','development','local','localhost') THEN 'development'
+                    WHEN tag IN ('test','testing','ci','qa','sandbox') THEN 'test'
+                    WHEN tag IN ('staging','stage','preview','preprod','pre-production') THEN 'staging'
+                    WHEN tag IN ('demo','example') THEN 'demo'
+                    WHEN tag IN ('','(unspecified)') THEN 'unspecified'
+                    ELSE 'other' END AS bucket,
+                count(*) AS requests,
+                sum(failed) AS failed,
+                coalesce(max(at_ms), 0) AS last_ms
+            FROM observations
+            GROUP BY 1, 2
+            ORDER BY requests DESC, raw_env
+            """)?
+    }
+    tx.query_as<ReadinessObservedEnv>(sql"""
+        WITH ${service_diag_entry_cte_sql(project, source, w.start, w.end)}, observations AS (
+            SELECT ${release_environment()} AS raw_env,
+                lower(trim(${release_environment()})) AS tag,
+                CASE WHEN se.level IN ('error','fatal') THEN 1 ELSE 0 END AS failed,
+                se.at_ms
+            FROM service_entries se
+            JOIN signals s ON s.id=se.id
+            WHERE ($env_filter)
+        )
+        SELECT raw_env,
+            CASE
+                WHEN tag IN ('prod','production') THEN 'production'
+                WHEN tag IN ('dev','development','local','localhost') THEN 'development'
+                WHEN tag IN ('test','testing','ci','qa','sandbox') THEN 'test'
+                WHEN tag IN ('staging','stage','preview','preprod','pre-production') THEN 'staging'
+                WHEN tag IN ('demo','example') THEN 'demo'
+                WHEN tag IN ('','(unspecified)') THEN 'unspecified'
+                ELSE 'other' END AS bucket,
+            count(*) AS requests,
+            sum(failed) AS failed,
+            coalesce(max(at_ms), 0) AS last_ms
+        FROM observations
+        GROUP BY 1, 2
+        ORDER BY requests DESC, raw_env
+        """)?
+}
+
+// Scoped technical signal summary using the same real entry-request definitions
+// as pulse (project-wide) and diagnose_service (per-service deduplicated entry
+// spans). Monitor checks never carry a deployment.environment attribute, so
+// they are always read separately.
+priv fn readiness_scoped_signals(tx: sql.Tx, project: str, w: Window, source: str, environment: str)
+    -> ScopedSignalSummary needs { sql.Db } fails { sql.Error } {
+    let env_filter = if environment.is_empty() { sql"1=1" } else { sql"${release_environment()}=$environment" }
+    if source.is_empty() {
+        return tx.query_one<ScopedSignalSummary>(sql"""
             WITH ${local_server_children_cte_sql(project, w.start, w.end)},
             filtered AS MATERIALIZED (
                 SELECT s.kind, s.level, s.value, s.at_ms,
@@ -29,38 +92,13 @@ priv fn readiness_scoped_signals(tx: sql.Tx, project: str, w: Window, source: st
                 0 AS checks,
                 0 AS down,
                 coalesce(max(at_ms), 0) AS last_ms,
+                coalesce(max(at_ms) FILTER (WHERE is_req=1), 0) AS last_request_ms,
                 (SELECT max(value) FILTER (WHERE r=(n*95+99)/100) FROM ranked) AS p95
             FROM filtered
             """)?
-        let envs = tx.query_as<EnvironmentSample>(sql"""
-            WITH ${local_server_children_cte_sql(project, w.start, w.end)}, observations AS (
-                SELECT CASE WHEN s.level IN ('error','fatal') THEN s.source ELSE '' END AS source,
-                    s.value, lower(trim(${release_environment()})) AS tag,
-                    CASE WHEN s.level IN ('error','fatal') THEN 1 ELSE 0 END AS failed
-                FROM signals s
-                LEFT JOIN local_children lc ON lc.child_id=s.id
-                WHERE s.project=$project AND s.at_ms>=${w.start} AND s.at_ms<${w.end}
-                  AND ${project_entry_request_sql("s")} AND ($env_filter)
-            ), bucketed AS (
-                SELECT source, failed, value, CASE
-                    WHEN tag IN ('prod','production') THEN 'production'
-                    WHEN tag IN ('dev','development','local','localhost') THEN 'development'
-                    WHEN tag IN ('test','testing','ci','qa','sandbox') THEN 'test'
-                    WHEN tag IN ('staging','stage','preview','preprod','pre-production') THEN 'staging'
-                    WHEN tag IN ('demo','example') THEN 'demo'
-                    WHEN tag IN ('','(unspecified)') THEN 'unspecified'
-                    ELSE 'other' END AS environment
-                FROM observations
-            )
-            SELECT environment, count(*) AS requests, sum(failed) AS failed,
-                '' AS failure_source,
-                NULL AS p50, NULL AS p95, NULL AS p99
-            FROM bucketed GROUP BY environment ORDER BY requests DESC, environment
-            """)?
-        return (summary, envs)
     }
 
-    let summary = tx.query_one<ScopedSignalSummary>(sql"""
+    tx.query_one<ScopedSignalSummary>(sql"""
         WITH ${service_diag_entry_cte_sql(project, source, w.start, w.end)},
         scoped_reqs AS MATERIALIZED (
             SELECT se.level, se.value, se.at_ms
@@ -88,33 +126,9 @@ priv fn readiness_scoped_signals(tx: sql.Tx, project: str, w: Window, source: st
             0 AS checks,
             0 AS down,
             (SELECT last_ms FROM scoped_non_check) AS last_ms,
+            (SELECT coalesce(max(at_ms), 0) FROM scoped_reqs) AS last_request_ms,
             (SELECT max(value) FILTER (WHERE r=(n*95+99)/100) FROM ranked) AS p95
         """)?
-    let envs = tx.query_as<EnvironmentSample>(sql"""
-        WITH ${service_diag_entry_cte_sql(project, source, w.start, w.end)}, observations AS (
-            SELECT CASE WHEN se.level IN ('error','fatal') THEN $source ELSE '' END AS source,
-                se.value, lower(trim(${release_environment()})) AS tag,
-                CASE WHEN se.level IN ('error','fatal') THEN 1 ELSE 0 END AS failed
-            FROM service_entries se
-            JOIN signals s ON s.id=se.id
-            WHERE ($env_filter)
-        ), bucketed AS (
-            SELECT source, failed, value, CASE
-                WHEN tag IN ('prod','production') THEN 'production'
-                WHEN tag IN ('dev','development','local','localhost') THEN 'development'
-                WHEN tag IN ('test','testing','ci','qa','sandbox') THEN 'test'
-                WHEN tag IN ('staging','stage','preview','preprod','pre-production') THEN 'staging'
-                WHEN tag IN ('demo','example') THEN 'demo'
-                WHEN tag IN ('','(unspecified)') THEN 'unspecified'
-                ELSE 'other' END AS environment
-            FROM observations
-        )
-        SELECT environment, count(*) AS requests, sum(failed) AS failed,
-            '' AS failure_source,
-            NULL AS p50, NULL AS p95, NULL AS p99
-        FROM bucketed GROUP BY environment ORDER BY requests DESC, environment
-        """)?
-    (summary, envs)
 }
 
 // Scope active error groups by source, environment and time window BEFORE
@@ -174,14 +188,6 @@ priv fn readiness_scoped_issues(tx: sql.Tx, project: str, w: Window, source: str
     (total, rows)
 }
 
-priv fn readiness_objective_matches_env(s: Objective, environment: str) -> bool {
-    if environment.is_empty() { return true }
-    if (s.attr_key == "deployment.environment.name" || s.attr_key == "deployment.environment") && !s.attr_val.is_empty() {
-        return s.attr_val == environment
-    }
-    true
-}
-
 priv fn readiness_budget_order(a: Budget, b: Budget) -> std.Ordering {
     if a.objective.active != b.objective.active { return b.objective.active.cmp(a.objective.active) }
     let ar = slo_status_rank(a.status)
@@ -191,52 +197,208 @@ priv fn readiness_budget_order(a: Budget, b: Budget) -> std.Ordering {
     let b_rem = b.budget_remaining_pct ?? 100.0
     if a_rem < b_rem { return .Less }
     if a_rem > b_rem { return .Greater }
+    let a_burn = a.burn_rate ?? 0.0
+    let b_burn = b.burn_rate ?? 0.0
+    if a_burn > b_burn { return .Less }
+    if a_burn < b_burn { return .Greater }
     if a.bad != b.bad { return b.bad.cmp(a.bad) }
     if a.objective.name != b.objective.name { return a.objective.name.cmp(b.objective.name) }
     a.objective.id.cmp(b.objective.id)
 }
 
-// Live bounded objective ranking modeled on compare_objectives.blood:
-// scans objective signal hints once across the rolling horizon before taking
-// READINESS_MAX_BUDGETS so a severe sixth objective behind stale cached status
-// is never dropped.
-priv fn readiness_ranked_objectives(tx: sql.Tx, cfg: Settings, project: str, w: Window,
+// Bounded single-pass pre-scan across the 7d/28d/30d rolling objective horizons,
+// only used when more than READINESS_MAX_EVALUATED_OBJECTIVES exist so we still
+// prioritize burning strict targets and latency breaches for exact evaluation.
+priv fn readiness_obj_window_hints(tx: sql.Tx, project: str, source: str, t: i64)
+    -> Vec<ReadinessObjWindowHint> needs { sql.Db } fails { sql.Error } {
+    let end_t = t + 1
+    let s1h = end_t - HOUR
+    let s7 = end_t - 7 * DAY
+    let s28 = end_t - 28 * DAY
+    let s30 = end_t - 30 * DAY
+    tx.query_as<ReadinessObjWindowHint>(sql"""
+        SELECT source, kind,
+            CASE WHEN name IN (SELECT DISTINCT signal_name FROM objectives WHERE project=$project AND ($source='' OR source=$source) AND signal_name<>'')
+                 THEN name ELSE '' END AS matched_name,
+            CASE WHEN kind='span' AND parent_id='' THEN 1 ELSE 0 END AS is_root,
+            CASE WHEN kind='span' AND json_extract(attrs,'$$."otel.span.kind"') IN (2,'2','SPAN_KIND_SERVER','server','SERVER')
+                 THEN 1 ELSE 0 END AS is_server,
+            count(*) FILTER (WHERE at_ms>=$s1h) AS total_1h,
+            count(*) FILTER (WHERE at_ms>=$s1h AND level IN ('error','fatal')) AS err_1h,
+            coalesce(max(value) FILTER (WHERE at_ms>=$s1h), -1.0) AS max_1h,
+            count(*) FILTER (WHERE at_ms>=$s7) AS total_7d,
+            count(*) FILTER (WHERE at_ms>=$s7 AND level IN ('error','fatal')) AS err_7d,
+            coalesce(max(value) FILTER (WHERE at_ms>=$s7), -1.0) AS max_7d,
+            count(*) FILTER (WHERE at_ms>=$s28) AS total_28d,
+            count(*) FILTER (WHERE at_ms>=$s28 AND level IN ('error','fatal')) AS err_28d,
+            coalesce(max(value) FILTER (WHERE at_ms>=$s28), -1.0) AS max_28d,
+            count(*) AS total_30d,
+            count(*) FILTER (WHERE level IN ('error','fatal')) AS err_30d,
+            coalesce(max(value), -1.0) AS max_30d
+        FROM signals
+        WHERE project=$project AND at_ms>=$s30 AND at_ms<$end_t
+          AND kind IN ('span','check')
+          AND ($source='' OR source=$source)
+          AND source IN (SELECT DISTINCT source FROM objectives WHERE project=$project AND ($source='' OR source=$source))
+        GROUP BY 1,2,3,4,5
+        """)?
+}
+
+priv fn readiness_obj_attr_hints(tx: sql.Tx, project: str, source: str, t: i64, key: str)
+    -> Vec<ReadinessObjAttrHint> needs { sql.Db } fails { sql.Error } {
+    let end_t = t + 1
+    let s1h = end_t - HOUR
+    let s7 = end_t - 7 * DAY
+    let s28 = end_t - 28 * DAY
+    let s30 = end_t - 30 * DAY
+    let path = "$$.\"$key\""
+    tx.query_as<ReadinessObjAttrHint>(sql"""
+        SELECT source, kind,
+            CASE WHEN name IN (SELECT DISTINCT signal_name FROM objectives WHERE project=$project AND ($source='' OR source=$source) AND attr_key=$key AND signal_name<>'')
+                 THEN name ELSE '' END AS matched_name,
+            CASE WHEN kind='span' AND parent_id='' THEN 1 ELSE 0 END AS is_root,
+            CASE WHEN kind='span' AND json_extract(attrs,'$$."otel.span.kind"') IN (2,'2','SPAN_KIND_SERVER','server','SERVER')
+                 THEN 1 ELSE 0 END AS is_server,
+            CASE WHEN json_type(attrs,$path) IS NOT NULL THEN 1 ELSE 0 END AS has_attr,
+            CASE WHEN json_type(attrs,$path) IS NULL THEN ''
+                 ELSE coalesce(CASE json_type(attrs,$path) WHEN 'true' THEN 'true' WHEN 'false' THEN 'false'
+                      ELSE cast(json_extract(attrs,$path) AS TEXT) END, '') END AS attr_text,
+            count(*) FILTER (WHERE at_ms>=$s1h) AS total_1h,
+            count(*) FILTER (WHERE at_ms>=$s1h AND level IN ('error','fatal')) AS err_1h,
+            coalesce(max(value) FILTER (WHERE at_ms>=$s1h), -1.0) AS max_1h,
+            count(*) FILTER (WHERE at_ms>=$s7) AS total_7d,
+            count(*) FILTER (WHERE at_ms>=$s7 AND level IN ('error','fatal')) AS err_7d,
+            coalesce(max(value) FILTER (WHERE at_ms>=$s7), -1.0) AS max_7d,
+            count(*) FILTER (WHERE at_ms>=$s28) AS total_28d,
+            count(*) FILTER (WHERE at_ms>=$s28 AND level IN ('error','fatal')) AS err_28d,
+            coalesce(max(value) FILTER (WHERE at_ms>=$s28), -1.0) AS max_28d,
+            count(*) AS total_30d,
+            count(*) FILTER (WHERE level IN ('error','fatal')) AS err_30d,
+            coalesce(max(value), -1.0) AS max_30d
+        FROM signals
+        WHERE project=$project AND at_ms>=$s30 AND at_ms<$end_t
+          AND kind IN ('span','check')
+          AND ($source='' OR source=$source)
+          AND source IN (SELECT DISTINCT source FROM objectives WHERE project=$project AND ($source='' OR source=$source) AND attr_key=$key)
+        GROUP BY 1,2,3,4,5,6,7
+        """)?
+}
+
+priv fn readiness_hint_bucket(days: i64, t7: i64, e7: i64, m7: f64,
+    t28: i64, e28: i64, m28: f64, t30: i64, e30: i64, m30: f64) -> (i64, i64, f64) {
+    if days <= 7 { return (t7, e7, m7) }
+    if days <= 28 { return (t28, e28, m28) }
+    (t30, e30, m30)
+}
+
+priv fn readiness_obj_hint_totals(s: Objective, hints: Vec<ReadinessObjWindowHint>,
+    attr_groups: Vec<ReadinessAttrHintGroup>) -> (i64, i64, f64, i64, i64, f64) {
+    let want_kind = if s.metric == "uptime" { "check" } else { "span" }
+    let total: i64 = 0
+    let errs: i64 = 0
+    let max_ms: f64 = -1.0
+    let total_1h: i64 = 0
+    let err_1h: i64 = 0
+    let max_1h: f64 = -1.0
+    if !s.attr_key.is_empty() {
+        for g in attr_groups {
+            if g.key != s.attr_key { continue }
+            for h in g.rows {
+                if h.source != s.source || h.kind != want_kind { continue }
+                if !s.signal_name.is_empty() && h.matched_name != s.signal_name { continue }
+                if s.metric != "uptime" {
+                    if s.span_scope == "server" && h.is_server == 0 { continue }
+                    if s.span_scope != "server" && h.is_root == 0 { continue }
+                }
+                if h.has_attr == 0 { continue }
+                if !s.attr_val.is_empty() && h.attr_text != s.attr_val { continue }
+                let (ht, he, hm) = readiness_hint_bucket(s.days,
+                    h.total_7d, h.err_7d, h.max_7d,
+                    h.total_28d, h.err_28d, h.max_28d,
+                    h.total_30d, h.err_30d, h.max_30d)
+                total += ht
+                errs += he
+                if hm > max_ms { max_ms = hm }
+                total_1h += h.total_1h
+                err_1h += h.err_1h
+                if h.max_1h > max_1h { max_1h = h.max_1h }
+            }
+            return (total, errs, max_ms, total_1h, err_1h, max_1h)
+        }
+    }
+    for h in hints {
+        if h.source != s.source || h.kind != want_kind { continue }
+        if !s.signal_name.is_empty() && h.matched_name != s.signal_name { continue }
+        if s.metric != "uptime" {
+            if s.span_scope == "server" && h.is_server == 0 { continue }
+            if s.span_scope != "server" && h.is_root == 0 { continue }
+        }
+        let (ht, he, hm) = readiness_hint_bucket(s.days,
+            h.total_7d, h.err_7d, h.max_7d,
+            h.total_28d, h.err_28d, h.max_28d,
+            h.total_30d, h.err_30d, h.max_30d)
+        total += ht
+        errs += he
+        if hm > max_ms { max_ms = hm }
+        total_1h += h.total_1h
+        err_1h += h.err_1h
+        if h.max_1h > max_1h { max_1h = h.max_1h }
+    }
+    (total, errs, max_ms, total_1h, err_1h, max_1h)
+}
+
+// Live bounded objective evaluation and ranking:
+// - Up to READINESS_MAX_EVALUATED_OBJECTIVES matching objectives are evaluated
+//   directly on their own rolling windows, thresholds, sample minimums and
+//   exact latency misses via objective_slices_in + budget_from_slices.
+// - Above the bound, a single window-bucketed pre-scan selects the highest-risk
+//   candidates for exact evaluation, unevaluated objectives are explicitly
+//   disclosed, and any omitted or unevaluated critical SLO still drives a
+//   launch blocker.
+priv fn readiness_ranked_objectives(tx: sql.Tx, cfg: Settings, project: str,
     source: str, environment: str, open_slo_names: std.Set<str>, t: i64)
     -> ReadinessObjectivesResult needs { sql.Db } fails { sql.Error } {
-    let raw_all = tx.query_as<Objective>(sql"""
-        SELECT * FROM objectives WHERE project=$project AND ($source='' OR source=$source)
+    let env_match = if environment.is_empty() {
+        sql"1=1"
+    } else {
+        sql"NOT (attr_key IN ('deployment.environment.name','deployment.environment') AND attr_val<>'' AND attr_val<>$environment)"
+    }
+    let total_matching_db = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM objectives WHERE project=$project AND ($source='' OR source=$source) AND ($env_match)
+        """)?
+    let environment_excluded: i64 = if environment.is_empty() {
+        0
+    } else {
+        tx.scalar<i64>(sql"""
+            SELECT count(*) FROM objectives WHERE project=$project AND ($source='' OR source=$source) AND NOT ($env_match)
+            """)?
+    }
+    let all = tx.query_as<Objective>(sql"""
+        SELECT * FROM objectives WHERE project=$project AND ($source='' OR source=$source) AND ($env_match)
         ORDER BY active DESC,
             CASE status WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 WHEN 'hold' THEN 2 WHEN 'waiting' THEN 3 WHEN 'healthy' THEN 4 ELSE 5 END,
             name, id
-        LIMIT 200
+        LIMIT $READINESS_MAX_LOADED_OBJECTIVES
         """)?
-    let all: Vec<Objective> = []
-    let environment_excluded: i64 = 0
-    for s in raw_all {
-        if readiness_objective_matches_env(s, environment) { all.push(s.clone()) }
-        else { environment_excluded += 1 }
-    }
-    if all.is_empty() {
+    let unloaded_count = std.num.max<i64>(0, total_matching_db - all.len().to_i64())
+    if all.is_empty() && unloaded_count == 0 {
         return ReadinessObjectivesResult {
-            objectives: [], budgets: [], omitted_count: 0,
-            omitted_with_issues: 0, omitted_incomplete: 0, environment_excluded,
+            objectives: [], total_matching: 0, evaluated_count: 0, unevaluated_count: 0,
+            budgets: [], omitted_count: 0, omitted_critical: 0, omitted_warning: 0,
+            omitted_with_issues: 0, omitted_incomplete: 0, first_omitted_critical: "",
+            environment_excluded,
         }
     }
 
-    let selected: Vec<Objective> = []
-    let omitted_count: i64 = 0
-    let omitted_with_issues: i64 = 0
-    let omitted_incomplete: i64 = 0
-
-    if all.len() <= READINESS_MAX_BUDGETS {
-        selected = all.clone()
+    let to_evaluate: Vec<Objective> = []
+    let unevaluated_loaded: Vec<Objective> = []
+    if all.len() <= READINESS_MAX_EVALUATED_OBJECTIVES {
+        to_evaluate = all.clone()
     } else {
-        let max_days: i64 = 7
         let attr_keys: Vec<str> = []
         let seen_keys = std.Set.new<str>()
         let need_unfiltered = false
         for s in all {
-            if s.days > max_days { max_days = s.days }
             if s.attr_key.is_empty() {
                 need_unfiltered = true
                 continue
@@ -248,54 +410,109 @@ priv fn readiness_ranked_objectives(tx: sql.Tx, cfg: Settings, project: str, w: 
                 need_unfiltered = true
             }
         }
-        let horizon_start = std.num.min<i64>(w.start, t + 1 - max_days * DAY)
-        let before_w = Window { start: horizon_start, end: horizon_start }
-        let after_w = Window { start: horizon_start, end: t + 1 }
-        let hints: Vec<ObjectiveSignalHint> = if need_unfiltered {
-            objective_window_hints(tx, project, before_w, after_w)?
+        let hints: Vec<ReadinessObjWindowHint> = if need_unfiltered {
+            readiness_obj_window_hints(tx, project, source, t)?
         } else { [] }
-        let attr_groups: Vec<AttrHintGroup> = []
+        let attr_groups: Vec<ReadinessAttrHintGroup> = []
         for key in attr_keys {
-            attr_groups.push(AttrHintGroup { key: key.clone(), rows: objective_attr_hints(tx, project, before_w, after_w, key)? })
+            attr_groups.push(ReadinessAttrHintGroup {
+                key: key.clone(),
+                rows: readiness_obj_attr_hints(tx, project, source, t, key)?,
+            })
         }
         let ranked: Vec<ReadinessRankedObjective> = []
         for s in all {
-            let (_, total_h, bad_h, _) = objective_hint_totals(s, hints, attr_groups)
+            let (total_h, errs_h, max_h, total_1h, err_1h, max_1h) = readiness_obj_hint_totals(s, hints, attr_groups)
             let open_inc = open_slo_names.contains(s.name)
             let check = objective_check_state(cfg, s, s.status, t)
             let stalled = s.active == 1 && names("restore_hold jobs_paused pending stalled").contains(check.state)
-            let bad_rate = if total_h > 0 { bad_h.to_f64() / total_h.to_f64() } else { 0.0 }
-            let missing_data = s.active == 1 && (total_h == 0 || total_h < s.min_events || names("waiting hold").contains(s.status))
+            let meets_min = total_h >= s.min_events
+            let latency_suspected = s.metric == "latency" &&
+                ((meets_min && max_h > s.threshold_ms) || (total_1h >= s.min_events && max_1h > s.threshold_ms))
+            let bad_h = if s.metric == "latency" {
+                if latency_suspected { 1i64 } else { 0i64 }
+            } else { errs_h }
+            let rolling_burn = if s.metric != "latency" && meets_min && errs_h > 0 && s.target_pct < 100.0 {
+                percentage(errs_h, total_h) / (100.0 - s.target_pct)
+            } else { 0.0 }
+            let recent_burn = if s.metric != "latency" && total_1h >= s.min_events && err_1h > 0 && s.target_pct < 100.0 {
+                percentage(err_1h, total_1h) / (100.0 - s.target_pct)
+            } else { 0.0 }
+            let est_burn = std.num.max<f64>(rolling_burn, recent_burn)
+            let missing_data = s.active == 1 && (total_h == 0 || !meets_min || names("waiting hold").contains(s.status))
             ranked.push(ReadinessRankedObjective {
-                objective: s.clone(), open_incident: open_inc, stalled,
-                bad_hint: bad_h, total_hint: total_h, bad_rate, missing_data,
+                objective: s.clone(), open_incident: open_inc, stalled, latency_suspected,
+                est_burn, bad_hint: bad_h, total_hint: total_h, missing_data,
             })
         }
         ranked.sort_by { a, b =>
             if a.objective.active != b.objective.active { b.objective.active.cmp(a.objective.active) }
             else if a.open_incident != b.open_incident { if a.open_incident { .Less } else { .Greater } }
-            else if (a.bad_hint > 0) != (b.bad_hint > 0) { if a.bad_hint > 0 { .Less } else { .Greater } }
-            else if a.bad_rate != b.bad_rate { if a.bad_rate > b.bad_rate { .Less } else { .Greater } }
-            else if a.bad_hint != b.bad_hint { b.bad_hint.cmp(a.bad_hint) }
+            else if (a.objective.status == "critical") != (b.objective.status == "critical") {
+                if a.objective.status == "critical" { .Less } else { .Greater }
+            }
+            else if (a.est_burn >= 1.0 || a.latency_suspected) != (b.est_burn >= 1.0 || b.latency_suspected) {
+                if a.est_burn >= 1.0 || a.latency_suspected { .Less } else { .Greater }
+            }
+            else if a.est_burn != b.est_burn { if a.est_burn > b.est_burn { .Less } else { .Greater } }
+            else if a.latency_suspected != b.latency_suspected { if a.latency_suspected { .Less } else { .Greater } }
             else if slo_status_rank(a.objective.status) != slo_status_rank(b.objective.status) {
                 slo_status_rank(a.objective.status).cmp(slo_status_rank(b.objective.status))
             }
             else if a.stalled != b.stalled { if a.stalled { .Less } else { .Greater } }
             else if a.missing_data != b.missing_data { if a.missing_data { .Less } else { .Greater } }
+            else if a.objective.target_pct != b.objective.target_pct {
+                if a.objective.target_pct > b.objective.target_pct { .Less } else { .Greater }
+            }
+            else if a.bad_hint != b.bad_hint { b.bad_hint.cmp(a.bad_hint) }
             else if a.total_hint != b.total_hint { b.total_hint.cmp(a.total_hint) }
             else if a.objective.name != b.objective.name { a.objective.name.cmp(b.objective.name) }
             else { a.objective.id.cmp(b.objective.id) }
         }
         for i in 0..ranked.len() {
-            let item = ranked[i]
-            if i < READINESS_MAX_BUDGETS {
-                selected.push(item.objective.clone())
+            if i < READINESS_MAX_EVALUATED_OBJECTIVES {
+                to_evaluate.push(ranked[i].objective.clone())
             } else {
-                omitted_count += 1
-                if item.objective.active == 1 {
-                    if item.open_incident || item.bad_hint > 0 || names("critical warning").contains(item.objective.status) {
-                        omitted_with_issues += 1
-                    } else if item.stalled || item.missing_data {
+                unevaluated_loaded.push(ranked[i].objective.clone())
+            }
+        }
+    }
+
+    let evaluated: Vec<Budget> = []
+    for s in to_evaluate {
+        let rolling_w = Window { start: t + 1 - s.days * DAY, end: t + 1 }
+        let slices = objective_slices_in(tx, s, rolling_w)?
+        evaluated.push(budget_from_slices(s, rolling_w, slices, false))
+    }
+    evaluated.sort_by { a, b => readiness_budget_order(a, b) }
+
+    let budgets: Vec<Budget> = []
+    let omitted_count: i64 = 0
+    let omitted_critical: i64 = 0
+    let omitted_warning: i64 = 0
+    let omitted_with_issues: i64 = 0
+    let omitted_incomplete: i64 = 0
+    let first_omitted_critical = ""
+
+    for i in 0..evaluated.len() {
+        let b = evaluated[i]
+        if i < READINESS_MAX_BUDGETS {
+            budgets.push(b.clone())
+        } else {
+            omitted_count += 1
+            let s = b.objective
+            if s.active == 1 {
+                if b.status == "critical" {
+                    omitted_critical += 1
+                    omitted_with_issues += 1
+                    if first_omitted_critical.is_empty() { first_omitted_critical = s.name.clone() }
+                } else if b.status == "warning" || (b.budget_remaining_pct is .Some(v) && v <= 0.0) {
+                    omitted_warning += 1
+                    omitted_with_issues += 1
+                } else {
+                    let check = objective_check_state(cfg, s, b.status, t)
+                    if b.status == "waiting" || b.status == "hold" ||
+                        names("restore_hold jobs_paused pending stalled").contains(check.state) {
                         omitted_incomplete += 1
                     }
                 }
@@ -303,16 +520,47 @@ priv fn readiness_ranked_objectives(tx: sql.Tx, cfg: Settings, project: str, w: 
         }
     }
 
-    let budgets: Vec<Budget> = []
-    for s in selected {
-        let rolling_w = Window { start: t + 1 - s.days * DAY, end: t + 1 }
-        let slices = objective_slices_in(tx, s, rolling_w)?
-        budgets.push(budget_from_slices(s, rolling_w, slices, false))
+    for s in unevaluated_loaded {
+        omitted_count += 1
+        if s.active == 1 {
+            if open_slo_names.contains(s.name) || s.status == "critical" {
+                omitted_critical += 1
+                omitted_with_issues += 1
+                if first_omitted_critical.is_empty() { first_omitted_critical = s.name.clone() }
+            } else if s.status == "warning" {
+                omitted_warning += 1
+                omitted_with_issues += 1
+            } else {
+                omitted_incomplete += 1
+            }
+        }
     }
-    budgets.sort_by { a, b => readiness_budget_order(a, b) }
+
+    if unloaded_count > 0 {
+        omitted_count += unloaded_count
+        let total_db_critical = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM objectives
+            WHERE project=$project AND ($source='' OR source=$source) AND ($env_match) AND active=1 AND status='critical'
+            """)?
+        let loaded_critical: i64 = 0
+        for s in all {
+            if s.active == 1 && s.status == "critical" { loaded_critical += 1 }
+        }
+        let unloaded_critical = std.num.max<i64>(0, total_db_critical - loaded_critical)
+        if unloaded_critical > 0 {
+            omitted_critical += unloaded_critical
+            omitted_with_issues += unloaded_critical
+        }
+    }
+
+    let evaluated_count = evaluated.len().to_i64()
+    let unevaluated_count = unevaluated_loaded.len().to_i64() + unloaded_count
+    let total_matching = all.len().to_i64() + unloaded_count
     ReadinessObjectivesResult {
-        objectives: all, budgets, omitted_count,
-        omitted_with_issues, omitted_incomplete, environment_excluded,
+        objectives: all, total_matching, evaluated_count, unevaluated_count,
+        budgets, omitted_count, omitted_critical, omitted_warning,
+        omitted_with_issues, omitted_incomplete, first_omitted_critical,
+        environment_excluded,
     }
 }
 
@@ -328,12 +576,15 @@ priv fn readiness_snapshot(tx: sql.Tx, cfg: Settings, project: str, id: i64,
     } else {
         .None
     }
-    let empty_envs: Vec<EnvironmentSample> = []
-    let (scoped_stats, scoped_envs) = if pulse_opt.is_none() {
+    let scoped_stats = if pulse_opt.is_none() {
         readiness_scoped_signals(tx, project, w, source, environment)?
     } else {
-        (ScopedSignalSummary { signals: 0, requests: 0, failed: 0, errors: 0, checks: 0, down: 0, last_ms: 0, p95: .None }, empty_envs)
+        ScopedSignalSummary {
+            signals: 0, requests: 0, failed: 0, errors: 0, checks: 0, down: 0,
+            last_ms: 0, last_request_ms: 0, p95: .None,
+        }
     }
+    let observed_envs = readiness_observed_envs(tx, project, w, source, environment)?
     let (active_error_groups, scoped_issues) = readiness_scoped_issues(tx, project, w, source, environment)?
     let raw_monitors = tx.query_as<Monitor>(sql"""
         SELECT * FROM monitors WHERE project=$project AND ($source='' OR name=$source)
@@ -384,7 +635,7 @@ priv fn readiness_snapshot(tx: sql.Tx, cfg: Settings, project: str, id: i64,
             """)?
         for row in hb_rows { hb_names.insert(row.name.clone()) }
     }
-    let objectives_result = readiness_ranked_objectives(tx, cfg, project, w, source, environment, open_slo_names, t)?
+    let objectives_result = readiness_ranked_objectives(tx, cfg, project, source, environment, open_slo_names, t)?
     let failing_heartbeats = tx.scalar<i64>(sql"""
         SELECT count(*) FROM heartbeats
         WHERE project=$project AND active=1 AND status IN ('failed','timed_out','missed')
@@ -392,17 +643,27 @@ priv fn readiness_snapshot(tx: sql.Tx, cfg: Settings, project: str, id: i64,
         """)?
     let fresh = ingest_freshness_in(tx, project, source, t, 0, 5)?
     let account_freshness = account_freshness_list_in(tx, cfg, project, t)?
+
+    let binding_checks: Vec<ReadinessBindingCheck> = []
     let queue_statuses: Vec<QueuePauseStatus> = []
     let seen_targets: Vec<str> = []
     for copy in bundle.copies {
         let target = copy.draft.targets[0]
-        if seen_targets.contains(target) { continue }
-        seen_targets.push(target.clone())
-        queue_statuses.push(build_pause_status(tx, project, target, t)?)
+        let verified = if account(cfg, project, target) is .Some(a) {
+            a.network == copy.meta.network &&
+            launch_binding_matches(a, copy.meta.account_binding) &&
+            managed_connection_matches(tx, project, a)? &&
+            (copy.meta.post_id <= 0 || post_binding_match(tx, copy.meta.post_id, a)? == .Verified)
+        } else { false }
+        binding_checks.push(ReadinessBindingCheck { post_id: copy.meta.post_id, verified })
+        if verified && !seen_targets.contains(target) {
+            seen_targets.push(target.clone())
+            queue_statuses.push(build_pause_status(tx, project, target, t)?)
+        }
     }
     ReadinessSnapshot {
-        bundle, pulse_opt, scoped_stats, scoped_envs, scoped_issues, active_error_groups,
+        bundle, pulse_opt, scoped_stats, observed_envs, scoped_issues, active_error_groups,
         monitors, check_counts, incidents, hb_names, objectives_result, failing_heartbeats,
-        fresh, account_freshness, queue_statuses,
+        fresh, account_freshness, queue_statuses, binding_checks,
     }
 }

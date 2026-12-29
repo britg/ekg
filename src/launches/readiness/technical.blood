@@ -21,10 +21,17 @@ priv fn readiness_slo_link(project: str, slo_id: i64) -> str {
 }
 
 // Classify an incident relative to the selected service scope:
-// "service" (directly matches source or unscoped query), "project_wide"
-// (unscoped global incident while filtering by source), or "other".
+// "service" (directly matches source or explicitly scoped when unfiltered),
+// "project_wide" (unscoped project-wide incident or rule with no source), or
+// "other" (explicitly scoped to another service/monitor/SLO/heartbeat).
 priv fn readiness_incident_scope(row: ScopedIncidentRow, source: str, obj_names: std.Set<str>, hb_names: std.Set<str>) -> str {
-    if source.is_empty() { return "service" }
+    let has_explicit_source = !row.scope_source.is_empty() || !row.rule_source.is_empty() ||
+        row.monitor_id > 0 || !row.monitor_name.is_empty()
+    let is_named_scoped = row.name.starts_with("Uptime · ") || row.name.starts_with("SLO · ") ||
+        row.name.starts_with("Heartbeat · ")
+    if source.is_empty() {
+        return if !has_explicit_source && !is_named_scoped { "project_wide" } else { "service" }
+    }
     if row.scope_source == source || row.rule_source == source || row.monitor_name == source { return "service" }
     if row.name == "Uptime · $source" { return "service" }
     let slo_prefix = "SLO · "
@@ -37,7 +44,7 @@ priv fn readiness_incident_scope(row: ScopedIncidentRow, source: str, obj_names:
         let hb_name = row.name[hb_prefix.len()..row.name.len()].clone()
         return if hb_names.contains(hb_name) { "service" } else { "other" }
     }
-    if row.scope_source.is_empty() && row.rule_id == 0 && row.monitor_id == 0 {
+    if !has_explicit_source && !is_named_scoped {
         return "project_wide"
     }
     "other"
@@ -48,6 +55,23 @@ priv fn stream_status_by_kind(streams: Vec<StreamHealth>, kind: str) -> str {
         if st.kind == kind { return st.status.clone() }
     }
     "none"
+}
+
+priv fn readiness_mixed_env_note(prod_raw_tags: Vec<str>, source: str) -> str {
+    let scope_phrase = if source.is_empty() { "" } else { " in this service scope" }
+    if prod_raw_tags.is_empty() {
+        return "Production requests are pooled with other environments$scope_phrase; pass an exact observed environment tag to isolate production."
+    }
+    if prod_raw_tags.len() == 1 {
+        return "Production requests are pooled with other environments$scope_phrase; pass environment=${prod_raw_tags[0]} to isolate production."
+    }
+    let preview_tags: Vec<str> = []
+    for tag in prod_raw_tags {
+        if preview_tags.len() >= 4 { break }
+        preview_tags.push(tag.clone())
+    }
+    let joined = std.text.join(preview_tags, ", ")
+    "Production requests (observed tags: $joined) are pooled with other environments$scope_phrase; pass an exact observed environment tag (for example environment=${prod_raw_tags[0]}) to isolate one tag."
 }
 
 priv fn readiness_technical(cfg: Settings, project: str, w: Window, range: str, source: str, environment: str,
@@ -63,11 +87,44 @@ priv fn readiness_technical(cfg: Settings, project: str, w: Window, range: str, 
     let p95_ms: Option<f64> = .None
     let last_signal_raw: i64 = 0
     let scoped_last_signal_raw: i64 = 0
+    let last_req_raw: i64 = 0
+    let prod_reqs: i64 = 0
+    let prod_last_req_raw: i64 = 0
+    let prod_raw_tags: Vec<str> = []
     let low_sample = false
     let non_production_only = false
     let mixed_environments = false
     let tech_signals: i64 = 0
     let degraded_env = false
+
+    // Observed raw tags and latest qualifying entry request timestamps across
+    // the active scope.
+    let bucket_names: Vec<str> = []
+    let bucket_reqs: Vec<i64> = []
+    let bucket_failed: Vec<i64> = []
+    for e in snap.observed_envs {
+        if e.last_ms > last_req_raw { last_req_raw = e.last_ms }
+        if e.bucket == "production" {
+            prod_reqs += e.requests
+            if e.last_ms > prod_last_req_raw { prod_last_req_raw = e.last_ms }
+            let raw = e.raw_env.trim()
+            if !raw.is_empty() && raw != "(unspecified)" && raw.len() <= 128 && no_lines(raw) && !prod_raw_tags.contains(raw) {
+                prod_raw_tags.push(raw)
+            }
+        }
+        let found = for i in 0..bucket_names.len() {
+            if bucket_names[i] == e.bucket {
+                bucket_reqs[i] += e.requests
+                bucket_failed[i] += e.failed
+                break true
+            }
+        } else { false }
+        if !found {
+            bucket_names.push(e.bucket.clone())
+            bucket_reqs.push(e.requests)
+            bucket_failed.push(e.failed)
+        }
+    }
 
     // Uptime checks never carry deployment.environment tags; sum them from the
     // dedicated environmentless check_counts query for consistent totals.
@@ -92,7 +149,7 @@ priv fn readiness_technical(cfg: Settings, project: str, w: Window, range: str, 
         tech_signals = p.current.requests + p.current.spans + p.current.logs + p.current.metrics
         degraded_env = p.coverage.environments.any({ g => health_environment(g.environment) && g.failed > 0 && g.error_pct >= 5.0 })
         if mixed_environments && p.coverage.production_requests > 0 {
-            push_bounded(mut notes, "Production requests are pooled with other environments; pass environment=production to isolate production.")
+            push_bounded(mut notes, readiness_mixed_env_note(prod_raw_tags, source))
         }
     } else {
         let s = snap.scoped_stats
@@ -102,32 +159,34 @@ priv fn readiness_technical(cfg: Settings, project: str, w: Window, range: str, 
         if requests > 0 && s.p95 is .Some(v) { p95_ms = .Some(slo_value(v)) }
         last_signal_raw = s.last_ms
         scoped_last_signal_raw = s.last_ms
+        if s.last_request_ms > last_req_raw { last_req_raw = s.last_request_ms }
         tech_signals = s.signals
         let non_prod: i64 = 0
-        let prod_reqs: i64 = 0
         let unknown_low = false
-        for g in snap.scoped_envs {
-            if names("development test staging demo").contains(g.environment) { non_prod += g.requests }
-            if g.environment == "production" { prod_reqs += g.requests }
-            if (g.environment == "unspecified" || g.environment == "other") && g.requests < PULSE_REQUEST_FLOOR && g.requests < requests {
+        for i in 0..bucket_names.len() {
+            let bname = bucket_names[i]
+            let breqs = bucket_reqs[i]
+            let bfail = bucket_failed[i]
+            if names("development test staging demo").contains(bname) { non_prod += breqs }
+            if (bname == "unspecified" || bname == "other") && breqs < PULSE_REQUEST_FLOOR && breqs < requests {
                 unknown_low = true
             }
-            if health_environment(g.environment) && g.failed > 0 && percentage(g.failed, g.requests) >= 5.0 {
+            if health_environment(bname) && bfail > 0 && percentage(bfail, breqs) >= 5.0 {
                 degraded_env = true
             }
         }
-        mixed_environments = snap.scoped_envs.len() > 1
+        mixed_environments = bucket_names.len() > 1
         non_production_only = requests > 0 && non_prod == requests
         let prod_low = prod_reqs > 0 && prod_reqs < PULSE_REQUEST_FLOOR
         low_sample = (requests > 0 && requests < PULSE_REQUEST_FLOOR) || prod_low || (prod_reqs == 0 && unknown_low)
-        if mixed_environments && prod_reqs > 0 {
-            push_bounded(mut notes, "Production requests are pooled with other environments in this service scope; pass environment=production to isolate production.")
+        if mixed_environments && prod_reqs > 0 && environment.is_empty() {
+            push_bounded(mut notes, readiness_mixed_env_note(prod_raw_tags, source))
         }
     }
 
     if !environment.is_empty() {
-        push_bounded(mut ctx_notes, "Uptime monitors and check signals never carry deployment.environment tags; monitor availability is reported as environmentless context.")
-        push_bounded(mut ctx_notes, "Collector ingest_activity freshness is tracked per service without an environment dimension; freshness for environment='$environment' also checks scoped signal timestamps.")
+        push_bounded(mut ctx_notes, "Uptime monitors and check signals never carry deployment.environment tags; monitor availability is reported as environmentless context and cannot establish environment freshness.")
+        push_bounded(mut ctx_notes, "Collector ingest_activity freshness is tracked per service without an environment dimension; freshness for environment='$environment' requires qualifying entry requests in that environment.")
     }
 
     let error_pct: Option<f64> = if requests > 0 { .Some(slo_value(percentage(failed_requests, requests))) } else { .None }
@@ -268,10 +327,11 @@ priv fn readiness_technical(cfg: Settings, project: str, w: Window, range: str, 
         push_bounded(mut notes, "${counted(resolved_in_window, "incident")} recovered within this $range window; no active incidents remain.")
     }
 
-    // Scoped error budgets (live ranked evaluation).
+    // Scoped error budgets (live evaluated and ranked across own windows,
+    // targets, sample minimums and exact latency misses).
     let obj_res = snap.objectives_result
     let error_budgets: Vec<ReadinessBudget> = []
-    let objectives_total = obj_res.objectives.len().to_i64()
+    let objectives_total = obj_res.total_matching
     let slo_critical = false
     let slo_warning = false
     let slo_stalled = false
@@ -313,10 +373,20 @@ priv fn readiness_technical(cfg: Settings, project: str, w: Window, range: str, 
         })
     }
     let objectives_truncated = obj_res.omitted_count > 0
-    if obj_res.omitted_with_issues > 0 {
-        push_bounded(mut warnings, "${counted(obj_res.omitted_with_issues, "additional objective")} beyond the top $READINESS_MAX_BUDGETS showed live misses or open burn alerts; inspect ekg_slos_list.")
-    } else if obj_res.omitted_count > 0 {
-        push_bounded(mut notes, "${counted(obj_res.omitted_count, "additional objective")} omitted after live severity ranking; inspect ekg_slos_list for the full list.")
+    if obj_res.omitted_critical > 0 {
+        slo_critical = true
+        let example = if !obj_res.first_omitted_critical.is_empty() { " (including ${obj_res.first_omitted_critical})" } else { "" }
+        push_bounded(mut blockers, "${counted(obj_res.omitted_critical, "additional critical SLO")} beyond the top $READINESS_MAX_BUDGETS$example is breaching its error budget; inspect ekg_slos_list.")
+    }
+    if obj_res.omitted_warning > 0 {
+        slo_warning = true
+        push_bounded(mut warnings, "${counted(obj_res.omitted_warning, "additional warning SLO")} beyond the top $READINESS_MAX_BUDGETS showed elevated burn or exhausted budget; inspect ekg_slos_list.")
+    }
+    if obj_res.unevaluated_count > 0 {
+        push_bounded(mut notes, "Live error-budget evaluation was bounded to ${obj_res.evaluated_count} of $objectives_total objectives; ${counted(obj_res.unevaluated_count, "remaining objective")} was not live-evaluated. Inspect ekg_slos_list.")
+        push_bounded(mut ctx_notes, "Error-budget evaluation was bounded to ${obj_res.evaluated_count} of $objectives_total matching objectives (${counted(obj_res.unevaluated_count, "unevaluated")}).")
+    } else if obj_res.omitted_count > 0 && obj_res.omitted_critical == 0 && obj_res.omitted_warning == 0 {
+        push_bounded(mut notes, "${counted(obj_res.omitted_count, "additional objective")} omitted after live evaluation and severity ranking; inspect ekg_slos_list for the full list.")
     }
     if obj_res.environment_excluded > 0 {
         push_bounded(mut ctx_notes, "Excluded ${counted(obj_res.environment_excluded, "objective")} pinned to a different deployment environment than '$environment'.")
@@ -342,6 +412,9 @@ priv fn readiness_technical(cfg: Settings, project: str, w: Window, range: str, 
     }
 
     // Telemetry freshness (from the same read-only snapshot).
+    // Always govern request freshness by the latest qualifying entry request in
+    // the active scope so non-request telemetry, other environments, or
+    // environmentless monitors can never mask hours-old production requests.
     let fresh = snap.fresh
     let delivery_24h = delivery_coverage(fresh.otlp_24h)
     let otlp_gaps = delivery_24h.rejected_records + delivery_24h.rejected_fields + delivery_24h.filtered_records > 0
@@ -353,53 +426,87 @@ priv fn readiness_technical(cfg: Settings, project: str, w: Window, range: str, 
             if st.last_seen_ms is .Some(ms) && ms > last_signal_raw { last_signal_raw = ms }
         }
     }
-    let span_stream = stream_status_by_kind(fresh.streams, "span")
     let check_stream = stream_status_by_kind(fresh.streams, "check")
-    let live_request_fresh = if environment.is_empty() {
-        span_stream == "receiving" && requests > 0
-    } else {
-        requests > 0 && scoped_last_signal_raw > 0 && (t - scoped_last_signal_raw) <= 5 * MINUTE
-    }
-    let live_check_fresh = monitor_fresh_any || (environment.is_empty() && check_stream == "receiving" && checks > 0)
-    let env_scoped_stale = !environment.is_empty() && scoped_last_signal_raw > 0 && (t - scoped_last_signal_raw) > 15 * MINUTE
-    let env_scoped_delayed = !environment.is_empty() && scoped_last_signal_raw > 0 && (t - scoped_last_signal_raw) > 5 * MINUTE && !env_scoped_stale
-    let env_scoped_empty = !environment.is_empty() && tech_signals == 0
+    let req_skew = requests > 0 && last_req_raw > t + 5 * MINUTE
+    let req_stale = requests > 0 && !req_skew && (last_req_raw == 0 || (t - last_req_raw) > 15 * MINUTE)
+    let req_delayed = requests > 0 && !req_skew && !req_stale && (t - last_req_raw) > 5 * MINUTE
+    let req_fresh = requests > 0 && !req_skew && last_req_raw > 0 && (t - last_req_raw) <= 5 * MINUTE
 
-    let freshness = if fresh.telemetry == "clock_skew" {
-        push_bounded(mut warnings, "Telemetry timestamps are ahead of the collector clock.")
-        "clock_skew"
-    } else if fresh.telemetry == "stalled" || fresh.telemetry == "backlog" || fresh.stalled_services > 0 || monitor_stale_any || env_scoped_stale {
-        if fresh.telemetry == "stalled" || fresh.telemetry == "backlog" || fresh.stalled_services > 0 {
-            push_bounded(mut warnings, fresh.hint)
+    let freshness = if !environment.is_empty() {
+        if req_skew || fresh.telemetry == "clock_skew" {
+            push_bounded(mut warnings, "Telemetry timestamps in environment='$environment' are ahead of the collector clock.")
+            "clock_skew"
+        } else if req_stale || monitor_stale_any || fresh.telemetry == "backlog" {
+            if req_stale {
+                push_bounded(mut warnings, "Latest qualifying entry request in environment='$environment' was at ${exact_utc_time(last_req_raw)}; request telemetry is stale.")
+                if scoped_last_signal_raw > last_req_raw && (t - scoped_last_signal_raw) <= 5 * MINUTE {
+                    push_bounded(mut notes, "Recent non-request telemetry in environment='$environment' does not establish request freshness.")
+                }
+            }
+            if fresh.telemetry == "backlog" {
+                push_bounded(mut warnings, fresh.hint)
+            }
+            "stale"
+        } else if req_delayed {
+            push_bounded(mut warnings, "Latest qualifying entry request in environment='$environment' is delayed (${exact_utc_time(last_req_raw)}).")
+            "delayed"
+        } else if requests == 0 {
+            if tech_signals > 0 {
+                push_bounded(mut notes, "Only non-request telemetry was observed in environment='$environment'; no qualifying entry requests were observed.")
+            } else {
+                push_bounded(mut notes, "No qualifying entry requests observed in environment='$environment' during this $range window.")
+            }
+            if checks > 0 || monitor_fresh_any {
+                push_bounded(mut notes, "Environmentless uptime monitors cannot establish freshness for environment='$environment'.")
+            }
+            "unobserved"
+        } else if req_fresh {
+            "fresh"
+        } else {
+            "unobserved"
         }
-        if env_scoped_stale {
-            push_bounded(mut warnings, "No telemetry in environment='$environment' within the last 15 minutes (latest ${exact_utc_time(scoped_last_signal_raw)}).")
-        }
-        "stale"
-    } else if fresh.telemetry == "delayed" || fresh.telemetry == "mixed" || env_scoped_delayed {
-        if fresh.telemetry == "delayed" || fresh.telemetry == "mixed" {
-            push_bounded(mut warnings, fresh.hint)
-        }
-        if env_scoped_delayed {
-            push_bounded(mut warnings, "Telemetry in environment='$environment' is delayed (latest ${exact_utc_time(scoped_last_signal_raw)}).")
-        }
-        "delayed"
-    } else if env_scoped_empty {
-        push_bounded(mut notes, "No signals observed in environment='$environment' during this $range window.")
-        "unobserved"
-    } else if live_request_fresh || live_check_fresh {
-        if !live_request_fresh && requests == 0 && tech_signals > 0 {
-            push_bounded(mut notes, "Only non-request telemetry (logs or metrics) and uptime checks are fresh; no live request spans were observed.")
-        }
-        "fresh"
-    } else if tech_signals > 0 && requests == 0 && checks == 0 {
-        push_bounded(mut notes, "Only logs or metrics are arriving; no live request spans or uptime checks were observed.")
-        "unobserved"
-    } else if requests > 0 || checks > 0 {
-        push_bounded(mut warnings, "Historical signals exist in this $range window, but no live request span or uptime check is currently fresh.")
-        "stale"
     } else {
-        "unobserved"
+        let prod_req_skew = prod_reqs > 0 && prod_last_req_raw > t + 5 * MINUTE
+        let prod_req_stale = prod_reqs > 0 && !prod_req_skew && (prod_last_req_raw == 0 || (t - prod_last_req_raw) > 15 * MINUTE)
+        let prod_req_delayed = prod_reqs > 0 && !prod_req_skew && !prod_req_stale && (t - prod_last_req_raw) > 5 * MINUTE
+        let live_check_fresh = monitor_fresh_any || (check_stream == "receiving" && checks > 0)
+        if fresh.telemetry == "clock_skew" || req_skew || prod_req_skew {
+            push_bounded(mut warnings, "Telemetry timestamps are ahead of the collector clock.")
+            "clock_skew"
+        } else if fresh.telemetry == "stalled" || fresh.telemetry == "backlog" || fresh.stalled_services > 0 || monitor_stale_any || req_stale || prod_req_stale {
+            if fresh.telemetry == "stalled" || fresh.telemetry == "backlog" || fresh.stalled_services > 0 {
+                push_bounded(mut warnings, fresh.hint)
+            }
+            if req_stale {
+                push_bounded(mut warnings, "Latest qualifying entry request was at ${exact_utc_time(last_req_raw)}; request telemetry is stale.")
+            } else if prod_req_stale {
+                push_bounded(mut warnings, "Latest production entry request was at ${exact_utc_time(prod_last_req_raw)}; recent non-production requests or non-request signals do not establish production freshness.")
+            }
+            "stale"
+        } else if fresh.telemetry == "delayed" || fresh.telemetry == "mixed" || req_delayed || prod_req_delayed {
+            if fresh.telemetry == "delayed" || fresh.telemetry == "mixed" {
+                push_bounded(mut warnings, fresh.hint)
+            }
+            if req_delayed {
+                push_bounded(mut warnings, "Latest qualifying entry request is delayed (${exact_utc_time(last_req_raw)}).")
+            } else if prod_req_delayed {
+                push_bounded(mut warnings, "Latest production entry request is delayed (${exact_utc_time(prod_last_req_raw)}).")
+            }
+            "delayed"
+        } else if req_fresh || live_check_fresh {
+            if !req_fresh && requests == 0 && tech_signals > 0 {
+                push_bounded(mut notes, "Only non-request telemetry (logs or metrics) and uptime checks are fresh; no live request spans were observed.")
+            }
+            "fresh"
+        } else if tech_signals > 0 && requests == 0 && checks == 0 {
+            push_bounded(mut notes, "Only logs or metrics are arriving; no live request spans or uptime checks were observed.")
+            "unobserved"
+        } else if requests > 0 || checks > 0 {
+            push_bounded(mut warnings, "Historical signals exist in this $range window, but no live request span or uptime check is currently fresh.")
+            "stale"
+        } else {
+            "unobserved"
+        }
     }
 
     let all_checks_down = checks > 0 && down_checks == checks
@@ -436,7 +543,7 @@ priv fn readiness_technical(cfg: Settings, project: str, w: Window, range: str, 
             push_bounded(mut notes, "Fewer than $PULSE_REQUEST_FLOOR requests observed in this window; sample size is low.")
         }
         "low_sample"
-    } else if requests == 0 || slo_waiting || slo_stalled || obj_res.omitted_with_issues > 0 || obj_res.omitted_incomplete > 0 || otlp_gaps || mixed_environments || monitor_pending_any || paused_monitors > 0 || (checks == 0 && active_monitors == 0) {
+    } else if requests == 0 || slo_waiting || slo_stalled || obj_res.omitted_with_issues > 0 || obj_res.omitted_incomplete > 0 || obj_res.unevaluated_count > 0 || otlp_gaps || mixed_environments || monitor_pending_any || paused_monitors > 0 || (checks == 0 && active_monitors == 0) {
         if requests == 0 {
             push_bounded(mut notes, "No traced requests observed in this window; availability reflects uptime checks only.")
         }
@@ -449,14 +556,24 @@ priv fn readiness_technical(cfg: Settings, project: str, w: Window, range: str, 
     }
 
     let uptime_scope = if source.is_empty() { "project_environmentless" } else { "monitor_name_environmentless" }
-    let freshness_scope = if source.is_empty() { "project_environmentless" } else { "service_environmentless" }
+    let freshness_scope = if !environment.is_empty() {
+        if source.is_empty() { "environment_entry_requests" } else { "service_environment_entry_requests" }
+    } else if source.is_empty() {
+        "project_entry_requests"
+    } else {
+        "service_entry_requests"
+    }
     let context = ReadinessTechnicalContext {
         uptime_environment_scoped: false,
         uptime_scope,
         telemetry_freshness_scope: freshness_scope,
+        observed_production_environments: prod_raw_tags,
         project_wide_open_incidents,
         other_scope_open_incidents: other_open_incidents,
+        objectives_evaluated: obj_res.evaluated_count,
+        objectives_unevaluated: obj_res.unevaluated_count,
         objectives_omitted: obj_res.omitted_count,
+        objectives_omitted_critical: obj_res.omitted_critical,
         objectives_omitted_with_issues: obj_res.omitted_with_issues,
         notes: ctx_notes,
     }
@@ -472,6 +589,8 @@ priv fn readiness_technical(cfg: Settings, project: str, w: Window, range: str, 
         incidents_truncated, objectives_total, objectives_truncated,
         failing_heartbeats: snap.failing_heartbeats,
         telemetry_freshness: fresh.telemetry.clone(), stalled_services: fresh.stalled_services,
+        last_request_ms: positive_time(last_req_raw),
+        last_request_at: if last_req_raw > 0 { exact_utc_time(last_req_raw) } else { "" },
         last_signal_ms: positive_time(last_signal_raw),
         last_signal_at: if last_signal_raw > 0 { exact_utc_time(last_signal_raw) } else { "" },
         low_sample, non_production_only, mixed_environments,
