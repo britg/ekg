@@ -134,19 +134,36 @@ priv fn browser_replay_policy_load(site: BrowserSite) -> BrowserReplayPolicy nee
     saved
 }
 
+priv fn replay_global_retention_ms(cfg: Settings) -> i64 {
+    std.num.max<i64>(1, cfg.retention) * DAY
+}
+
 priv fn replay_effective_retention_ms(cfg: Settings, policy: BrowserReplayPolicy) -> i64 {
     let policy_ms = policy.retention_minutes * MINUTE
-    let collector_ms = std.num.max<i64>(1, cfg.retention) * DAY
+    let collector_ms = replay_global_retention_ms(cfg)
     std.num.min<i64>(policy_ms, collector_ms)
 }
 
-priv fn purge_site_expired_replay_tx(mut tx: sql.Tx, project: str, code: str, t: i64) -> i64
+priv fn purge_site_expired_replay_tx(cfg: Settings, mut tx: sql.Tx, project: str, code: str, t: i64) -> i64
     needs { sql.Db } fails { sql.Error } {
+    let global_retention_ms = replay_global_retention_ms(cfg)
+    let global_cutoff = t - global_retention_ms
     let pruned = tx.exec(sql"""
         DELETE FROM browser_replay_frames
         WHERE rowid IN (
             SELECT rowid FROM browser_replay_frames
-            WHERE project=$project AND site_code=$code AND expires_ms<=$t
+            WHERE project=$project AND site_code=$code
+              AND (expires_ms<=$t OR at_ms<=$global_cutoff OR received_ms<=$global_cutoff)
+            LIMIT 5000
+        )
+        """)?
+    let _ = tx.exec(sql"""
+        UPDATE browser_replay_frames
+        SET expires_ms = min(at_ms, received_ms) + $global_retention_ms
+        WHERE rowid IN (
+            SELECT rowid FROM browser_replay_frames
+            WHERE project=$project AND site_code=$code
+              AND expires_ms > min(at_ms, received_ms) + $global_retention_ms
             LIMIT 5000
         )
         """)?
@@ -163,12 +180,23 @@ priv fn purge_site_expired_replay_tx(mut tx: sql.Tx, project: str, code: str, t:
     pruned
 }
 
-priv fn purge_expired_replay(t: i64) needs { sql.Db } fails { sql.Error } {
+priv fn purge_expired_replay(cfg: Settings, t: i64) needs { sql.Db } fails { sql.Error } {
+    let global_retention_ms = replay_global_retention_ms(cfg)
+    let global_cutoff = t - global_retention_ms
     let _ = sql"""
         DELETE FROM browser_replay_frames
         WHERE rowid IN (
             SELECT rowid FROM browser_replay_frames
-            WHERE expires_ms<=$t
+            WHERE expires_ms<=$t OR at_ms<=$global_cutoff OR received_ms<=$global_cutoff
+            LIMIT 5000
+        )
+        """.exec()?
+    let _ = sql"""
+        UPDATE browser_replay_frames
+        SET expires_ms = min(at_ms, received_ms) + $global_retention_ms
+        WHERE rowid IN (
+            SELECT rowid FROM browser_replay_frames
+            WHERE expires_ms > min(at_ms, received_ms) + $global_retention_ms
             LIMIT 5000
         )
         """.exec()?
@@ -183,17 +211,20 @@ priv fn purge_expired_replay(t: i64) needs { sql.Db } fails { sql.Error } {
         """.exec()?
 }
 
-priv fn browser_replay_usage_tx(tx: sql.Tx, project: str, code: str, max_stored_bytes: i64, t: i64) -> ReplayUsage
+priv fn browser_replay_usage_tx(cfg: Settings, tx: sql.Tx, project: str, code: str, max_stored_bytes: i64, t: i64) -> ReplayUsage
     needs { sql.Db } fails { sql.Error } {
+    let global_retention_ms = replay_global_retention_ms(cfg)
+    let global_cutoff = t - global_retention_ms
     let row = tx.query_one<ReplayUsageRow>(sql"""
         SELECT count(DISTINCT session_id) AS active_sessions,
                count(*) AS stored_frames,
                coalesce(sum(bytes), 0) AS stored_bytes,
                min(at_ms) AS oldest_frame_ms,
                max(at_ms) AS newest_frame_ms,
-               min(expires_ms) AS next_expiry_ms
+               min(min(expires_ms, at_ms + $global_retention_ms, received_ms + $global_retention_ms)) AS next_expiry_ms
         FROM browser_replay_frames
-        WHERE project=$project AND site_code=$code AND expires_ms>$t
+        WHERE project=$project AND site_code=$code
+          AND expires_ms>$t AND at_ms>$global_cutoff AND received_ms>$global_cutoff
         """)?
     ReplayUsage {
         active_sessions: row.active_sessions,
@@ -212,7 +243,7 @@ priv fn browser_replay_get(cfg: Settings, project: str, v: std.json.Value, t: i6
     let site = browser_site(project, get(v, "code"))?
     let policy = browser_replay_policy_load(site)?
     let usage = sql.tx_with(.ReadOnly, { tx =>
-        browser_replay_usage_tx(tx, site.project, site.code, policy.max_stored_bytes, t)?
+        browser_replay_usage_tx(cfg, tx, site.project, site.code, policy.max_stored_bytes, t)?
     })?
     ReplayPolicyView {
         site: site.clone(),
@@ -316,18 +347,15 @@ priv fn change_browser_replay_policy(cfg: Settings, project: str, v: std.json.Va
         } else if policy.enabled {
             let _ = tx.exec(sql"""
                 UPDATE browser_replay_frames
-                SET expires_ms = CASE
-                    WHEN (CASE WHEN at_ms<received_ms THEN at_ms ELSE received_ms END) + $retention_ms < expires_ms
-                    THEN (CASE WHEN at_ms<received_ms THEN at_ms ELSE received_ms END) + $retention_ms
-                    ELSE expires_ms
-                END
+                SET expires_ms = min(at_ms, received_ms) + $retention_ms
                 WHERE project=${site.project} AND site_code=${site.code}
+                  AND expires_ms > min(at_ms, received_ms) + $retention_ms
                 """)?
-            pruned_expired_frames = purge_site_expired_replay_tx(mut tx, site.project, site.code, t)?
+            pruned_expired_frames = purge_site_expired_replay_tx(cfg, mut tx, site.project, site.code, t)?
         } else {
-            pruned_expired_frames = purge_site_expired_replay_tx(mut tx, site.project, site.code, t)?
+            pruned_expired_frames = purge_site_expired_replay_tx(cfg, mut tx, site.project, site.code, t)?
         }
-        let usage = browser_replay_usage_tx(tx, site.project, site.code, policy.max_stored_bytes, t)?
+        let usage = browser_replay_usage_tx(cfg, tx, site.project, site.code, policy.max_stored_bytes, t)?
         ReplayPolicyUpdate {
             policy: policy.clone(),
             cleared_sessions,
@@ -356,6 +384,8 @@ priv fn accept_replay_batch(cfg: Settings, site: BrowserSite, batch: ValidatedRe
     needs { sql.Db } fails { sql.Error } {
     let minute = t / MINUTE
     let hour = t / HOUR
+    let global_retention_ms = replay_global_retention_ms(cfg)
+    let global_cutoff = t - global_retention_ms
     sql.tx_write({ mut tx =>
         let active = tx.scalar_opt<i64>(sql"SELECT active FROM browser_sites WHERE code=${site.code} AND project=${site.project}")? ?? 0
         if active != 1 { return ReplayIngestOutcome.SiteUnavailable }
@@ -371,12 +401,28 @@ priv fn accept_replay_batch(cfg: Settings, site: BrowserSite, batch: ValidatedRe
         if prow.revision != batch.policy_revision {
             return ReplayIngestOutcome.RevisionMismatch { current_revision: prow.revision }
         }
-        let _ = purge_site_expired_replay_tx(mut tx, site.project, site.code, t)?
+        let _ = purge_site_expired_replay_tx(cfg, mut tx, site.project, site.code, t)?
+        let _ = tx.exec(sql"""
+            DELETE FROM browser_replay_frames
+            WHERE project=${site.project} AND site_code=${site.code} AND session_id=${batch.session_id}
+              AND (expires_ms<=$t OR at_ms<=$global_cutoff OR received_ms<=$global_cutoff)
+            """)?
+        let _ = tx.exec(sql"""
+            DELETE FROM browser_replay_sessions
+            WHERE project=${site.project} AND site_code=${site.code} AND session_id=${batch.session_id}
+              AND NOT EXISTS (
+                  SELECT 1 FROM browser_replay_frames f
+                  WHERE f.project=browser_replay_sessions.project
+                    AND f.site_code=browser_replay_sessions.site_code
+                    AND f.session_id=browser_replay_sessions.session_id
+              )
+            """)?
 
         let existing_seqs: Vec<i64> = []
         for row in tx.query_as<ReplaySeqRow>(sql"""
             SELECT seq FROM browser_replay_frames
             WHERE project=${site.project} AND site_code=${site.code} AND session_id=${batch.session_id}
+              AND expires_ms>$t AND at_ms>$global_cutoff AND received_ms>$global_cutoff
             """)? {
             existing_seqs.push(row.seq)
         }
@@ -417,7 +463,8 @@ priv fn accept_replay_batch(cfg: Settings, site: BrowserSite, batch: ValidatedRe
 
         let existing_live = tx.scalar<i64>(sql"""
             SELECT count(*) FROM browser_replay_frames
-            WHERE project=${site.project} AND site_code=${site.code} AND session_id=${batch.session_id} AND expires_ms>$t
+            WHERE project=${site.project} AND site_code=${site.code} AND session_id=${batch.session_id}
+              AND expires_ms>$t AND at_ms>$global_cutoff AND received_ms>$global_cutoff
             """)?
         if existing_live + new_count > policy.max_frames_per_session {
             return ReplayIngestOutcome.SessionFrameQuotaExceeded
@@ -441,7 +488,8 @@ priv fn accept_replay_batch(cfg: Settings, site: BrowserSite, batch: ValidatedRe
 
         let current_bytes = tx.scalar<i64>(sql"""
             SELECT coalesce(sum(bytes), 0) FROM browser_replay_frames
-            WHERE project=${site.project} AND site_code=${site.code} AND expires_ms>$t
+            WHERE project=${site.project} AND site_code=${site.code}
+              AND expires_ms>$t AND at_ms>$global_cutoff AND received_ms>$global_cutoff
             """)?
         if current_bytes + batch_bytes > policy.max_stored_bytes {
             return ReplayIngestOutcome.StorageQuotaExceeded
@@ -475,7 +523,7 @@ priv fn accept_replay_batch(cfg: Settings, site: BrowserSite, batch: ValidatedRe
 
         for item in fresh {
             let _ = tx.exec(sql"""
-                INSERT OR IGNORE INTO browser_replay_frames(
+                INSERT INTO browser_replay_frames(
                     project,site_code,session_id,seq,at_ms,received_ms,expires_ms,
                     policy_revision,kind,page_seq,viewport_w,viewport_h,payload,bytes
                 )
@@ -485,6 +533,20 @@ priv fn accept_replay_batch(cfg: Settings, site: BrowserSite, batch: ValidatedRe
                     ${item.frame.kind},${item.frame.page_seq},${item.viewport_w},${item.viewport_h},
                     ${item.encoded},${item.bytes}
                 )
+                ON CONFLICT(project,site_code,session_id,seq) DO UPDATE SET
+                    at_ms=excluded.at_ms,
+                    received_ms=excluded.received_ms,
+                    expires_ms=excluded.expires_ms,
+                    policy_revision=excluded.policy_revision,
+                    kind=excluded.kind,
+                    page_seq=excluded.page_seq,
+                    viewport_w=excluded.viewport_w,
+                    viewport_h=excluded.viewport_h,
+                    payload=excluded.payload,
+                    bytes=excluded.bytes
+                WHERE browser_replay_frames.expires_ms<=$t
+                   OR browser_replay_frames.at_ms<=$global_cutoff
+                   OR browser_replay_frames.received_ms<=$global_cutoff
                 """)?
         }
 
@@ -517,22 +579,37 @@ priv fn browser_replay_submit(cfg: Settings, req: http.Request, site: BrowserSit
         return replay_cors_error(site, 403, "replay_disabled", "Browser replay recording is disabled for this site")
     }
     let max_bytes = std.num.min<i64>(policy.max_payload_bytes, REPLAY_MAX_PAYLOAD_BYTES_LIMIT)
-    if req.body_bytes().len() > max_bytes.to_u64() {
+    if req.body_bytes().len() > REPLAY_MAX_PAYLOAD_BYTES_LIMIT.to_u64() {
         return replay_cors_error(site, 413, "payload_too_large", "Replay batch exceeds site max_payload_bytes ($max_bytes bytes)")
     }
     let mime = lower(req.header("content-type") ?? "").split(";")[0].trim()
     if (mime != "text/plain" && mime != "application/json") || !(req.header("content-encoding") ?? "").is_empty() {
         return replay_cors_error(site, 415, "unsupported_media_type", "Send uncompressed text/plain or application/json")
     }
+    if req.body_bytes().len() > max_bytes.to_u64() {
+        let over_root = std.json.Value.parse_bytes(req.body_bytes()) ?? {
+            return replay_cors_error(site, 413, "payload_too_large", "Replay batch exceeds site max_payload_bytes ($max_bytes bytes)")
+        }
+        let env = replay_validate_envelope(over_root) catch {
+            Invalid { reason: _ } => return replay_cors_error(site, 413, "payload_too_large", "Replay batch exceeds site max_payload_bytes ($max_bytes bytes)")
+        }
+        if env.policy_revision != policy.revision {
+            return replay_cors_error(site, 409, "policy_revision_mismatch", "Replay policy revision does not match active site policy")
+        }
+        return replay_cors_error(site, 413, "payload_too_large", "Replay batch exceeds site max_payload_bytes ($max_bytes bytes)")
+    }
     let root = std.json.Value.parse_bytes(req.body_bytes()) ?? {
         return replay_cors_error(site, 400, "invalid_replay_payload", "Malformed JSON replay payload")
     }
-    let retention_ms = replay_effective_retention_ms(cfg, policy)
-    let batch = replay_validate_batch(root, policy, retention_ms, t) catch {
+    let env = replay_validate_envelope(root) catch {
         Invalid { reason } => return replay_cors_error(site, 400, "invalid_replay_payload", reason)
     }
-    if batch.policy_revision != policy.revision {
+    if env.policy_revision != policy.revision {
         return replay_cors_error(site, 409, "policy_revision_mismatch", "Replay policy revision does not match active site policy")
+    }
+    let retention_ms = replay_effective_retention_ms(cfg, policy)
+    let batch = replay_validate_batch_frames(env, policy, retention_ms, t) catch {
+        Invalid { reason } => return replay_cors_error(site, 400, "invalid_replay_payload", reason)
     }
     let sid = batch.session_id.clone()
     match accept_replay_batch(cfg, site, batch, t)? {
@@ -570,6 +647,8 @@ priv fn browser_replay_sessions(cfg: Settings, project: str, w: Window, v: std.j
     let raw_sid = get(v, "session_id").trim()
     let sid_filter = if raw_sid.is_empty() { "" } else { replay_normalize_session_id(raw_sid)? }
     let policy = browser_replay_policy_load(site)?
+    let global_retention_ms = replay_global_retention_ms(cfg)
+    let global_cutoff = t - global_retention_ms
 
     let rows = sql.tx_with(.ReadOnly, { tx =>
         let scope = sql"""
@@ -585,14 +664,15 @@ priv fn browser_replay_sessions(cfg: Settings, project: str, w: Window, v: std.j
                    count(*) AS frame_count,
                    count(*) FILTER (WHERE f.kind='gap') AS gap_frame_count,
                    coalesce(sum(f.bytes), 0) AS stored_bytes,
-                   min(f.expires_ms) AS earliest_expires_ms,
-                   max(f.expires_ms) AS latest_expires_ms,
+                   min(min(f.expires_ms, f.at_ms + $global_retention_ms, f.received_ms + $global_retention_ms)) AS earliest_expires_ms,
+                   max(min(f.expires_ms, f.at_ms + $global_retention_ms, f.received_ms + $global_retention_ms)) AS latest_expires_ms,
                    s.viewport_w, s.viewport_h,
                    count(DISTINCT f.page_seq) AS page_count
             FROM browser_replay_sessions s
             JOIN browser_replay_frames f
               ON f.project=s.project AND f.site_code=s.site_code AND f.session_id=s.session_id
-            WHERE $scope AND f.expires_ms>$t
+            WHERE $scope
+              AND f.expires_ms>$t AND f.at_ms>$global_cutoff AND f.received_ms>$global_cutoff
             GROUP BY s.id, s.project, s.site_code, s.session_id, s.policy_revision,
                      s.min_ingested_seq, s.max_ingested_seq, s.viewport_w, s.viewport_h
             HAVING max(f.at_ms)>=${chosen.start} AND min(f.at_ms)<$effective_end
@@ -607,9 +687,9 @@ priv fn browser_replay_sessions(cfg: Settings, project: str, w: Window, v: std.j
     let next_before: i64 = 0
     for row in rows {
         if out.len() >= max_out { break }
-        let span = row.last_seq - row.first_seq + 1
+        let max_known_seq = std.num.max<i64>(row.last_seq, row.max_ingested_seq)
+        let span = max_known_seq + 1
         let missing = std.num.max<i64>(0, span - row.frame_count)
-        let retained_leading = std.num.max<i64>(0, row.first_seq - row.min_ingested_seq)
         next_before = row.id
         out.push(ReplaySessionSummary {
             id: row.id,
@@ -627,7 +707,7 @@ priv fn browser_replay_sessions(cfg: Settings, project: str, w: Window, v: std.j
             expected_seq_span: span,
             missing_seq_count: missing,
             gap_frame_count: row.gap_frame_count,
-            has_gaps: missing > 0 || row.gap_frame_count > 0 || retained_leading > 0,
+            has_gaps: missing > 0 || row.gap_frame_count > 0,
             stored_bytes: row.stored_bytes,
             earliest_expires_ms: row.earliest_expires_ms,
             latest_expires_ms: row.latest_expires_ms,
@@ -648,7 +728,7 @@ priv fn browser_replay_sessions(cfg: Settings, project: str, w: Window, v: std.j
         limits: ReplaySessionsLimits {
             requested_limit,
             applied_limit,
-            retention_minutes: policy.retention_minutes,
+            retention_minutes: replay_effective_retention_ms(cfg, policy) / MINUTE,
         },
         items: out,
     }
@@ -670,6 +750,8 @@ priv fn browser_replay_frames(cfg: Settings, project: str, v: std.json.Value, t:
     let requested_limit = integer(v, "limit", REPLAY_DEFAULT_FRAMES_LIMIT)
     let applied_limit = std.num.clamp<i64>(requested_limit, 1, REPLAY_MAX_READ_LIMIT)
     let policy = browser_replay_policy_load(site)?
+    let global_retention_ms = replay_global_retention_ms(cfg)
+    let global_cutoff = t - global_retention_ms
 
     let (meta, live_stats, rows) = sql.tx_with(.ReadOnly, { tx =>
         let meta = tx.query_opt<ReplaySessionMetaRow>(sql"""
@@ -680,14 +762,18 @@ priv fn browser_replay_frames(cfg: Settings, project: str, v: std.json.Value, t:
         let stats = tx.query_one<ReplayLiveStatsRow>(sql"""
             SELECT count(*) AS total_live_frames, min(seq) AS first_seq, max(seq) AS last_seq
             FROM browser_replay_frames
-            WHERE project=${site.project} AND site_code=${site.code} AND session_id=$sid AND expires_ms>$t
+            WHERE project=${site.project} AND site_code=${site.code} AND session_id=$sid
+              AND expires_ms>$t AND at_ms>$global_cutoff AND received_ms>$global_cutoff
             """)?
         let rows = tx.query_as<ReplayFrameRow>(sql"""
-            SELECT seq,at_ms,received_ms,expires_ms,policy_revision,kind,page_seq,
+            SELECT seq,at_ms,received_ms,
+                   min(expires_ms, at_ms + $global_retention_ms, received_ms + $global_retention_ms) AS expires_ms,
+                   policy_revision,kind,page_seq,
                    viewport_w,viewport_h,payload,bytes
             FROM browser_replay_frames
             WHERE project=${site.project} AND site_code=${site.code} AND session_id=$sid
-              AND expires_ms>$t AND seq>$after
+              AND expires_ms>$t AND at_ms>$global_cutoff AND received_ms>$global_cutoff
+              AND seq>$after
             ORDER BY seq ASC
             LIMIT ${applied_limit + 1}
             """)?
@@ -709,23 +795,9 @@ priv fn browser_replay_frames(cfg: Settings, project: str, v: std.json.Value, t:
     let prev_vw: i64 = 0
     let prev_vh: i64 = 0
     let viewport_changes: i64 = 0
-
-    if session_found && after == -1 {
-        match (min_ingested_seq, live_stats.first_seq) {
-            (.Some(min_seq), .Some(first_live)) => {
-                if first_live > min_seq {
-                    gaps.push(ReplayGap {
-                        kind: "retention_expired",
-                        from_seq: min_seq,
-                        to_seq: first_live - 1,
-                        missing_frames: first_live - min_seq,
-                        reason: "retention",
-                    })
-                }
-            }
-            _ => {}
-        }
-    }
+    let cursor_start = after + 1
+    let effective_min_seq = min_ingested_seq ?? (live_stats.first_seq ?? 0)
+    let effective_first_live = live_stats.first_seq ?? 0
 
     for row in rows {
         if items_out.len() >= max_out {
@@ -740,14 +812,41 @@ priv fn browser_replay_frames(cfg: Settings, project: str, v: std.json.Value, t:
             break
         }
         let decoded: ReplayFrame = std.json.decode(row.payload) ?? continue
-        if items_out.is_empty() && after >= 0 && row.seq > after + 1 {
-            gaps.push(ReplayGap {
-                kind: "missing_sequence",
-                from_seq: after + 1,
-                to_seq: row.seq - 1,
-                missing_frames: row.seq - after - 1,
-                before_at_ms: .Some(row.at_ms),
-            })
+        if items_out.is_empty() && session_found && row.seq > cursor_start {
+            let gap_lo = cursor_start
+            let gap_hi = row.seq - 1
+            let a_hi = std.num.min<i64>(gap_hi, effective_min_seq - 1)
+            if gap_lo <= a_hi {
+                gaps.push(ReplayGap {
+                    kind: "missing_sequence",
+                    from_seq: gap_lo,
+                    to_seq: a_hi,
+                    missing_frames: a_hi - gap_lo + 1,
+                    before_at_ms: if a_hi + 1 == row.seq { .Some(row.at_ms) } else { .None },
+                })
+            }
+            let b_lo = std.num.max<i64>(gap_lo, effective_min_seq)
+            let b_hi = std.num.min<i64>(gap_hi, effective_first_live - 1)
+            if b_lo <= b_hi {
+                gaps.push(ReplayGap {
+                    kind: "retention_expired",
+                    from_seq: b_lo,
+                    to_seq: b_hi,
+                    missing_frames: b_hi - b_lo + 1,
+                    reason: "retention",
+                    before_at_ms: if b_hi + 1 == row.seq { .Some(row.at_ms) } else { .None },
+                })
+            }
+            let c_lo = std.num.max<i64>(gap_lo, effective_first_live)
+            if c_lo <= gap_hi {
+                gaps.push(ReplayGap {
+                    kind: "missing_sequence",
+                    from_seq: c_lo,
+                    to_seq: gap_hi,
+                    missing_frames: gap_hi - c_lo + 1,
+                    before_at_ms: .Some(row.at_ms),
+                })
+            }
         } else if prev_seq >= 0 && row.seq > prev_seq + 1 {
             gaps.push(ReplayGap {
                 kind: "missing_sequence",
@@ -790,6 +889,22 @@ priv fn browser_replay_frames(cfg: Settings, project: str, v: std.json.Value, t:
         })
     }
 
+    if session_found && !truncated {
+        if max_ingested_seq is .Some(max_seq) {
+            let tail_from = if prev_seq >= 0 { prev_seq + 1 } else { cursor_start }
+            if max_seq >= tail_from {
+                gaps.push(ReplayGap {
+                    kind: "retention_expired",
+                    from_seq: tail_from,
+                    to_seq: max_seq,
+                    missing_frames: max_seq - tail_from + 1,
+                    reason: "retention",
+                    after_at_ms: if prev_seq >= 0 { .Some(prev_at_ms) } else { .None },
+                })
+            }
+        }
+    }
+
     let next_after: Option<i64> = if truncated && prev_seq >= 0 { .Some(prev_seq) } else { .None }
     ReplayFramesResult {
         project: site.project.clone(),
@@ -815,7 +930,7 @@ priv fn browser_replay_frames(cfg: Settings, project: str, v: std.json.Value, t:
             response_bytes: used_bytes.to_i64(),
             max_frames_per_session: policy.max_frames_per_session,
             max_nodes_per_frame: policy.max_nodes_per_frame,
-            retention_minutes: policy.retention_minutes,
+            retention_minutes: replay_effective_retention_ms(cfg, policy) / MINUTE,
         },
         items: items_out,
     }
@@ -838,6 +953,7 @@ priv fn browser_replay_remove(cfg: Settings, project: str, v: std.json.Value, t:
     }
     let sid = if raw_sid.is_empty() { "" } else { replay_normalize_session_id(raw_sid)? }
     let scope = if remove_all { "site" } else { "session" }
+    let global_cutoff = t - replay_global_retention_ms(cfg)
 
     sql.tx_write({ mut tx =>
         let counts = if remove_all {
@@ -869,7 +985,8 @@ priv fn browser_replay_remove(cfg: Settings, project: str, v: std.json.Value, t:
                    count(*) AS frames,
                    coalesce(sum(bytes), 0) AS bytes
             FROM browser_replay_frames
-            WHERE project=${site.project} AND site_code=${site.code} AND expires_ms>$t
+            WHERE project=${site.project} AND site_code=${site.code}
+              AND expires_ms>$t AND at_ms>$global_cutoff AND received_ms>$global_cutoff
             """)?
         ReplayRemoveResult {
             project: site.project.clone(),

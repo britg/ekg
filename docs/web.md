@@ -176,7 +176,7 @@ ekg browser replay-policy --project shop --code store --mode off --revision 1 --
 | Frame clock window (`at_ms`) | — | Server time − 5 min to + 5 s |
 
 - **Owner-only access**: `ekg_browser_replay_get`, `ekg_browser_replay_policy`, `ekg_browser_replay_sessions`, `ekg_browser_replay_frames` and `ekg_browser_replay_remove` require owner access (`setup`, `observe` or `all` profiles with an owner key, or local collector CLI without `--read-only`). Reader keys, `/mcp/pulse`, demo mode, public status pages, shared dashboards and analytics exports cannot read or discover replay frames.
-- **Retention and explicit gaps**: Frame expiry is `min(at_ms, received_ms) + retention_minutes * 60000`. Shortening retention immediately tightens expiry on existing frames and purges newly expired rows; background maintenance also purges expired frames and empty sessions. `ekg_browser_replay_frames` returns explicit `gaps` (`missing_sequence`, `retention_expired`, `client_gap`), `limits`, `truncated`, `truncated_by` and `next_after`.
+- **Retention and explicit gaps**: Frame expiry is capped by `min(at_ms, received_ms) + min(retention_minutes * 60000, EKG_RETENTION_DAYS * 86400000)`. Shortening site or global retention immediately applies on reads, tightens expiry on stored frames without resurrection and purges newly expired rows; background maintenance also purges expired frames and empty sessions. `ekg_browser_replay_sessions` and `ekg_browser_replay_frames` report missing leading frames, interior gaps, known leading/trailing expiry and client gap markers explicitly (`gaps`, `limits`, `truncated`, `truncated_by`, `next_after`).
 
 ## Related guides
 
