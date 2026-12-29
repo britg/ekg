@@ -1,0 +1,345 @@
+namespace ekg
+
+priv fn decode_draft_schedule_attachments(raw: str) -> Result<Attachments, str> {
+    let parsed = std.json.Value.parse(raw) ?? return .Err("Unable to open the saved attachments.")
+    let .Object { keys, values: _ } = parsed else {
+        return .Err("Unable to open the saved attachments.")
+    }
+    let known = names("title tiktok repost urls alt alt_texts reply_to link visibility media_type first_comment parent_required inbox_id inbox_root inbox_network inbox_platform revision thread_id thread_position thread_network root_uri root_cid parent_cid thumbnail youtube bluesky_card instagram reddit google_business")
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if !known.contains(key) {
+            return .Err("This draft contains specialized metadata ($key) that cannot be scheduled in a batch.")
+        }
+    }
+    match try std.json.decode<Attachments>(raw) {
+        .Ok(m) => .Ok(m)
+        .Err(_) => .Err("Unable to open the saved attachments.")
+    }
+}
+
+priv fn check_draft_untouched_in_tx(tx: sql.Tx, p: Post) needs { sql.Db } fails { sql.Error, Invalid } {
+    let id = p.id
+    if p.state != "draft" {
+        let hint = if p.state == "queued" {
+            " Use ekg_post_group_reschedule_preview to move queued posts."
+        } else {
+            ""
+        }
+        fail Invalid { reason: "Post #$id is in state '${p.state}'. Only untouched private drafts can be scheduled together.$hint" }
+    }
+    if p.attempts != 0 || p.sent_ms != 0 {
+        fail Invalid { reason: "Post #$id already has delivery attempts (${p.attempts}) and cannot be scheduled in a draft batch." }
+    }
+    if !p.remote_id.trim().is_empty() || !p.url.trim().is_empty() {
+        fail Invalid { reason: "Post #$id already has a delivery receipt or URL and cannot be scheduled in a draft batch." }
+    }
+    if tx.scalar<i64>(sql"SELECT count(*) FROM delivery_receipts WHERE post_id=$id AND state<>'draft'")? > 0 {
+        fail Invalid { reason: "Post #$id has existing delivery receipts and cannot be scheduled in a draft batch." }
+    }
+    if tx.scalar<i64>(sql"SELECT count(*) FROM post_origins WHERE post_id=$id")? > 0 {
+        fail Invalid { reason: "Post #$id has an existing delivery origin and cannot be scheduled in a draft batch." }
+    }
+    if tx.scalar<i64>(sql"SELECT count(*) FROM post_retry_limits WHERE post_id=$id")? > 0 {
+        fail Invalid { reason: "Post #$id has an active retry guard and cannot be scheduled in a draft batch." }
+    }
+    if tx.scalar<i64>(sql"SELECT count(*) FROM live_changes WHERE post_id=$id")? > 0 {
+        fail Invalid { reason: "Post #$id has live-change history and cannot be scheduled in a draft batch." }
+    }
+    if tx.scalar<i64>(sql"SELECT count(*) FROM tracked_posts WHERE post_id=$id")? > 0 {
+        fail Invalid { reason: "Post #$id is already tracked and cannot be scheduled in a draft batch." }
+    }
+    if tx.scalar<i64>(sql"SELECT count(*) FROM media_grants WHERE post_id=$id")? > 0 {
+        fail Invalid { reason: "Post #$id has issued media download grants and cannot be scheduled in a draft batch." }
+    }
+}
+
+priv fn validate_draft_workflow(
+    tx: sql.Tx,
+    project: str,
+    p: Post,
+    dedupe: str,
+    media: Attachments,
+    mut conflicts: Vec<DraftScheduleConflict>,
+    mut item_warnings: Vec<str>,
+    mut item_ready: bool,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let id = p.id
+    let supported = true
+
+    if tx.scalar<i64>(sql"SELECT count(*) FROM launch_items WHERE post_id=$id")? > 0 {
+        draft_schedule_add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "unsupported_workflow", true, 0,
+            "Draft #$id belongs to a coordinated launch. Review and schedule the launch with ekg_launch_get and ekg_launch_schedule so reserved links activate together.")
+        supported = false
+    }
+    if tx.scalar<i64>(sql"SELECT count(*) FROM thread_parts WHERE post_id=$id")? > 0 ||
+       media.thread_id != 0 || media.thread_position != 0 || !media.thread_network.is_empty() ||
+       !media.root_uri.is_empty() || !media.root_cid.is_empty() || !media.parent_cid.is_empty() {
+        draft_schedule_add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "unsupported_workflow", true, 0,
+            "Draft #$id belongs to a multi-post thread. Review and schedule it with ekg_thread_get and ekg_thread_publish.")
+        supported = false
+    }
+    let sug = tx.query_opt<InboxSuggestionGuardRow>(sql"""
+        SELECT id, state FROM inbox_reply_suggestions WHERE project=$project AND post_id=$id
+        """)?
+    if sug is .Some(row) {
+        let msg = if row.state == "dismissed" {
+            "Draft #$id belongs to dismissed suggested reply #${row.id} and cannot be scheduled."
+        } else {
+            "Draft #$id is a staged inbox reply suggestion (#${row.id}). Review and approve it with ekg_inbox_suggestion_preview and ekg_inbox_suggestion_approve."
+        }
+        draft_schedule_add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "unsupported_workflow", true, 0, msg)
+        supported = false
+    }
+    if erased_reply_receipt(media) {
+        draft_schedule_add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "unsupported_workflow", true, 0,
+            "Draft #$id belongs to an erased conversation and cannot be scheduled.")
+        supported = false
+    } else if media.inbox_id != 0 || !media.inbox_root.is_empty() || !media.inbox_network.is_empty() || !media.inbox_platform.is_empty() {
+        draft_schedule_add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "unsupported_workflow", true, 0,
+            "Draft #$id is an inbox reply draft. Review and schedule it with ekg_inbox_preview and ekg_inbox_reply (or ekg_post_reschedule individually).")
+        supported = false
+    }
+    if repost_kind(media) {
+        draft_schedule_add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "unsupported_workflow", true, 0,
+            "Draft #$id is a repost and requires ekg_post_repost_preview and ekg_post_repost.")
+        supported = false
+    }
+    if !repost_kind(media) && (!media.reply_to.trim().is_empty() || media.parent_required || dedupe.starts_with("comment-")) {
+        draft_schedule_add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "unsupported_workflow", true, 0,
+            "Draft #$id is a reply or follow-up comment and cannot be scheduled in a draft batch. Schedule it individually with ekg_post_reschedule.")
+        supported = false
+    }
+    let child_key = "comment-$id"
+    if tx.scalar<i64>(sql"SELECT count(*) FROM posts WHERE project=$project AND dedupe=$child_key")? > 0 {
+        draft_schedule_add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "unsupported_workflow", true, 0,
+            "Draft #$id already has a linked first-comment child and cannot be scheduled in a draft batch.")
+        supported = false
+    }
+    if media.tiktok.is_some() {
+        draft_schedule_add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "provider_review_required", true, 0,
+            "Draft #$id targets TikTok Direct Post, which requires live creator info, audience selection and terms consent via ekg_post_tiktok_review and ekg_post_tiktok_submit.")
+        supported = false
+    }
+    if media.reddit.is_some() {
+        draft_schedule_add_conflict(mut conflicts, mut item_warnings, mut item_ready, id, p.target, "provider_review_required", true, 0,
+            "Draft #$id targets native Reddit, which requires live community rules, flair verification and single-community approval via ekg_post_reddit_review and ekg_post_reddit_submit.")
+        supported = false
+    }
+    supported
+}
+
+priv fn validate_draft_account_and_copy(
+    tx: sql.Tx,
+    cfg: Settings,
+    project: str,
+    bkey: str,
+    p: Post,
+    media: Attachments,
+    new_due_ms: i64,
+    workflow_supported: bool,
+    acct: Option<Account>,
+    mut cand: DraftScheduleCandidate,
+    mut conflicts: Vec<DraftScheduleConflict>,
+) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let id = p.id
+    let .Some(a) = acct else {
+        cand.rendered_text = p.body.clone()
+        cand.characters = publish_count("", p.body)
+        cand.media_ready = false
+        draft_schedule_add_conflict(mut conflicts, mut cand.warnings, mut cand.ready, id, p.target, "account_unavailable", true, 0,
+            "Account ${p.target} is disconnected or unavailable for this project.")
+        return
+    }
+
+    let platform = post_platform(a)
+    let clean_media = media.clone()
+    gbp_clear_approval(mut clean_media)
+    let copy = Draft {
+        text: p.body.clone(),
+        targets: [p.target.clone()],
+        campaign: p.campaign.clone(),
+        media: clean_media.clone(),
+        due_ms: if new_due_ms > 0 && new_due_ms <= MAX_TIME { new_due_ms } else { p.due_ms },
+        draft: false,
+    }
+
+    let (rendered_text, count_links) = scheduled_edit_rendered_text(a, copy)
+    cand.rendered_text = rendered_text.clone()
+    cand.characters = publish_count(platform, rendered_text)
+    cand.suggested_limit = scheduled_edit_suggested_limit(platform, !clean_media.urls.is_empty())
+    let comment_trimmed = clean_media.first_comment.trim()
+    cand.comment_characters = if comment_trimmed.is_empty() { 0 } else { publish_count(platform, comment_trimmed) }
+    cand.comment_limit = if social_comment_supported(a.network) {
+        social_comment_limit(a.network)
+    } else if platform == "telegram" {
+        4096
+    } else if first_comment_network(a.network) {
+        cand.suggested_limit
+    } else {
+        0
+    }
+
+    if cand.suggested_limit > 0 && cand.characters > cand.suggested_limit {
+        cand.warnings.push("Over the typical ${cand.suggested_limit} character limit (${cand.characters} chars). Check this account's limits.")
+    }
+    if cand.comment_limit > 0 && cand.comment_characters > cand.comment_limit {
+        cand.warnings.push("The first comment exceeds the typical ${cand.comment_limit} character limit.")
+    }
+
+    // Revalidate destination identity binding (connection row, post_bindings and managed disk credential).
+    let conn_ok = managed_connection_matches(tx, project, a)?
+    let binding_state = post_binding_match(tx, id, a)?
+    let disk_ok = managed_credential_matches_disk(cfg, a, bkey)
+    if !conn_ok || binding_state != .Verified || !disk_ok {
+        let state_for_msg = if binding_state == .Verified { PostBindingMatch.Mismatch } else { binding_state }
+        draft_schedule_add_conflict(mut conflicts, mut cand.warnings, mut cand.ready, id, p.target, "account_binding", true, 0,
+            post_binding_error(p.target, state_for_msg, false))
+    }
+
+    // Enforce dedicated creator/community review flows on sensitive networks.
+    if direct_tiktok(a) {
+        if media.tiktok.is_none() {
+            draft_schedule_add_conflict(mut conflicts, mut cand.warnings, mut cand.ready, id, p.target, "provider_review_required", true, 0,
+                "Draft #$id targets TikTok Direct Post, which requires live creator info, audience selection and terms consent via ekg_post_tiktok_review and ekg_post_tiktok_submit.")
+        }
+    }
+    if a.network == "reddit" {
+        if media.reddit.is_none() {
+            draft_schedule_add_conflict(mut conflicts, mut cand.warnings, mut cand.ready, id, p.target, "provider_review_required", true, 0,
+                "Draft #$id targets native Reddit, which requires live community rules, flair verification and single-community approval via ekg_post_reddit_review and ekg_post_reddit_submit.")
+        }
+    }
+
+    // Account availability and publish authorization.
+    if a.expired && !cfg.demo {
+        draft_schedule_add_conflict(mut conflicts, mut cand.warnings, mut cand.ready, id, p.target, "credential_expiry", true, 0,
+            "Credential for ${a.id} is expired. Reconnect before scheduling.")
+    } else if !cfg.demo && !publish_capable(a) {
+        let hint = if a.network == "google-business" { gbp_publishing_hint(a) } else { publishing_hint(a) }
+        draft_schedule_add_conflict(mut conflicts, mut cand.warnings, mut cand.ready, id, p.target, "account_unavailable", true, 0, hint)
+    }
+    if !cfg.demo && a.network == "facebook" {
+        facebook_oauth_require_publish(a) catch {
+            Invalid { reason } => draft_schedule_add_conflict(mut conflicts, mut cand.warnings, mut cand.ready, id, p.target, "provider_review_required", true, 0, reason)
+        }
+    }
+    if new_due_ms > 0 && new_due_ms <= MAX_TIME {
+        if !cfg.demo && !a.renewable && a.expires_ms > 0 && new_due_ms >= a.expires_ms {
+            draft_schedule_add_conflict(mut conflicts, mut cand.warnings, mut cand.ready, id, p.target, "credential_expiry", false, 0,
+                "Scheduled time ${stamp(new_due_ms)} is after ${a.id}'s access token expiry (${stamp(a.expires_ms)}). Reconnect before delivery.")
+        } else if !cfg.demo && a.renewable && a.refresh_expires_ms > 0 && new_due_ms >= a.refresh_expires_ms {
+            draft_schedule_add_conflict(mut conflicts, mut cand.warnings, mut cand.ready, id, p.target, "credential_expiry", false, 0,
+                "Scheduled time ${stamp(new_due_ms)} is after ${a.id}'s refresh token expiry (${stamp(a.refresh_expires_ms)}). Reconnect before delivery.")
+        }
+    }
+
+    // Provider-specific previews & warnings.
+    if a.network == "google-business" {
+        cand.google_business = gbp_preview_info(a, copy)
+        for note in gbp_preview_warnings(a, copy) {
+            if !cand.warnings.contains(note) { cand.warnings.push(note.clone()) }
+        }
+    }
+    for note in instagram_options_warnings(clean_media.instagram) {
+        if !cand.warnings.contains(note) { cand.warnings.push(note.clone()) }
+    }
+    if a.network == "youtube" {
+        cand.warnings.push(youtube_preview_summary(a.actor, clean_media.visibility, clean_media.youtube))
+        for note in youtube_preview_warnings(clean_media.visibility, !comment_trimmed.is_empty(), clean_media.youtube) {
+            if !cand.warnings.contains(note) { cand.warnings.push(note.clone()) }
+        }
+    }
+    if a.network == "devto" && !clean_media.link.is_empty() {
+        cand.warnings.push("DEV uses the link as the canonical URL. Place any visible link in the Markdown body.")
+    }
+    if a.network == "wordpress" {
+        cand.warnings.push("Publish as ${first(clean_media.visibility, "public")} with escaped plain text. WordPress may make uploaded images public immediately.")
+    }
+    if a.network == "tiktok" && tiktok_inbox(a) {
+        cand.warnings.push("Upload to TikTok creator inbox only. Finish caption and publishing in the TikTok app.")
+    }
+    if a.network == "bluesky" {
+        if clean_media.bluesky_card is .Some(card) {
+            let thumb: Option<Asset> = if !card.thumb.is_empty() {
+                tx.query_opt<Asset>(sql"SELECT * FROM assets WHERE reference=${card.thumb} AND project=$project AND retired=0")?
+            } else { .None }
+            cand.bluesky_card = bsky_card_preview(clean_media.bluesky_card, !clean_media.urls.is_empty(), thumb, has_descriptions(clean_media))
+            if cand.bluesky_card is .Some(card_prev) {
+                if !card_prev.ready { cand.media_ready = false }
+                for note in card_prev.warnings {
+                    if !cand.warnings.contains(note) { cand.warnings.push(note.clone()) }
+                }
+            }
+        }
+        let view = bsky_facet_preview(rendered_text)
+        for note in view.warnings {
+            if !cand.warnings.contains(note) { cand.warnings.push(note.clone()) }
+        }
+        cand.bluesky_facets = .Some(move view)
+        if !comment_trimmed.is_empty() {
+            let reply = bsky_facet_preview(comment_trimmed)
+            for note in reply.warnings { cand.warnings.push("First comment · $note") }
+            cand.comment_facets = .Some(move reply)
+        }
+    }
+    if social_comment_supported(a.network) && !comment_trimmed.is_empty() {
+        cand.warnings.push("The first comment is queued only after a confirmed post. Check its receipt separately.")
+        cand.warnings.push("Comment access · ${social_comment_scopes(a)}")
+    }
+    if a.network == "upload-post" {
+        cand.warnings.push("This destination routes through the optional upload-post bridge rather than a native connection.")
+    }
+
+    if !workflow_supported || direct_tiktok(a) || a.network == "reddit" {
+        return
+    }
+
+    // Validate full publishing draft rules (copy, provider options, visibility, first comments).
+    validate_draft(cfg, project, copy, false) catch {
+        Invalid { reason } => draft_schedule_add_conflict(mut conflicts, mut cand.warnings, mut cand.ready, id, p.target, "validation_error", true, 0, reason)
+    }
+
+    // Collect non-publishing attachment inspection for rich review, then enforce publishing preflight.
+    let checks = inspect_attachments(tx, cfg, project, copy, false) catch {
+        Invalid { reason } => {
+            cand.media_ready = false
+            draft_schedule_add_conflict(mut conflicts, mut cand.warnings, mut cand.ready, id, p.target, "media_preflight", true, 0, reason)
+            []
+        }
+        e => fail e
+    }
+    let attachment_checks: u64 = 0
+    for check in checks {
+        if check.role == "attachment" { attachment_checks += 1 }
+        if !check.compatible { cand.media_ready = false }
+        for issue in check.issues {
+            draft_schedule_add_conflict(mut conflicts, mut cand.warnings, mut cand.ready, id, p.target, "media_preflight", true, 0, issue)
+        }
+        for note in check.warnings {
+            if !cand.warnings.contains(note) { cand.warnings.push(note.clone()) }
+        }
+    }
+    for note in meta_preview_warnings(a, clean_media, checks, !cfg.origin.is_empty()) {
+        if !cand.warnings.contains(note) { cand.warnings.push(note.clone()) }
+    }
+    if count_links > 0 {
+        cand.warnings.push("HTTPS attachments appear as links in the post.")
+    } else if clean_media.urls.len() > attachment_checks {
+        cand.warnings.push("External media was not fetched. Verify the remote file and its accessibility before publishing.")
+    }
+    cand.media_checks = checks
+
+    file_preflight(tx, cfg, project, copy, true) catch {
+        Invalid { reason } => {
+            cand.media_ready = false
+            let dup = for cf in conflicts {
+                if cf.post_id == id && cf.detail == reason { break true }
+            } else { false }
+            if !dup {
+                draft_schedule_add_conflict(mut conflicts, mut cand.warnings, mut cand.ready, id, p.target, "media_preflight", true, 0, reason)
+            }
+        }
+        e => fail e
+    }
+}

@@ -13,6 +13,7 @@ Draft and schedule a post, move from Upload-Post, approve several accounts, publ
 - [Correct a scheduled post](#correct-a-scheduled-post)
 - [Correct a live post](#correct-a-live-post)
 - [Preview a move from Upload-Post](#preview-a-move-from-upload-post)
+- [Schedule reviewed drafts together](#schedule-reviewed-drafts-together)
 
 ## Try a private draft
 
@@ -190,6 +191,30 @@ ekg upload-post migrate --project shop --export-file schedule.json --history-fil
 - `ekg_upload_post_migrate_preview` (CLI `ekg upload-post preview`) maps destination accounts, source IDs, timestamps (preserving explicit UTC offsets and IANA timezones) and media references while reporting unsupported fields and past, already-sent, in-progress, duplicate or missing-account items.
 - `ekg_upload_post_migrate_drafts` (CLI `ekg upload-post migrate`) creates only private, unarmed drafts on explicit confirmation with the preview’s `review_token`. Replaying the same export preserves stable draft identities without duplicating jobs, downloading remote assets or leaking credentials.
 - Cancel each transferred Upload-Post job (`DELETE /api/uploadposts/schedule/<job_id>`) and re-check Upload-Post history before scheduling the matching ekg draft so nothing sends twice.
+
+## Schedule reviewed drafts together
+
+After importing private drafts from Upload-Post or a CSV/JSON content calendar (or saving standalone future drafts), review and queue a bounded selection of 1–100 draft IDs together without retyping each post:
+
+```sh
+# 1. Import drafts from Upload-Post and/or a CSV calendar (creates private drafts only)
+ekg upload-post migrate --project shop --export-file schedule.json --review-token UP_TOKEN --confirm
+ekg calendar import --project shop --file week.csv --review-token CAL_TOKEN --confirm
+ekg posts --project shop --state draft
+
+# 2. Preview exact copy, media, provider settings, destinations, local time and UTC
+ekg post drafts-schedule-preview --project shop --post-ids 11,12,13 --timezone America/Chicago
+
+# 3. After explicit owner approval and retiring any moved Upload-Post jobs, queue atomically
+ekg post drafts-schedule --project shop --post-ids 11,12,13 --timezone America/Chicago \
+  --review-token REVIEW_TOKEN --confirm
+```
+
+- **Same review over CLI and MCP**: Agents call `ekg_post_drafts_schedule_preview` (available in `drafts`, `social` and `all`) and, only after explicit approval, repeat the exact arguments with `review_token` and `confirm=true` in `ekg_post_drafts_schedule` (`social` or `all`).
+- **Preserved future dates and explicit fallback plans**: Valid future draft dates (at least 60 seconds ahead) are preserved by default, and drafts with missing, past or imminent dates are rejected instead of silently sending now. Supply explicit per-draft future times with `--times '{"12":"2027-02-10T09:30"}'` or choose `--missing-time next_slot`, `--missing-time time --at TIMESTAMP` or `--missing-time stagger --at TIMESTAMP --spacing-minutes 60`.
+- **Expiring plan binding and revalidation**: One `review_token` (valid for up to ten minutes, or until one minute before the earliest scheduled post) binds every selected draft’s exact copy, media assets, provider settings, destination identity, queue pause state, times and conflicts. Editing a draft, changing an account or creating a slot collision invalidates the preview until you re-preview.
+- **All-or-none queueing and safe retries**: All selected drafts enter `queued` together or none do; unrelated drafts remain untouched in `draft`. Exact retries with an already-applied `review_token` replay idempotently without duplicates.
+- **Dedicated workflows stay enforced**: Coordinated launches (`ekg_launch_schedule`), multi-post threads (`ekg_thread_publish`), inbox reply suggestions (`ekg_inbox_suggestion_approve`), replies, reposts (`ekg_post_repost`), TikTok Direct Post (`ekg_post_tiktok_review` / `ekg_post_tiktok_submit`) and native Reddit (`ekg_post_reddit_review` / `ekg_post_reddit_submit`) are rejected with actionable reasons so their creator and community approvals cannot be bypassed.
 
 ## Related guides
 
