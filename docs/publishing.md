@@ -81,6 +81,14 @@ Use the same arguments in both calls. Each copy gets a distinct `ekg_link` and t
 
 The default idempotency key is the campaign. Use a different `--idempotency-key` for a follow-up announcement. Retry a draft request with its original arguments to reopen the same posts. A change to any target, schedule slot or draft requires a fresh review. **Launches** shows each delivery and links to the campaign funnel, inbox and performance reports.
 
+Before approving a saved draft, check technical health and social readiness without queuing or sending anything:
+
+```sh
+ekg launch readiness --project shop --id ID --range 1h --source checkout
+```
+
+`ekg launch readiness` (owner MCP `ekg_launch_readiness`) and the **Pre-launch readiness** panel in **Launches** report scoped service errors, availability, active and recently recovered incidents, remaining error budgets, destination credentials, held queues, stale feeds and reviewed delivery times while keeping health, uncertainty and freshness distinct. The check is strictly read-only: it never fetches the destination URL, calls live providers, changes the queue or mints a `review_token`.
+
 Use `ekg launch get` to review the saved copies, warnings and delivery times. Choose the same delivery mode when you schedule the launch. A new mode, changed time, occupied opening or edit requires a fresh review.
 
 - `--delivery now` queues the group for immediate delivery. This is the plan returned by `launch draft` and by `launch get` without a delivery option.
