@@ -1,0 +1,245 @@
+namespace ekg
+
+priv fn effective_post_ms(state: str, due_ms: i64, sent_ms: i64) -> i64 {
+    if names("sent simulated unpublished").contains(state) && sent_ms > 0 { sent_ms } else { due_ms }
+}
+
+priv fn occupied_minutes_excluding(tx: sql.Tx, project: str, target: str, exclude_ids: Vec<i64>, t: i64)
+    -> std.Set<i64> needs { sql.Db } fails { sql.Error } {
+    let lo_q = t - MINUTE
+    let hi_q = t + 371 * DAY
+    let rows = tx.query_as<OccupiedPost>(sql"""
+        SELECT id, target, due_ms, sent_ms, state, media FROM posts
+        WHERE project=$project AND target=$target
+          AND state IN ('queued','retry','processing','sending','awaiting_creator','sent','simulated')
+          AND ((state IN ('sent','simulated') AND sent_ms>0 AND sent_ms>=$lo_q AND sent_ms<=$hi_q)
+            OR ((state NOT IN ('sent','simulated') OR sent_ms<=0) AND due_ms>=$lo_q AND due_ms<=$hi_q))
+        ORDER BY id
+        """)?
+    let taken = std.Set.new<i64>()
+    for row in rows {
+        if !exclude_ids.contains(row.id) {
+            let eff_ms = effective_post_ms(row.state, row.due_ms, row.sent_ms)
+            let _ = taken.insert(eff_ms / MINUTE)
+        }
+    }
+    taken
+}
+
+priv fn candidate_delivery_window(c: GroupRescheduleCandidate) -> DeliveryWindow {
+    let parts = if c.thread_parts_remaining > 1 { c.thread_parts_remaining } else { 1 }
+    let step = if c.thread is .Some(tr) {
+        thread_step_ms(tr.network)
+    } else if c.account is .Some(a) {
+        thread_step_ms(a.network)
+    } else {
+        1000
+    }
+    let tid = if c.thread is .Some(tr) { tr.id } else { c.media.thread_id }
+    DeliveryWindow {
+        start_ms: c.new_due_ms,
+        end_ms: c.new_due_ms + (parts - 1) * step,
+        parts,
+        thread_id: tid,
+    }
+}
+
+priv fn existing_delivery_window(tx: sql.Tx, row: OccupiedPost, row_media: Attachments, account_network: str)
+    -> DeliveryWindow needs { sql.Db } fails { sql.Error } {
+    let eff_ms = effective_post_ms(row.state, row.due_ms, row.sent_ms)
+    let is_finished = names("sent simulated unpublished").contains(row.state)
+    let parts: i64 = 1
+    if row_media.thread_id > 0 && !is_finished {
+        let extra = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM thread_parts x JOIN posts p ON p.id=x.post_id
+            WHERE x.thread_id=${row_media.thread_id} AND p.state='waiting_parent'
+            """)?
+        parts += extra
+    }
+    let net = first(row_media.thread_network, account_network)
+    let step = thread_step_ms(net)
+    DeliveryWindow {
+        start_ms: eff_ms,
+        end_ms: eff_ms + (parts - 1) * step,
+        parts,
+        thread_id: row_media.thread_id,
+    }
+}
+
+priv fn windows_overlap(a: DeliveryWindow, b: DeliveryWindow) -> bool {
+    a.start_ms <= b.end_ms && b.start_ms <= a.end_ms
+}
+
+priv fn thread_overlap_detail(
+    post_id: i64,
+    other_id: i64,
+    target: str,
+    cand: DeliveryWindow,
+    other: DeliveryWindow,
+    other_label: str,
+) -> str {
+    if cand.parts > 1 && other.parts > 1 {
+        "Thread #${cand.thread_id} and $other_label thread #${other.thread_id} have overlapping sequential delivery windows on $target."
+    } else if cand.parts > 1 {
+        "Post #$other_id ($other_label) falls inside thread #${cand.thread_id}'s sequential delivery window on $target."
+    } else {
+        "Rescheduled post #$post_id falls inside $other_label thread #${other.thread_id}'s sequential delivery window on $target."
+    }
+}
+
+priv fn check_group_batch_collisions(
+    i: u64,
+    cand_win: DeliveryWindow,
+    mut candidates: Vec<GroupRescheduleCandidate>,
+    mut conflicts: Vec<RescheduleConflict>,
+) {
+    let id = candidates[i].post.id
+    let target = candidates[i].post.target.clone()
+    let new_min = cand_win.start_ms / MINUTE
+    for j in 0..candidates.len() {
+        if i == j || candidates[j].post.target != target { continue }
+        let other_due = candidates[j].new_due_ms
+        if other_due <= 0 || other_due > MAX_TIME { continue }
+        let other_id = candidates[j].post.id
+        let other_win = candidate_delivery_window(candidates[j])
+        if other_win.start_ms / MINUTE == new_min {
+            if cand_win.parts > 1 || other_win.parts > 1 || cand_win.thread_id > 0 || other_win.thread_id > 0 {
+                add_conflict(mut conflicts, mut candidates[i].warnings, mut candidates[i].ready, id, target, "thread_order", false, other_id,
+                    "Shares minute ${short(stamp(cand_win.start_ms), 16)} UTC on $target with rescheduled post #$other_id while a thread is delivering.")
+            } else {
+                add_conflict(mut conflicts, mut candidates[i].warnings, mut candidates[i].ready, id, target, "same_account_batch", false, other_id,
+                    "Rescheduled post #$id and post #$other_id both target $target in the same minute (${short(stamp(cand_win.start_ms), 16)} UTC).")
+            }
+        } else if (cand_win.parts > 1 || other_win.parts > 1) && windows_overlap(cand_win, other_win) {
+            let detail = thread_overlap_detail(id, other_id, target, cand_win, other_win, "rescheduled")
+            add_conflict(mut conflicts, mut candidates[i].warnings, mut candidates[i].ready, id, target, "thread_order", false, other_id, detail)
+        }
+    }
+}
+
+priv fn append_window_events(
+    mut events: Vec<RollingLimitEvent>,
+    win: DeliveryWindow,
+    step: i64,
+    lo_ms: i64,
+    hi_ms: i64,
+) {
+    for k in 0..win.parts {
+        let at = win.start_ms + k * step
+        if at >= lo_ms && at <= hi_ms {
+            events.push(RollingLimitEvent { time_ms: at, weight: 1 })
+        }
+    }
+}
+
+// Compute the peak total weight in any rolling 24-hour window [W, W + DAY)
+// that includes at least one part of cand_win.
+priv fn peak_rolling_24h_count(mut events: Vec<RollingLimitEvent>, cand_win: DeliveryWindow) -> i64 {
+    if events.is_empty() { return 0 }
+    events.sort_by { a, b => a.time_ms.cmp(b.time_ms) }
+    let peak: i64 = 0
+    let right: u64 = 0
+    let window_weight: i64 = 0
+    for left in 0..events.len() {
+        let w_start = events[left].time_ms
+        let w_end = w_start + DAY
+        while right < events.len() && events[right].time_ms < w_end {
+            window_weight += events[right].weight
+            right += 1
+        }
+        if w_start <= cand_win.end_ms && w_end > cand_win.start_ms && window_weight > peak {
+            peak = window_weight
+        }
+        window_weight -= events[left].weight
+    }
+    peak
+}
+
+priv fn check_group_schedule_conflicts(
+    tx: sql.Tx,
+    project: str,
+    batch_ids: Vec<i64>,
+    mut candidates: Vec<GroupRescheduleCandidate>,
+    mut conflicts: Vec<RescheduleConflict>,
+) needs { sql.Db } fails { sql.Error } {
+    for i in 0..candidates.len() {
+        let new_due = candidates[i].new_due_ms
+        if new_due <= 0 || new_due > MAX_TIME { continue }
+        let target = candidates[i].post.target.clone()
+        let id = candidates[i].post.id
+        let acct_network = if candidates[i].account is .Some(a) { a.network.clone() } else { "" }
+        let cand_win = candidate_delivery_window(candidates[i])
+        let new_min = cand_win.start_ms / MINUTE
+
+        // 1. Collisions and bidirectional thread-window overlaps within this batch.
+        check_group_batch_collisions(i, cand_win, mut candidates, mut conflicts)
+
+        // 2. Query existing posts around [cand_start - 24h, cand_end + 24h] using actual sent_ms when sent.
+        let lo_ms = cand_win.start_ms - DAY
+        let hi_ms = cand_win.end_ms + DAY
+        let lo_q = lo_ms - HOUR
+        let existing = tx.query_as<OccupiedPost>(sql"""
+            SELECT id, target, due_ms, sent_ms, state, media FROM posts
+            WHERE project=$project AND target=$target
+              AND state IN ('queued','retry','processing','sending','awaiting_creator','sent','simulated','unpublished')
+              AND ((state IN ('sent','simulated','unpublished') AND sent_ms>0 AND sent_ms>=$lo_q AND sent_ms<=$hi_ms)
+                OR ((state NOT IN ('sent','simulated','unpublished') OR sent_ms<=0) AND due_ms>=$lo_q AND due_ms<=$hi_ms))
+            ORDER BY id
+            """)?
+
+        let events: Vec<RollingLimitEvent> = []
+        for row in existing {
+            if batch_ids.contains(row.id) { continue }
+            if row.state == "unpublished" && row.sent_ms <= 0 { continue }
+            let row_media = std.json.decode<Attachments>(row.media) ?? Attachments {}
+            let row_win = existing_delivery_window(tx, row, row_media, acct_network)?
+            let row_step = thread_step_ms(first(row_media.thread_network, acct_network))
+
+            // Include actual sent/queued posts (expanded by remaining thread parts) in rolling 24h events.
+            append_window_events(mut events, row_win, row_step, lo_ms, hi_ms)
+
+            // Unpublished posts still count toward the 24h publishing cap above,
+            // but are not active/live schedule collisions.
+            if row.state == "unpublished" { continue }
+
+            if row_win.start_ms / MINUTE == new_min {
+                if cand_win.parts > 1 || row_win.parts > 1 || cand_win.thread_id > 0 || row_win.thread_id > 0 {
+                    add_conflict(mut conflicts, mut candidates[i].warnings, mut candidates[i].ready, id, target, "thread_order", false, row.id,
+                        "Overlaps existing ${row.state} post #${row.id} on $target in minute ${short(stamp(cand_win.start_ms), 16)} UTC during thread delivery.")
+                } else {
+                    add_conflict(mut conflicts, mut candidates[i].warnings, mut candidates[i].ready, id, target, "same_account_existing", false, row.id,
+                        "Same minute (${short(stamp(cand_win.start_ms), 16)} UTC) on $target is already occupied by ${row.state} post #${row.id}.")
+                }
+            } else if (cand_win.parts > 1 || row_win.parts > 1) && windows_overlap(cand_win, row_win) {
+                let detail = thread_overlap_detail(id, row.id, target, cand_win, row_win, "existing ${row.state}")
+                add_conflict(mut conflicts, mut candidates[i].warnings, mut candidates[i].ready, id, target, "thread_order", false, row.id, detail)
+            }
+        }
+
+        // 3. Rolling 24h provider publishing cap across all windows straddling candidate i.
+        if candidates[i].account is .Some(a) {
+            let platform = post_platform(a)
+            let cap = provider_daily_limit(platform)
+            if cap > 0 {
+                for j in 0..candidates.len() {
+                    if candidates[j].post.target != target { continue }
+                    if candidates[j].post.state == "waiting_parent" { continue }
+                    let j_due = candidates[j].new_due_ms
+                    if j_due <= 0 || j_due > MAX_TIME { continue }
+                    let j_win = candidate_delivery_window(candidates[j])
+                    let j_step = if candidates[j].thread is .Some(tr) {
+                        thread_step_ms(tr.network)
+                    } else {
+                        thread_step_ms(a.network)
+                    }
+                    append_window_events(mut events, j_win, j_step, lo_ms, hi_ms)
+                }
+                let peak = peak_rolling_24h_count(mut events, cand_win)
+                if peak > cap {
+                    add_conflict(mut conflicts, mut candidates[i].warnings, mut candidates[i].ready, id, target, "provider_limit", true, 0,
+                        "$platform allows at most $cap posts per 24 hours on $target ($peak scheduled/sent in rolling 24h window including ${short(stamp(cand_win.start_ms), 16)} UTC).")
+                }
+            }
+        }
+    }
+}

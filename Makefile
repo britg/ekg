@@ -19,10 +19,12 @@ test: build
 
 test-built:
 	@set -eu; home=$$(mktemp -d); trap 'rm -rf "$$home"' EXIT; trap 'exit 1' HUP INT TERM; \
+	port=$${EKG_TEST_PORT:-$$(env -i PATH="$$PATH" HOME="$$home" TMPDIR="$$home" python3 -c \
+		'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')}; \
 	for journey in lifecycle status heartbeats reports; do \
-		env -i PATH="$$PATH" HOME="$$home" TMPDIR="$$home" sh tests/$$journey.sh; \
+		env -i PATH="$$PATH" HOME="$$home" TMPDIR="$$home" EKG_TEST_PORT="$$port" sh tests/$$journey.sh; \
 	done; \
-	env -i PATH="$$PATH" HOME="$$home" TMPDIR="$$home" python3 tests/launch.py
+	env -i PATH="$$PATH" HOME="$$home" TMPDIR="$$home" EKG_TEST_PORT="$$port" python3 tests/launch.py
 
 demo: dev
 	./ekg demo
