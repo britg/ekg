@@ -1,0 +1,544 @@
+namespace ekg
+
+// Service-entry throughput and error estimation from derived OTLP probability
+// sampling evidence (SampleRate attribute and tracestate ot=th).
+// Keeps observed counts, sampling coverage, capped weights, ambiguity and
+// exact half-open [from_ms, to_ms) time buckets explicit. Never alters
+// percentiles, distinct sessions, error groups, raw trace totals, alert rules,
+// SLOs, release checks or launch readiness gates.
+
+priv const THROUGHPUT_WEIGHT_CAP: f64 = 1000.0
+priv const THROUGHPUT_DEFAULT_BUCKETS: i64 = 12
+priv const THROUGHPUT_MAX_BUCKETS: i64 = 120
+priv const THROUGHPUT_SMALL_SAMPLE: i64 = 30
+priv const THROUGHPUT_LOW_ESS: f64 = 10.0
+priv const THROUGHPUT_MODERATE_ESS: f64 = 30.0
+priv const THROUGHPUT_HIGH_RSE_PCT: f64 = 25.0
+priv const THROUGHPUT_MODERATE_RSE_PCT: f64 = 10.0
+
+@derive(Copy, std.Json)
+priv struct ThroughputObserved {
+    requests: i64 = 0,
+    errors: i64 = 0,
+    rate_per_s: f64 = 0.0,
+    error_rate_per_s: f64 = 0.0,
+    error_pct: Option<f64> = .None,
+    duplicate_exports_deduped: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct SamplingCoverage {
+    status: str = "no_data",
+    usable_requests: i64 = 0,
+    usable_errors: i64 = 0,
+    usable_pct: f64 = 0.0,
+    sampled_requests: i64 = 0,
+    explicit_unsampled_requests: i64 = 0,
+    unknown_requests: i64 = 0,
+    invalid_requests: i64 = 0,
+    unsupported_requests: i64 = 0,
+    conflicting_evidence_requests: i64 = 0,
+    ambiguous_retry_requests: i64 = 0,
+    capped_requests: i64 = 0,
+    capped_errors: i64 = 0,
+    weight_cap: f64 = THROUGHPUT_WEIGHT_CAP,
+    min_effective_weight: Option<f64> = .None,
+    max_effective_weight: Option<f64> = .None,
+    max_raw_weight: Option<f64> = .None,
+    effective_sample_size: Option<f64> = .None,
+}
+
+@derive(std.Json)
+priv struct ThroughputEstimate {
+    basis: str = "unavailable",
+    complete: bool = false,
+    requests: Option<f64> = .None,
+    requests_rate_per_s: Option<f64> = .None,
+    errors: Option<f64> = .None,
+    errors_rate_per_s: Option<f64> = .None,
+    error_pct: Option<f64> = .None,
+    requests_se: Option<f64> = .None,
+    errors_se: Option<f64> = .None,
+    requests_rse_pct: Option<f64> = .None,
+    uncertainty: str = "unavailable",
+    reasons: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct ThroughputBucket {
+    from_ms: i64,
+    to_ms: i64,
+    width_ms: i64,
+    observed_requests: i64 = 0,
+    observed_errors: i64 = 0,
+    observed_rate_per_s: f64 = 0.0,
+    observed_error_rate_per_s: f64 = 0.0,
+    usable_requests: i64 = 0,
+    usable_pct: f64 = 0.0,
+    coverage_status: str = "no_data",
+    capped_requests: i64 = 0,
+    estimated_requests: Option<f64> = .None,
+    estimated_errors: Option<f64> = .None,
+    estimated_rate_per_s: Option<f64> = .None,
+    estimated_error_rate_per_s: Option<f64> = .None,
+    estimated_error_pct: Option<f64> = .None,
+    requests_se: Option<f64> = .None,
+}
+
+@derive(std.Json)
+priv struct ServiceThroughputSummary {
+    scope: str = "service_entry_requests",
+    window: Window = Window { start: 0, end: 0 },
+    window_ms: i64 = 0,
+    observed: ThroughputObserved = ThroughputObserved {},
+    coverage: SamplingCoverage = SamplingCoverage {},
+    estimate: ThroughputEstimate = ThroughputEstimate {},
+    notes: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct ServiceThroughput {
+    scope: str = "service_entry_requests",
+    window: Window = Window { start: 0, end: 0 },
+    window_ms: i64 = 0,
+    bucket_count: i64 = 0,
+    bucket_width_ms: i64 = 0,
+    uniform_buckets: bool = true,
+    observed: ThroughputObserved = ThroughputObserved {},
+    coverage: SamplingCoverage = SamplingCoverage {},
+    estimate: ThroughputEstimate = ThroughputEstimate {},
+    buckets: Vec<ThroughputBucket> = [],
+    notes: Vec<str> = [],
+    method: str = "Horvitz-Thompson estimate over deduplicated service-entry requests in half-open [start,end) buckets using derived OTLP sampling evidence (precedence SampleRate > ot=th). Internal spans, client children, nested same-service server spans, self-parented spans and duplicate OTLP retries are excluded. Unknown, invalid, unsupported and conflicting-retry spans receive no weight and stay out of weighted totals. Effective weights are capped at 1000 (0.1%). Latency percentiles, error groups, distinct sessions, raw trace totals, alerts, SLOs, release checks and readiness gates remain observed-only.",
+}
+
+@derive(sql.Row)
+priv struct ServiceEntrySamplingRow {
+    source: str,
+    slot: i64,
+    failed: i64,
+    retry_ambiguous: i64,
+    sampling_json: str,
+    requests: i64,
+    duplicate_exports: i64,
+}
+
+priv struct ThroughputAccum {
+    observed_requests: i64 = 0,
+    observed_errors: i64 = 0,
+    duplicate_exports_deduped: i64 = 0,
+    usable_requests: i64 = 0,
+    usable_errors: i64 = 0,
+    sampled_requests: i64 = 0,
+    explicit_unsampled_requests: i64 = 0,
+    unknown_requests: i64 = 0,
+    invalid_requests: i64 = 0,
+    unsupported_requests: i64 = 0,
+    conflicting_evidence_requests: i64 = 0,
+    ambiguous_retry_requests: i64 = 0,
+    capped_requests: i64 = 0,
+    capped_errors: i64 = 0,
+    sum_w: f64 = 0.0,
+    sum_w2: f64 = 0.0,
+    sum_var_req: f64 = 0.0,
+    sum_err_w: f64 = 0.0,
+    sum_var_err: f64 = 0.0,
+    min_eff_w: Option<f64> = .None,
+    max_eff_w: Option<f64> = .None,
+    max_raw_w: Option<f64> = .None,
+}
+
+priv fn throughput_bucket_count(span_ms: i64, requested: i64) -> i64 {
+    let target = if requested < 1 {
+        THROUGHPUT_DEFAULT_BUCKETS
+    } else if requested > THROUGHPUT_MAX_BUCKETS {
+        THROUGHPUT_MAX_BUCKETS
+    } else {
+        requested
+    }
+    std.num.min<i64>(target, std.num.max<i64>(1, span_ms))
+}
+
+priv fn throughput_bucket_bounds(w: Window, slot: i64, bucket_count: i64) -> (i64, i64) {
+    let span = std.num.max<i64>(1, w.end - w.start)
+    let from_ms = w.start + histogram_bucket_offset(slot, span, bucket_count)
+    let to_ms = w.start + histogram_bucket_offset(slot + 1, span, bucket_count)
+    (from_ms, to_ms)
+}
+
+priv fn throughput_accum_add(
+    mut a: ThroughputAccum,
+    count: i64,
+    failed: bool,
+    dup_exports: i64,
+    retry_ambiguous: bool,
+    s: SpanSampling,
+) {
+    if count <= 0 { return }
+    a.observed_requests += count
+    if failed { a.observed_errors += count }
+    if dup_exports > 0 { a.duplicate_exports_deduped += dup_exports }
+    if retry_ambiguous {
+        a.ambiguous_retry_requests += count
+        return
+    }
+    if s.status == "sampled" || s.status == "explicit_unsampled" {
+        let raw_w = s.rate ?? 1.0
+        if !std.f64.is_finite(raw_w) || raw_w < 1.0 {
+            a.invalid_requests += count
+            return
+        }
+        a.usable_requests += count
+        if failed { a.usable_errors += count }
+        if s.status == "sampled" { a.sampled_requests += count } else { a.explicit_unsampled_requests += count }
+        if s.conflict { a.conflicting_evidence_requests += count }
+        let capped = raw_w > THROUGHPUT_WEIGHT_CAP
+        let eff_w = if capped { THROUGHPUT_WEIGHT_CAP } else { raw_w }
+        if capped {
+            a.capped_requests += count
+            if failed { a.capped_errors += count }
+        }
+        let n = count.to_f64()
+        a.sum_w += n * eff_w
+        a.sum_w2 += n * eff_w * eff_w
+        // Capping changes the contribution, not the probability of observing the span.
+        let var_unit = eff_w * eff_w * (1.0 - 1.0 / raw_w)
+        a.sum_var_req += n * var_unit
+        if failed {
+            a.sum_err_w += n * eff_w
+            a.sum_var_err += n * var_unit
+        }
+        a.min_eff_w = match a.min_eff_w {
+            .Some(cur) => .Some(std.f64.min(cur, eff_w))
+            .None => .Some(eff_w)
+        }
+        a.max_eff_w = match a.max_eff_w {
+            .Some(cur) => .Some(std.f64.max(cur, eff_w))
+            .None => .Some(eff_w)
+        }
+        a.max_raw_w = match a.max_raw_w {
+            .Some(cur) => .Some(std.f64.max(cur, raw_w))
+            .None => .Some(raw_w)
+        }
+        return
+    }
+    match s.status {
+        "invalid" => a.invalid_requests += count
+        "unsupported" => a.unsupported_requests += count
+        _ => a.unknown_requests += count
+    }
+}
+
+priv fn throughput_coverage_status(observed: i64, usable: i64) -> str {
+    if observed <= 0 { return "no_data" }
+    if usable <= 0 { return "unavailable" }
+    if usable >= observed { return "complete" }
+    "partial"
+}
+
+priv fn throughput_finalize_parts(
+    a: ThroughputAccum,
+    width_ms: i64,
+    uniform_buckets: bool = true,
+) -> (ThroughputObserved, SamplingCoverage, ThroughputEstimate, Vec<str>) {
+    let seconds = std.num.max<i64>(1, width_ms).to_f64() / 1000.0
+    let observed = ThroughputObserved {
+        requests: a.observed_requests,
+        errors: a.observed_errors,
+        rate_per_s: a.observed_requests.to_f64() / seconds,
+        error_rate_per_s: a.observed_errors.to_f64() / seconds,
+        error_pct: if a.observed_requests > 0 { .Some(percentage(a.observed_errors, a.observed_requests)) } else { .None },
+        duplicate_exports_deduped: a.duplicate_exports_deduped,
+    }
+    let cov_status = throughput_coverage_status(a.observed_requests, a.usable_requests)
+    let usable_pct = if a.observed_requests > 0 { percentage(a.usable_requests, a.observed_requests) } else { 0.0 }
+    let ess: Option<f64> = if a.sum_w > 0.0 && a.sum_w2 > 0.0 {
+        .Some((a.sum_w * a.sum_w) / a.sum_w2)
+    } else { .None }
+    let coverage = SamplingCoverage {
+        status: cov_status.clone(),
+        usable_requests: a.usable_requests,
+        usable_errors: a.usable_errors,
+        usable_pct,
+        sampled_requests: a.sampled_requests,
+        explicit_unsampled_requests: a.explicit_unsampled_requests,
+        unknown_requests: a.unknown_requests,
+        invalid_requests: a.invalid_requests,
+        unsupported_requests: a.unsupported_requests,
+        conflicting_evidence_requests: a.conflicting_evidence_requests,
+        ambiguous_retry_requests: a.ambiguous_retry_requests,
+        capped_requests: a.capped_requests,
+        capped_errors: a.capped_errors,
+        weight_cap: THROUGHPUT_WEIGHT_CAP,
+        min_effective_weight: a.min_eff_w,
+        max_effective_weight: a.max_eff_w,
+        max_raw_weight: a.max_raw_w,
+        effective_sample_size: ess,
+    }
+
+    let reasons: Vec<str> = []
+    let notes: Vec<str> = []
+    if a.observed_requests == 0 {
+        reasons.push("no_data")
+        notes.push("No deduplicated service-entry requests were observed in this window.")
+        let est = ThroughputEstimate { basis: "unavailable", uncertainty: "unavailable", reasons }
+        return (observed, coverage, est, notes)
+    }
+
+    if a.duplicate_exports_deduped > 0 {
+        notes.push("${counted(a.duplicate_exports_deduped, "duplicate OTLP retry export")} were deduplicated by (trace_id, span_id) before counting observed and estimated entry requests.")
+    }
+
+    if a.usable_requests == 0 {
+        reasons.push("no_usable_sampling_evidence")
+        if a.ambiguous_retry_requests > 0 { reasons.push("ambiguous_retry_metadata") }
+        notes.push("None of the ${counted(a.observed_requests, "observed service-entry request")} carried usable sampling evidence (unknown: ${a.unknown_requests}, invalid: ${a.invalid_requests}, unsupported: ${a.unsupported_requests}, ambiguous retries: ${a.ambiguous_retry_requests}). Throughput estimates are withheld; unknown metadata is never treated as 100% sampled.")
+        let est = ThroughputEstimate { basis: "unavailable", uncertainty: "unavailable", reasons }
+        return (observed, coverage, est, notes)
+    }
+
+    let se_req = std.f64.sqrt(std.f64.max(0.0, a.sum_var_req))
+    let se_err = std.f64.sqrt(std.f64.max(0.0, a.sum_var_err))
+    let rse_pct = if a.sum_w > 0.0 { 100.0 * se_req / a.sum_w } else { 0.0 }
+    let mixed = match (a.min_eff_w, a.max_eff_w) {
+        (.Some(lo), .Some(hi)) => (hi - lo) > 1.0e-9
+        _ => false
+    }
+    let ess_val = ess ?? 0.0
+
+    if cov_status == "partial" { reasons.push("partial_coverage") }
+    if a.capped_requests > 0 { reasons.push("weights_capped") }
+    if a.conflicting_evidence_requests > 0 { reasons.push("conflicting_sampling_evidence") }
+    if a.ambiguous_retry_requests > 0 { reasons.push("ambiguous_retry_metadata") }
+    if mixed { reasons.push("mixed_sampling_weights") }
+    if a.sampled_requests > 0 && a.usable_requests < THROUGHPUT_SMALL_SAMPLE { reasons.push("small_sample_size") }
+    if a.sampled_requests > 0 && ess_val < THROUGHPUT_LOW_ESS { reasons.push("low_effective_sample_size") }
+    if rse_pct > THROUGHPUT_HIGH_RSE_PCT { reasons.push("high_sampling_variance") }
+    if a.sampled_requests == 0 && cov_status == "complete" && a.conflicting_evidence_requests == 0 {
+        reasons.push("explicit_unsampled_only")
+    }
+
+    let uncertainty = if cov_status == "complete" && a.sampled_requests == 0 && a.conflicting_evidence_requests == 0 && a.capped_requests == 0 {
+        "none"
+    } else if cov_status == "partial" || a.capped_requests > 0 || a.conflicting_evidence_requests > 0 ||
+              (a.sampled_requests > 0 && (a.usable_requests < THROUGHPUT_SMALL_SAMPLE || ess_val < THROUGHPUT_LOW_ESS)) ||
+              rse_pct > THROUGHPUT_HIGH_RSE_PCT {
+        "high"
+    } else if rse_pct > THROUGHPUT_MODERATE_RSE_PCT || (a.sampled_requests > 0 && ess_val < THROUGHPUT_MODERATE_ESS) {
+        "moderate"
+    } else {
+        "low"
+    }
+
+    if cov_status == "partial" {
+        notes.push("The estimate covers ${a.usable_requests} of ${a.observed_requests} observed service-entry requests (${fmt(usable_pct, 1)}%). It excludes ${a.unknown_requests} unknown, ${a.invalid_requests} invalid and ${a.unsupported_requests} unsupported sampling values and ${a.ambiguous_retry_requests} ambiguous retries.")
+    }
+    if a.capped_requests > 0 {
+        let raw_max = sampling_rate_label(a.max_raw_w ?? THROUGHPUT_WEIGHT_CAP)
+        let cap_lbl = sampling_rate_label(THROUGHPUT_WEIGHT_CAP)
+        notes.push("The weight cap of $cap_lbl affected ${counted(a.capped_requests, "entry request")}. The largest original weight was $raw_max. Capping can bias the estimate downward.")
+    }
+    if a.conflicting_evidence_requests > 0 {
+        notes.push("${counted(a.conflicting_evidence_requests, "entry request")} carried conflicting SampleRate and tracestate metadata; SampleRate precedence was applied and flagged as ambiguous.")
+    }
+    if a.ambiguous_retry_requests > 0 {
+        notes.push("${counted(a.ambiguous_retry_requests, "retried entry request")} had duplicate OTLP exports with disagreeing sampling metadata and were excluded from weighted estimation.")
+    }
+    if a.sampled_requests > 0 {
+        let se_note = if cov_status == "partial" || a.capped_requests > 0 {
+            "Sampling standard error (${fmt(se_req, 1)} req, ${fmt(rse_pct, 1)}% RSE, Kish effective sample size ${fmt(ess_val, 1)}) reflects only Bernoulli variance on the covered, capped weights and excludes omitted or trimmed traffic."
+        } else {
+            "Sampling standard error is ±${fmt(se_req, 1)} req (${fmt(rse_pct, 1)}% RSE, Kish effective sample size ${fmt(ess_val, 1)}) under independent probability sampling; non-probability or tail sampling cannot be reconstructed from weights alone."
+        }
+        notes.push(se_note)
+        notes.push("Sampling can overestimate or underestimate actual traffic. Standard error describes sampling variation under independence and does not include bias from missing evidence or capped weights.")
+    }
+    if !uniform_buckets {
+        notes.push("Window duration is not evenly divisible by bucket count; bucket widths vary by 1 ms. Use each bucket's exact [from_ms, to_ms) bounds and width_ms.")
+    }
+    notes.push("Estimates apply only to service-entry request and error throughput. Percentiles, error groups, distinct sessions, raw trace totals, alert rules, SLOs, release checks and readiness gates stay observed-only.")
+
+    let basis = if cov_status == "complete" { "all_observed_entry_requests" } else { "covered_requests_only" }
+    let complete = cov_status == "complete" && a.capped_requests == 0 && a.conflicting_evidence_requests == 0
+    let est = ThroughputEstimate {
+        basis,
+        complete,
+        requests: .Some(a.sum_w),
+        requests_rate_per_s: .Some(a.sum_w / seconds),
+        errors: .Some(a.sum_err_w),
+        errors_rate_per_s: .Some(a.sum_err_w / seconds),
+        error_pct: if a.sum_w > 0.0 { .Some(100.0 * a.sum_err_w / a.sum_w) } else { .None },
+        requests_se: .Some(se_req),
+        errors_se: .Some(se_err),
+        requests_rse_pct: if a.sum_w > 0.0 { .Some(rse_pct) } else { .None },
+        uncertainty,
+        reasons,
+    }
+    (observed, coverage, est, notes)
+}
+
+priv fn throughput_bucket_from_accum(from_ms: i64, to_ms: i64, a: ThroughputAccum) -> ThroughputBucket {
+    let width_ms = std.num.max<i64>(1, to_ms - from_ms)
+    let seconds = width_ms.to_f64() / 1000.0
+    let cov_status = throughput_coverage_status(a.observed_requests, a.usable_requests)
+    let usable_pct = if a.observed_requests > 0 { percentage(a.usable_requests, a.observed_requests) } else { 0.0 }
+    if a.usable_requests == 0 {
+        return ThroughputBucket {
+            from_ms, to_ms, width_ms,
+            observed_requests: a.observed_requests,
+            observed_errors: a.observed_errors,
+            observed_rate_per_s: a.observed_requests.to_f64() / seconds,
+            observed_error_rate_per_s: a.observed_errors.to_f64() / seconds,
+            usable_requests: 0,
+            usable_pct,
+            coverage_status: cov_status,
+            capped_requests: 0,
+        }
+    }
+    let se_req = std.f64.sqrt(std.f64.max(0.0, a.sum_var_req))
+    ThroughputBucket {
+        from_ms, to_ms, width_ms,
+        observed_requests: a.observed_requests,
+        observed_errors: a.observed_errors,
+        observed_rate_per_s: a.observed_requests.to_f64() / seconds,
+        observed_error_rate_per_s: a.observed_errors.to_f64() / seconds,
+        usable_requests: a.usable_requests,
+        usable_pct,
+        coverage_status: cov_status,
+        capped_requests: a.capped_requests,
+        estimated_requests: .Some(a.sum_w),
+        estimated_errors: .Some(a.sum_err_w),
+        estimated_rate_per_s: .Some(a.sum_w / seconds),
+        estimated_error_rate_per_s: .Some(a.sum_err_w / seconds),
+        estimated_error_pct: if a.sum_w > 0.0 { .Some(100.0 * a.sum_err_w / a.sum_w) } else { .None },
+        requests_se: .Some(se_req),
+    }
+}
+
+priv fn service_entry_sampling_rows(
+    tx: sql.Tx,
+    project: str,
+    source: str,
+    w: Window,
+    bucket_count: i64,
+    all_services: bool,
+) -> Vec<ServiceEntrySamplingRow> needs { sql.Db } fails { sql.Error } {
+    let span = std.num.max<i64>(1, w.end - w.start)
+    let slot_expr = if bucket_count <= 1 { sql"0" } else { sql"((at_ms - ${w.start}) * $bucket_count) / $span" }
+    let evidence = sql"""
+        CASE WHEN instr(s.attrs,'"otel.sampling"')>0
+             THEN coalesce(CAST(json_extract(s.attrs,'$$."otel.sampling"') AS TEXT),'')
+             ELSE '' END AS sampling_json
+        """
+    tx.query_as<ServiceEntrySamplingRow>(sql"""
+        WITH ${service_entry_rows_sql(project, source, w.start, w.end, all_services, evidence)},
+        entry_ranked AS (
+            SELECT source,at_ms,level,sampling_json,
+                count(*) OVER retries - 1 AS duplicate_exports,
+                min(sampling_json) OVER retries <> max(sampling_json) OVER retries AS retry_ambiguous,
+                row_number() OVER (retries ORDER BY at_ms,id) AS dedup_rn
+            FROM entry_raw
+            WINDOW retries AS (PARTITION BY source,trace_id,span_id,unique_key)
+        )
+        SELECT source,$slot_expr AS slot,
+            CASE WHEN level IN ('error','fatal') THEN 1 ELSE 0 END AS failed,
+            retry_ambiguous,sampling_json,
+            count(*) AS requests,
+            coalesce(sum(duplicate_exports),0) AS duplicate_exports
+        FROM entry_ranked
+        WHERE dedup_rn=1
+        GROUP BY source,slot,failed,retry_ambiguous,sampling_json
+        """)?
+}
+
+priv fn service_throughput_for_service(
+    tx: sql.Tx,
+    project: str,
+    source: str,
+    w: Window,
+    requested_buckets: i64 = THROUGHPUT_DEFAULT_BUCKETS,
+) -> ServiceThroughput needs { sql.Db } fails { sql.Error } {
+    let span = std.num.max<i64>(1, w.end - w.start)
+    let count = throughput_bucket_count(span, requested_buckets)
+    let uniform = (span % count) == 0
+    let rows = service_entry_sampling_rows(tx, project, source, w, count, false)?
+
+    let total = ThroughputAccum {}
+    let slot_accums: Vec<ThroughputAccum> = []
+    for _ in 0..count.to_u64() { slot_accums.push(ThroughputAccum {}) }
+
+    for r in rows {
+        let s = read_stored_span_sampling(r.sampling_json)
+        let failed = r.failed > 0
+        let amb = r.retry_ambiguous > 0
+        throughput_accum_add(mut total, r.requests, failed, r.duplicate_exports, amb, s)
+        let idx = std.num.clamp<i64>(r.slot, 0, count - 1).to_u64()
+        throughput_accum_add(mut slot_accums[idx], r.requests, failed, r.duplicate_exports, amb, s)
+    }
+
+    let (observed, coverage, estimate, notes) = throughput_finalize_parts(total, span, uniform)
+    let buckets: Vec<ThroughputBucket> = []
+    for i in 0..count.to_u64() {
+        let (from_ms, to_ms) = throughput_bucket_bounds(w, i.to_i64(), count)
+        buckets.push(throughput_bucket_from_accum(from_ms, to_ms, slot_accums[i]))
+    }
+
+    ServiceThroughput {
+        window: w,
+        window_ms: span,
+        bucket_count: count,
+        bucket_width_ms: span / count,
+        uniform_buckets: uniform,
+        observed,
+        coverage,
+        estimate,
+        buckets,
+        notes,
+    }
+}
+
+priv fn empty_service_throughput_summary(w: Window) -> ServiceThroughputSummary {
+    let span = std.num.max<i64>(1, w.end - w.start)
+    let (observed, coverage, estimate, notes) = throughput_finalize_parts(ThroughputAccum {}, span, true)
+    ServiceThroughputSummary {
+        window: w,
+        window_ms: span,
+        observed,
+        coverage,
+        estimate,
+        notes,
+    }
+}
+
+priv fn service_throughput_by_service(
+    tx: sql.Tx,
+    project: str,
+    w: Window,
+) -> std.Map<str, ServiceThroughputSummary> needs { sql.Db } fails { sql.Error } {
+    let span = std.num.max<i64>(1, w.end - w.start)
+    let rows = service_entry_sampling_rows(tx, project, "", w, 1, true)?
+    let accums = std.Map.new<str, ThroughputAccum>()
+    for r in rows {
+        let s = read_stored_span_sampling(r.sampling_json)
+        let failed = r.failed > 0
+        let amb = r.retry_ambiguous > 0
+        let cur = accums.lookup(r.source) ?? ThroughputAccum {}
+        throughput_accum_add(mut cur, r.requests, failed, r.duplicate_exports, amb, s)
+        accums.insert(r.source.clone(), cur)
+    }
+    let out = std.Map.new<str, ServiceThroughputSummary>()
+    for k in accums.keys_view() {
+        if accums.lookup(k) is .Some(a) {
+            let (observed, coverage, estimate, notes) = throughput_finalize_parts(a, span, true)
+            out.insert(k.clone(), ServiceThroughputSummary {
+                window: w,
+                window_ms: span,
+                observed,
+                coverage,
+                estimate,
+                notes,
+            })
+        }
+    }
+    out
+}
