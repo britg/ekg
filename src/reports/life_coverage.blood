@@ -4,7 +4,13 @@ namespace ekg
 // describes sample size only. It makes no statistical confidence claim.
 priv const PULSE_REQUEST_FLOOR:i64=20
 
-@derive(sql.Row,std.Json)
+@derive(sql.Row)
+priv struct EnvironmentSample {
+    environment:str,requests:i64,failed:i64,failure_source:str,
+    p50:Option<f64>,p95:Option<f64>,p99:Option<f64>,
+}
+
+@derive(std.Json)
 priv struct EnvironmentCount {environment:str,requests:i64,failed:i64=0,error_pct:f64=0.0,failure_source:str=""}
 
 @derive(std.Json)
@@ -19,7 +25,41 @@ priv struct LifeCoverage {
     local_activity_only:bool=false,activity_sessions:i64=0,notes:Vec<str> = [],
 }
 
-priv fn life_coverage(project:str,w:Window,c:Totals,prev:Totals) -> LifeCoverage needs {sql.Db} fails {sql.Error} {
+priv fn request_sample(project:str,w:Window) -> Vec<EnvironmentSample> needs {sql.Db} fails {sql.Error} {
+    // Normalize environment tags before grouping. Do not echo arbitrary
+    // attributes or unbounded cardinality into the short project answer.
+    sql"""
+        WITH ${local_server_children_cte_sql(project,w.start,w.end)}, observations AS (
+            SELECT CASE WHEN s.level IN ('error','fatal') THEN s.source ELSE '' END AS source,
+                   s.value,${pulse_ranks()},lower(trim(${release_environment()})) AS tag,
+                   CASE WHEN s.level IN ('error','fatal') THEN 1 ELSE 0 END AS failed
+            FROM signals s
+            LEFT JOIN local_children lc ON lc.child_id=s.id
+            WHERE s.project=$project AND s.at_ms>=${w.start} AND s.at_ms<${w.end} AND s.kind='span' AND ${project_entry_span_sql("s")}
+        ), bucketed AS (
+            SELECT source,failed,value,r,n,CASE
+            WHEN tag IN ('prod','production') THEN 'production'
+            WHEN tag IN ('dev','development','local','localhost') THEN 'development'
+            WHEN tag IN ('test','testing','ci','qa','sandbox') THEN 'test'
+            WHEN tag IN ('staging','stage','preview','preprod','pre-production') THEN 'staging'
+            WHEN tag IN ('demo','example') THEN 'demo'
+            WHEN tag IN ('','(unspecified)') THEN 'unspecified'
+            ELSE 'other' END AS environment FROM observations
+        ), services AS (
+            SELECT environment,source,count(*) AS requests,sum(failed) AS failed,${pulse_percentiles()}
+            FROM bucketed GROUP BY environment,source
+        ), ranked AS (
+            SELECT *,row_number() OVER (PARTITION BY environment ORDER BY failed DESC,source) AS priority
+            FROM services
+        )
+        SELECT environment,sum(requests) AS requests,sum(failed) AS failed,
+               max(p50) AS p50,max(p95) AS p95,max(p99) AS p99,
+               coalesce(max(CASE WHEN priority=1 AND failed>0 THEN source END),'') AS failure_source
+        FROM ranked GROUP BY environment ORDER BY requests DESC,environment
+        """.query_as<EnvironmentSample>()?
+}
+
+priv fn life_coverage(c:Totals,prev:Totals,groups:Vec<EnvironmentSample>) -> LifeCoverage {
     let detail=LifeCoverage {
         missing_baseline:prev.signals==0,previous_signals:prev.signals,previous_requests:prev.requests,
         checks:c.checks,low_sample:c.requests>0 && c.requests<PULSE_REQUEST_FLOOR,activity_sessions:c.activity_sessions,
@@ -27,35 +67,6 @@ priv fn life_coverage(project:str,w:Window,c:Totals,prev:Totals) -> LifeCoverage
     }
     if c.signals==0 {return detail}
     if c.requests>0 {
-        // Normalize environment tags before grouping. Do not echo arbitrary
-        // attributes or unbounded cardinality into the short project answer.
-        let groups=sql"""
-            WITH ${local_server_children_cte_sql(project,w.start,w.end)}, observations AS (
-                SELECT s.source,lower(trim(${release_environment()})) AS tag,
-                       CASE WHEN s.level IN ('error','fatal') THEN 1 ELSE 0 END AS failed
-                FROM signals s
-                LEFT JOIN local_children lc ON lc.child_id=s.id
-                WHERE s.project=$project AND s.at_ms>=${w.start} AND s.at_ms<${w.end} AND ${project_entry_request_sql("s")}
-            ), bucketed AS (
-                SELECT source,failed,CASE
-                WHEN tag IN ('prod','production') THEN 'production'
-                WHEN tag IN ('dev','development','local','localhost') THEN 'development'
-                WHEN tag IN ('test','testing','ci','qa','sandbox') THEN 'test'
-                WHEN tag IN ('staging','stage','preview','preprod','pre-production') THEN 'staging'
-                WHEN tag IN ('demo','example') THEN 'demo'
-                WHEN tag IN ('','(unspecified)') THEN 'unspecified'
-                ELSE 'other' END AS environment FROM observations
-            ), services AS (
-                SELECT environment,source,count(*) AS requests,sum(failed) AS failed
-                FROM bucketed GROUP BY environment,source
-            ), ranked AS (
-                SELECT *,row_number() OVER (PARTITION BY environment ORDER BY failed DESC,source) AS priority
-                FROM services
-            )
-            SELECT environment,sum(requests) AS requests,sum(failed) AS failed,0.0 AS error_pct,
-                   coalesce(max(CASE WHEN priority=1 AND failed>0 THEN source END),'') AS failure_source
-            FROM ranked GROUP BY environment ORDER BY requests DESC,environment
-            """.query_as<EnvironmentCount>()?
         let environments:Vec<EnvironmentCount> = []
         let non_production:i64=0
         for g in groups {

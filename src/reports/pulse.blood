@@ -43,22 +43,28 @@ priv fn percentage(a: i64, b: i64) -> f64 {
     100.0 * a.to_f64() / b.to_f64()
 }
 
-// Include remote-parent server spans in the same request population as
-// non-internal roots. All other spans remain visible in trace and service views.
-priv fn totals(project: str, w: Window) -> Totals needs { sql.Db } fails { sql.Error } {
+// A full Pulse reads the request counts from the same sample as its
+// percentiles. Standalone totals and comparisons need only the counts.
+priv fn totals(project: str, w: Window, count_requests: bool = true) -> Totals needs { sql.Db } fails { sql.Error } {
+    let prefix = if count_requests { sql"WITH ${local_server_children_cte_sql(project,w.start,w.end)}" } else { sql"" }
+    let parents = if count_requests { sql"LEFT JOIN local_children lc ON lc.child_id=s.id" } else { sql"" }
+    let counts = if count_requests {
+        sql"""
+            count(*) FILTER (WHERE ${project_entry_request_sql("s")}) AS requests,
+            count(*) FILTER (WHERE s.level IN ('error','fatal') AND ${project_entry_request_sql("s")}) AS failed
+            """
+    } else { sql"0 AS requests,0 AS failed" }
     sql"""
-        WITH ${local_server_children_cte_sql(project, w.start, w.end)}
-        SELECT count(*) AS signals,coalesce(max(s.at_ms),0) AS last_ms,
-        count(*) FILTER (WHERE ${project_entry_request_sql("s")}) AS requests,
-        count(*) FILTER (WHERE s.level IN ('error','fatal') AND ${project_entry_request_sql("s")}) AS failed,
+        $prefix
+        SELECT count(*) AS signals,coalesce(max(s.at_ms),0) AS last_ms,$counts,
         count(*) FILTER (WHERE s.kind='span') AS spans,
         count(*) FILTER (WHERE s.kind='log') AS logs,
         count(*) FILTER (WHERE s.kind='metric') AS metrics,
         count(*) FILTER (WHERE s.level IN ('error','fatal')) AS errors,
         count(*) FILTER (WHERE s.kind='conversation') AS conversations,
         count(*) FILTER (WHERE s.kind='event') AS events,
-        count(DISTINCT nullif(s.session_id,'')) AS visitors,
-        count(DISTINCT nullif(s.session_id,'')) FILTER (WHERE s.kind IN ('pageview','event','click')) AS activity_sessions,
+        count(DISTINCT s.session_id) FILTER (WHERE s.session_id<>'') AS visitors,
+        count(DISTINCT s.session_id) FILTER (WHERE s.session_id<>'' AND s.kind IN ('pageview','event','click')) AS activity_sessions,
         count(*) FILTER (WHERE s.kind IN ('pageview','event','click') AND s.source IN (
             SELECT 'browser.'||code FROM browser_sites WHERE project=$project AND (
                 origin LIKE 'http://127.0.0.1:%' OR origin LIKE 'http://localhost:%' OR origin LIKE 'http://[::1]:%'
@@ -72,7 +78,7 @@ priv fn totals(project: str, w: Window) -> Totals needs { sql.Db } fails { sql.E
         count(*) FILTER (WHERE s.kind='check' AND s.level='error') AS down,
         count(*) FILTER (WHERE s.kind='deploy') AS releases,
         count(*) FILTER (WHERE s.kind='post' AND s.name IN ('sent','simulated')) AS published
-        FROM signals s LEFT JOIN local_children lc ON lc.child_id=s.id
+        FROM signals s $parents
         WHERE s.project=$project AND s.at_ms>=${w.start} AND s.at_ms<${w.end}
         """.query_one<Totals>()?
 }
@@ -109,29 +115,49 @@ priv fn chart(project: str, w: Window, slots: i64) -> Vec<Bucket> needs { sql.Db
 @derive(sql.Row,Copy)
 priv struct PulseLatency { p50:f64, p95:f64, p99:f64 }
 
-// Rank the entire sample once. Computing the population inside the same
-// query also keeps ranks valid during concurrent exports and retention.
+// Emit a single ranked row per request so all percentiles refer to the same
+// selected population, even if another exporter writes during the report.
+priv fn pulse_ranks() -> sql.Query {
+    sql"row_number() OVER (ORDER BY s.value) AS r,count(*) OVER () AS n"
+}
+
+priv fn pulse_percentiles() -> sql.Query {
+    sql"""
+        max(value) FILTER (WHERE r=(n*50+99)/100) AS p50,
+        max(value) FILTER (WHERE r=(n*95+99)/100) AS p95,
+        max(value) FILTER (WHERE r=(n*99+99)/100) AS p99
+        """
+}
+
 priv fn pulse_latency(project:str,w:Window) -> PulseLatency needs {sql.Db} fails {sql.Error} {
     sql"""
         WITH ${local_server_children_cte_sql(project,w.start,w.end)}, ranked AS (
-            SELECT s.value,row_number() OVER (ORDER BY s.value) AS r,count(*) OVER () AS n
+            SELECT s.value,${pulse_ranks()}
             FROM signals s LEFT JOIN local_children lc ON lc.child_id=s.id
             WHERE s.project=$project AND s.kind='span' AND ${project_entry_span_sql("s")}
               AND s.at_ms>=${w.start} AND s.at_ms<${w.end}
         )
-        SELECT coalesce(max(value) FILTER (WHERE r=(n*50+99)/100),0.0) AS p50,
-               coalesce(max(value) FILTER (WHERE r=(n*95+99)/100),0.0) AS p95,
-               coalesce(max(value) FILTER (WHERE r=(n*99+99)/100),0.0) AS p99
-        FROM ranked
+        SELECT coalesce(p50,0.0) AS p50,coalesce(p95,0.0) AS p95,coalesce(p99,0.0) AS p99
+        FROM (SELECT ${pulse_percentiles()} FROM ranked)
         """.query_one<PulseLatency>()?
 }
 
 priv fn pulse(project: str, w: Window, include_chart: bool = true) -> Pulse needs { sql.Db } fails { sql.Error } {
-    let c = totals(project, w)?
+    let c = totals(project, w, false)?
+    let groups:Vec<EnvironmentSample> = if c.spans>0 { request_sample(project,w)? } else { [] }
+    let latency=PulseLatency {p50:0.0,p95:0.0,p99:0.0}
+    for g in groups {
+        c.requests+=g.requests
+        c.failed+=g.failed
+        // Each percentile rank belongs to one environment, including a rank at zero ms.
+        latency.p50=g.p50 ?? latency.p50
+        latency.p95=g.p95 ?? latency.p95
+        latency.p99=g.p99 ?? latency.p99
+    }
     let previous = totals(project, Window { start: w.start - (w.end - w.start), end: w.start })?
     let incidents = sql"SELECT count(*) FROM incidents WHERE project=$project AND closed_ms=0".scalar<i64>()?
     let error_pct = percentage(c.failed, c.requests)
-    let coverage=life_coverage(project,w,c,previous)?
+    let coverage=life_coverage(c,previous,groups)
     let degraded = coverage.environments.any({g => health_environment(g.environment) && g.failed>0 && g.error_pct>=5.0})
     let sparse_sample = c.requests < PULSE_REQUEST_FLOOR || coverage.production_low_sample ||
                         (coverage.production_requests==0 && coverage.unknown_low_sample)
@@ -153,7 +179,6 @@ priv fn pulse(project: str, w: Window, include_chart: bool = true) -> Pulse need
                    else if c.social > 0 || post_reads > 0 { "observed" }
                    else { "quiet" }
     let uptime: Option<f64> = if c.checks > 0 { .Some(percentage(c.checks - c.down, c.checks)) } else { .None }
-    let latency = pulse_latency(project,w)?
     Pulse {
         project: project.clone(), window: w, state, audience, coverage, current: c.clone(), previous, error_pct,
         p50_ms: latency.p50, p95_ms: latency.p95, p99_ms: latency.p99, uptime_pct: uptime, open_incidents: incidents,
