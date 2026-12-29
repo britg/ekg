@@ -87,12 +87,13 @@ priv fn encode_seen_cursors(list:Vec<str>) -> str {
     std.json.encode(trimmed)
 }
 
-priv fn same_counters(tx:sql.Tx,track_id:i64,at_ms:i64,incoming:Vec<Counter>) -> bool
+priv fn same_counters(tx:sql.Tx,track_id:i64,at_ms:i64,incoming:Vec<Counter>,subset_ok:bool=false) -> bool
     needs { sql.Db } fails { sql.Error } {
     let saved=tx.query_as<CounterRow>(sql"""
         SELECT name,total FROM post_metrics WHERE track_id=$track_id AND at_ms=$at_ms ORDER BY name
         """)?
-    if saved.len()!=incoming.len() { return false }
+    if !subset_ok && saved.len()!=incoming.len() { return false }
+    if subset_ok && incoming.is_empty() { return !saved.is_empty() }
     for c in incoming {
         let matched=for s in saved { if s.name==c.name && s.total==c.total { break true } } else { false }
         if !matched { return false }
@@ -132,7 +133,8 @@ priv fn store_import(mut tx:sql.Tx,project:str,a:Account,post:ImportedPost,t:i64
                 tx.scalar_opt<i64>(sql"SELECT published_ms FROM post_publications WHERE track_id=${saved.id}")? ?? 0
             }
             let crosses_24h=pub_ms>0 && saved.success_ms<pub_ms+DAY && measured>=pub_ms+DAY
-            if !crosses_24h && same_counters(tx,saved.id,saved.success_ms,post.counters)? {
+            let subset_ok=a.network=="facebook" || a.network=="instagram"
+            if !crosses_24h && same_counters(tx,saved.id,saved.success_ms,post.counters,subset_ok)? {
                 let _=tx.exec(sql"UPDATE tracked_posts SET checked_ms=$t WHERE id=${saved.id} AND status<>-1")?
                 return
             }
@@ -318,6 +320,7 @@ priv fn handle_import_failure(project:str,a:Account,lease:str,res:Reply,resuming
         }
         let wait=if a.network=="x" { x_retry_wait_ms(res,t,5*MINUTE) }
                  else if a.network=="threads" { threads_retry_wait_ms(res,5*MINUTE) }
+                 else if a.network=="facebook" { facebook_retry_wait_ms(res,5*MINUTE) }
                  else if res.retry_after>0 { res.retry_after*1000 }
                  else { 5*MINUTE }
         let until_ms=t+wait
@@ -355,6 +358,7 @@ priv fn handle_import_failure(project:str,a:Account,lease:str,res:Reply,resuming
     }
     let detail=if a.network=="x" { x_api_error(res,false) }
                else if a.network=="threads" { threads_api_error(res,false,false) }
+               else if a.network=="facebook" { facebook_api_error(res,false,false) }
                else { sync_error(res,false) }
     if result.pages_fetched==0 {
         if !resuming {
@@ -362,7 +366,7 @@ priv fn handle_import_failure(project:str,a:Account,lease:str,res:Reply,resuming
         }
         fail Invalid {reason:detail}
     }
-    let stop=if (a.network=="x" && (res.status==402 || res.status==403)) || (a.network=="threads" && res.status==403) { "access_denied" } else { "provider_error" }
+    let stop=if (a.network=="x" && (res.status==402 || res.status==403)) || ((a.network=="threads" || a.network=="facebook") && res.status==403) { "access_denied" } else { "provider_error" }
     let _=sql"""
         UPDATE post_import_runs SET stop_reason=$stop,stop_detail=$detail,updated_ms=$t
         WHERE project=$project AND account=${a.id} AND claim_token=$lease
@@ -384,7 +388,7 @@ priv fn run_import_pages(cfg:Settings,project:str,a:Account,origin:str,binding:s
     let seen=claim.seen.clone()
     let active_token=claim.active_token.clone()
     let scope=current.scope.clone()
-    if a.network=="mastodon" || a.network=="youtube" || a.network=="x" || a.network=="threads" {
+    if a.network=="mastodon" || a.network=="youtube" || a.network=="x" || a.network=="threads" || a.network=="facebook" {
         let .Some(check_a)=active_import_account(cfg,project,a,origin,binding)? else {
             let _=sql"DELETE FROM post_import_runs WHERE project=$project AND account=${a.id} AND claim_token=${claim.lease}".exec()?
             fail Invalid {reason:"Account credential or configuration changed during import. Start a fresh import."}
@@ -444,6 +448,28 @@ priv fn run_import_pages(cfg:Settings,project:str,a:Account,origin:str,binding:s
             }
             if !scope.is_empty() && id!=scope {
                 let msg="Threads account identity changed since the import cursor was saved. Start a fresh import."
+                clear_import_cursor(project,check_a,claim.lease,ImportStop {reason:"identity_changed",detail:msg.clone()},page_t)?
+                fail Invalid {reason:msg}
+            }
+            scope=id
+        } else if check_a.network=="facebook" {
+            let me=read_authorized(cfg,project,check_a,page_t) { authorized => Transport.send(facebook_me_request(authorized)?) }?
+            if !accepted(me) || facebook_oauth_parse_error(me).is_some() {
+                let _=handle_import_failure(project,check_a,claim.lease,me,resuming,active_token,mut result,page_t)?
+                return result
+            }
+            let id=facebook_verify_page_owner(check_a,response_data(me)) catch {
+                Invalid {reason} => {
+                    if resuming {
+                        clear_import_cursor(project,check_a,claim.lease,ImportStop {reason:"identity_changed",detail:reason.clone()},page_t)?
+                    } else {
+                        let _=sql"DELETE FROM post_import_runs WHERE project=$project AND account=${check_a.id} AND claim_token=${claim.lease}".exec()?
+                    }
+                    fail Invalid {reason}
+                }
+            }
+            if !scope.is_empty() && id!=scope {
+                let msg="Facebook Page identity changed since the import cursor was saved. Start a fresh import."
                 clear_import_cursor(project,check_a,claim.lease,ImportStop {reason:"identity_changed",detail:msg.clone()},page_t)?
                 fail Invalid {reason:msg}
             }
