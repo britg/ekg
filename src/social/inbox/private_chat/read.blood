@@ -25,13 +25,17 @@ priv fn bsky_chat_member_label(members: Vec<BskyChatParticipant>, did: str) -> (
     ("", false)
 }
 
-priv fn bsky_chat_load_participants(project: str, account_id: str, convo_id: str) -> Vec<BskyChatParticipant>
-    needs { sql.Db } fails { sql.Error } {
-    let rows = sql"""
+priv fn bsky_chat_load_participants_in_tx(
+    tx: sql.Tx,
+    project: str,
+    account_id: str,
+    convo_id: str,
+) -> Vec<BskyChatParticipant> needs { sql.Db } fails { sql.Error } {
+    let rows = tx.query_as<BskyChatMemberRow>(sql"""
         SELECT * FROM bsky_chat_members
         WHERE project=$project AND account=$account_id AND convo_id=$convo_id
         ORDER BY is_self ASC, handle ASC, did ASC
-        """.query_as<BskyChatMemberRow>()?
+        """)?
     let out: Vec<BskyChatParticipant> = []
     for r in rows {
         out.push(BskyChatParticipant {
@@ -40,6 +44,13 @@ priv fn bsky_chat_load_participants(project: str, account_id: str, convo_id: str
         })
     }
     out
+}
+
+priv fn bsky_chat_load_participants(project: str, account_id: str, convo_id: str) -> Vec<BskyChatParticipant>
+    needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, { mut tx =>
+        bsky_chat_load_participants_in_tx(tx, project, account_id, convo_id)?
+    })?
 }
 
 priv fn bsky_chat_derive_convo_preview(
@@ -111,9 +122,23 @@ priv fn bsky_chat_account_statuses(cfg: Settings, project: str, filter_account: 
             WHERE project=$project AND account=${a.id}
               AND (msg_cursor<>'' OR msg_synced_ms=0 OR msg_catchup_needed<>0)
             """.scalar<i64>()? > 0
+        let unminimized_deliveries = sql"""
+            SELECT count(*) FROM bsky_chat_deliveries
+            WHERE project=$project AND account=${a.id}
+              AND (state='rejected' OR (state IN ('sent','delivered','not_delivered','uncertain') AND (erased=0 OR convo_id<>'' OR verified_did<>'' OR recipient_did<>'' OR recipient_handle<>'' OR message_id<>'' OR rev<>'' OR text_digest<>'')))
+            """.scalar<i64>()?
+        let unminimized_resolutions = sql"""
+            SELECT count(*) FROM bsky_chat_delivery_resolutions
+            WHERE project=$project AND account=${a.id}
+              AND (erased=0 OR convo_id<>'' OR verified_did<>'' OR recipient_did<>'' OR message_id<>'' OR evidence_digest<>'')
+            """.scalar<i64>()?
         let bind_changed = has_acct_row && (bsky_chat_binding_changed(project, a, row) || bsky_chat_did_actor_mismatch(a, row))
         let mismatch = row.identity_mismatch != 0 || (row.opted_in != 0 && bind_changed)
         let effective_opted_in = row.opted_in != 0 && !bind_changed
+        let cred_verified = !row.cred_digest.is_empty() && std.crypto.ct_eq(row.cred_digest, bsky_chat_cred_digest(a))
+        let binding_verified = !row.verified_binding.is_empty() && std.crypto.ct_eq(row.verified_binding, bsky_chat_account_binding(project, a))
+        let epoch_verified = row.verified_opted_in_ms > 0 && row.verified_opted_in_ms == row.opted_in_ms
+        let is_verified = !row.verified_did.is_empty() && !mismatch && cred_verified && binding_verified && epoch_verified
         let error = if a.expired {
             reconnect_hint(a)
         } else if row.opted_in != 0 && bind_changed {
@@ -121,13 +146,20 @@ priv fn bsky_chat_account_statuses(cfg: Settings, project: str, filter_account: 
         } else {
             row.last_error.clone()
         }
+        let warning = if !row.last_warning.is_empty() {
+            row.last_warning.clone()
+        } else if effective_opted_in && !row.verified_did.is_empty() && !is_verified {
+            "Credentials, PDS binding or opt-in state changed since the last verified private sync. Run inbox_private_sync to verify authentication, DID and direct-message scope."
+        } else {
+            ""
+        }
         out.push(BskyChatAccountStatus {
             account: a.id.clone(),
             actor: a.actor.clone(),
             connected: true,
             opted_in: effective_opted_in,
-            has_state: has_acct_row || convo_count > 0 || msg_count > 0,
-            verified: !row.verified_did.is_empty() && !mismatch,
+            has_state: has_acct_row || convo_count > 0 || msg_count > 0 || unminimized_deliveries > 0 || unminimized_resolutions > 0,
+            verified: is_verified,
             verified_handle: row.verified_handle.clone(),
             identity_mismatch: mismatch,
             expired: a.expired,
@@ -137,7 +169,7 @@ priv fn bsky_chat_account_statuses(cfg: Settings, project: str, filter_account: 
             last_sync_ms: row.success_ms,
             last_sync_at: if row.success_ms > 0 { stamp(row.success_ms) } else { "" },
             error,
-            warning: row.last_warning.clone(),
+            warning,
         })
     }
     let stored = sql"""
