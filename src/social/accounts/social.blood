@@ -142,18 +142,45 @@ priv fn sync_account(cfg: Settings, project: str, id: str, t: i64, manual: bool)
     let search=a.network=="search-console"
     let zone=if search {load_zone(PACIFIC)?} else {Zone {}}
     if !search {let _ = profile_request(a)?}
+    let binding = sync_binding(a)
     let lease=if search {10*MINUTE} else {2*MINUTE}
     let force: i64 = if manual { 1 } else { 0 }
-    let claimed = sql.tx_write({ mut tx =>
+    let (claimed, hold_until) = sql.tx_write({ mut tx =>
         require_google_connection(tx,project,a,t)?
-        let _ = tx.exec(sql"INSERT OR IGNORE INTO sync_state(project,account) VALUES($project,$id)")?
-        tx.exec(sql"""
-            UPDATE sync_state SET checked_ms=$t,next_ms=${t + lease},status=-1,manual_after_ms=NULL
-            WHERE project=$project AND account=$id AND (next_ms<=$t OR
-                ($force=1 AND status<>-1 AND (status<>429 OR coalesce(manual_after_ms,next_ms)<=$t)))
+        let active_hold = tx.scalar_opt<i64>(sql"SELECT until_ms FROM sync_holds WHERE binding=$binding AND until_ms>$t")? ?? 0
+        if active_hold > t { return (0i64, active_hold) }
+        let _ = tx.exec(sql"INSERT OR IGNORE INTO sync_state(project,account,binding) VALUES($project,$id,$binding)")?
+        let n = tx.exec(sql"""
+            UPDATE sync_state SET
+                checked_ms=$t,
+                next_ms=${t + lease},
+                status=-1,
+                manual_after_ms=NULL,
+                success_ms=CASE WHEN binding=$binding THEN success_ms ELSE 0 END,
+                last_good_metrics=CASE WHEN binding=$binding THEN last_good_metrics ELSE 0 END,
+                error=CASE WHEN binding=$binding THEN error ELSE '' END,
+                binding=$binding
+            WHERE project=$project AND account=$id AND (
+                binding<>$binding
+                OR (next_ms<=$t AND coalesce(manual_after_ms,0)<=$t)
+                OR ($force=1 AND status<>-1 AND (
+                    (status<>429 AND coalesce(manual_after_ms,0)<=$t)
+                    OR (status=429 AND coalesce(manual_after_ms,next_ms)<=$t)
+                ))
+            )
             """)?
+        (n, 0i64)
     })?
-    if claimed == 0 { fail Invalid { reason: "Sync is already running or rate limited. Check accounts_list." } }
+    if claimed == 0 {
+        if hold_until > t {
+            fail Invalid { reason: "Provider cooldown active until ${stamp(hold_until)}. Check accounts_list." }
+        }
+        let (cooldown_ms, active_cooldown, _) = sync_cooldown_ms(a, t)
+        if active_cooldown {
+            fail Invalid { reason: "Provider cooldown active until ${stamp(cooldown_ms)}. Check accounts_list." }
+        }
+        fail Invalid { reason: "Sync is already running or rate limited. Check accounts_list." }
+    }
     if search {return sync_search(cfg,project,a,t,zone)?}
     let res = Reply { status: 0 }
     let points: Vec<Signal> = []
@@ -222,34 +249,57 @@ priv fn sync_account(cfg: Settings, project: str, id: str, t: i64, manual: bool)
         error = if res.status==401 { reconnect_hint(a) } else { sync_error(res, points.is_empty()) }
     }
     let success = if error.is_empty() { t } else { a.sync.success_ms }
-    let wait = if a.network == "x" {
-        if usage_capped { x_retry_wait_ms(res, t, 0) }
-        else if res.status == 429 { x_retry_wait_ms(res, t, MINUTE) }
-        else { 0 }
-    } else if a.network == "threads" {
-        if res.status == 429 { threads_retry_wait_ms(res, MINUTE) }
-        else { 0 }
-    } else {
-        std.num.max<i64>(if res.status == 429 { MINUTE } else { 0 }, res.retry_after * 1000)
-    }
-    // Keep provider Retry-After cooldowns separate from ordinary automatic refresh timing.
-    // A manual retry can proceed once any explicit response deadline has passed.
-    let manual_after_ms:Option<i64> = if (a.network == "x" || a.network == "threads") && res.status == 429 {
+    let wait = if !accepted(res) {
+        if a.network == "x" {
+            if usage_capped { x_retry_wait_ms(res, t, 0) }
+            else if res.status == 429 { x_retry_wait_ms(res, t, MINUTE) }
+            else { res.retry_after * 1000 }
+        } else if a.network == "threads" {
+            if res.status == 429 { threads_retry_wait_ms(res, MINUTE) }
+            else { threads_retry_wait_ms(res, 0) }
+        } else {
+            std.num.max<i64>(if res.status == 429 { MINUTE } else { 0 }, res.retry_after * 1000)
+        }
+    } else { 0 }
+    // Keep the real provider cooldown separate from the next scheduled automatic refresh.
+    // A daily automatic retry after an X usage cap is not a provider cooldown; a manual retry
+    // can proceed once any actual response deadline has passed.
+    let manual_after_ms:Option<i64> = if res.status == 429 {
         .Some(if wait>0 {t+wait} else {0})
+    } else if wait > 0 {
+        .Some(t + wait)
     } else {.None}
-    let next = if (a.network == "x" || a.network == "threads") && (usage_capped || owner_mismatch) {
-        if a.sync_minutes == 0 { manual_after_ms ?? 0 } else { t + std.num.max<i64>(a.sync_minutes * MINUTE, DAY) }
-    } else if a.sync_minutes == 0 && wait == 0 {
-        0
+    let good_metrics = if error.is_empty() { points.len().to_i64() } else { a.sync.last_good_metrics }
+    let auto_eligible = auto_sync_eligible(cfg, project, a)
+    let next = if !auto_eligible {
+        manual_after_ms ?? 0
+    } else if (a.network == "x" || a.network == "threads") && (usage_capped || owner_mismatch) {
+        t + std.num.max<i64>(a.sync_minutes * MINUTE, DAY)
     } else {
         t + std.num.max<i64>(a.sync_minutes * MINUTE, wait)
     }
+    let hold_ms = if wait > 0 { t + wait } else { 0 }
     sql.tx_write({ mut tx =>
         let updated = tx.exec(sql"""
-            UPDATE sync_state SET status=${res.status},error=$error,success_ms=$success,next_ms=$next,manual_after_ms=$manual_after_ms
-            WHERE project=$project AND account=$id AND status=-1 AND checked_ms=$t
+            UPDATE sync_state SET status=${res.status},error=$error,success_ms=$success,next_ms=$next,
+                manual_after_ms=$manual_after_ms,last_good_metrics=$good_metrics
+            WHERE project=$project AND account=$id AND binding=$binding AND status=-1 AND checked_ms=$t
             """)?
-        if updated == 1 { insert_batch(mut tx,points,t)? }
+        if updated == 1 {
+            if hold_ms > t {
+                let _ = tx.exec(sql"""
+                    INSERT INTO sync_holds(binding,status,until_ms,updated_ms)
+                    VALUES($binding,${res.status},$hold_ms,$t)
+                    ON CONFLICT(binding) DO UPDATE SET
+                        status=excluded.status,
+                        until_ms=max(sync_holds.until_ms,excluded.until_ms),
+                        updated_ms=$t
+                    """)?
+            } else if error.is_empty() {
+                let _ = tx.exec(sql"DELETE FROM sync_holds WHERE binding=$binding AND until_ms<=$t")?
+            }
+            insert_batch(mut tx,points,t)?
+        }
     })?
     SyncResult { account: id.clone(), checked_ms: t, success_ms: success, next_ms: next,
                  status: res.status, error, measurements: points, manual_after_ms }
@@ -259,19 +309,37 @@ priv fn sync_account(cfg: Settings, project: str, id: str, t: i64, manual: bool)
 priv struct DueProfile { id: str, project: str }
 
 priv fn sync_due(cfg: Settings, t: i64) -> bool needs { sql.Db, std.sys.Fs, Transport } fails { sql.Error } {
-    let due = sql"""
+    let managed_rows = sql"""
         SELECT c.id,c.project FROM connections c LEFT JOIN sync_state s ON c.project=s.project AND c.id=s.account
-        LEFT JOIN expired_credentials x ON c.project=x.project AND c.id=x.account
-        WHERE x.account IS NULL AND c.enabled=1 AND c.sync_minutes>0 AND coalesce(s.next_ms,0)<=$t
+        WHERE c.enabled=1 AND c.sync_minutes>0
         ORDER BY coalesce(s.next_ms,0) ASC LIMIT 100
         """.query_as<DueProfile>()?
-    for a in cfg.accounts {
-        let project = first(a.project, cfg.project)
-        if a.sync_minutes > 0 && sync_capable(a) {
-            let next = sql"SELECT next_ms FROM sync_state WHERE project=$project AND account=${a.id}".scalar_opt<i64>()? ?? 0
-            let blocked=sql"SELECT count(*) FROM expired_credentials WHERE project=$project AND account=${a.id}".scalar<i64>()?
-            if blocked==0 && next <= t { due.push(DueProfile { id: a.id.clone(), project }) }
+    let due: Vec<DueProfile> = []
+    for row in managed_rows {
+        if account(cfg, row.project, row.id).is_some() { continue }
+        let ready = connected(cfg, row.project)?
+        if account(ready, row.project, row.id) is .Some(a) && !a.expired && auto_sync_eligible(ready, row.project, a) {
+            let own_next = std.num.max<i64>(a.sync.next_ms, a.sync.manual_after_ms ?? 0)
+            let next = std.num.max<i64>(own_next, if a.hold_until_ms > t { a.hold_until_ms } else { 0 })
+            if next <= t { due.push(row.clone()) }
         }
+    }
+    for a in cfg.accounts {
+        let project = first(a.project, effective_worker_project(cfg))
+        if !auto_sync_eligible(cfg, project, a) { continue }
+        let binding = sync_binding(a)
+        let blocked = sql"""
+            SELECT count(*) FROM expired_credentials
+            WHERE project=$project AND account=${a.id} AND binding=$binding
+            """.scalar<i64>()?
+        if blocked > 0 { continue }
+        let hold_until = sql"SELECT until_ms FROM sync_holds WHERE binding=$binding AND until_ms>$t".scalar_opt<i64>()? ?? 0
+        if hold_until > t { continue }
+        let next = sql"""
+            SELECT max(next_ms, coalesce(manual_after_ms, 0)) FROM sync_state
+            WHERE project=$project AND account=${a.id} AND binding=$binding
+            """.scalar_opt<i64>()? ?? 0
+        if next <= t { due.push(DueProfile { id: a.id.clone(), project }) }
     }
     for a in due {
         let _ = sync_account(cfg, a.project, a.id, t, false) catch {
