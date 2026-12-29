@@ -1,0 +1,595 @@
+namespace ekg
+
+priv struct SlotDayAnalysis {
+    dst_skipped_days: u64 = 0,
+    dst_ambiguous_days: u64 = 0,
+    first_skipped_date: str = "",
+    first_ambiguous_date: str = "",
+    dst_transition: Option<UploadPostSlotDstShift> = .None,
+    upcoming: Vec<UploadPostSlotUpcoming> = [],
+    minutes: Vec<i64> = [],
+}
+
+priv fn up_slots_analyze_window(
+    zone: Zone,
+    tz: str,
+    days: str,
+    local_time: str,
+    taken: std.Set<i64>,
+    t: i64,
+) -> SlotDayAnalysis fails { Invalid } {
+    let minute = clock_minute(local_time)?
+    let start_day = wall_time(zone, t) / DAY
+    let names_list = day_names()
+    let analysis = SlotDayAnalysis {}
+    let has_prev = false
+    let prev_at: i64 = 0
+    let prev_off: i64 = 0
+    let prev_wd = ""
+
+    for offset in 0..370 {
+        let day = start_day + offset.to_i64()
+        let wd_name = names_list[weekday_number(day).to_u64()]
+        if !days.contains(wd_name) { continue }
+        let options = local_matches(zone, day * DAY + minute * MINUTE)
+        if options.is_empty() {
+            analysis.dst_skipped_days += 1
+            if analysis.first_skipped_date.is_empty() {
+                analysis.first_skipped_date = short(stamp(day * DAY), 10)
+            }
+            continue
+        }
+        if options.len() > 1 {
+            analysis.dst_ambiguous_days += 1
+            if analysis.first_ambiguous_date.is_empty() {
+                analysis.first_ambiguous_date = short(stamp(day * DAY), 10)
+            }
+        }
+        let at = options[0]
+        for other in options { if other < at { at = other } }
+        if at <= t { continue }
+        analysis.minutes.push(at / MINUTE)
+
+        let off = offset_at(zone, at / 1000)
+        if analysis.upcoming.len() < UPLOAD_POST_SLOTS_UPCOMING_COUNT {
+            let is_reserved = taken.contains(at / MINUTE)
+            let note = if is_reserved {
+                "An existing post already occupies this minute; its reservation stays untouched and next_slot will skip it."
+            } else { "" }
+            analysis.upcoming.push(UploadPostSlotUpcoming {
+                local_time: format_local_rfc3339(zone, at),
+                utc_time: stamp(at),
+                utc_offset: format_utc_offset(off),
+                weekday: wd_name.clone(),
+                reserved: is_reserved,
+                note,
+            })
+        }
+        if has_prev && analysis.dst_transition.is_none() && off != prev_off {
+            let before_off = format_utc_offset(prev_off)
+            let after_off = format_utc_offset(off)
+            analysis.dst_transition = .Some(UploadPostSlotDstShift {
+                before_local: format_local_rfc3339(zone, prev_at),
+                before_utc: stamp(prev_at),
+                before_offset: before_off.clone(),
+                before_weekday: prev_wd.clone(),
+                after_local: format_local_rfc3339(zone, at),
+                after_utc: stamp(at),
+                after_offset: after_off.clone(),
+                after_weekday: wd_name.clone(),
+                note: "Local time stays $local_time in $tz across DST change ($before_off -> $after_off).",
+            })
+        }
+        has_prev = true
+        prev_at = at
+        prev_off = off
+        prev_wd = wd_name.clone()
+    }
+    analysis
+}
+
+priv fn up_slots_existing_minutes(s: Slot, t: i64) -> std.Set<i64> needs { std.sys.Fs } fails { Invalid } {
+    let zone = load_zone(s.timezone)?
+    let minute = clock_minute(s.local_time)?
+    let start_day = wall_time(zone, t) / DAY
+    let names_list = day_names()
+    let set = std.Set.new<i64>()
+    for offset in 0..370 {
+        let day = start_day + offset.to_i64()
+        let wd_name = names_list[weekday_number(day).to_u64()]
+        if !s.days.contains(wd_name) { continue }
+        let options = local_matches(zone, day * DAY + minute * MINUTE)
+        if options.is_empty() { continue }
+        let at = options[0]
+        for other in options { if other < at { at = other } }
+        if at > t { let _ = set.insert(at / MINUTE) }
+    }
+    set
+}
+
+priv fn up_slots_queue_state(tx: sql.Tx, cfg: Settings, project: str, account_id: str, t: i64)
+    -> (UploadPostSlotQueueState, Vec<QueueReservationRow>) needs { sql.Db } fails { sql.Error } {
+    let status = build_pause_status(tx, project, account_id, t)?
+    let draft_posts = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM posts WHERE project=$project AND target=$account_id AND state='draft'
+        """)?
+    let reservations = tx.query_as<QueueReservationRow>(sql"""
+        SELECT id, state, due_ms, next_ms FROM posts
+        WHERE project=$project AND target=$account_id
+          AND state IN ('queued','retry','processing','sending','awaiting_creator')
+        ORDER BY due_ms, id
+        """)?
+    let state = UploadPostSlotQueueState {
+        paused: status.paused,
+        paused_at: status.paused_at,
+        pause_reason: status.reason,
+        jobs_paused: cfg.jobs_paused,
+        existing_slot_count: status.slot_count,
+        queued_posts: status.queued_posts,
+        retrying_posts: status.retrying_posts,
+        preparing_posts: status.preparing_posts,
+        overdue_posts: status.overdue_posts,
+        in_flight_posts: status.in_flight_posts,
+        polling_posts: status.polling_posts,
+        draft_posts,
+    }
+    (state, reservations)
+}
+
+priv fn up_slots_account_digest(tx: sql.Tx, cfg: Settings, a: Account) -> str needs { sql.Db } fails { sql.Error } {
+    let bkey = binding_secret_in_tx(tx)?
+    launch_tuple([
+        a.id.clone(),
+        a.network.clone(),
+        if publish_capable(a) { "1" } else { "0" },
+        scheduled_edit_account_binding(cfg, a),
+        post_binding_value_with_key(bkey, a),
+    ])
+}
+
+priv fn plan_upload_post_slots(
+    tx: sql.Tx,
+    cfg: Settings,
+    project: str,
+    input: UploadPostSlotsInput,
+    t: i64,
+    issued: i64,
+) -> UploadPostSlotsPlan needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    if t < 1 || t > MAX_TIME || issued < 1 || issued > t {
+        fail Invalid { reason: "Invalid timestamp." }
+    }
+    let a = account(cfg, project, input.account) ??
+        fail Invalid { reason: "Unknown destination account '${input.account}' in project '$project'. Check ekg_accounts_list." }
+    if !managed_connection_matches(tx, project, a)? {
+        fail Invalid { reason: "Destination '${a.id}' changed or was disconnected. Check ekg_accounts_list before importing slots." }
+    }
+    if !publish_capable(a) {
+        fail Invalid { reason: "Destination '${a.id}' (${a.network}) does not have publishing access. Choose a publishing profile." }
+    }
+
+    let parsed = parse_upload_post_queue_settings(input.export, t)?
+    let existing = slots_for_account(tx, project, a.id)?
+    let (queue_state, reservations) = up_slots_queue_state(tx, cfg, project, a.id, t)?
+    let taken = taken_minutes(tx, project, a.id, t)?
+
+    let warnings = parsed.warnings.clone()
+    if a.network == "upload-post" {
+        warnings.push("Destination '${a.id}' uses the upload-post bridge rather than a native connection. Imported slots still only govern ekg's local next_slot lookups.")
+    }
+    if queue_state.paused {
+        let detail = if queue_state.pause_reason.is_empty() {
+            "Queue is currently paused for '${a.id}'. Importing slots will keep it paused."
+        } else {
+            "Queue is currently paused for '${a.id}' (${queue_state.pause_reason}). Importing slots will keep it paused."
+        }
+        warnings.push(detail)
+    }
+    if cfg.jobs_paused {
+        warnings.push("Background publishing is paused globally. Importing slots will not resume publishing.")
+    }
+
+    // Precompute existing slots' 370-day occurrence minutes for exact cross-timezone overlap detection.
+    let existing_minute_sets: Vec<std.Set<i64>> = []
+    for ex in existing {
+        let mins = up_slots_existing_minutes(ex, t) catch {
+            Invalid { .. } => std.Set.new<i64>()
+        }
+        existing_minute_sets.push(mins)
+    }
+
+    let entries: Vec<UploadPostSlotEntry> = []
+    let collisions: Vec<UploadPostSlotCollision> = []
+    let issues = parsed.issues.clone()
+    let to_create: Vec<Slot> = []
+    let unchanged: Vec<Slot> = []
+    let matched_existing_ids: Vec<i64> = []
+
+    let have_schedule = !parsed.mapped_timezone.is_empty() && !parsed.mapped_days.is_empty() && !parsed.slots.is_empty()
+    if have_schedule {
+        let zone = load_zone(parsed.mapped_timezone)?
+        for slot_item in parsed.slots {
+            let analysis = up_slots_analyze_window(zone, parsed.mapped_timezone, parsed.mapped_days, slot_item.local_time, taken, t)?
+            let status = "create"
+            let action = "create_slot"
+            let existing_slot_id: i64 = 0
+            let note = ""
+
+            if analysis.dst_skipped_days > 0 || analysis.dst_ambiguous_days > 0 {
+                let code = if analysis.dst_skipped_days > 0 { "dst_skipped_slot" } else { "dst_ambiguous_slot" }
+                let parts: Vec<str> = []
+                if analysis.dst_skipped_days > 0 {
+                    parts.push("skipped on ${analysis.dst_skipped_days} spring-forward day(s) (first: ${analysis.first_skipped_date})")
+                }
+                if analysis.dst_ambiguous_days > 0 {
+                    parts.push("occurs twice on ${analysis.dst_ambiguous_days} fall-back day(s) (first: ${analysis.first_ambiguous_date})")
+                }
+                let detail = "Slot ${slot_item.local_time} in ${parsed.mapped_timezone} on ${parsed.mapped_days} is DST-affected: ${std.text.join(parts, " and ")}. Rejecting ambiguous DST recurring time before writing."
+                up_slots_add_issue(
+                    mut issues, code, "queue_settings.slots", true, detail,
+                    "Choose a stable wall-clock hour outside DST transitions in Upload-Post, or add an explicit window manually with ekg_slot_add.",
+                )
+                status = "blocked"
+                action = "reject"
+                note = detail
+            } else {
+                // Check exact match (unchanged) first.
+                let exact_match: Option<Slot> = .None
+                for ex in existing {
+                    if canonical_zone(ex.timezone) == parsed.mapped_timezone &&
+                       ex.local_time == slot_item.local_time &&
+                       ex.days == parsed.mapped_days {
+                        exact_match = .Some(ex.clone())
+                        break
+                    }
+                }
+                if exact_match is .Some(ex) {
+                    status = "unchanged"
+                    action = "keep_existing"
+                    existing_slot_id = ex.id
+                    note = "Already configured identically as slot #${ex.id}; will remain unchanged."
+                    unchanged.push(ex.clone())
+                    if !matched_existing_ids.contains(ex.id) { matched_existing_ids.push(ex.id) }
+                } else {
+                    // Check for any overlapping existing slot (same-zone overlapping days OR any UTC minute overlap over next 370 days).
+                    let collided = false
+                    for ei in 0..existing.len() {
+                        let ex = existing[ei]
+                        if canonical_zone(ex.timezone) == parsed.mapped_timezone &&
+                           ex.local_time == slot_item.local_time &&
+                           slot_days_overlap(ex.days, parsed.mapped_days) {
+                            collided = true
+                            let shared_days = up_slots_overlap_days(ex.days, parsed.mapped_days)
+                            let detail = "Overlaps existing slot #${ex.id} (${ex.days} ${ex.local_time} ${ex.timezone}) on $shared_days. ekg will not silently replace or merge existing windows."
+                            collisions.push(UploadPostSlotCollision {
+                                kind: "overlapping_days",
+                                local_time: slot_item.local_time.clone(),
+                                days: parsed.mapped_days.clone(),
+                                timezone: parsed.mapped_timezone.clone(),
+                                existing_slot_id: ex.id,
+                                existing_days: ex.days.clone(),
+                                existing_local_time: ex.local_time.clone(),
+                                existing_timezone: ex.timezone.clone(),
+                                overlap_days: shared_days,
+                                detail: detail.clone(),
+                            })
+                            status = "collision"
+                            action = "reject"
+                            existing_slot_id = ex.id
+                            note = detail
+                            continue
+                        }
+                        let overlap_min: i64 = 0
+                        for m in analysis.minutes {
+                            if existing_minute_sets[ei].contains(m) {
+                                overlap_min = m
+                                break
+                            }
+                        }
+                        if overlap_min > 0 {
+                            collided = true
+                            let ov_ms = overlap_min * MINUTE
+                            let ov_utc = stamp(ov_ms)
+                            let ov_local = format_local_rfc3339(zone, ov_ms)
+                            let detail = "Collides with existing slot #${ex.id} (${ex.days} ${ex.local_time} ${ex.timezone}) at $ov_local ($ov_utc). ekg will not silently replace existing windows."
+                            collisions.push(UploadPostSlotCollision {
+                                kind: "overlapping_local_time",
+                                local_time: slot_item.local_time.clone(),
+                                days: parsed.mapped_days.clone(),
+                                timezone: parsed.mapped_timezone.clone(),
+                                existing_slot_id: ex.id,
+                                existing_days: ex.days.clone(),
+                                existing_local_time: ex.local_time.clone(),
+                                existing_timezone: ex.timezone.clone(),
+                                first_overlap_utc: ov_utc,
+                                first_overlap_local: ov_local,
+                                detail: detail.clone(),
+                            })
+                            status = "collision"
+                            action = "reject"
+                            existing_slot_id = ex.id
+                            note = detail
+                        }
+                    }
+                    if !collided {
+                        note = "New recurring window to add for '${a.id}'."
+                        to_create.push(Slot {
+                            id: 0,
+                            project: project.clone(),
+                            account: a.id.clone(),
+                            days: parsed.mapped_days.clone(),
+                            local_time: slot_item.local_time.clone(),
+                            timezone: parsed.mapped_timezone.clone(),
+                        })
+                    }
+                }
+            }
+
+            entries.push(UploadPostSlotEntry {
+                source_hour: slot_item.hour,
+                source_minute: slot_item.minute,
+                local_time: slot_item.local_time.clone(),
+                days: parsed.mapped_days.clone(),
+                timezone: parsed.mapped_timezone.clone(),
+                status,
+                action,
+                existing_slot_id,
+                dst_skipped_days: analysis.dst_skipped_days,
+                dst_ambiguous_days: analysis.dst_ambiguous_days,
+                dst_transition: analysis.dst_transition,
+                upcoming: analysis.upcoming,
+                note,
+            })
+        }
+    }
+
+    // Check ekg's 64-slot account capacity limit.
+    if existing.len() + to_create.len() > 64 {
+        up_slots_add_issue(
+            mut issues, "slot_limit_exceeded", "queue_settings.slots", true,
+            "Adding ${to_create.len()} slot(s) to ${existing.len()} existing slot(s) would exceed ekg's maximum of 64 slots for destination '${a.id}'.",
+            "Remove unneeded slots with ekg_slot_remove before importing.",
+        )
+    }
+
+    let preserved_existing: Vec<Slot> = []
+    for ex in existing {
+        if !matched_existing_ids.contains(ex.id) {
+            preserved_existing.push(ex.clone())
+        }
+    }
+
+    let blocking_issues: u64 = 0
+    for iss in issues {
+        if iss.blocking { blocking_issues += 1 }
+    }
+    let can_import = have_schedule && blocking_issues == 0 && collisions.is_empty()
+
+    // Bind exact project, account identity, source schedule, existing slots, queue pause state and reservations into review_token.
+    let token = ""
+    let expires_ms: i64 = 0
+    let expires_at = ""
+    if can_import {
+        let req_digest = up_slots_request_digest(project, a.id, input.export)?
+        let acct_digest = up_slots_account_digest(tx, cfg, a)?
+        let token_parts: Vec<str> = [
+            "upload-post-slots-v1",
+            "$issued",
+            project.clone(),
+            a.id.clone(),
+            acct_digest,
+            req_digest,
+            if cfg.jobs_paused { "1" } else { "0" },
+            if queue_state.paused { "1" } else { "0" },
+            queue_state.paused_at.clone(),
+            queue_state.pause_reason.clone(),
+            "${queue_state.draft_posts}",
+        ]
+        for ex in existing {
+            token_parts.push("ex:${ex.id}|${ex.days}|${ex.local_time}|${ex.timezone}")
+        }
+        for res in reservations {
+            token_parts.push("res:${res.id}|${res.state}|${res.due_ms}|${res.next_ms}")
+        }
+        for ent in entries {
+            token_parts.push("plan:${ent.status}|${ent.action}|${ent.days}|${ent.local_time}|${ent.timezone}|${ent.existing_slot_id}")
+        }
+        token = "$issued.${content_digest(launch_tuple(token_parts))}"
+        expires_ms = issued + UPLOAD_POST_SLOTS_TTL_MS
+        expires_at = stamp(expires_ms)
+    }
+
+    let create_count = to_create.len()
+    let unchanged_count = unchanged.len()
+    let collision_count = collisions.len()
+
+    let guidance = if !can_import {
+        let reasons: Vec<str> = []
+        if blocking_issues > 0 { reasons.push("$blocking_issues blocking mapping/rule issue(s)") }
+        if collision_count > 0 { reasons.push("$collision_count overlapping existing slot collision(s)") }
+        "Import blocked (${std.text.join(reasons, " and ")}). Inspect issues and collisions before making any changes. Nothing was written, replaced, resumed or queued."
+    } else if create_count == 0 {
+        "All $unchanged_count mapped Upload-Post slot(s) already exist identically for '${a.id}'. Confirming with this review_token is a safe no-op that creates zero duplicates and preserves existing slots, reservations and queue pause state."
+    } else {
+        "Ready to add $create_count recurring slot(s) for '${a.id}' ($unchanged_count already unchanged, ${preserved_existing.len()} other existing slot(s) preserved). Review the mapped weekdays, local times across DST and queue state with the owner, then repeat these exact inputs with review_token and confirm=true in ekg_upload_post_slots_import before $expires_at."
+    }
+
+    let next: Vec<AuditStep> = [
+        calendar_next_step(project, "ekg_slots_list", .Null, "Inspect all existing recurring slots in this project."),
+        calendar_next_step(project, "ekg_queue_pauses_list", std.json.Value.parse("{\"account\":${j(a.id)}}") ?? .Null, "Verify current queue pause state and queued post counts for '${a.id}'."),
+    ]
+
+    let preview = UploadPostSlotsPreview {
+        project: project.clone(),
+        account: a.id.clone(),
+        network: a.network.clone(),
+        actor: first(a.subject_handle, a.actor),
+        channel: a.channel.clone(),
+        source_profile: parsed.source_profile,
+        source_timezone: parsed.source_timezone,
+        mapped_timezone: parsed.mapped_timezone,
+        source_days_of_week: parsed.source_days_of_week,
+        mapped_days: parsed.mapped_days,
+        day_mapping: parsed.day_mapping,
+        configured_status: parsed.configured_status,
+        auto_selection: parsed.auto_selection,
+        capacity: parsed.capacity,
+        full_slot_exceptions: parsed.full_slot_exceptions,
+        queue_state,
+        existing_slots: existing,
+        preserved_existing_slots: preserved_existing,
+        entries,
+        collisions,
+        issues,
+        warnings,
+        create_count,
+        unchanged_count,
+        collision_count,
+        blocking_issues,
+        can_import,
+        review_token: token,
+        expires_ms,
+        expires_at,
+        guidance,
+        next,
+    }
+    UploadPostSlotsPlan { preview, to_create, unchanged }
+}
+
+priv fn preview_upload_post_slots(cfg: Settings, project: str, v: std.json.Value, t: i64)
+    -> UploadPostSlotsPreview needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    let input = read_upload_post_slots_input(project, v, false)?
+    sql.tx({ mut tx =>
+        plan_upload_post_slots(tx, cfg, project, input, t, t)?.preview
+    })?
+}
+
+priv fn up_slots_verify_present(existing: Vec<Slot>, expected: Vec<Slot>) -> bool {
+    for want in expected {
+        let found = for ex in existing {
+            if ex.id == want.id && ex.days == want.days &&
+               ex.local_time == want.local_time &&
+               canonical_zone(ex.timezone) == canonical_zone(want.timezone) {
+                break true
+            }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn apply_upload_post_slots(cfg: Settings, project: str, v: std.json.Value, t: i64)
+    -> UploadPostSlotsApplyResult needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Invalid } {
+    let input = read_upload_post_slots_input(project, v, true)?
+    if t < 1 || t > MAX_TIME { fail Invalid { reason: "Invalid timestamp." } }
+    let issued = up_slots_parse_token(input.review_token)?
+    let token_hash = content_digest(input.review_token)
+    let req_digest = up_slots_request_digest(project, input.account, input.export)?
+
+    sql.tx_write({ mut tx =>
+        // Safe idempotent replay when this exact approved review_token was already applied.
+        let prior = tx.query_opt<UploadPostSlotRunRow>(sql"""
+            SELECT request_digest, account, applied_ms, result_json
+            FROM upload_post_slot_runs
+            WHERE project=$project AND review_token_hash=$token_hash
+            """)?
+        if prior is .Some(prev) {
+            if !std.crypto.ct_eq(prev.request_digest, req_digest) || prev.account != input.account {
+                fail Invalid { reason: "This review_token was already applied with different project, account or export inputs. Run ekg_upload_post_slots_preview again." }
+            }
+            let a = account(cfg, project, input.account) ??
+                fail Invalid { reason: "Destination account '${input.account}' is no longer available. Preview again." }
+            if !managed_connection_matches(tx, project, a)? || !publish_capable(a) {
+                fail Invalid { reason: "Destination '${a.id}' changed or lost publishing access since preview. Preview again." }
+            }
+            let replayed = std.json.decode<UploadPostSlotsApplyResult>(prev.result_json) ??
+                fail Invalid { reason: "This review_token was already applied. Check ekg_slots_list before taking further action." }
+            let current_slots = slots_for_account(tx, project, a.id)?
+            let expected_all: Vec<Slot> = []
+            for s in replayed.created { expected_all.push(s.clone()) }
+            for s in replayed.unchanged { expected_all.push(s.clone()) }
+            if !up_slots_verify_present(current_slots, expected_all) {
+                fail Invalid { reason: "Local slots for '${a.id}' changed after this review_token was applied. Run ekg_upload_post_slots_preview again." }
+            }
+            let (live_queue, _) = up_slots_queue_state(tx, cfg, project, a.id, std.num.max<i64>(t, now()))?
+            replayed.idempotent_replay = true
+            replayed.created = []
+            replayed.created_count = 0
+            replayed.unchanged = expected_all
+            replayed.unchanged_count = replayed.unchanged.len()
+            replayed.queue_state = live_queue
+            replayed.guidance = "Idempotent replay: all ${replayed.unchanged_count} approved Upload-Post slot(s) already exist for '${a.id}'. No duplicate slots were created and existing reservations, drafts and queue pause state remain untouched."
+            return replayed
+        }
+
+        let commit_t = std.num.max<i64>(t, now())
+        up_slots_check_token_ttl(issued, commit_t)?
+
+        let plan = plan_upload_post_slots(tx, cfg, project, input, commit_t, issued)?
+        if !plan.preview.can_import {
+            let reason = if !plan.preview.issues.is_empty() {
+                "Upload-Post slot import blocked: ${plan.preview.issues[0].detail}"
+            } else if !plan.preview.collisions.is_empty() {
+                "Upload-Post slot import blocked: ${plan.preview.collisions[0].detail}"
+            } else {
+                "Upload-Post slot import is blocked. Resolve reported issues and run ekg_upload_post_slots_preview again."
+            }
+            fail Invalid { reason }
+        }
+        if plan.preview.review_token.is_empty() || !std.crypto.ct_eq(plan.preview.review_token, input.review_token) {
+            fail Invalid { reason: "The project, account, source schedule or local slot/queue state changed since preview. Run ekg_upload_post_slots_preview again and approve the new review_token." }
+        }
+        if commit_t > plan.preview.expires_ms {
+            fail Invalid { reason: "Review expired before confirmation. Run ekg_upload_post_slots_preview again." }
+        }
+
+        let created_slots: Vec<Slot> = []
+        let unchanged_slots = plan.unchanged.clone()
+        for spec in plan.to_create {
+            let (saved, was_created) = add_slot_in(mut tx, cfg, spec)?
+            if was_created { created_slots.push(saved) } else { unchanged_slots.push(saved) }
+        }
+
+        let (post_queue, _) = up_slots_queue_state(tx, cfg, project, plan.preview.account, commit_t)?
+        let idempotent_noop = created_slots.is_empty()
+        let guidance = if idempotent_noop {
+            "All ${unchanged_slots.len()} reviewed Upload-Post slot(s) already existed for '${plan.preview.account}'. No duplicate slots were created and existing reservations, drafts and queue pause state remain untouched."
+        } else {
+            "Added ${created_slots.len()} recurring slot(s) for '${plan.preview.account}' (${unchanged_slots.len()} unchanged, ${plan.preview.preserved_existing_slots.len()} existing slot(s) preserved). Existing reservations, drafts and queue pause state were not modified. Repeating this exact request replays safely without duplicating slots."
+        }
+
+        let next: Vec<AuditStep> = [
+            calendar_next_step(project, "ekg_slots_list", .Null, "Verify the recurring slots saved for '${plan.preview.account}'."),
+            calendar_next_step(project, "ekg_slot_next", std.json.Value.parse("{\"account\":${j(plan.preview.account)}}") ?? .Null, "Preview the next free posting window for '${plan.preview.account}' without making a reservation."),
+            calendar_next_step(project, "ekg_queue_pauses_list", std.json.Value.parse("{\"account\":${j(plan.preview.account)}}") ?? .Null, "Confirm queue pause state and existing reservations remained unchanged."),
+        ]
+
+        let result = UploadPostSlotsApplyResult {
+            project: plan.preview.project,
+            account: plan.preview.account,
+            network: plan.preview.network,
+            source_timezone: plan.preview.source_timezone,
+            mapped_timezone: plan.preview.mapped_timezone,
+            mapped_days: plan.preview.mapped_days,
+            review_token: plan.preview.review_token,
+            idempotent_replay: idempotent_noop,
+            applied_ms: commit_t,
+            applied_at: stamp(commit_t),
+            created_count: created_slots.len(),
+            unchanged_count: unchanged_slots.len(),
+            created: created_slots,
+            unchanged: unchanged_slots,
+            preserved_existing_slots: plan.preview.preserved_existing_slots,
+            queue_state: post_queue,
+            warnings: plan.preview.warnings,
+            guidance,
+            next,
+        }
+        let encoded = std.json.encode(result)
+        let _ = tx.exec(sql"DELETE FROM upload_post_slot_runs WHERE applied_ms < ${commit_t - 30 * DAY}")?
+        let _ = tx.exec(sql"""
+            INSERT INTO upload_post_slot_runs(project, review_token_hash, request_digest, account, applied_ms, result_json)
+            VALUES($project, $token_hash, $req_digest, ${result.account}, $commit_t, $encoded)
+            """)?
+        result
+    })?
+}

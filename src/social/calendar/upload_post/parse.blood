@@ -1,0 +1,804 @@
+namespace ekg
+
+priv fn up_slots_scan_secrets_deep(v: std.json.Value, depth: u64, mut warnings: Vec<str>) {
+    if depth > 12 { return }
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if up_secret_key(keys[i]) && !values[i].is_null() {
+                    let note = "Ignored sensitive or personal field '${keys[i]}' from export; values are never copied or echoed."
+                    if !warnings.contains(note) { warnings.push(note) }
+                } else {
+                    up_slots_scan_secrets_deep(values[i].clone(), depth + 1, mut warnings)
+                }
+            }
+        }
+        .List(_) => {
+            for item in items(v) {
+                up_slots_scan_secrets_deep(item, depth + 1, mut warnings)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn read_upload_post_slots_input(project: str, v: std.json.Value, apply: bool) -> UploadPostSlotsInput fails { Invalid } {
+    if !slug(project) {
+        fail Invalid { reason: "Use a project slug of 1–64 letters, digits, dots, dashes or underscores." }
+    }
+    let .Object { keys, values } = v else {
+        fail Invalid { reason: "Provide a JSON object for Upload-Post queue slots import." }
+    }
+    let allowed = if apply {
+        names("project account export review_token confirm")
+    } else {
+        names("project account export")
+    }
+    let seen: Vec<str> = []
+    let account = ""
+    let has_export = false
+    let export = std.json.Value.Null
+    let review_token = ""
+    let confirm = false
+
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let value = values[i]
+        if seen.contains(key) {
+            fail Invalid { reason: "Duplicate field $key in Upload-Post slots request." }
+        }
+        if !allowed.contains(key) {
+            fail Invalid { reason: "Unknown field $key in Upload-Post slots request." }
+        }
+        seen.push(key.clone())
+        if key == "project" {
+            let p = value.as_str() ?? fail Invalid { reason: "project must be a string." }
+            if !p.is_empty() && p != project {
+                fail Invalid { reason: "Project mismatch in Upload-Post slots request." }
+            }
+        } else if key == "account" {
+            account = (value.as_str() ?? fail Invalid { reason: "account must be a non-empty destination account ID string." }).trim()
+            if account.is_empty() {
+                fail Invalid { reason: "Specify one explicit destination account ID in account." }
+            }
+        } else if key == "export" {
+            if !value.is_object() {
+                fail Invalid { reason: "Pass export as the JSON object returned by Upload-Post GET /api/uploadposts/queue/settings." }
+            }
+            if value.encode().len() > UPLOAD_POST_SLOTS_MAX_BYTES {
+                fail Invalid { reason: "Upload-Post queue settings export exceeds the $UPLOAD_POST_SLOTS_MAX_BYTES byte limit." }
+            }
+            has_export = true
+            export = value.clone()
+        } else if key == "review_token" {
+            review_token = (value.as_str() ?? fail Invalid { reason: "review_token must be a string." }).trim()
+        } else if key == "confirm" {
+            confirm = value.as_bool() ?? fail Invalid { reason: "confirm must be true or false." }
+        }
+    }
+
+    if account.is_empty() {
+        fail Invalid { reason: "Specify one explicit destination account ID in account." }
+    }
+    if !has_export {
+        fail Invalid { reason: "Pass export as the JSON object returned by Upload-Post GET /api/uploadposts/queue/settings." }
+    }
+    if apply {
+        if !confirm {
+            fail Invalid { reason: "Review ekg_upload_post_slots_preview for the exact destination, mapped times, DST behavior, collisions and queue state before setting confirm=true." }
+        }
+        if review_token.is_empty() {
+            fail Invalid { reason: "Provide the exact review_token returned by ekg_upload_post_slots_preview." }
+        }
+    }
+    UploadPostSlotsInput { account, export, review_token, confirm }
+}
+
+priv fn up_slots_add_issue(
+    mut issues: Vec<UploadPostSlotIssue>,
+    code: str,
+    field: str,
+    blocking: bool,
+    detail: str,
+    guidance: str,
+) {
+    issues.push(UploadPostSlotIssue {
+        code: code.clone(),
+        field: field.clone(),
+        blocking,
+        detail: detail.clone(),
+        guidance: guidance.clone(),
+    })
+}
+
+priv fn up_slots_parse_clock_array(
+    arr_val: std.json.Value,
+    field_name: str,
+    enforce_bounds: bool,
+    mut issues: Vec<UploadPostSlotIssue>,
+) -> Vec<ParsedClockSlot> {
+    let parsed: Vec<ParsedClockSlot> = []
+    if !arr_val.is_array() {
+        up_slots_add_issue(
+            mut issues, "invalid_slots", field_name, true,
+            "$field_name must be a JSON array of {\"hour\": 0..23, \"minute\": 0..59} objects.",
+            "Export the unmodified GET /api/uploadposts/queue/settings JSON response from Upload-Post.",
+        )
+        return parsed
+    }
+    let list = items(arr_val)
+    if enforce_bounds && list.is_empty() {
+        up_slots_add_issue(
+            mut issues, "empty_slots", field_name, true,
+            "queue_settings.slots is empty; there are no configured fixed hours to import.",
+            "Configure fixed queue hours in Upload-Post before exporting, or add slots directly with ekg_slot_add.",
+        )
+        return parsed
+    }
+    if list.len() > UPLOAD_POST_SLOTS_MAX_COUNT {
+        up_slots_add_issue(
+            mut issues, "too_many_slots", field_name, true,
+            "$field_name contains ${list.len()} entries, exceeding Upload-Post's documented maximum of $UPLOAD_POST_SLOTS_MAX_COUNT slots.",
+            "Keep exported queue settings within the bounded 24-slot limit.",
+        )
+        return parsed
+    }
+    let seen_times: Vec<str> = []
+    for idx in 0..list.len() {
+        let entry = list[idx]
+        let .Object { keys, values } = entry else {
+            up_slots_add_issue(
+                mut issues, "invalid_slots", field_name, true,
+                "$field_name[$idx] is not a JSON object with hour and minute.",
+                "Each Upload-Post slot must be {\"hour\": 0..23, \"minute\": 0..59}.",
+            )
+            continue
+        }
+        let hour_opt: Option<i64> = .None
+        let minute_opt: Option<i64> = .None
+        let bad_field = false
+        for j in 0..keys.len() {
+            let k = keys[j]
+            if k == "hour" {
+                hour_opt = values[j].as_i64()
+                if hour_opt.is_none() { bad_field = true }
+            } else if k == "minute" {
+                minute_opt = values[j].as_i64()
+                if minute_opt.is_none() { bad_field = true }
+            } else if !up_secret_key(k) {
+                bad_field = true
+                up_slots_add_issue(
+                    mut issues, "unsupported_slot_field", field_name, true,
+                    "$field_name[$idx] includes unsupported rule field '$k' that ekg cannot preserve.",
+                    "Only standard Upload-Post {hour, minute} slot objects are supported.",
+                )
+            }
+        }
+        if bad_field {
+            if hour_opt.is_none() || minute_opt.is_none() {
+                up_slots_add_issue(
+                    mut issues, "invalid_slots", field_name, true,
+                    "$field_name[$idx] must specify integer hour (0–23) and integer minute (0–59).",
+                    "Fix or re-export the queue settings JSON from Upload-Post.",
+                )
+            }
+            continue
+        }
+        let .Some(h) = hour_opt else {
+            up_slots_add_issue(
+                mut issues, "invalid_slots", field_name, true,
+                "$field_name[$idx] is missing integer hour (0–23).",
+                "Each Upload-Post slot must specify integer hour and minute.",
+            )
+            continue
+        }
+        let .Some(m) = minute_opt else {
+            up_slots_add_issue(
+                mut issues, "invalid_slots", field_name, true,
+                "$field_name[$idx] is missing integer minute (0–59).",
+                "Each Upload-Post slot must specify integer hour and minute.",
+            )
+            continue
+        }
+        if h < 0 || h > 23 || m < 0 || m > 59 {
+            up_slots_add_issue(
+                mut issues, "invalid_slots", field_name, true,
+                "$field_name[$idx] has out-of-range time hour=$h, minute=$m (expected hour 0–23, minute 0–59).",
+                "Export valid 24-hour clock times from Upload-Post.",
+            )
+            continue
+        }
+        let hhmm = "${two_digits(h)}:${two_digits(m)}"
+        if seen_times.contains(hhmm) {
+            if enforce_bounds {
+                up_slots_add_issue(
+                    mut issues, "duplicate_source_slot", field_name, true,
+                    "Duplicate time $hhmm appears more than once in $field_name.",
+                    "Deduplicate fixed hours in Upload-Post before importing; ekg allows at most one post per minute per destination.",
+                )
+            }
+            continue
+        }
+        seen_times.push(hhmm.clone())
+        parsed.push(ParsedClockSlot { hour: h, minute: m, local_time: hhmm })
+    }
+    parsed.sort_by { a, b => a.local_time.cmp(b.local_time) }
+    parsed
+}
+
+priv fn up_slots_clock_times(list: Vec<ParsedClockSlot>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in list { out.push(item.local_time.clone()) }
+    out
+}
+
+priv fn up_slots_same_times(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn up_slots_parse_auto_info(info_val: std.json.Value, mut auto_sel: UploadPostAutoSelection) {
+    if !info_val.is_object() { return }
+    auto_sel.computed_at = short(get(info_val, "computed_at").trim(), 64)
+    auto_sel.info_timezone = short(get(info_val, "timezone").trim(), 128)
+    auto_sel.info_status = short(get(info_val, "status").trim(), 64)
+    auto_sel.info_count = integer(info_val, "count", 0)
+    let plats = field(info_val, "platforms")
+    if plats is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if up_secret_key(keys[i]) { continue }
+            let pv = values[i]
+            let src = if pv.is_object() { short(get(pv, "source").trim(), 64) } else { "" }
+            let conf = if pv.is_object() { short(get(pv, "confidence").trim(), 64) } else { "" }
+            auto_sel.platforms.push(UploadPostAutoPlatformInfo {
+                platform: short(keys[i].trim(), 64),
+                source: src,
+                confidence: conf,
+            })
+        }
+    }
+}
+
+priv fn up_slots_parse_full_slots(
+    full_val: std.json.Value,
+    mapped_tz: str,
+    zone_opt: Option<Zone>,
+    t: i64,
+    mut issues: Vec<UploadPostSlotIssue>,
+) -> UploadPostFullSlotExceptions needs { std.sys.Fs } {
+    if full_val.is_null() {
+        return UploadPostFullSlotExceptions {
+            count: 0,
+            supported: true,
+            note: "No manual full-date exceptions present in export.",
+        }
+    }
+    if !full_val.is_array() {
+        up_slots_add_issue(
+            mut issues, "invalid_full_slots", "queue_settings.full_slots", true,
+            "queue_settings.full_slots must be a JSON array of ISO 8601 datetimes.",
+            "Export the unmodified GET /api/uploadposts/queue/settings response.",
+        )
+        return UploadPostFullSlotExceptions {
+            count: 0,
+            supported: false,
+            note: "queue_settings.full_slots was not a valid JSON array.",
+        }
+    }
+    let arr = items(full_val)
+    if arr.is_empty() {
+        return UploadPostFullSlotExceptions {
+            count: 0,
+            supported: true,
+            note: "No manual full-date exceptions present in export.",
+        }
+    }
+    if arr.len() > UPLOAD_POST_SLOTS_MAX_FULL_EXCEPTIONS {
+        up_slots_add_issue(
+            mut issues, "unsupported_full_slot_exceptions", "queue_settings.full_slots", true,
+            "Export contains ${arr.len()} full_slots exceptions (exceeding preview cap $UPLOAD_POST_SLOTS_MAX_FULL_EXCEPTIONS). ekg recurring slots do not support manual full-date exceptions.",
+            "Clear or resolve full_slots in Upload-Post (DELETE /api/uploadposts/queue/slot-full) before exporting, or manage exceptions manually after adding slots with ekg_slot_add.",
+        )
+        return UploadPostFullSlotExceptions {
+            count: arr.len(),
+            supported: false,
+            note: "Upload-Post defines ${arr.len()} full-date exceptions that ekg cannot preserve.",
+        }
+    }
+    let parsed_items: Vec<UploadPostFullSlotItem> = []
+    let future_count: u64 = 0
+    let past_count: u64 = 0
+    let invalid_count: u64 = 0
+    for entry in arr {
+        let raw_opt = entry.as_str()
+        if raw_opt.is_none() {
+            invalid_count += 1
+            parsed_items.push(UploadPostFullSlotItem { raw: "[non-string]", status: "invalid" })
+            continue
+        }
+        let raw_str = (raw_opt ?? "").trim()
+        let safe_raw = short(raw_str, 64)
+        let warn_scratch: Vec<str> = []
+        let parsed_ms = up_parse_time(raw_str, mapped_tz, mapped_tz, mut warn_scratch) catch {
+            Invalid { .. } => 0
+        }
+        if parsed_ms <= 0 || !no_lines(raw_str) {
+            invalid_count += 1
+            parsed_items.push(UploadPostFullSlotItem { raw: safe_raw, status: "invalid" })
+            continue
+        }
+        let st = if parsed_ms > t { future_count += 1; "future" } else { past_count += 1; "past" }
+        let local_str = if zone_opt is .Some(z) { format_local_rfc3339(z, parsed_ms) } else { "" }
+        parsed_items.push(UploadPostFullSlotItem {
+            raw: safe_raw,
+            status: st,
+            utc_time: stamp(parsed_ms),
+            local_time: local_str,
+        })
+    }
+    let note = "Upload-Post marks ${arr.len()} specific datetime(s) as manually full ($future_count future, $past_count past, $invalid_count unrecognized). ekg recurring slots cannot store full-date blackout exceptions, so importing would leave those dates open instead of matching Upload-Post behavior."
+    up_slots_add_issue(
+        mut issues, "unsupported_full_slot_exceptions", "queue_settings.full_slots", true,
+        note,
+        "Unmark resolved dates in Upload-Post (DELETE /api/uploadposts/queue/slot-full) and re-export when full_slots is empty, or add recurring slots manually with ekg_slot_add once you have accounted for those blackout dates.",
+    )
+    UploadPostFullSlotExceptions {
+        count: arr.len(),
+        supported: false,
+        items: parsed_items,
+        note,
+    }
+}
+
+priv fn parse_upload_post_queue_settings(export: std.json.Value, t: i64)
+    -> ParsedUploadPostQueueSettings needs { std.sys.Fs } fails { Invalid } {
+    let out = ParsedUploadPostQueueSettings {}
+    let .Object { keys: top_keys, values: top_vals } = export else {
+        fail Invalid { reason: "Pass export as the JSON object returned by Upload-Post GET /api/uploadposts/queue/settings." }
+    }
+    up_slots_scan_secrets_deep(export, 0, mut out.warnings)
+
+    let top_allowed = names("success queue_settings configured profile_username message")
+    let rule_keys = names("timezone slots days_of_week max_posts_per_slot full_slots slots_mode effective_slots auto_slots auto_slots_info auto_platforms auto_slots_count")
+    let has_qs = false
+    let qs = std.json.Value.Null
+    let has_configured = false
+    let configured_val = std.json.Value.Null
+
+    for i in 0..top_keys.len() {
+        let k = top_keys[i]
+        let val = top_vals[i]
+        if up_secret_key(k) { continue }
+        if k == "success" {
+            let .Some(ok) = val.as_bool() else {
+                fail Invalid { reason: "Top-level success in Upload-Post queue settings export must be a boolean." }
+            }
+            if !ok {
+                fail Invalid { reason: "Upload-Post queue settings export reports success=false." }
+            }
+        } else if k == "queue_settings" {
+            if !val.is_object() {
+                fail Invalid { reason: "queue_settings must be a JSON object from Upload-Post GET /api/uploadposts/queue/settings." }
+            }
+            has_qs = true
+            qs = val.clone()
+        } else if k == "configured" {
+            has_configured = true
+            configured_val = val.clone()
+        } else if k == "profile_username" {
+            let prof = (val.as_str() ?? "").trim()
+            if !prof.is_empty() && no_lines(prof) {
+                out.source_profile = short(prof, 128)
+            }
+        } else if k == "message" {
+            // Optional informational message from Upload-Post response.
+        } else if rule_keys.contains(k) {
+            fail Invalid { reason: "Found '$k' at top level instead of inside queue_settings. Export the full GET /api/uploadposts/queue/settings JSON response (including top-level configured and queue_settings)." }
+        } else if !top_allowed.contains(k) {
+            out.warnings.push("Ignored unrecognized top-level field '$k' outside queue_settings.")
+        }
+    }
+
+    if !has_qs {
+        if export.get_view("preview").is_some() || export.get_view("next_available").is_some() {
+            fail Invalid { reason: "Export looks like GET /api/uploadposts/queue/preview. Supply the JSON response from GET /api/uploadposts/queue/settings instead." }
+        }
+        if export.get_view("next_slot").is_some() {
+            fail Invalid { reason: "Export looks like GET /api/uploadposts/queue/next-slot. Supply the JSON response from GET /api/uploadposts/queue/settings instead." }
+        }
+        if export.get_view("scheduled_posts").is_some() {
+            fail Invalid { reason: "Export looks like GET /api/uploadposts/schedule. Use ekg_upload_post_migrate_preview for scheduled posts, or supply GET /api/uploadposts/queue/settings for recurring slots." }
+        }
+        fail Invalid { reason: "Export is missing the queue_settings object. Supply the full JSON response from Upload-Post GET /api/uploadposts/queue/settings." }
+    }
+
+    // 1. Top-level configured boolean (distinguish owner-configured settings from unconfigured Upload-Post defaults).
+    if !has_configured || configured_val.is_null() {
+        out.configured_status = UploadPostConfiguredStatus {
+            present: false,
+            configured: false,
+            supported: false,
+            note: "Export omits top-level configured boolean. Upload-Post returns configured=false when showing built-in defaults (09:00, 12:00, 17:00 America/New_York daily) and configured=true only after queue settings were saved. Without configured=true, this export is ambiguous.",
+        }
+        up_slots_add_issue(
+            mut out.issues, "ambiguous_configured", "configured", true,
+            out.configured_status.note.clone(),
+            "Export the complete GET /api/uploadposts/queue/settings response including top-level \"configured\": true.",
+        )
+    } else if configured_val.as_bool() is .Some(is_cfg) {
+        if is_cfg {
+            out.configured_status = UploadPostConfiguredStatus {
+                present: true,
+                configured: true,
+                supported: true,
+                note: "Upload-Post confirms configured=true (explicitly saved queue settings).",
+            }
+        } else {
+            out.configured_status = UploadPostConfiguredStatus {
+                present: true,
+                configured: false,
+                supported: false,
+                note: "Upload-Post reports configured=false: this profile never saved custom queue settings and queue_settings only shows Upload-Post's unconfigured defaults (09:00, 12:00, 17:00 America/New_York daily, max_posts_per_slot=1).",
+            }
+            up_slots_add_issue(
+                mut out.issues, "unconfigured_defaults", "configured", true,
+                out.configured_status.note.clone(),
+                "Do not import unconfigured defaults blindly. Save explicit queue settings in Upload-Post first, or add the recurring windows you actually want with ekg_slot_add.",
+            )
+        }
+    } else {
+        out.configured_status = UploadPostConfiguredStatus {
+            present: true,
+            configured: false,
+            supported: false,
+            note: "Top-level configured must be a JSON boolean (true or false).",
+        }
+        up_slots_add_issue(
+            mut out.issues, "invalid_configured", "configured", true,
+            out.configured_status.note.clone(),
+            "Export the unmodified GET /api/uploadposts/queue/settings JSON response.",
+        )
+    }
+
+    // 2. Inspect queue_settings keys (fail closed on unknown rule fields).
+    let .Object { keys: qs_keys, values: qs_vals } = qs else {
+        fail Invalid { reason: "queue_settings must be a JSON object." }
+    }
+    let tz_val = std.json.Value.Null
+    let slots_val = std.json.Value.Null
+    let has_slots = false
+    let days_val = std.json.Value.Null
+    let has_days = false
+    let max_val = std.json.Value.Null
+    let full_val = std.json.Value.Null
+    let mode_val = std.json.Value.Null
+    let has_mode = false
+    let eff_val = std.json.Value.Null
+    let auto_slots_val = std.json.Value.Null
+    let auto_info_val = std.json.Value.Null
+    let auto_plats_val = std.json.Value.Null
+    let auto_count_val = std.json.Value.Null
+
+    for i in 0..qs_keys.len() {
+        let k = qs_keys[i]
+        let val = qs_vals[i]
+        if up_secret_key(k) { continue }
+        match k {
+            "timezone" => { tz_val = val.clone() }
+            "slots" => { has_slots = true; slots_val = val.clone() }
+            "days_of_week" => { has_days = true; days_val = val.clone() }
+            "max_posts_per_slot" => { max_val = val.clone() }
+            "full_slots" => { full_val = val.clone() }
+            "slots_mode" => { has_mode = true; mode_val = val.clone() }
+            "effective_slots" => { eff_val = val.clone() }
+            "auto_slots" => { auto_slots_val = val.clone() }
+            "auto_slots_info" => { auto_info_val = val.clone() }
+            "auto_platforms" => { auto_plats_val = val.clone() }
+            "auto_slots_count" => { auto_count_val = val.clone() }
+            _ => {
+                up_slots_add_issue(
+                    mut out.issues, "unsupported_rule_field", "queue_settings.$k", true,
+                    "Unrecognized queue_settings field '$k' is not mapped by ekg; rejecting to avoid silently dropping queue behavior.",
+                    "Remove unsupported custom rules or configure recurring windows manually with ekg_slot_add.",
+                )
+            }
+        }
+    }
+
+    // 3. IANA timezone.
+    let zone_opt: Option<Zone> = .None
+    let raw_tz = (tz_val.as_str() ?? "").trim()
+    out.source_timezone = short(raw_tz, 128)
+    if tz_val.is_null() || raw_tz.is_empty() {
+        up_slots_add_issue(
+            mut out.issues, "invalid_timezone", "queue_settings.timezone", true,
+            "Missing queue_settings.timezone (expected an IANA time zone such as America/New_York or Europe/Madrid).",
+            "Export a complete queue_settings object with a valid IANA time zone.",
+        )
+    } else if !tz_val.is_str() {
+        up_slots_add_issue(
+            mut out.issues, "invalid_timezone", "queue_settings.timezone", true,
+            "queue_settings.timezone must be an IANA time zone string.",
+            "Export a valid IANA time zone string such as America/New_York.",
+        )
+    } else {
+        let loaded = load_zone(raw_tz) catch {
+            Invalid { reason } => {
+                up_slots_add_issue(
+                    mut out.issues, "invalid_timezone", "queue_settings.timezone", true,
+                    "Unsupported or unknown IANA timezone '$raw_tz': $reason",
+                    "Use UTC or an installed IANA timezone such as America/New_York or Europe/Madrid.",
+                )
+                Zone {}
+            }
+        }
+        let tz_ok = for iss in out.issues {
+            if iss.code == "invalid_timezone" { break false }
+        } else { true }
+        if tz_ok {
+            zone_opt = .Some(loaded)
+            out.mapped_timezone = canonical_zone(raw_tz)
+        }
+    }
+
+    // 4. Monday-based days_of_week (0=Monday .. 6=Sunday) -> ekg canonical weekday list.
+    if !has_days || days_val.is_null() {
+        up_slots_add_issue(
+            mut out.issues, "invalid_days_of_week", "queue_settings.days_of_week", true,
+            "Missing queue_settings.days_of_week (expected Monday-based integers 0=Mon..6=Sun).",
+            "Export queue_settings with explicit days_of_week integers (0=Monday through 6=Sunday).",
+        )
+    } else if !days_val.is_array() {
+        up_slots_add_issue(
+            mut out.issues, "invalid_days_of_week", "queue_settings.days_of_week", true,
+            "queue_settings.days_of_week must be a JSON array of Monday-based integers (0=Monday..6=Sunday).",
+            "Export unmodified days_of_week integers from Upload-Post.",
+        )
+    } else {
+        let raw_days = items(days_val)
+        if raw_days.is_empty() {
+            up_slots_add_issue(
+                mut out.issues, "invalid_days_of_week", "queue_settings.days_of_week", true,
+                "queue_settings.days_of_week is empty; there are no active weekdays to import.",
+                "Select at least one weekday (0=Monday..6=Sunday) in Upload-Post or add slots with ekg_slot_add.",
+            )
+        } else if raw_days.len() > 7 {
+            up_slots_add_issue(
+                mut out.issues, "invalid_days_of_week", "queue_settings.days_of_week", true,
+                "queue_settings.days_of_week has ${raw_days.len()} entries (expected 1–7 unique integers 0–6).",
+                "Supply unique Monday-based weekday integers 0–6.",
+            )
+        } else {
+            let mapped_names: Vec<str> = []
+            let days_bad = false
+            for idx in 0..raw_days.len() {
+                let d_opt = raw_days[idx].as_i64()
+                if d_opt.is_none() {
+                    days_bad = true
+                    up_slots_add_issue(
+                        mut out.issues, "invalid_days_of_week", "queue_settings.days_of_week", true,
+                        "days_of_week[$idx] is not an integer (Upload-Post uses 0=Monday..6=Sunday).",
+                        "Use Monday-based integer weekdays 0–6 without strings or booleans.",
+                    )
+                    continue
+                }
+                let d = d_opt ?? -1
+                let .Some(day_name) = up_slots_weekday_from_monday(d) else {
+                    days_bad = true
+                    up_slots_add_issue(
+                        mut out.issues, "invalid_days_of_week", "queue_settings.days_of_week", true,
+                        "days_of_week[$idx]=$d is out of range (expected 0=Monday through 6=Sunday).",
+                        "Use Monday-based integer weekdays 0–6.",
+                    )
+                    continue
+                }
+                if out.source_days_of_week.contains(d) {
+                    days_bad = true
+                    up_slots_add_issue(
+                        mut out.issues, "invalid_days_of_week", "queue_settings.days_of_week", true,
+                        "Duplicate weekday $d ($day_name) in queue_settings.days_of_week.",
+                        "Supply each active weekday at most once.",
+                    )
+                    continue
+                }
+                out.source_days_of_week.push(d)
+                mapped_names.push(day_name.clone())
+                out.day_mapping.push("$d->$day_name")
+            }
+            if !days_bad && !mapped_names.is_empty() {
+                out.mapped_days = standard_days(std.text.join(mapped_names, ","))?
+            }
+        }
+    }
+
+    // 5. slots_mode, slots, auto_slots, effective_slots, auto_slots_info, auto_platforms.
+    let mode_str = "fixed"
+    let mode_explicit = false
+    if has_mode && !mode_val.is_null() {
+        if mode_val.as_str() is .Some(ms) {
+            mode_str = lower(ms.trim())
+            mode_explicit = true
+        } else {
+            mode_str = "invalid"
+            mode_explicit = true
+        }
+    }
+    let slots_is_auto_str = has_slots && (slots_val.as_str() is .Some(ss)) && lower(ss.trim()) == "auto"
+    if slots_is_auto_str {
+        mode_str = "auto"
+    }
+
+    let auto_sel = UploadPostAutoSelection {
+        slots_mode: if mode_str == "invalid" { "[invalid]" } else { mode_str.clone() },
+        auto_active: mode_str == "auto",
+        supported: true,
+    }
+    if auto_plats_val.is_array() {
+        for pv in items(auto_plats_val) {
+            if pv.as_str() is .Some(ps) && !ps.trim().is_empty() {
+                auto_sel.auto_platforms.push(short(ps.trim(), 64))
+            }
+        }
+    }
+    if auto_info_val.is_object() {
+        up_slots_parse_auto_info(auto_info_val, mut auto_sel)
+    }
+    let scratch_issues: Vec<UploadPostSlotIssue> = []
+    if auto_slots_val.is_array() {
+        auto_sel.auto_slots = up_slots_clock_times(up_slots_parse_clock_array(auto_slots_val, "queue_settings.auto_slots", false, mut scratch_issues))
+    }
+    let parsed_effective: Vec<ParsedClockSlot> = []
+    let eff_issues: Vec<UploadPostSlotIssue> = []
+    if !eff_val.is_null() {
+        parsed_effective = up_slots_parse_clock_array(eff_val, "queue_settings.effective_slots", false, mut eff_issues)
+        auto_sel.effective_slots = up_slots_clock_times(parsed_effective)
+    }
+
+    let has_auto_metadata = !auto_sel.auto_slots.is_empty() ||
+        auto_info_val.is_object() ||
+        !auto_sel.auto_platforms.is_empty() ||
+        !auto_count_val.is_null()
+
+    if mode_str == "auto" {
+        auto_sel.supported = false
+        if has_slots && slots_val.is_array() {
+            let stored = up_slots_parse_clock_array(slots_val, "queue_settings.slots", false, mut scratch_issues)
+            auto_sel.stored_fixed_slots = up_slots_clock_times(stored)
+        }
+        let detail_parts: Vec<str> = [
+            "Upload-Post uses automatic slot selection (slots_mode=auto), which dynamically recalculates Best Time to Post hours every 7 days or when timezone/platforms change.",
+        ]
+        if !auto_sel.info_status.is_empty() {
+            detail_parts.push("Exported auto_slots_info.status is '${auto_sel.info_status}'.")
+        }
+        if !auto_sel.auto_slots.is_empty() {
+            detail_parts.push("Computed auto_slots: ${std.text.join(auto_sel.auto_slots, ", ")}.")
+        }
+        if !auto_sel.stored_fixed_slots.is_empty() {
+            detail_parts.push("Stored fallback fixed slots: ${std.text.join(auto_sel.stored_fixed_slots, ", ")}.")
+        }
+        detail_parts.push("ekg cannot preserve Upload-Post's automatic recalculation and will not silently choose between computed auto_slots and stored fallback slots.")
+        auto_sel.note = std.text.join(detail_parts, " ")
+        up_slots_add_issue(
+            mut out.issues, "unsupported_auto_slots", "queue_settings.slots_mode", true,
+            auto_sel.note.clone(),
+            "Switch Upload-Post to fixed slots (slots_mode=fixed) and re-export, or review ekg_slot_suggest and add explicit fixed windows with ekg_slot_add.",
+        )
+    } else if mode_str != "fixed" {
+        auto_sel.supported = false
+        auto_sel.note = "Unrecognized slots_mode '${auto_sel.slots_mode}' (Upload-Post documents only 'fixed' or 'auto')."
+        up_slots_add_issue(
+            mut out.issues, "unsupported_slots_mode", "queue_settings.slots_mode", true,
+            auto_sel.note.clone(),
+            "Only configured fixed slots (slots_mode='fixed' or omitted) can be imported into ekg.",
+        )
+    } else {
+        // Fixed mode: parse slots strictly.
+        if !has_slots || slots_val.is_null() {
+            up_slots_add_issue(
+                mut out.issues, "invalid_slots", "queue_settings.slots", true,
+                "Missing queue_settings.slots array.",
+                "Export the full GET /api/uploadposts/queue/settings response with configured fixed slots.",
+            )
+        } else {
+            out.slots = up_slots_parse_clock_array(slots_val, "queue_settings.slots", true, mut out.issues)
+            auto_sel.stored_fixed_slots = up_slots_clock_times(out.slots)
+        }
+
+        // Check effective_slots agreement if provided.
+        if !eff_val.is_null() {
+            if !eff_issues.is_empty() {
+                for ei in eff_issues { out.issues.push(ei.clone()) }
+            } else if !out.slots.is_empty() && !up_slots_same_times(auto_sel.stored_fixed_slots, auto_sel.effective_slots) {
+                auto_sel.supported = false
+                auto_sel.note = "queue_settings.effective_slots (${std.text.join(auto_sel.effective_slots, ", ")}) differs from queue_settings.slots (${std.text.join(auto_sel.stored_fixed_slots, ", ")}). This export is ambiguous and will not be written."
+                up_slots_add_issue(
+                    mut out.issues, "ambiguous_effective_slots", "queue_settings.effective_slots", true,
+                    auto_sel.note.clone(),
+                    "Re-export queue settings in fixed mode where effective_slots matches slots, or add slots explicitly with ekg_slot_add.",
+                )
+            }
+        }
+
+        // Reject ambiguous auto-mode fields present in a fixed/omitted slots_mode export.
+        if has_auto_metadata {
+            auto_sel.supported = false
+            let mode_desc = if mode_explicit { "slots_mode='fixed'" } else { "omitted slots_mode" }
+            auto_sel.note = "Export includes Upload-Post automatic-slot fields (auto_slots, auto_slots_info, auto_platforms or auto_slots_count) alongside $mode_desc. Per Upload-Post's queue API, those fields apply to auto mode only; rejecting as ambiguous."
+            up_slots_add_issue(
+                mut out.issues, "ambiguous_auto_fields", "queue_settings.auto_slots", true,
+                auto_sel.note.clone(),
+                "Re-export clean fixed queue settings from Upload-Post or add recurring windows explicitly with ekg_slot_add.",
+            )
+        } else if auto_sel.supported {
+            auto_sel.note = "Fixed manual slot schedule (slots_mode=fixed; no automatic Upload-Post slot recalculation)."
+        }
+    }
+    out.auto_selection = auto_sel
+
+    // 6. Per-slot capacity (max_posts_per_slot).
+    if max_val.is_null() {
+        out.capacity = UploadPostSlotCapacity {
+            max_posts_per_slot: 1,
+            ekg_posts_per_slot: 1,
+            supported: true,
+            note: "Defaults to 1 post per slot, matching ekg's 1 post per minute per destination account.",
+        }
+    } else if max_val.as_i64() is .Some(cap) {
+        if cap == 1 {
+            out.capacity = UploadPostSlotCapacity {
+                max_posts_per_slot: 1,
+                ekg_posts_per_slot: 1,
+                supported: true,
+                note: "max_posts_per_slot=1 matches ekg's 1 post per minute per destination account.",
+            }
+        } else if cap >= 2 && cap <= 100 {
+            let note = "Upload-Post sets max_posts_per_slot=$cap (allowing up to $cap posts in the same time slot, often across multiple platforms on one profile). ekg schedules at most 1 post per minute per destination account and cannot preserve multi-post slot capacity."
+            out.capacity = UploadPostSlotCapacity {
+                max_posts_per_slot: cap,
+                ekg_posts_per_slot: 1,
+                supported: false,
+                note: note.clone(),
+            }
+            up_slots_add_issue(
+                mut out.issues, "unsupported_slot_capacity", "queue_settings.max_posts_per_slot", true,
+                note,
+                "Set max_posts_per_slot to 1 in Upload-Post (or split cross-platform windows per destination account in ekg using ekg_slot_add with distinct times).",
+            )
+        } else {
+            let note = "max_posts_per_slot=$cap is out of Upload-Post's documented range (1–100)."
+            out.capacity = UploadPostSlotCapacity {
+                max_posts_per_slot: cap,
+                ekg_posts_per_slot: 1,
+                supported: false,
+                note: note.clone(),
+            }
+            up_slots_add_issue(
+                mut out.issues, "invalid_slot_capacity", "queue_settings.max_posts_per_slot", true,
+                note,
+                "Export valid queue settings with max_posts_per_slot=1.",
+            )
+        }
+    } else {
+        let note = "queue_settings.max_posts_per_slot must be an integer (1–100)."
+        out.capacity = UploadPostSlotCapacity {
+            max_posts_per_slot: 0,
+            ekg_posts_per_slot: 1,
+            supported: false,
+            note: note.clone(),
+        }
+        up_slots_add_issue(
+            mut out.issues, "invalid_slot_capacity", "queue_settings.max_posts_per_slot", true,
+            note,
+            "Export valid queue settings with max_posts_per_slot=1.",
+        )
+    }
+
+    // 7. Full-date exceptions (full_slots).
+    out.full_slot_exceptions = up_slots_parse_full_slots(full_val, out.mapped_timezone, zone_opt, t, mut out.issues)
+
+    out
+}
