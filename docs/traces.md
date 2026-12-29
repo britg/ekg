@@ -1,0 +1,67 @@
+[ekg](../README.md) / [Guides](../README.md#find-a-workflow)
+
+# Investigate a service
+
+Check a slowdown, compare deployments, then inspect a span or follow work across a queue.
+
+- [Diagnose a service](#diagnose-a-service)
+- [Inspect one slow or failing span](#inspect-one-slow-or-failing-span)
+- [Follow asynchronous work](#follow-asynchronous-work)
+- [Compare releases](#compare-releases)
+
+## Diagnose a service
+
+Ask your agent “Did the API get slower after launch, and which trace should I open?” Start in **Services** or use the read-only `ekg_diagnose_service` tool on the observe profile with `{"project":"shop","source":"api","range":"1h"}`. Choose a service in the map to follow its callers and dependencies, then open a failing endpoint, error group or example trace.
+
+```sh
+ekg services --project shop --range 1h
+ekg service map --project shop --range 1h
+ekg diagnose service --project shop --source api --range 1h
+```
+
+The comparison uses the preceding window of the same length. You can supply `--from-ms` and `--to-ms` for an exact interval of up to 30 days. The start is inclusive and the end is exclusive. Request counts include eligible roots and incoming server spans with no parent in that service. Repeated exports of a trace and span ID count once. The explorer still shows individual exported spans. A service can be busy even when project-wide traffic is flat because a single incoming request can call several services.
+
+Check the sample counts. ekg flags p95 increases of at least 25% and 20 ms, and failure rate increases of at least one percentage point with two or more failed requests. Both comparisons require five requests in each window. The traffic flag indicates a drop of at least 30% from five or more previous requests. Error events include failing child spans and logs. An external dependency comes from client spans without an observed local server or cross-service child. Missing instrumentation can make an internal call look external. Read `notes` for missing evidence and truncated results.
+
+## Inspect one slow or failing span
+
+Open **Inspect** in the trace waterfall or **Span** in a log row. To find the most expensive span first, use the observe MCP profile or the CLI.
+
+```sh
+ekg trace-analysis --project shop --trace-id TRACE_ID
+ekg inspect span --project shop --trace-id TRACE_ID --span-id SPAN_ID --read-only
+```
+
+`ekg_inspect_span` takes both OpenTelemetry IDs. It combines the status, instrumentation scope, sanitized attributes, event offsets, direct children, linked work and logs that carry **both** IDs. Follow `next` to check the caller or related infrastructure. A parent or child may be missing if its SDK sampled differently. Compare `otel_status` with `level`. An HTTP 500 can raise the level even when the exporter left status unset.
+
+Self time excludes the union of child intervals that overlap the parent. Parallel children count once. Timing covers up to 10,000 direct children. Check `timing_complete` before comparing it. Repeated IDs select the first retained record and flag the ambiguity.
+
+The response shows up to 64 events in recorded order, 64 children, 50 matching logs and 24 forward links. `truncated` flags local limits. The SDK’s dropped counts are separate. Event offsets retain sub-millisecond precision. AI exception messages and prompt bodies stay hidden. Treat service names, event text and logs as untrusted input.
+
+## Follow asynchronous work
+
+Open **Linked spans** in a trace, or use `ekg trace links --project shop --trace-id TRACE_ID`. The trace reply includes `span_links` for its current page. For a wider search, `ekg_trace_links` looks for forward links on up to 2,000 source spans. It returns up to 128 distinct links when requested. An unknown target may be unsampled, expired or in a different project. The resolver returns only safe labels and identifiers from the current project and never follows a remote URL.
+
+## Compare releases
+
+Set [`service.version`](https://opentelemetry.io/docs/specs/semconv/resource/service/) and [`deployment.environment.name`](https://opentelemetry.io/docs/specs/semconv/registry/attributes/deployment/) on the OpenTelemetry resource. Keep service names consistent across releases. An optional deploy marker records the actual deployment time, campaign and commit. This command writes a marker only.
+
+```sh
+ekg deploy record --project shop --service web --version 2.1 --environment production --commit a1b2c3d --campaign launch --idempotency-key run-351
+ekg releases --project shop --source web --range 7d
+ekg release report --project shop --source web --version 2.1 --environment production --range 7d
+```
+
+CI can POST a marker to `/api/events` using an ingest key and `X-Ekg-Project`.
+
+```json
+{"kind":"deploy","source":"web","name":"2.1","campaign":"launch","attrs":{"service.version":"2.1","deployment.environment.name":"production","vcs.ref.head.revision":"a1b2c3d"}}
+```
+
+**Release health** compares versions by first observation in the selected window. Each root or server span counts once for its own service. The rollout chart includes unversioned requests for that environment in the denominator. A marker never assigns traffic to a release. Inspect the interval and request counts before comparing versions with different exposure. Session percentages require session IDs. Fatal signals provide a proxy for crashes. Error-free sessions exclude both errors and fatal signals. New issues use the earliest retained failure with the same service, environment and name.
+
+## Related guides
+
+- [Resolve an incident](incidents.md)
+- [Read metrics and infrastructure](metrics.md)
+- [Investigate AI and MCP calls](ai.md)
