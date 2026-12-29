@@ -68,6 +68,17 @@ ekg infra history --project shop --source agent --metric system.cpu.utilization 
 
 **Infrastructure** ranks each resource and metric by its observed peak. Open a time interval to see samples or inspect logs and traces within five minutes of the peak. Set matching host, container or pod attributes on those signals.
 
+For Kubernetes workloads, ekg preserves [OpenTelemetry Kubernetes resource attributes](https://opentelemetry.io/docs/specs/semconv/resource/k8s/) so same-named pods, containers or nodes stay separate across clusters and namespaces: `k8s.cluster.uid`, `k8s.cluster.name`, `k8s.namespace.name`, `k8s.node.uid`, `k8s.node.name`, `k8s.pod.uid`, `k8s.pod.name`, `k8s.container.name` and `container.id`. Strong identifiers (`k8s.cluster.uid`, `k8s.node.uid`, `k8s.pod.uid`, `container.id`) take precedence when supplied, missing attributes stay blank, and `infra history` rejects filters that match more than one resource.
+
+```sh
+ekg infra --project shop --source shop --metric k8s.pod.cpu_limit_utilization --range 1h
+ekg infra history --project shop --source shop --metric k8s.pod.cpu_limit_utilization \
+  --environment production \
+  --attribute-filters '[{"key":"k8s.cluster.name","mode":"equals","value":"east"},{"key":"k8s.namespace.name","mode":"equals","value":"alpha"},{"key":"k8s.pod.name","mode":"equals","value":"checkout-0"}]'
+```
+
+Each row from `ekg infra` or `ekg_infra` returns `cluster`, `namespace`, `entity` and exact `attribute_filters`. Pass the returned `environment` and `attribute_filters` to `ekg infra history` (`ekg_infra_history`) or `ekg search` (`ekg_search_signals`) to inspect one workload’s history, raw samples, logs or traces without mixing another cluster, namespace, pod UID or container.
+
 Supported inputs include [system CPU and memory gauges](https://opentelemetry.io/docs/specs/semconv/system/system-metrics/), filesystem utilization, process CPU, container CPU and memory utilization, and [Kubernetes pod and container limit ratios](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/main/receiver/kubeletstatsreceiver/documentation.md). Use ratios with unit `1` or explicit percentages. For split gauges, ekg inverts CPU idle and selects used memory and filesystem values. The peak spans all reported components, including individual cores and mounts. A missing interval has no value.
 
 With the [OpenTelemetry Collector host metrics receiver](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/receiver/hostmetricsreceiver), enable the CPU and memory scrapers. Supply `host.id` or `host.name` per machine. A matching utilization gauge takes precedence. Otherwise ekg can derive percentages from the default state series.
