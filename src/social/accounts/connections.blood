@@ -11,6 +11,396 @@ priv struct Sync {
     project: str = "", account: str = "", checked_ms: i64 = 0,
     success_ms: i64 = 0, next_ms: i64 = 0, error: str = "", status: i64 = 0,
     manual_after_ms:Option<i64> = .None,
+    binding: str = "", last_good_metrics: i64 = 0,
+}
+
+@derive(sql.Row)
+priv struct SyncHold {
+    binding: str = "", status: i64 = 0, until_ms: i64 = 0, updated_ms: i64 = 0,
+}
+
+@derive(sql.Row)
+priv struct ExpiredCredential {
+    project: str = "", account: str = "", binding: str = "",
+}
+
+priv fn sync_binding(a: Account) -> str {
+    let mg = if a.managed { "1" } else { "0" }
+    content_digest(launch_tuple([
+        "sync-v1", a.id.clone(), a.network.clone(), a.actor.clone(),
+        a.channel.clone(), a.base.clone(), a.version.clone(), a.subject_id.clone(), mg,
+    ]))
+}
+
+priv fn legacy_x_error(err: str) -> bool {
+    err.contains("monthly API read cap") ||
+    err.contains("X API") ||
+    err.contains("X rate limited") ||
+    err.contains("X denied") ||
+    err.contains("X rejected") ||
+    err.contains("X requires OAuth") ||
+    err.contains("X returned no supported public_metrics") ||
+    err.contains("X post was not found") ||
+    err.contains("Connected X user") ||
+    err.contains("connected X user") ||
+    err.contains("users.read") ||
+    err.contains("tweet.read")
+}
+
+priv fn legacy_search_error(err: str) -> bool {
+    err.contains("Search Console") ||
+    err.contains("Pacific day") ||
+    err.contains("final web search dates") ||
+    err.contains("search property")
+}
+
+priv fn legacy_history_contradicted(tx: sql.Tx, project: str, a: Account, success_ms: i64) -> bool
+    needs { sql.Db } fails { sql.Error } {
+    if a.network == "search-console" {
+        let matching_days = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM search_days
+            WHERE project=$project AND account=${a.id} AND property=${a.actor}
+            """)?
+        if success_ms > 0 {
+            let social_at_success = tx.scalar<i64>(sql"""
+                SELECT count(*) FROM signals
+                WHERE project=$project AND kind='social' AND source=${a.id} AND at_ms=$success_ms
+                  AND json_valid(attrs)
+                  AND coalesce(json_extract(attrs,'$$.network'),'')<>''
+                """)?
+            if social_at_success > 0 { return true }
+        }
+        if matching_days == 0 {
+            let other_days = tx.scalar<i64>(sql"""
+                SELECT count(*) FROM search_days
+                WHERE project=$project AND account=${a.id} AND property<>${a.actor}
+                """)?
+            if other_days > 0 { return true }
+            let any_social = tx.scalar<i64>(sql"""
+                SELECT count(*) FROM signals
+                WHERE project=$project AND kind='social' AND source=${a.id}
+                  AND json_valid(attrs)
+                  AND coalesce(json_extract(attrs,'$$.network'),'')<>''
+                """)?
+            if any_social > 0 { return true }
+        }
+        return false
+    }
+    if success_ms > 0 {
+        let mismatched = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM signals
+            WHERE project=$project AND kind='social' AND source=${a.id} AND at_ms=$success_ms
+              AND json_valid(attrs)
+              AND coalesce(json_extract(attrs,'$$.network'),'')<>''
+              AND (
+                  coalesce(json_extract(attrs,'$$.network'),'')<>${a.network}
+                  OR (coalesce(json_extract(attrs,'$$.actor'),'')<>'' AND coalesce(json_extract(attrs,'$$.actor'),'')<>${a.actor})
+              )
+            """)?
+        if mismatched > 0 { return true }
+        let matching = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM signals
+            WHERE project=$project AND kind='social' AND source=${a.id} AND at_ms=$success_ms
+              AND json_valid(attrs)
+              AND coalesce(json_extract(attrs,'$$.network'),'')=${a.network}
+              AND (coalesce(json_extract(attrs,'$$.actor'),'')='' OR coalesce(json_extract(attrs,'$$.actor'),'')=${a.actor})
+            """)?
+        if matching == 0 {
+            let any_search = tx.scalar<i64>(sql"""
+                SELECT count(*) FROM search_days
+                WHERE project=$project AND account=${a.id}
+                """)?
+            if any_search > 0 { return true }
+        }
+        return false
+    }
+    let any_search = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM search_days
+        WHERE project=$project AND account=${a.id}
+        """)?
+    if any_search > 0 { return true }
+    let matching_social = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM signals
+        WHERE project=$project AND kind='social' AND source=${a.id}
+          AND json_valid(attrs)
+          AND coalesce(json_extract(attrs,'$$.network'),'')=${a.network}
+          AND (coalesce(json_extract(attrs,'$$.actor'),'')='' OR coalesce(json_extract(attrs,'$$.actor'),'')=${a.actor})
+        """)?
+    if matching_social == 0 {
+        let other_social = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM signals
+            WHERE project=$project AND kind='social' AND source=${a.id}
+              AND json_valid(attrs)
+              AND coalesce(json_extract(attrs,'$$.network'),'')<>''
+              AND (
+                  coalesce(json_extract(attrs,'$$.network'),'')<>${a.network}
+                  OR (coalesce(json_extract(attrs,'$$.actor'),'')<>'' AND coalesce(json_extract(attrs,'$$.actor'),'')<>${a.actor})
+              )
+            """)?
+        if other_social > 0 { return true }
+    }
+    false
+}
+
+priv fn legacy_sync_contradicted(tx: sql.Tx, a: Account, s: Sync) -> bool needs { sql.Db } fails { sql.Error } {
+    if !s.error.is_empty() {
+        if legacy_x_error(s.error) && a.network != "x" { return true }
+        if legacy_search_error(s.error) && a.network != "search-console" { return true }
+        if s.error.contains("Threads") && a.network != "threads" { return true }
+        if s.error.contains("TikTok") && a.network != "tiktok" { return true }
+        if s.error.contains("Pinterest") && a.network != "pinterest" { return true }
+        if s.error.contains("Facebook") && a.network != "facebook" { return true }
+        if s.error.contains("Instagram") && a.network != "instagram" { return true }
+        if s.error.contains("YouTube") && a.network != "youtube" { return true }
+        if s.error.contains("Bluesky") && a.network != "bluesky" { return true }
+        if s.error.contains("Mastodon") && a.network != "mastodon" { return true }
+        if s.error.contains("LinkedIn") && a.network != "linkedin" { return true }
+        if s.error.contains("WordPress") && a.network != "wordpress" { return true }
+        if s.error.contains("GitHub") && a.network != "github" { return true }
+        if s.error.contains("Upload-Post") && a.network != "upload-post" { return true }
+        if !a.managed && (s.error.contains("Reconnect under Accounts") || s.error.contains("ekg secret set")) { return true }
+        if a.managed && (s.error.contains("Update the host credential") || s.error.contains("ekg secret resume")) { return true }
+    }
+    if !a.managed && a.secret.is_empty() {
+        if s.status == 401 || s.error.contains("Update the host credential") || s.error.contains("ekg secret resume") {
+            return true
+        }
+        let legacy_expired = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM expired_credentials
+            WHERE project=${s.project} AND account=${s.account} AND binding=''
+            """)?
+        if legacy_expired > 0 { return true }
+    }
+    legacy_history_contradicted(tx, s.project, a, s.success_ms)?
+}
+
+priv fn legacy_expired_contradicted(tx: sql.Tx, a: Account, project: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if !a.managed && a.secret.is_empty() { return true }
+    let binding = sync_binding(a)
+    if tx.query_opt<Sync>(sql"""
+        SELECT * FROM sync_state WHERE project=$project AND account=${a.id}
+        """)? is .Some(s) {
+        if s.binding == "legacy:unmatched" { return true }
+        if !s.binding.is_empty() && s.binding != binding { return true }
+        if legacy_sync_contradicted(tx, a, s)? { return true }
+    }
+    legacy_history_contradicted(tx, project, a, 0)?
+}
+
+priv fn legacy_last_good_metrics(tx: sql.Tx, a: Account, s: Sync) -> i64 needs { sql.Db } fails { sql.Error } {
+    if s.success_ms <= 0 { return 0 }
+    if s.last_good_metrics > 0 { return s.last_good_metrics }
+    if a.network == "search-console" {
+        return tx.scalar<i64>(sql"""
+            SELECT count(*) FROM search_days
+            WHERE project=${s.project} AND account=${s.account} AND property=${a.actor} AND observed=1
+            """)?
+    }
+    tx.scalar<i64>(sql"""
+        SELECT count(*) FROM signals
+        WHERE project=${s.project} AND kind='social' AND source=${s.account} AND at_ms=${s.success_ms}
+          AND json_valid(attrs)
+          AND coalesce(json_extract(attrs,'$$.network'),'')=${a.network}
+          AND coalesce(json_extract(attrs,'$$.actor'),'')=${a.actor}
+        """)?
+}
+
+priv fn migrate_legacy_sync_row(mut tx: sql.Tx, a: Account, s: Sync, t: i64, allow_hold: bool)
+    needs { sql.Db } fails { sql.Error } {
+    if legacy_sync_contradicted(tx, a, s)? {
+        let _ = tx.exec(sql"""
+            UPDATE sync_state SET binding='legacy:unmatched'
+            WHERE project=${s.project} AND account=${s.account} AND binding=''
+            """)?
+        return
+    }
+    let binding = sync_binding(a)
+    let metrics = legacy_last_good_metrics(tx, a, s)?
+    let manual_after = s.manual_after_ms
+    // In v0.15.0, non-X Retry-After backoff was only persisted in next_ms (manual_after_ms was NULL).
+    if manual_after.is_none() && a.network != "x" && s.status != 200 && s.status != -1 &&
+       s.status != 401 && s.status != 403 && s.status != 429 && s.checked_ms > 0 && s.next_ms > t &&
+       (a.sync_minutes <= 0 || s.next_ms > s.checked_ms + a.sync_minutes * MINUTE) {
+        manual_after = .Some(s.next_ms)
+    }
+    let updated = tx.exec(sql"""
+        UPDATE sync_state SET binding=$binding, last_good_metrics=$metrics, manual_after_ms=$manual_after
+        WHERE project=${s.project} AND account=${s.account} AND binding=''
+        """)?
+    if updated != 1 || !allow_hold { return }
+    let hold_until: i64 = if s.status == 429 {
+        if manual_after is .Some(m) { m } else { s.next_ms }
+    } else if s.status != 200 && s.status != -1 {
+        if manual_after is .Some(m) { m } else { 0 }
+    } else { 0 }
+    if hold_until > t {
+        let updated_ms = if s.checked_ms > 0 { s.checked_ms } else { t }
+        let _ = tx.exec(sql"""
+            INSERT INTO sync_holds(binding,status,until_ms,updated_ms)
+            VALUES($binding,${s.status},$hold_until,$updated_ms)
+            ON CONFLICT(binding) DO UPDATE SET
+                status=CASE WHEN excluded.until_ms>=sync_holds.until_ms THEN excluded.status ELSE sync_holds.status END,
+                until_ms=max(sync_holds.until_ms,excluded.until_ms),
+                updated_ms=max(sync_holds.updated_ms,excluded.updated_ms)
+            """)?
+    }
+}
+
+priv fn migrate_legacy_sync_rows(cfg: Settings, t: i64) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let done = sql"""
+        SELECT count(*) FROM data_migrations WHERE name IN ('sync-binding-managed-v1','sync-binding-host-v1')
+        """.scalar<i64>()?
+    if done >= 2 { return }
+    let remaining = sql"SELECT count(*) FROM sync_state WHERE binding=''".scalar<i64>()?
+    if remaining == 0 {
+        sql.tx_write({ mut tx =>
+            if tx.scalar<i64>(sql"SELECT count(*) FROM sync_state WHERE binding=''")? == 0 {
+                let _ = tx.exec(sql"INSERT OR IGNORE INTO data_migrations(name) VALUES('sync-binding-managed-v1')")?
+                let _ = tx.exec(sql"INSERT OR IGNORE INTO data_migrations(name) VALUES('sync-binding-host-v1')")?
+            }
+        })?
+        return
+    }
+    if sql"SELECT count(*) FROM data_migrations WHERE name='sync-binding-managed-v1'".scalar<i64>()? == 0 {
+        sql.tx_write({ mut tx =>
+            let added = tx.exec(sql"INSERT OR IGNORE INTO data_migrations(name) VALUES('sync-binding-managed-v1')")?
+            if added == 0 { return }
+            let conns = tx.query_as<Connection>(sql"SELECT * FROM connections ORDER BY project, id")?
+            for r in conns {
+                if account(cfg, r.project, r.id).is_some() { continue }
+                let row = tx.query_opt<Sync>(sql"""
+                    SELECT * FROM sync_state WHERE project=${r.project} AND account=${r.id} AND binding=''
+                    """)?
+                let .Some(s) = row else { continue }
+                let secret = if cfg.home.is_empty() { "" } else { read_secret(secret_path(cfg.home, r.id)) ?? "" }
+                let profile = Account {
+                    id: r.id.clone(), network: r.network.clone(), project: r.project.clone(),
+                    actor: r.actor.clone(), channel: r.channel.clone(), base: r.base.clone(),
+                    version: r.version.clone(), managed: true, sync_minutes: r.sync_minutes,
+                }
+                load_credential(mut profile, secret)
+                migrate_legacy_sync_row(mut tx, profile, s, t, r.enabled == 1)?
+            }
+        })?
+    }
+    if sql"SELECT count(*) FROM data_migrations WHERE name='sync-binding-host-v1'".scalar<i64>()? == 0 {
+        let left = sql"SELECT count(*) FROM sync_state WHERE binding=''".scalar<i64>()?
+        if left == 0 {
+            sql.tx_write({ mut tx =>
+                if tx.scalar<i64>(sql"SELECT count(*) FROM sync_state WHERE binding=''")? == 0 {
+                    let _ = tx.exec(sql"INSERT OR IGNORE INTO data_migrations(name) VALUES('sync-binding-host-v1')")?
+                }
+            })?
+            return
+        }
+        if !cfg.accounts.is_empty() {
+            sql.tx_write({ mut tx =>
+                let added = tx.exec(sql"INSERT OR IGNORE INTO data_migrations(name) VALUES('sync-binding-host-v1')")?
+                if added == 0 { return }
+                let legacy = tx.query_as<Sync>(sql"SELECT * FROM sync_state WHERE binding='' ORDER BY project, account")?
+                for s in legacy {
+                    if account(cfg, s.project, s.account) is .Some(a) {
+                        migrate_legacy_sync_row(mut tx, a, s, t, true)?
+                    } else {
+                        let _ = tx.exec(sql"""
+                            UPDATE sync_state SET binding='legacy:unmatched'
+                            WHERE project=${s.project} AND account=${s.account} AND binding=''
+                            """)?
+                    }
+                }
+            })?
+        }
+    }
+}
+
+priv fn migrate_legacy_expired_credentials(cfg: Settings) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let done = sql"""
+        SELECT count(*) FROM data_migrations WHERE name IN ('expired-binding-managed-v1','expired-binding-host-v1')
+        """.scalar<i64>()?
+    if done >= 2 { return }
+    let remaining = sql"SELECT count(*) FROM expired_credentials WHERE binding=''".scalar<i64>()?
+    if remaining == 0 {
+        sql.tx_write({ mut tx =>
+            if tx.scalar<i64>(sql"SELECT count(*) FROM expired_credentials WHERE binding=''")? == 0 {
+                let _ = tx.exec(sql"INSERT OR IGNORE INTO data_migrations(name) VALUES('expired-binding-managed-v1')")?
+                let _ = tx.exec(sql"INSERT OR IGNORE INTO data_migrations(name) VALUES('expired-binding-host-v1')")?
+            }
+        })?
+        return
+    }
+    if sql"SELECT count(*) FROM data_migrations WHERE name='expired-binding-managed-v1'".scalar<i64>()? == 0 {
+        sql.tx_write({ mut tx =>
+            let added = tx.exec(sql"INSERT OR IGNORE INTO data_migrations(name) VALUES('expired-binding-managed-v1')")?
+            if added == 0 { return }
+            let conns = tx.query_as<Connection>(sql"SELECT * FROM connections ORDER BY project, id")?
+            for r in conns {
+                if account(cfg, r.project, r.id).is_some() { continue }
+                let has = tx.scalar<i64>(sql"""
+                    SELECT count(*) FROM expired_credentials
+                    WHERE project=${r.project} AND account=${r.id} AND binding=''
+                    """)?
+                if has == 0 { continue }
+                let secret = if cfg.home.is_empty() { "" } else { read_secret(secret_path(cfg.home, r.id)) ?? "" }
+                let profile = Account {
+                    id: r.id.clone(), network: r.network.clone(), project: r.project.clone(),
+                    actor: r.actor.clone(), channel: r.channel.clone(), base: r.base.clone(),
+                    version: r.version.clone(), managed: true, sync_minutes: r.sync_minutes,
+                }
+                load_credential(mut profile, secret)
+                let binding = if legacy_expired_contradicted(tx, profile, r.project)? {
+                    "legacy:unmatched"
+                } else {
+                    sync_binding(profile)
+                }
+                let _ = tx.exec(sql"""
+                    UPDATE expired_credentials SET binding=$binding
+                    WHERE project=${r.project} AND account=${r.id} AND binding=''
+                    """)?
+            }
+        })?
+    }
+    if sql"SELECT count(*) FROM data_migrations WHERE name='expired-binding-host-v1'".scalar<i64>()? == 0 {
+        let left = sql"SELECT count(*) FROM expired_credentials WHERE binding=''".scalar<i64>()?
+        if left == 0 {
+            sql.tx_write({ mut tx =>
+                if tx.scalar<i64>(sql"SELECT count(*) FROM expired_credentials WHERE binding=''")? == 0 {
+                    let _ = tx.exec(sql"INSERT OR IGNORE INTO data_migrations(name) VALUES('expired-binding-host-v1')")?
+                }
+            })?
+            return
+        }
+        if !cfg.accounts.is_empty() {
+            sql.tx_write({ mut tx =>
+                let added = tx.exec(sql"INSERT OR IGNORE INTO data_migrations(name) VALUES('expired-binding-host-v1')")?
+                if added == 0 { return }
+                let legacy = tx.query_as<ExpiredCredential>(sql"""
+                    SELECT project, account, binding FROM expired_credentials
+                    WHERE binding='' ORDER BY project, account
+                    """)?
+                for row in legacy {
+                    let binding = if account(cfg, row.project, row.account) is .Some(a) {
+                        if legacy_expired_contradicted(tx, a, row.project)? {
+                            "legacy:unmatched"
+                        } else {
+                            sync_binding(a)
+                        }
+                    } else {
+                        "legacy:unmatched"
+                    }
+                    let _ = tx.exec(sql"""
+                        UPDATE expired_credentials SET binding=$binding
+                        WHERE project=${row.project} AND account=${row.account} AND binding=''
+                        """)?
+                }
+            })?
+        }
+    }
+}
+
+priv fn migrate_legacy_sync_state(cfg: Settings, t: i64) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if cfg.demo { return }
+    migrate_legacy_sync_rows(cfg, t)?
+    migrate_legacy_expired_credentials(cfg)?
 }
 
 priv fn needs_secret(a: Account) -> bool {
@@ -89,8 +479,10 @@ priv fn connected(cfg: Settings, project: str) -> Settings needs { sql.Db, std.s
         WHERE c.project=$project AND r.status>0
         """.query_as<Renewal>()?
     let syncs = sql"SELECT * FROM sync_state WHERE project=$project".query_as<Sync>()?
-    let blocked=sql"SELECT account AS id,project FROM expired_credentials WHERE project=$project".query_as<DueProfile>()?
+    let holds = sql"SELECT * FROM sync_holds".query_as<SyncHold>()?
+    let blocked = sql"SELECT project, account, binding FROM expired_credentials WHERE project=$project".query_as<ExpiredCredential>()?
     for a in mut rich.accounts {
+        if !a.project.is_empty() && a.project != project { continue }
         for r in failures {
             if r.account==a.id && r.deadline_ms==a.expires_ms {
                 a.renewal_status=r.status
@@ -98,9 +490,22 @@ priv fn connected(cfg: Settings, project: str) -> Settings needs { sql.Db, std.s
                 break
             }
         }
-        for item in blocked { if a.id==item.id { a.expired=true;break } }
+        let binding = sync_binding(a)
+        for item in blocked {
+            if a.id == item.account && !item.binding.is_empty() && item.binding == binding {
+                a.expired = true
+                break
+            }
+        }
         for state in syncs {
-            if a.id == state.account { a.sync = state.clone(); break }
+            if a.id == state.account && state.binding == binding { a.sync = state.clone(); break }
+        }
+        for hold in holds {
+            if hold.binding == binding {
+                a.hold_status = hold.status
+                a.hold_until_ms = hold.until_ms
+                break
+            }
         }
     }
     rich
