@@ -1,0 +1,398 @@
+namespace ekg
+
+priv struct ThreadsSyncOutcome {
+    res: Reply = Reply { status: 0 },
+    counters: Vec<Counter> = [],
+    published: i64 = 0,
+    save_pub: bool = false,
+    backfill_title: str = "",
+    backfill_url: str = "",
+    error: str = "",
+    stop_auto: bool = false,
+    cooldown_ms: i64 = 0,
+    insights: Option<InstagramInsights> = .None,
+}
+
+priv fn threads_same_paging_origin(origin: str, candidate: str) -> bool {
+    if same_origin(origin, candidate) { return true }
+    origin == "https://graph.threads.com" && origin_of(candidate) is .Some("https://graph.threads.net")
+}
+
+priv fn threads_expected_owner(a: Account) -> Option<str> {
+    let subject = a.subject_id.trim()
+    let configured = a.actor.trim()
+    if !subject.is_empty() {
+        if !digits(subject) || subject == "0" { return .None }
+        if !configured.is_empty() && configured != subject { return .None }
+        return .Some(subject)
+    }
+    if digits(configured) && configured != "0" {
+        return .Some(configured)
+    }
+    .None
+}
+
+priv fn threads_retry_wait_ms(res: Reply, fallback_ms: i64) -> i64 {
+    if res.retry_after > 0 {
+        return std.num.clamp<i64>(res.retry_after, 1, 86400) * 1000
+    }
+    fallback_ms
+}
+
+priv fn threads_is_invalid_param(res: Reply) -> bool {
+    res.status == 400 && facebook_oauth_parse_error(res) is .Some(err) && err.code == 100
+}
+
+priv fn threads_me_request(a: Account) -> Outgoing {
+    Outgoing {
+        address: "${graph_root(a)}/me?fields=id",
+        headers: bearer(a.secret),
+        timeout_ms: 10000,
+    }
+}
+
+priv fn threads_list_request(a: Account, scope: str, limit: i64, cursor: ProviderCursor, include_reply_flag: bool)
+    -> Outgoing fails { Invalid } {
+    if !digits(scope) || scope == "0" {
+        fail Invalid { reason: "Could not verify the connected Threads profile." }
+    }
+    let fields = if include_reply_flag {
+        "id,media_product_type,media_type,text,permalink,timestamp,owner,is_reply"
+    } else {
+        "id,media_product_type,media_type,text,permalink,timestamp,owner"
+    }
+    let path = "${graph_root(a)}/$scope/threads?fields=$fields&limit=$limit"
+    if !cursor.token.is_empty() {
+        if !opaque_cursor_ok(cursor.token) { fail Invalid { reason: "Invalid Threads pagination cursor." } }
+        path.push("&after=${url(cursor.token)}")
+    }
+    Outgoing { address: path, headers: bearer(a.secret), timeout_ms: 10000 }
+}
+
+priv fn threads_list_response(a: Account, scope: str, limit: i64, cursor: ProviderCursor)
+    -> Reply needs { Transport } fails { Invalid } {
+    let res = Transport.send(threads_list_request(a, scope, limit, cursor, true)?)
+    classify_page_reply(a, mut res)
+    // `is_reply` is optional on /{user-id}/threads and may be denied under least-privileged
+    // grants that only include threads_basic (HTTP 403 or Graph error 100).
+    if res.status == 403 || threads_is_invalid_param(res) {
+        res = Transport.send(threads_list_request(a, scope, limit, cursor, false)?)
+        classify_page_reply(a, mut res)
+    }
+    res
+}
+
+priv fn threads_media_request(a: Account, remote: str) -> Outgoing fails { Invalid } {
+    let id = url(post_identifier(a, remote)?)
+    Outgoing {
+        address: "${graph_root(a)}/$id?fields=id,media_product_type,media_type,text,permalink,timestamp,owner",
+        headers: bearer(a.secret),
+        timeout_ms: 10000,
+    }
+}
+
+priv fn threads_insights_response(a: Account, remote: str) -> Reply needs { Transport } fails { Invalid } {
+    let id = url(post_identifier(a, remote)?)
+    let base = "${graph_root(a)}/$id/insights?metric="
+    let res = Transport.send(Outgoing {
+        address: "${base}views,likes,replies,reposts,quotes,shares",
+        headers: bearer(a.secret),
+        timeout_ms: 10000,
+    })
+    classify_page_reply(a, mut res)
+    // Some Threads posts reject shares or views with Graph error 100.
+    // Retry without shares first so views is preserved whenever supported.
+    if threads_is_invalid_param(res) {
+        res = Transport.send(Outgoing {
+            address: "${base}views,likes,replies,reposts,quotes",
+            headers: bearer(a.secret),
+            timeout_ms: 10000,
+        })
+        classify_page_reply(a, mut res)
+    }
+    if threads_is_invalid_param(res) {
+        res = Transport.send(Outgoing {
+            address: "${base}likes,replies,reposts,quotes",
+            headers: bearer(a.secret),
+            timeout_ms: 10000,
+        })
+        classify_page_reply(a, mut res)
+    }
+    res
+}
+
+priv fn threads_expected_metrics() -> Vec<str> {
+    names("views likes replies reposts quotes shares")
+}
+
+priv fn threads_post_owner(row: std.json.Value) -> str {
+    let owner = field(row, "owner")
+    if owner.is_object() { return get(owner, "id").trim() }
+    get(row, "owner").trim()
+}
+
+priv fn threads_post_title(row: std.json.Value) -> str {
+    short(get(row, "text").replace("\u{0}", "").trim(), 240)
+}
+
+priv fn threads_post_permalink(row: std.json.Value) -> str {
+    let href = get(row, "permalink").trim()
+    if href.len() <= 2048 && href.starts_with("https://") && allowed_address(href) { href } else { "" }
+}
+
+priv fn threads_verify_owner(a: Account, data: std.json.Value) -> str fails { Invalid } {
+    let expected = threads_expected_owner(a) ?? fail Invalid {
+        reason: "Threads post imports and analytics require a verified numeric Threads user ID. Set actor to the numeric Threads user ID or reconnect with browser sign-in."
+    }
+    if !data.is_object() {
+        fail Invalid { reason: "Could not verify the connected Threads user profile." }
+    }
+    let id = get(data, "id").trim()
+    if !digits(id) || id == "0" {
+        fail Invalid { reason: "Could not verify the connected Threads user profile." }
+    }
+    if id != expected {
+        if !a.subject_id.is_empty() {
+            fail Invalid { reason: "Connected Threads user does not match this account's verified identity. Reconnect the account." }
+        }
+        fail Invalid { reason: "Connected Threads user does not match the configured numeric Threads user ID." }
+    }
+    id
+}
+
+// Classify Meta Threads Graph errors without reflecting untrusted provider text or trace IDs.
+priv fn threads_api_error(res: Reply, empty: bool, for_insights: bool) -> str {
+    let parsed = facebook_oauth_parse_error(res)
+    if res.status == 401 {
+        if parsed is .Some(err) {
+            if err.subcode == 463 {
+                return "Threads authorization expired (HTTP 401). Reconnect this account."
+            }
+            if err.subcode == 458 || err.subcode == 460 || err.subcode == 467 {
+                return "Threads authorization was revoked or invalidated (HTTP 401). Reconnect this account."
+            }
+        }
+        return "Threads rejected the access token (HTTP 401). Reconnect this account with threads_basic and threads_manage_insights."
+    }
+    if res.status == 403 {
+        if for_insights {
+            return "Threads denied insight access (HTTP 403). Reconnect with threads_manage_insights or verify profile privacy and app review status."
+        }
+        return "Threads denied read access (HTTP 403). Reconnect with threads_basic or verify profile privacy and app review status."
+    }
+    if res.status == 429 {
+        return "Threads rate limited this request (HTTP 429). Wait for the cooldown before retrying."
+    }
+    if res.status == 404 {
+        return "Threads post or profile was not found or is no longer available."
+    }
+    if res.status == 0 {
+        return "Network error ${res.error}. Check connectivity and Threads API availability."
+    }
+    if res.status == 408 || res.status >= 500 {
+        return "Threads API is temporarily unavailable (HTTP ${res.status}). Retry shortly."
+    }
+    if !accepted(res) {
+        if parsed is .Some(err) && err.code == 100 {
+            if for_insights {
+                return "Threads rejected the insights request (HTTP ${res.status}). Check threads_manage_insights, post ID and supported metrics."
+            }
+            return "Threads rejected the request parameters (HTTP ${res.status}). Check the profile ID, scopes and request limits."
+        }
+        return "Threads API returned HTTP ${res.status}. Check the profile, granted scopes and account privacy."
+    }
+    if empty {
+        if for_insights {
+            return "Threads returned no supported insight counters. Missing counters stay unknown rather than zero."
+        }
+        return "Threads returned no supported counters. Verify threads_basic and threads_manage_insights scopes."
+    }
+    ""
+}
+
+priv fn threads_import_rows(data: std.json.Value) -> Vec<std.json.Value> fails { Invalid } {
+    if !data.is_object() {
+        fail Invalid { reason: "Threads returned an unreadable post list response." }
+    }
+    if field(data, "error").is_object() {
+        let probe = Reply { status: 400, body: data.encode() }
+        probe.status = facebook_oauth_classify_status(probe)
+        fail Invalid { reason: threads_api_error(probe, true, false) }
+    }
+    let rows = field(data, "data")
+    if rows.is_array() { return items(rows) }
+    fail Invalid { reason: "Threads did not return a post list. Check threads_basic scope and profile access." }
+}
+
+priv fn threads_read_import(a: Account, row: std.json.Value, t: i64, owner_id: str) -> Option<ImportedPost> {
+    if !row.is_object() || !digits(owner_id) || owner_id == "0" { return .None }
+    if field(row, "is_reply").as_bool() is .Some(true) { return .None }
+    let replied = field(row, "replied_to")
+    if replied.is_object() || (replied.as_str() is .Some(s) && !s.trim().is_empty()) { return .None }
+    if get(row, "media_type").trim() == "REPOST_FACADE" { return .None }
+    let product = get(row, "media_product_type").trim()
+    if !product.is_empty() && product != "THREADS" { return .None }
+    let post_owner = threads_post_owner(row)
+    if !digits(post_owner) || post_owner != owner_id { return .None }
+    let id = post_identifier(a, get(row, "id")) ?? return .None
+    let published = post_time("threads", row)
+    if published > t { return .None }
+    .Some(ImportedPost {
+        remote_id: id,
+        title: threads_post_title(row),
+        url: threads_post_permalink(row),
+        published_ms: published,
+        captured_ms: t,
+        counters: [],
+    })
+}
+
+priv fn threads_metric_value(row: std.json.Value) -> Option<i64> {
+    let values = items(field(row, "values"))
+    if values.len() == 1 {
+        let n = integer(values[0], "value", -1)
+        if n >= 0 && n <= 9_000_000_000_000_000 { return .Some(n) }
+        return .None
+    }
+    if !values.is_empty() { return .None }
+    let total = field(row, "total_value")
+    if total.is_object() {
+        let n = integer(total, "value", -1)
+        if n >= 0 && n <= 9_000_000_000_000_000 { return .Some(n) }
+    }
+    .None
+}
+
+priv fn threads_error_insights(product: str, t: i64, status: i64, note: str) -> InstagramInsights {
+    InstagramInsights {
+        product: first(product, "UNKNOWN"),
+        checked_ms: t,
+        status,
+        available: [],
+        missing: threads_expected_metrics(),
+        note: note.clone(),
+    }
+}
+
+priv fn decode_threads_insights(product: str, t: i64, res: Reply) -> InstagramReading {
+    let requested = threads_expected_metrics()
+    let r = InstagramReading {
+        result: InstagramInsights { product: first(product, "THREADS"), checked_ms: t, status: res.status },
+    }
+    if accepted(res) {
+        for row in items(field(response_data(res), "data")) {
+            let metric = get(row, "name")
+            if !requested.contains(metric) || r.result.available.contains(metric) { continue }
+            let n = threads_metric_value(row) ?? continue
+            add_counter(mut r.counters, metric, n)
+            r.result.available.push(metric)
+        }
+    }
+    for metric in requested {
+        if !r.result.available.contains(metric) { r.result.missing.push(metric.clone()) }
+    }
+    if res.status == 429 {
+        r.cooldown_ms = threads_retry_wait_ms(res, 5 * MINUTE)
+        r.result.note = threads_api_error(res, false, true)
+    } else if !accepted(res) {
+        r.result.note = threads_api_error(res, false, true)
+    } else if r.result.available.is_empty() {
+        r.result.note = "Threads returned no insight metrics for this post. Missing metrics stay unknown rather than zero; verify threads_manage_insights, profile visibility and post eligibility."
+    } else if !r.result.missing.is_empty() {
+        r.result.note = "Some Threads insights were not returned for this post. Missing metrics stay unknown rather than zero."
+    }
+    r
+}
+
+priv fn save_threads_insights(tx: sql.Tx, id: i64, info: InstagramInsights) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        INSERT INTO threads_insights(track_id,checked_ms,summary) VALUES($id,${info.checked_ms},${std.json.encode(info)})
+        ON CONFLICT(track_id) DO UPDATE SET checked_ms=excluded.checked_ms,summary=excluded.summary
+        """)?
+}
+
+priv fn threads_insights_for(track: Tracked) -> Option<InstagramInsights> needs { sql.Db } fails { sql.Error } {
+    if track.network != "threads" { return .None }
+    let raw = sql"SELECT summary FROM threads_insights WHERE track_id=${track.id}".scalar_opt<str>()? ?? return .None
+    .Some(std.json.decode<InstagramInsights>(raw) ?? return .None)
+}
+
+priv fn sync_threads_post(cfg: Settings, project: str, a: Account, track: Tracked, t: i64) -> ThreadsSyncOutcome
+    needs { sql.Db, std.sys.Fs, Transport } fails { sql.Error, Invalid } {
+    let prev_product = if threads_insights_for(track)? is .Some(prev) && !prev.product.is_empty() {
+        prev.product
+    } else { "UNKNOWN" }
+    if threads_expected_owner(a).is_none() {
+        let error = "Threads post insights require a verified numeric Threads user ID. Set actor to the numeric Threads user ID or reconnect with browser sign-in."
+        return ThreadsSyncOutcome {
+            res: Reply { status: 403 }, error: error.clone(), stop_auto: true,
+            insights: .Some(threads_error_insights(prev_product, t, 403, error)),
+        }
+    }
+    let me = read_authorized(cfg, project, a, t) { authorized => Transport.send(threads_me_request(authorized)) }?
+    if !accepted(me) {
+        let error = if me.status == 401 { reconnect_hint(a) } else { threads_api_error(me, false, false) }
+        return ThreadsSyncOutcome {
+            res: me.clone(), error: error.clone(),
+            cooldown_ms: if me.status == 429 { threads_retry_wait_ms(me, 5 * MINUTE) } else { 0 },
+            insights: .Some(threads_error_insights(prev_product, t, me.status, error)),
+        }
+    }
+    let owner = threads_verify_owner(a, response_data(me)) catch {
+        Invalid { reason } => {
+            return ThreadsSyncOutcome {
+                res: Reply { status: 403 }, error: reason.clone(), stop_auto: true,
+                insights: .Some(threads_error_insights(prev_product, t, 403, reason)),
+            }
+        }
+    }
+    let meta_res = read_authorized(cfg, project, a, t) { authorized => Transport.send(threads_media_request(authorized, track.remote_id)?) }?
+    if !accepted(meta_res) {
+        let error = if meta_res.status == 401 { reconnect_hint(a) } else { threads_api_error(meta_res, false, false) }
+        return ThreadsSyncOutcome {
+            res: meta_res.clone(), error: error.clone(),
+            cooldown_ms: if meta_res.status == 429 { threads_retry_wait_ms(meta_res, 5 * MINUTE) } else { 0 },
+            insights: .Some(threads_error_insights(prev_product, t, meta_res.status, error)),
+        }
+    }
+    let media = response_data(meta_res)
+    if !media.is_object() || get(media, "id").trim() != track.remote_id {
+        let error = "Threads returned a different post ID than requested."
+        return ThreadsSyncOutcome {
+            res: Reply { status: 502 }, error: error.clone(),
+            insights: .Some(threads_error_insights(prev_product, t, 502, error)),
+        }
+    }
+    let post_owner = threads_post_owner(media)
+    if !digits(post_owner) || post_owner != owner {
+        let error = "Refused refresh: Threads post is not owned by the connected user."
+        return ThreadsSyncOutcome {
+            res: Reply { status: 403 }, error: error.clone(), stop_auto: true,
+            insights: .Some(threads_error_insights(prev_product, t, 403, error)),
+        }
+    }
+    let product = first(get(media, "media_type").trim(), "THREADS")
+    let published = post_time("threads", media)
+    let save_pub = published > 0 && published <= t
+    let backfill_title = threads_post_title(media)
+    let backfill_url = threads_post_permalink(media)
+    if product == "REPOST_FACADE" {
+        let error = "Threads does not provide insights for reposts (REPOST_FACADE). Missing metrics stay unknown rather than zero."
+        return ThreadsSyncOutcome {
+            res: Reply { status: 200 }, published, save_pub, backfill_title, backfill_url,
+            error: error.clone(), stop_auto: true,
+            insights: .Some(threads_error_insights(product, t, 200, error)),
+        }
+    }
+    let res = read_authorized(cfg, project, a, t) { authorized => post_response(authorized, track.remote_id)? }?
+    let reading = decode_threads_insights(product, t, res)
+    let error = if !accepted(res) {
+        if res.status == 401 { reconnect_hint(a) } else { reading.result.note.clone() }
+    } else if reading.counters.is_empty() {
+        reading.result.note.clone()
+    } else { "" }
+    ThreadsSyncOutcome {
+        res, counters: reading.counters, published, save_pub, backfill_title, backfill_url,
+        error, cooldown_ms: reading.cooldown_ms, insights: .Some(reading.result),
+    }
+}
