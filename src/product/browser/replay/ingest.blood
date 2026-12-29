@@ -1,0 +1,268 @@
+namespace ekg
+
+priv fn replay_cors_json(site: BrowserSite, status: u16, move body: str) -> http.Response {
+    http.Response.text(status, move body)
+        .with_content_type("application/json")
+        .with_header("Access-Control-Allow-Origin", site.origin)
+        .with_header("Vary", "Origin")
+}
+
+priv fn replay_cors_error(site: BrowserSite, status: u16, code: str, message: str) -> http.Response {
+    http.Response.error_json(status, code, message)
+        .with_header("Access-Control-Allow-Origin", site.origin)
+        .with_header("Vary", "Origin")
+}
+
+priv fn accept_replay_batch(cfg: Settings, site: BrowserSite, batch: ValidatedReplayBatch, t: i64) -> ReplayIngestOutcome
+    needs { sql.Db } fails { sql.Error } {
+    let minute = t / MINUTE
+    let hour = t / HOUR
+    let global_retention_ms = replay_global_retention_ms(cfg)
+    let global_cutoff = t - global_retention_ms
+    sql.tx_write({ mut tx =>
+        let active = tx.scalar_opt<i64>(sql"SELECT active FROM browser_sites WHERE code=${site.code} AND project=${site.project}")? ?? 0
+        if active != 1 { return ReplayIngestOutcome.SiteUnavailable }
+        let .Some(prow) = tx.query_opt<ReplayPolicyRow>(sql"""
+            SELECT code,project,policy,revision,changed_ms,minute,minute_frames,hour,hour_sessions
+            FROM browser_replay_policies
+            WHERE code=${site.code} AND project=${site.project}
+            """)? else { return ReplayIngestOutcome.Disabled }
+        let policy: BrowserReplayPolicy = std.json.decode(prow.policy) ?? return ReplayIngestOutcome.Disabled
+        if !browser_replay_policy_valid(policy, site) || !policy.enabled || policy.mode != "masked_geometry" || prow.revision <= 0 {
+            return ReplayIngestOutcome.Disabled
+        }
+        if prow.revision != batch.policy_revision {
+            return ReplayIngestOutcome.RevisionMismatch { current_revision: prow.revision }
+        }
+        let _ = purge_site_expired_replay_tx(cfg, mut tx, site.project, site.code, t)?
+        let _ = tx.exec(sql"""
+            DELETE FROM browser_replay_frames
+            WHERE project=${site.project} AND site_code=${site.code} AND session_id=${batch.session_id}
+              AND (expires_ms<=$t OR at_ms<=$global_cutoff OR received_ms<=$global_cutoff)
+            """)?
+        let _ = tx.exec(sql"""
+            DELETE FROM browser_replay_sessions
+            WHERE project=${site.project} AND site_code=${site.code} AND session_id=${batch.session_id}
+              AND NOT EXISTS (
+                  SELECT 1 FROM browser_replay_frames f
+                  WHERE f.project=browser_replay_sessions.project
+                    AND f.site_code=browser_replay_sessions.site_code
+                    AND f.session_id=browser_replay_sessions.session_id
+              )
+            """)?
+
+        let existing_seqs: Vec<i64> = []
+        for row in tx.query_as<ReplaySeqRow>(sql"""
+            SELECT seq FROM browser_replay_frames
+            WHERE project=${site.project} AND site_code=${site.code} AND session_id=${batch.session_id}
+              AND expires_ms>$t AND at_ms>$global_cutoff AND received_ms>$global_cutoff
+            """)? {
+            existing_seqs.push(row.seq)
+        }
+        let fresh: Vec<ValidatedReplayFrame> = []
+        let duplicates = batch.in_batch_duplicates
+        let retention_ms = replay_effective_retention_ms(cfg, policy)
+        let batch_bytes: i64 = 0
+        let min_seq: i64 = REPLAY_MAX_SEQ + 1
+        let max_seq: i64 = -1
+        let min_at: i64 = MAX_TIME
+        let max_at: i64 = 0
+        let last_vw: i64 = 0
+        let last_vh: i64 = 0
+        let max_expires: i64 = 0
+        for item in batch.frames {
+            if existing_seqs.contains(item.frame.seq) {
+                duplicates += 1
+                continue
+            }
+            let eff_exp = std.num.min<i64>(item.expires_ms, std.num.min<i64>(item.frame.at_ms, t) + retention_ms)
+            if eff_exp <= t { continue }
+            batch_bytes += item.bytes
+            if item.frame.seq < min_seq { min_seq = item.frame.seq }
+            if item.frame.seq > max_seq { max_seq = item.frame.seq }
+            if item.frame.at_ms < min_at { min_at = item.frame.at_ms }
+            if item.frame.at_ms > max_at { max_at = item.frame.at_ms }
+            if item.viewport_w > 0 && item.viewport_h > 0 {
+                last_vw = item.viewport_w
+                last_vh = item.viewport_h
+            }
+            if eff_exp > max_expires { max_expires = eff_exp }
+            fresh.push(ValidatedReplayFrame { expires_ms: eff_exp, ..item.clone() })
+        }
+        let new_count = fresh.len().to_i64()
+        if new_count == 0 {
+            return ReplayIngestOutcome.Accepted { accepted: 0, duplicates, policy_revision: prow.revision, expires_ms: 0 }
+        }
+
+        let existing_live = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM browser_replay_frames
+            WHERE project=${site.project} AND site_code=${site.code} AND session_id=${batch.session_id}
+              AND expires_ms>$t AND at_ms>$global_cutoff AND received_ms>$global_cutoff
+            """)?
+        if existing_live + new_count > policy.max_frames_per_session {
+            return ReplayIngestOutcome.SessionFrameQuotaExceeded
+        }
+
+        let existing_session = tx.query_opt<ReplaySessionMetaRow>(sql"""
+            SELECT id,min_ingested_seq,max_ingested_seq,policy_revision
+            FROM browser_replay_sessions
+            WHERE project=${site.project} AND site_code=${site.code} AND session_id=${batch.session_id}
+            """)?
+        let used_hour_sessions = if prow.hour == hour { prow.hour_sessions } else { 0 }
+        let add_session: i64 = if existing_session.is_none() { 1 } else { 0 }
+        if add_session == 1 && used_hour_sessions + 1 > policy.max_sessions_per_hour {
+            return ReplayIngestOutcome.SessionQuotaExceeded
+        }
+
+        let used_min_frames = if prow.minute == minute { prow.minute_frames } else { 0 }
+        if used_min_frames + new_count > policy.max_frames_per_minute {
+            return ReplayIngestOutcome.RateLimited
+        }
+
+        let current_bytes = tx.scalar<i64>(sql"""
+            SELECT coalesce(sum(bytes), 0) FROM browser_replay_frames
+            WHERE project=${site.project} AND site_code=${site.code}
+              AND expires_ms>$t AND at_ms>$global_cutoff AND received_ms>$global_cutoff
+            """)?
+        if current_bytes + batch_bytes > policy.max_stored_bytes {
+            return ReplayIngestOutcome.StorageQuotaExceeded
+        }
+
+        if existing_session is .Some(meta) {
+            let _ = tx.exec(sql"""
+                UPDATE browser_replay_sessions
+                SET policy_revision=${prow.revision},
+                    updated_ms=$t,
+                    min_ingested_seq=min(min_ingested_seq, $min_seq),
+                    max_ingested_seq=max(max_ingested_seq, $max_seq),
+                    first_at_ms=min(first_at_ms, $min_at),
+                    last_at_ms=max(last_at_ms, $max_at),
+                    viewport_w=CASE WHEN $last_vw>0 THEN $last_vw ELSE viewport_w END,
+                    viewport_h=CASE WHEN $last_vh>0 THEN $last_vh ELSE viewport_h END
+                WHERE id=${meta.id}
+                """)?
+        } else {
+            let _ = tx.exec(sql"""
+                INSERT INTO browser_replay_sessions(
+                    project,site_code,session_id,policy_revision,created_ms,updated_ms,
+                    min_ingested_seq,max_ingested_seq,first_at_ms,last_at_ms,viewport_w,viewport_h
+                )
+                VALUES(
+                    ${site.project},${site.code},${batch.session_id},${prow.revision},$t,$t,
+                    $min_seq,$max_seq,$min_at,$max_at,$last_vw,$last_vh
+                )
+                """)?
+        }
+
+        for item in fresh {
+            let _ = tx.exec(sql"""
+                INSERT INTO browser_replay_frames(
+                    project,site_code,session_id,seq,at_ms,received_ms,expires_ms,
+                    policy_revision,kind,page_seq,viewport_w,viewport_h,payload,bytes
+                )
+                VALUES(
+                    ${site.project},${site.code},${batch.session_id},${item.frame.seq},
+                    ${item.frame.at_ms},$t,${item.expires_ms},${prow.revision},
+                    ${item.frame.kind},${item.frame.page_seq},${item.viewport_w},${item.viewport_h},
+                    ${item.encoded},${item.bytes}
+                )
+                ON CONFLICT(project,site_code,session_id,seq) DO UPDATE SET
+                    at_ms=excluded.at_ms,
+                    received_ms=excluded.received_ms,
+                    expires_ms=excluded.expires_ms,
+                    policy_revision=excluded.policy_revision,
+                    kind=excluded.kind,
+                    page_seq=excluded.page_seq,
+                    viewport_w=excluded.viewport_w,
+                    viewport_h=excluded.viewport_h,
+                    payload=excluded.payload,
+                    bytes=excluded.bytes
+                WHERE browser_replay_frames.expires_ms<=$t
+                   OR browser_replay_frames.at_ms<=$global_cutoff
+                   OR browser_replay_frames.received_ms<=$global_cutoff
+                """)?
+        }
+
+        let next_min_frames = used_min_frames + new_count
+        let next_hour_sessions = used_hour_sessions + add_session
+        let _ = tx.exec(sql"""
+            UPDATE browser_replay_policies
+            SET minute=$minute, minute_frames=$next_min_frames,
+                hour=$hour, hour_sessions=$next_hour_sessions
+            WHERE code=${site.code} AND project=${site.project}
+            """)?
+
+        ReplayIngestOutcome.Accepted {
+            accepted: new_count,
+            duplicates,
+            policy_revision: prow.revision,
+            expires_ms: max_expires,
+        }
+    })?
+}
+
+priv fn browser_replay_submit(cfg: Settings, req: http.Request, site: BrowserSite, t: i64) -> http.Response
+    needs { sql.Db } fails { sql.Error } {
+    if (req.header("origin") ?? "") != site.origin { return http.Response.status(403) }
+    if (req.header("sec-gpc") ?? "") == "1" || (req.header("dnt") ?? "") == "1" {
+        return browser_reply(site, 204)
+    }
+    let policy = browser_replay_policy_load(site)?
+    if !policy.enabled || policy.mode != "masked_geometry" || policy.revision <= 0 {
+        return replay_cors_error(site, 403, "replay_disabled", "Browser replay recording is disabled for this site")
+    }
+    let max_bytes = std.num.min<i64>(policy.max_payload_bytes, REPLAY_MAX_PAYLOAD_BYTES_LIMIT)
+    if req.body_bytes().len() > REPLAY_MAX_PAYLOAD_BYTES_LIMIT.to_u64() {
+        return replay_cors_error(site, 413, "payload_too_large", "Replay batch exceeds site max_payload_bytes ($max_bytes bytes)")
+    }
+    let mime = lower(req.header("content-type") ?? "").split(";")[0].trim()
+    if (mime != "text/plain" && mime != "application/json") || !(req.header("content-encoding") ?? "").is_empty() {
+        return replay_cors_error(site, 415, "unsupported_media_type", "Send uncompressed text/plain or application/json")
+    }
+    if req.body_bytes().len() > max_bytes.to_u64() {
+        let over_root = std.json.Value.parse_bytes(req.body_bytes()) ?? {
+            return replay_cors_error(site, 413, "payload_too_large", "Replay batch exceeds site max_payload_bytes ($max_bytes bytes)")
+        }
+        let env = replay_validate_envelope(over_root) catch {
+            Invalid { reason: _ } => return replay_cors_error(site, 413, "payload_too_large", "Replay batch exceeds site max_payload_bytes ($max_bytes bytes)")
+        }
+        if env.policy_revision != policy.revision {
+            return replay_cors_error(site, 409, "policy_revision_mismatch", "Replay policy revision does not match active site policy")
+        }
+        return replay_cors_error(site, 413, "payload_too_large", "Replay batch exceeds site max_payload_bytes ($max_bytes bytes)")
+    }
+    let root = std.json.Value.parse_bytes(req.body_bytes()) ?? {
+        return replay_cors_error(site, 400, "invalid_replay_payload", "Malformed JSON replay payload")
+    }
+    let env = replay_validate_envelope(root) catch {
+        Invalid { reason } => return replay_cors_error(site, 400, "invalid_replay_payload", reason)
+    }
+    if env.policy_revision != policy.revision {
+        return replay_cors_error(site, 409, "policy_revision_mismatch", "Replay policy revision does not match active site policy")
+    }
+    let retention_ms = replay_effective_retention_ms(cfg, policy)
+    let batch = replay_validate_batch_frames(env, policy, retention_ms, t) catch {
+        Invalid { reason } => return replay_cors_error(site, 400, "invalid_replay_payload", reason)
+    }
+    let sid = batch.session_id.clone()
+    match accept_replay_batch(cfg, site, batch, t)? {
+        .Accepted { accepted, duplicates, policy_revision, expires_ms } => {
+            let receipt = ReplayIngestReceipt { accepted, duplicates, policy_revision, session_id: sid, expires_ms }
+            replay_cors_json(site, 202, std.json.encode(receipt))
+        }
+        .SiteUnavailable => http.Response.status(404)
+        .Disabled => replay_cors_error(site, 403, "replay_disabled", "Browser replay recording is disabled for this site")
+        .RevisionMismatch { current_revision: _ } =>
+            replay_cors_error(site, 409, "policy_revision_mismatch", "Replay policy revision does not match active site policy")
+        .RateLimited =>
+            replay_cors_error(site, 429, "replay_rate_limited", "Per-site replay frames per minute quota exceeded")
+                .with_header("Retry-After", "${60 - (t / 1000) % 60}")
+        .SessionQuotaExceeded =>
+            replay_cors_error(site, 429, "replay_session_quota_exceeded", "Per-site replay sessions per hour quota exceeded")
+                .with_header("Retry-After", "${3600 - (t / 1000) % 3600}")
+        .SessionFrameQuotaExceeded =>
+            replay_cors_error(site, 429, "replay_session_frame_quota_exceeded", "Per-session replay frame quota exceeded")
+        .StorageQuotaExceeded =>
+            replay_cors_error(site, 429, "replay_storage_quota_exceeded", "Per-site replay stored bytes quota exceeded")
+    }
+}
