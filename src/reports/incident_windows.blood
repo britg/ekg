@@ -102,12 +102,12 @@ priv fn incident_source_arg_safe(raw: str) -> bool {
         !handoff_looks_like_secret_key(raw) && issue_redact_secrets_in_text(raw) == raw
 }
 
-priv fn incident_suppressed_signals_sql(project: str, t: i64, start: i64, end: i64) -> sql.Query {
+priv fn incident_suppressed_signals_sql(project: str, t: i64, start: i64, end: i64, activity_only: bool) -> sql.Query {
     sql"""
         SELECT si.id AS sig_id FROM signal_issues si
-        LEFT JOIN issue_combine_members m
+        LEFT JOIN ${issue_members(project,activity_only)} m
           ON m.project=si.project AND m.source=si.source AND m.member_key=si.issue_key AND m.undone_ms=0
-        JOIN (${issue_decisions_at(t)}) x
+        JOIN (${issue_decisions_at(t,project,activity_only)}) x
           ON x.project=si.project AND x.source=si.source AND x.issue_key=coalesce(m.primary_key,si.issue_key)
         WHERE si.project=$project AND si.at_ms>=$start AND si.at_ms<$end
           AND x.state IN ('ignored','snoozed')
@@ -121,16 +121,45 @@ priv fn incident_resolve_origin(tx: sql.Tx, project: str, inc: Incident, scope: 
     let uptime_prefix = "Uptime · "
     let hb_prefix = "Heartbeat · "
 
-    if inc.name.starts_with(slo_prefix) {
-        let slo_name = inc.name[slo_prefix.len()..inc.name.len()].clone()
-        let found = tx.query_opt<Objective>(sql"""
-            SELECT * FROM objectives WHERE project=$project AND name=$slo_name LIMIT 1
-            """)?
-        if found is .Some(s) {
+    let slo_snap = tx.query_opt<IncidentObjective>(sql"""
+        SELECT * FROM incident_objectives WHERE incident_id=${inc.id} AND project=$project LIMIT 1
+        """)?
+    if slo_snap.is_some() || inc.name.starts_with(slo_prefix) {
+        let slo_name = if inc.name.starts_with(slo_prefix) {
+            inc.name[slo_prefix.len()..inc.name.len()].clone()
+        } else if slo_snap is .Some(sn) { sn.name.clone() } else { "" }
+        let live: Option<Objective> = if slo_snap is .Some(sn) {
+            tx.query_opt<Objective>(sql"SELECT * FROM objectives WHERE project=$project AND id=${sn.objective_id} LIMIT 1")?
+        } else {
+            tx.query_opt<Objective>(sql"SELECT * FROM objectives WHERE project=$project AND name=$slo_name LIMIT 1")?
+        }
+        let chosen: Option<Objective> = if slo_snap is .Some(sn) {
+            let is_active: i64 = if live is .Some(c) { c.active } else { 0 }
+            .Some(objective_from_snapshot(sn, is_active))
+        } else { live.clone() }
+        if chosen is .Some(s) {
             let (safe_val, redacted) = incident_safe_attr_val(s.attr_key, s.attr_val)
-            let b = dashboard_link("slos", project)
-            link_int(mut b, "id", s.id)
-            let h = link_finish(b)
+            let exists = live.is_some()
+            let cur_rev: i64 = if live is .Some(c) { c.revision } else { 0 }
+            let changed = if live is .Some(c) { !slo_same_definition(s, c) } else { false }
+            let cur_name = if live is .Some(c) && changed {
+                let (_, cur_redacted) = incident_safe_attr_val(c.attr_key, c.attr_val)
+                incident_scrub_text(c.name, 128, c.attr_key, c.attr_val, cur_redacted)
+            } else { "" }
+            let def_note = if changed {
+                if inc.closed_ms == 0 {
+                    "Objective #${s.id} was edited to revision $cur_rev after this incident opened at revision ${s.revision}. Incident SLI, examples and search links use the revision ${s.revision} definition that triggered this incident; future evaluations use revision $cur_rev."
+                } else {
+                    "Objective #${s.id} was edited to revision $cur_rev after this incident opened at revision ${s.revision}. Historical SLI, examples and search links use the revision ${s.revision} definition active when the incident opened."
+                }
+            } else if !exists && slo_snap.is_some() {
+                "Objective #${s.id} is no longer saved; historical SLI, examples and search links use the revision ${s.revision} snapshot captured when the incident opened."
+            } else { "" }
+            let h = if exists {
+                let b = dashboard_link("slos", project)
+                link_int(mut b, "id", s.id)
+                link_finish(b)
+            } else { DashboardHandoff {} }
             let safe_src = incident_scrub_text(s.source, 256, s.attr_key, s.attr_val, redacted)
             let summary_parts: Vec<str> = [safe_src.clone()]
             if !s.signal_name.is_empty() {
@@ -145,12 +174,17 @@ priv fn incident_resolve_origin(tx: sql.Tx, project: str, inc: Incident, scope: 
                 kind: "slo",
                 id: s.id,
                 name: incident_scrub_text(s.name, 128, s.attr_key, s.attr_val, redacted),
-                exists: true,
+                exists,
                 active: s.active == 1,
                 metric: s.metric.clone(),
                 target_pct: .Some(s.target_pct),
                 threshold_ms: if s.metric == "latency" { .Some(s.threshold_ms) } else { .None },
                 window_days: s.days,
+                objective_revision: s.revision,
+                current_objective_revision: cur_rev,
+                definition_changed: changed,
+                current_objective_name: cur_name,
+                definition_note: def_note,
                 scope: IncidentOriginScope {
                     source: safe_src,
                     signal_name: incident_scrub_text(s.signal_name, 256, s.attr_key, s.attr_val, redacted),
@@ -529,7 +563,7 @@ priv fn incident_request_scope(resolved: ResolvedOrigin) -> str {
     if resolved.raw_source.is_empty() { "project" } else { "service" }
 }
 
-priv fn incident_window_counts(tx: sql.Tx, project: str, raw_source: str, scope: str, w: Window, t: i64) -> IncidentWindowCounts
+priv fn incident_window_counts(tx: sql.Tx, project: str, raw_source: str, scope: str, w: Window, t: i64, activity_only: bool) -> IncidentWindowCounts
     needs { sql.Db } fails { sql.Error } {
     if w.end <= w.start { return IncidentWindowCounts {} }
     let src_cond = if raw_source.is_empty() { sql"1=1" } else { sql"s.source=$raw_source" }
@@ -550,9 +584,9 @@ priv fn incident_window_counts(tx: sql.Tx, project: str, raw_source: str, scope:
         request = sql"s.kind='span' AND s.parent_id=''"
     }
     let from = sql"FROM signals s $join_entries"
-    let period = sql"s.project=$project AND s.at_ms>=${w.start} AND s.at_ms<${w.end} AND $src_cond"
+    let period = sql"s.project=$project AND s.at_ms>=${w.start} AND s.at_ms<${w.end} AND $src_cond AND ${published_signal(activity_only, "s")}"
     let counts = tx.query_one<IncidentWindowCounts>(sql"""
-        WITH $entries suppressed AS (${incident_suppressed_signals_sql(project, t, w.start, w.end)})
+        WITH $entries suppressed AS (${incident_suppressed_signals_sql(project, t, w.start, w.end, activity_only)})
         SELECT
             count(*) AS signals,
             coalesce(sum(CASE WHEN ($request) THEN 1 ELSE 0 END),0) AS requests,

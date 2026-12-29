@@ -519,6 +519,7 @@ priv fn bsky_chat_sync(
     }
 
     let cred = bsky_chat_cred_digest(a)
+    let live_binding = bsky_chat_account_binding(project, a)
 
     // Verify explicit private-inbox opt-in, actor/host/account binding and claim
     // lease BEFORE any authentication or chat network request.
@@ -544,8 +545,12 @@ priv fn bsky_chat_sync(
         let token = tx.scalar<str>(sql"SELECT 'bch_' || lower(hex(randomblob(24)))")?
         let until_ms = t + BSKY_CHAT_CLAIM_TTL
         let cred_changed = !state.cred_digest.is_empty() && !std.crypto.ct_eq(state.cred_digest, cred)
-        if cred_changed {
-            // Discard pagination cursors across credential rotation while preserving verified_did and binding.
+        let verified_binding_changed = !state.verified_binding.is_empty() && !std.crypto.ct_eq(state.verified_binding, live_binding)
+        if cred_changed || verified_binding_changed {
+            // Discard pagination cursors and pending reviews across credential
+            // rotation or PDS change while preserving last verified cred_digest,
+            // verified_binding and verified_did until chat auth, DID and scope
+            // checks succeed.
             state.convo_cursor = ""
             state.convo_seen_cursors = "[]"
             state.log_cursor = ""
@@ -555,16 +560,16 @@ priv fn bsky_chat_sync(
                     msg_cursor='', msg_seen_cursors='[]', msg_pending_head_id='', updated_ms=$t
                 WHERE project=$project AND account=$account_id
                 """)?
+            let _ = tx.exec(sql"DELETE FROM bsky_chat_send_reviews WHERE project=$project AND account=$account_id")?
+            let _ = tx.exec(sql"DELETE FROM bsky_chat_resolve_reviews WHERE project=$project AND account=$account_id")?
         }
         let _ = tx.exec(sql"""
             UPDATE bsky_chat_accounts SET
-                cred_digest=$cred,
                 convo_cursor=${state.convo_cursor}, convo_seen_cursors=${state.convo_seen_cursors},
                 log_cursor=${state.log_cursor}, log_more=${state.log_more},
                 checked_ms=$t, claim_token=$token, claim_until_ms=$until_ms, updated_ms=$t
             WHERE project=$project AND account=$account_id
             """)?
-        state.cred_digest = cred.clone()
         state.claim_token = token.clone()
         state.claim_until_ms = until_ms
         BskyChatClaimOutcome { state, lease: token }
@@ -633,18 +638,14 @@ priv fn bsky_chat_run_sync(
         fail Invalid { reason: bsky_chat_scope_message() }
     }
 
-    // Pin verified DID and handle on first verified sync (or refresh handle if same DID).
+    // Do not update verified_did, verified_handle, cred_digest, verified_binding
+    // or clear identity_mismatch until chat XRPC requests succeed and confirm
+    // direct-message scope for this account and PDS.
     let pin_t = std.num.max<i64>(t, now())
     sql.tx_write({ mut tx =>
         if !bsky_chat_verify_claim(tx, project, a.id, lease, pin_t)? {
             fail Invalid { reason: "Private conversation sync lease expired or opt-in changed." }
         }
-        let _ = tx.exec(sql"""
-            UPDATE bsky_chat_accounts SET
-                verified_did=${session.did}, verified_handle=${session.handle},
-                identity_mismatch=0, updated_ms=$pin_t
-            WHERE project=$project AND account=${a.id} AND claim_token=$lease
-            """)?
     })?
 
     let convo_pages: i64 = 0
@@ -778,17 +779,59 @@ priv fn bsky_chat_run_sync(
 
     let convo_seen_json = encode_seen_cursors(convo_seen)
     let log_more_flag: i64 = if log_resumable { 1 } else { 0 }
+    let chat_scope_verified = error.is_empty() && (convo_pages > 0 || message_pages > 0)
+    let pin_initial_did = init_state.verified_did.is_empty() && (convo_pages > 0 || message_pages > 0)
+    let live_cred = bsky_chat_cred_digest(a)
+    let live_binding = bsky_chat_account_binding(project, a)
     let unread_total = sql.tx_write({ mut tx =>
-        let _ = tx.exec(sql"""
-            UPDATE bsky_chat_accounts SET
-                convo_cursor=$convo_cursor, convo_seen_cursors=$convo_seen_json,
-                log_cursor=$log_cursor, log_more=$log_more_flag,
-                success_ms=$success_ms,
-                last_status=${if error.is_empty() { 200i64 } else { 400i64 }},
-                last_error=$error, last_warning=$warning,
-                claim_token='', claim_until_ms=0, updated_ms=$finish_t
-            WHERE project=$project AND account=${a.id} AND claim_token=$lease
-            """)?
+        let updated: i64 = if chat_scope_verified {
+            tx.exec(sql"""
+                UPDATE bsky_chat_accounts SET
+                    verified_did=${session.did},
+                    verified_handle=${session.handle},
+                    cred_digest=$live_cred,
+                    verified_binding=$live_binding,
+                    verified_opted_in_ms=${init_state.opted_in_ms},
+                    identity_mismatch=0,
+                    convo_cursor=$convo_cursor, convo_seen_cursors=$convo_seen_json,
+                    log_cursor=$log_cursor, log_more=$log_more_flag,
+                    success_ms=$success_ms,
+                    last_status=200,
+                    last_error='', last_warning=$warning,
+                    claim_token='', claim_until_ms=0, updated_ms=$finish_t
+                WHERE project=$project AND account=${a.id} AND claim_token=$lease
+                  AND opted_in=1 AND opted_in_ms=${init_state.opted_in_ms}
+                """)?
+        } else if pin_initial_did {
+            tx.exec(sql"""
+                UPDATE bsky_chat_accounts SET
+                    verified_did=CASE WHEN verified_did='' THEN ${session.did} ELSE verified_did END,
+                    convo_cursor=$convo_cursor, convo_seen_cursors=$convo_seen_json,
+                    log_cursor=$log_cursor, log_more=$log_more_flag,
+                    success_ms=$success_ms,
+                    last_status=400,
+                    last_error=$error, last_warning=$warning,
+                    claim_token='', claim_until_ms=0, updated_ms=$finish_t
+                WHERE project=$project AND account=${a.id} AND claim_token=$lease
+                """)?
+        } else {
+            tx.exec(sql"""
+                UPDATE bsky_chat_accounts SET
+                    convo_cursor=$convo_cursor, convo_seen_cursors=$convo_seen_json,
+                    log_cursor=$log_cursor, log_more=$log_more_flag,
+                    success_ms=$success_ms,
+                    last_status=${if error.is_empty() { 200i64 } else { 400i64 }},
+                    last_error=$error, last_warning=$warning,
+                    claim_token='', claim_until_ms=0, updated_ms=$finish_t
+                WHERE project=$project AND account=${a.id} AND claim_token=$lease
+                """)?
+        }
+        if updated == 0 {
+            let _ = tx.exec(sql"""
+                UPDATE bsky_chat_accounts SET claim_token='', claim_until_ms=0, updated_ms=$finish_t
+                WHERE project=$project AND account=${a.id} AND claim_token=$lease
+                """)?
+        }
         tx.scalar<i64>(sql"""
             SELECT coalesce(sum(unread_count),0) FROM bsky_chat_convos WHERE project=$project AND account=${a.id}
             """)?
@@ -799,7 +842,7 @@ priv fn bsky_chat_run_sync(
         account: a.id.clone(),
         convo_id: only_convo.clone(),
         verified_handle: session.handle,
-        identity_verified: true,
+        identity_verified: chat_scope_verified,
         convo_pages,
         message_pages,
         log_pages,

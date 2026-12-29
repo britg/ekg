@@ -84,8 +84,21 @@ priv struct ReplayRemoveCountsRow {
 @derive(sql.Row, Copy)
 priv struct ReplayLiveStatsRow {
     total_live_frames: i64,
+    gap_frame_count: i64,
     first_seq: Option<i64>,
     last_seq: Option<i64>,
+}
+
+@derive(sql.Row, Copy)
+priv struct ReplayAnchorRow {
+    seq: i64,
+    at_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct ReplayPolicyStateRow {
+    policy: str,
+    revision: i64,
 }
 
 @derive(Copy)
@@ -254,7 +267,7 @@ priv fn browser_replay_get(cfg: Settings, project: str, v: std.json.Value, t: i6
     }
 }
 
-priv fn replay_policy_from_args(site: BrowserSite, v: std.json.Value) -> (BrowserReplayPolicy, bool) fails { Invalid } {
+priv fn replay_policy_from_args(site: BrowserSite, existing: BrowserReplayPolicy, v: std.json.Value) -> (BrowserReplayPolicy, bool) fails { Invalid } {
     let mode = get(v, "mode")
     if mode != "off" && mode != "masked_geometry" {
         fail Invalid { reason: "Choose off or masked_geometry for browser replay mode" }
@@ -267,14 +280,20 @@ priv fn replay_policy_from_args(site: BrowserSite, v: std.json.Value) -> (Browse
     if clear_frames {
         fail Invalid { reason: "Use clear_frames only when setting mode=off, or call ekg_browser_replay_remove explicitly" }
     }
-    let sample_pct = bounded_int_field(v, "sample_pct", REPLAY_MIN_SAMPLE_PCT, REPLAY_MAX_SAMPLE_PCT, REPLAY_DEFAULT_SAMPLE_PCT)?
-    let retention_minutes = bounded_int_field(v, "retention_minutes", REPLAY_MIN_RETENTION_MINUTES, REPLAY_MAX_RETENTION_MINUTES, REPLAY_DEFAULT_RETENTION_MINUTES)?
-    let max_sessions_per_hour = bounded_int_field(v, "max_sessions_per_hour", 1, REPLAY_MAX_SESSIONS_PER_HOUR_LIMIT, REPLAY_DEFAULT_MAX_SESSIONS_PER_HOUR)?
-    let max_frames_per_session = bounded_int_field(v, "max_frames_per_session", 1, REPLAY_MAX_FRAMES_PER_SESSION_LIMIT, REPLAY_DEFAULT_MAX_FRAMES_PER_SESSION)?
-    let max_frames_per_minute = bounded_int_field(v, "max_frames_per_minute", 1, REPLAY_MAX_FRAMES_PER_MINUTE_LIMIT, REPLAY_DEFAULT_MAX_FRAMES_PER_MINUTE)?
-    let max_stored_bytes = bounded_int_field(v, "max_stored_bytes", REPLAY_MIN_STORED_BYTES, REPLAY_MAX_STORED_BYTES_LIMIT, REPLAY_DEFAULT_MAX_STORED_BYTES)?
-    let max_payload_bytes = bounded_int_field(v, "max_payload_bytes", REPLAY_MIN_PAYLOAD_BYTES, REPLAY_MAX_PAYLOAD_BYTES_LIMIT, REPLAY_DEFAULT_MAX_PAYLOAD_BYTES)?
-    let max_nodes_per_frame = bounded_int_field(v, "max_nodes_per_frame", 1, REPLAY_MAX_NODES_PER_FRAME_LIMIT, REPLAY_DEFAULT_MAX_NODES_PER_FRAME)?
+    let base = if existing.enabled && existing.mode == "masked_geometry" { existing } else { browser_replay_default_policy(site) }
+    let default_sample = if base.sample_pct >= REPLAY_MIN_SAMPLE_PCT && base.sample_pct <= REPLAY_MAX_SAMPLE_PCT {
+        base.sample_pct
+    } else {
+        REPLAY_DEFAULT_SAMPLE_PCT
+    }
+    let sample_pct = bounded_int_field(v, "sample_pct", REPLAY_MIN_SAMPLE_PCT, REPLAY_MAX_SAMPLE_PCT, default_sample)?
+    let retention_minutes = bounded_int_field(v, "retention_minutes", REPLAY_MIN_RETENTION_MINUTES, REPLAY_MAX_RETENTION_MINUTES, base.retention_minutes)?
+    let max_sessions_per_hour = bounded_int_field(v, "max_sessions_per_hour", 1, REPLAY_MAX_SESSIONS_PER_HOUR_LIMIT, base.max_sessions_per_hour)?
+    let max_frames_per_session = bounded_int_field(v, "max_frames_per_session", 1, REPLAY_MAX_FRAMES_PER_SESSION_LIMIT, base.max_frames_per_session)?
+    let max_frames_per_minute = bounded_int_field(v, "max_frames_per_minute", 1, REPLAY_MAX_FRAMES_PER_MINUTE_LIMIT, base.max_frames_per_minute)?
+    let max_stored_bytes = bounded_int_field(v, "max_stored_bytes", REPLAY_MIN_STORED_BYTES, REPLAY_MAX_STORED_BYTES_LIMIT, base.max_stored_bytes)?
+    let max_payload_bytes = bounded_int_field(v, "max_payload_bytes", REPLAY_MIN_PAYLOAD_BYTES, REPLAY_MAX_PAYLOAD_BYTES_LIMIT, base.max_payload_bytes)?
+    let max_nodes_per_frame = bounded_int_field(v, "max_nodes_per_frame", 1, REPLAY_MAX_NODES_PER_FRAME_LIMIT, base.max_nodes_per_frame)?
     let policy = BrowserReplayPolicy {
         code: site.code.clone(),
         project: site.project.clone(),
@@ -302,22 +321,32 @@ priv fn change_browser_replay_policy(cfg: Settings, project: str, v: std.json.Va
         fail Invalid { reason: "Review site consent, origin, sampling, retention and limits before confirming" }
     }
     let site = browser_site(project, get(v, "code"))?
-    let (policy, clear_frames) = replay_policy_from_args(site, v)?
     let revision = integer(v, "revision", -1)
     if revision < 0 || revision >= MAX_TIME {
         fail Invalid { reason: "Supply the current policy revision from ekg_browser_replay_get (0 before first save)" }
     }
-    policy.revision = revision + 1
-    policy.changed_ms = t
-    let encoded = std.json.encode(policy)
-    let retention_ms = replay_effective_retention_ms(cfg, policy)
     sql.tx_write({ mut tx =>
-        let actual = tx.scalar_opt<i64>(sql"""
-            SELECT revision FROM browser_replay_policies WHERE code=${site.code} AND project=${site.project}
-            """)? ?? 0
+        let current = tx.query_opt<ReplayPolicyStateRow>(sql"""
+            SELECT policy, revision FROM browser_replay_policies WHERE code=${site.code} AND project=${site.project}
+            """)?
+        let actual = if current is .Some(row) { row.revision } else { 0 }
         if revision != actual {
             fail Invalid { reason: "The replay policy changed. Read ekg_browser_replay_get and review the latest revision." }
         }
+        let existing = browser_replay_default_policy(site)
+        if current is .Some(row) {
+            let decoded: Option<BrowserReplayPolicy> = try std.json.decode<BrowserReplayPolicy>(row.policy)
+            if decoded is .Some(saved) {
+                if browser_replay_policy_valid(saved, site) {
+                    existing = saved
+                }
+            }
+        }
+        let (policy, clear_frames) = replay_policy_from_args(site, existing, v)?
+        policy.revision = revision + 1
+        policy.changed_ms = t
+        let encoded = std.json.encode(policy)
+        let retention_ms = replay_effective_retention_ms(cfg, policy)
         let _ = tx.exec(sql"""
             INSERT INTO browser_replay_policies(code,project,policy,revision,changed_ms)
             VALUES(${site.code},${site.project},$encoded,${policy.revision},$t)

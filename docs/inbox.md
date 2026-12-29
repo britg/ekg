@@ -9,6 +9,7 @@ Use a [connected profile](accounts.md) with inbox access. Treat imported comment
 - [Follow conversations](#follow-conversations)
 - [Check what arrived](#check-what-arrived)
 - [Read and reply to private Bluesky direct conversations](#read-private-bluesky-direct-conversations)
+- [Read Google Business Profile reviews on demand](#read-google-business-profile-reviews-on-demand)
 - [Preview a reply](#preview-a-reply)
 - [Send a private reply (Meta)](#send-a-private-reply-meta)
 - [Stage replies by keyword](#stage-replies-by-keyword)
@@ -58,18 +59,23 @@ ekg inbox private-messages --project shop --account bsky --convo-id CONVO_ID
 
 ### Reply to an existing Bluesky conversation
 
+If you enabled private messages before upgrading, run `ekg inbox private-sync --project shop --account bsky` once for each account before replying or reviewing an uncertain delivery. This verifies the current login and chat access. Existing receipts stay in place and you need a fresh preview to send a reply.
+
 Owner-only private replies target only **existing synced 1:1 direct conversations** via `chat.bsky.convo.getConvo` and `chat.bsky.convo.sendMessage` (`atproto-proxy: did:web:api.bsky.chat#bsky_chat`). ekg refuses new unsolicited conversations (`getConvoForMembers` is never called), group chats, disabled or blocked recipients, and unverified user or membership changes.
 
 ```sh
 ekg inbox private-send-preview --project shop --account bsky --convo-id CONVO_ID --text 'Thanks for reaching out.'
 ekg inbox private-send --project shop --account bsky --convo-id CONVO_ID --recipient-did did:plc:peer --text 'Thanks for reaching out.' --review-token "$TOKEN" --confirm
 ekg inbox private-deliveries --project shop --account bsky
+ekg inbox private-resolve-preview --project shop --id 1
+ekg inbox private-resolve --project shop --id 1 --outcome delivered --manual-check --review-token "$TOKEN" --confirm
 ```
 
 - **Fresh approval binding:** Previewing verifies account consent, host/actor binding, pinned DID, live 1:1 membership, recipient identity and Bluesky message limits (up to 1,000 graphemes / 10,000 bytes), issuing a ten-minute single-use `review_token` bound to the exact account, credential, conversation, recipient and text digest. Sending revalidates everything live, rejects modified text/recipient/membership or replayed/superseded approvals (invalidating sibling previews on that conversation), and never accepts approval from an imported message.
-- **Body-free receipts & ambiguous stop:** `ekg inbox private-deliveries` records minimal delivery state (`sent`, `uncertain`, `sending` or `rejected`), HTTP status and character count without storing or exposing the message body. A confirmed receipt needs a message ID, revision, matching sender and text, and a timestamp. ekg compares the text in memory. Rate limits (`429`) and provider rejections stop cleanly without retry. Transport errors, `5xx` responses or missing/incomplete `messageView` receipts record `uncertain` and block further sends to that conversation with **no automatic retry and no fallback to a public post**.
-- Maintenance removes sent and rejected receipts after `EKG_RETENTION_DAYS`. Pending and uncertain replies retain the conversation reference so ekg can prevent duplicate sends. Rotate a managed app password with `ekg secret set <account> --stdin`. For a host-configured account, change the collector secret and run `ekg secret resume <account>`. Either operation invalidates old approvals. Request a new preview.
-- To turn off access and erase local private data, disable opt-in (or disconnect the account) and confirm a previewed purge. Disconnecting or disabling immediately invalidates pending reply previews; purging removes cached conversations, messages and private identifiers while keeping minimized body-free delivery receipts.
+- **Body-free receipts & ambiguous stop:** `ekg inbox private-deliveries` records minimal delivery state (`sent`, `delivered`, `not_delivered`, `uncertain`, `sending` or `rejected`), HTTP status, character count and minimized manual-resolution audit records without storing or exposing the message body. A confirmed receipt needs a message ID, revision, matching sender and text, and a timestamp. ekg compares the text in memory. Rate limits (`429`) and provider rejections stop cleanly without retry. Transport errors, `5xx` responses or missing/incomplete `messageView` receipts record `uncertain` and block further sends to that conversation (leaving other conversations working) with **no automatic retry and no fallback to a public post**.
+- **Resolve one uncertain receipt:** When a connection drops mid-send (including across restarts), run `ekg inbox private-resolve-preview --id ID` (or open **Review uncertain delivery** in Inbox → Private Bluesky DMs, or call `ekg_inbox_private_resolve_preview`) to inspect the affected account, thread, recipient, send time and receipt ID without storing new private text. After manually checking Bluesky, confirm `ekg inbox private-resolve --id ID --outcome delivered|not_delivered|unknown --manual-check --review-token "$TOKEN" --confirm`. Confirmed delivery (`delivered`) and verified non-delivery (`not_delivered`) unlock only that conversation without resending the original reply; `unknown` keeps the conversation locked while recording the check in the minimized audit trail. Stale or repeated tokens, disabled accounts, changed credentials and identity changes are rejected.
+- Maintenance removes finalized receipts (`sent`, `rejected`, `delivered`, `not_delivered`) and their audit rows after `EKG_RETENTION_DAYS`. Pending and uncertain replies retain the conversation reference so ekg can prevent duplicate sends. Rotate a managed app password with `ekg secret set <account> --stdin`. For a host-configured account, change the collector secret and run `ekg secret resume <account>`. Either operation invalidates old approvals. Request a new preview.
+- To turn off access and erase local private data, disable opt-in (or disconnect the account) and confirm a previewed purge. Disconnecting or disabling immediately invalidates pending reply and resolution previews; purging removes cached conversations, messages and private identifiers while keeping minimized body-free delivery receipts and redacted audit records.
 
 ```sh
 ekg inbox private-access --project shop --account bsky --action disable --confirm
@@ -78,6 +84,21 @@ ekg inbox private-purge --project shop --account bsky --review-token TOKEN --con
 ```
 
 Live Bluesky direct-message verification requires your own Bluesky account and a DM-scoped app password; automated verification uses a local loopback protocol fixture.
+
+## Read Google Business Profile reviews on demand
+
+Owner-only Google Business Profile reviews are **never synced, polled or persisted** into the local inbox database. Instead, the account owner can explicitly fetch one bounded page at a time for a single bound, verified location using Google’s official [`accounts.locations.reviews.list`](https://developers.google.com/my-business/reference/rest/v4/accounts.locations.reviews/list) API under [Google Business Profile API policies](https://developers.google.com/my-business/content/policies).
+
+```sh
+ekg google-business reviews --project shop --account gbp --limit 20
+ekg google-business reviews --project shop --account gbp --limit 20 --order-by 'rating desc' --reply-status unreplied
+ekg google-business reviews --project shop --account gbp --limit 20 --order-by 'rating desc' --page-token NEXT_PAGE_TOKEN
+```
+
+- **Required access & location verification:** Connect your own approved Google Cloud project (owner-only personal automation; never an indirect third-party proxy) with Google Business Profile Basic API access (including My Business Account Management API, Business Information API, Verifications API and My Business API v4) and OAuth scope `https://www.googleapis.com/auth/business.manage`, then bind one verified location via `ekg google-business locations` and `ekg google-business bind`. Managed profiles permanently bind the authenticated `PERSONAL` owner account (`subject_id`) even across `LOCATION_GROUP` targets, whereas host-configured (`EKG_ACCOUNTS` / `EKG_ACCOUNTS_FILE`) group credentials supply a non-renewable token and re-verify live owner standing per request without pinning a personal `subject_id` on read-only use until a delivery pins it. See [Connect accounts](accounts.md#read-google-business-profile-reviews) for setup and conservative `locations.admins.list` (`Admin.account`) requirements tracked under #112.
+- **Request-time re-verification & single 401 refresh:** Every call re-checks the authenticated personal owner account, exact bound `accounts/ID`, exact bound `locations/ID`, location-level `PRIMARY_OWNER` or `OWNER` standing via immutable `Admin.account` (`locations.admins.list`, failing closed when omitted) and Voice of Merchant + business authority (`VoiceOfMerchantState`) live before requesting reviews. On HTTP `401` during any verification step or review read, renewable managed OAuth grants refresh at most once and re-run every identity, location and authority check with the rotated credential before reading reviews; transient renewal failures (`429`, `408`, `5xx`, network errors) leave the grant usable, while definitively rejected grants are retired. Ownership changes, denied access (`403`), unverified locations and rate limits (`429`) fail closed with actionable errors and never display stale cached reviews offline.
+- **Bounded traversal & reply status:** Each request fetches one page of 1–50 reviews (default 20), always sends the effective `orderBy` (`updateTime desc`, `rating desc` or `rating`) so sort order remains stable across pages (keep `--order-by` and `--limit` unchanged when passing `--page-token`), reports `average_rating`, `total_review_count`, `replied_count`, `unreplied_count`, per-review `has_reply` / `reply_status` / current `reply`, and an explicit `next_page_token` when more pages exist. In the dashboard, open **Inbox → Google Business Reviews** or click **Read reviews** on a bound Google Business Profile under **Accounts**.
+- **Privacy & scope boundaries:** Available only to owners (CLI, dashboard, owner HTTP API `/api/tools/ekg_google_business_reviews`, owner MCP `social` / `all` profiles via `ekg_google_business_reviews`). Reviewer identities and review text are never written to SQLite, telemetry, logs, exports, prompts or reader surfaces, and ekg does not send or edit review replies here. Treat all reviewer names and review text as untrusted data.
 
 ## Preview a reply
 
@@ -157,6 +178,24 @@ To approve the deletion, set `TOKEN` to the returned `review_token` and run the 
 
 ```sh
 ekg inbox purge --project shop --account studio --review-token "$TOKEN" --confirm
+```
+
+## Read owned YouTube channel and held comments
+
+Channel owners can explicitly opt an OAuth-connected YouTube channel into bounded, quota-aware channel comment discovery across videos outside ekg and comments held for review. API keys are not supported.
+
+- **Required scopes**: `https://www.googleapis.com/auth/youtube.force-ssl` for held-for-review discovery (YouTube's `commentThreads.list` `heldForReview` includes suspected spam; `likelySpam` is deprecated). Read-only OAuth grants can opt into published channel comments only (`--include-held false`).
+- **Privacy and separation**: Held comments stay owner-only (denied to reader keys), never emit conversation signals or inbox alerts, and are excluded from active inbox views, public replies and suggested reply drafts. Reader feed and storage reports count only published comments. Owners can see all retained comments in the storage preview.
+- **Deduplication and checkpoints**: Uses `commentThreads.list` (`allThreadsRelatedToChannelId`, `order=time`) and `comments.list` (`parentId` reply expansion), carrying video, thread, reply and per-comment `moderation_state` without duplicating comments already imported for a tracked post. Interrupted pagination and quota exhaustion preserve checkpoints for later resume.
+- **Retention and deletion**: Imported YouTube comments expire after at most 30 days (or the collector's shorter retention window). Disable channel sync and erase cached channel/held comments locally with `ekg youtube channel-purge-preview` and `ekg youtube channel-purge`, or erase all data for a disconnected profile with `ekg inbox purge` or `ekg secret revoke`.
+
+```sh
+ekg youtube channel-access --project shop --account studio --action enable --confirm
+ekg youtube channel-sync --project shop --account studio --pages 4 --quota-budget 10
+ekg youtube channel-comments --project shop --account studio --moderation-state held_for_review
+ekg youtube channel-access --project shop --account studio --action disable --confirm
+ekg youtube channel-purge-preview --project shop --account studio
+ekg youtube channel-purge --project shop --account studio --review-token "$TOKEN" --confirm
 ```
 
 ## Related guides
