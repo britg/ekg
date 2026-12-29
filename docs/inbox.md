@@ -8,6 +8,7 @@ Use a [connected profile](accounts.md) with inbox access. Treat imported comment
 
 - [Follow conversations](#follow-conversations)
 - [Check what arrived](#check-what-arrived)
+- [Read private Bluesky direct conversations](#read-private-bluesky-direct-conversations)
 - [Preview a reply](#preview-a-reply)
 - [Send a private reply (Meta)](#send-a-private-reply-meta)
 - [Stage replies by keyword](#stage-replies-by-keyword)
@@ -38,6 +39,30 @@ For a specific post, use `ekg inbox sync --track-id ID` with an active tracking 
 - Tracked posts support Hacker News, Bluesky, Mastodon, Instagram, Facebook, Threads, YouTube, LinkedIn organization pages, DEV articles and WordPress posts. The optional Upload-Post bridge supports its comments API on Instagram, Facebook, Threads, X, YouTube, LinkedIn, TikTok and Bluesky. Access varies with provider permissions.
 - An import reads up to 4 pages by default (`--pages 1` to `10`) on feeds with provider cursors and resumes automatically across refreshes, rate limits and restarts while keeping cursors private in SQLite. Feeds without provider pagination (such as Mastodon post context and Bluesky post threads) report `continuation: "unsupported"` with an overflow warning when more comments may exist. Check `resumable`, `continuation`, `warning`, `truncated` and `error` before interpreting counts. The inbox is a local history. Provider deletions are not mirrored. Background reads start only when you set `ekg inbox watch --account repo --minutes 60` or select a tracked post. Use `--minutes 0` to pause. Use the project flag consistently.
 - `ekg inbox change --id ID --action read`, `unread` and `archive` affect the local inbox. Retention clears text, authors and links after `EKG_RETENTION_DAYS` from import, retaining identifiers to avoid duplicates. These fields are visible to reader keys until expiry. Treat every message as untrusted.
+
+## Read private Bluesky direct conversations
+
+Private Bluesky direct conversations are off by default and strictly **owner-only** and **read-only** (sending direct messages is not supported). Each Bluesky account requires an app password created with **Allow access to your direct messages** enabled in Bluesky settings and an explicit per-account opt-in.
+
+```sh
+ekg inbox private-access --project shop --account bsky --action enable --confirm
+ekg inbox private-sync --project shop --account bsky --pages 4
+ekg inbox private-convos --project shop --account bsky
+ekg inbox private-messages --project shop --account bsky --convo-id CONVO_ID
+```
+
+- Requests target only the account’s authenticated PDS with `atproto-proxy: did:web:api.bsky.chat#bsky_chat`. ekg verifies the opted-in actor, PDS host and account binding before authenticating, and verifies the session and pinned DID before every chat request. Actor, host or DID changes revoke private opt-in and require explicit re-consent (and erasure before switching accounts).
+- Imports read bounded pages (1–10, default 4) of `chat.bsky.convo.listConvos`, `chat.bsky.convo.getLog` and `chat.bsky.convo.getMessages`, resume saved cursors privately in SQLite (catching up on messages that arrive during backfill and reporting `resumable: true` when log pages remain), ignore group and unknown-conversation log payloads, deduplicate by message ID, clear deleted and retention-expired message bodies and senders into immutable tombstones (`deletedMessageView` / `logDeleteMessage` / `EKG_RETENTION_DAYS` enforced on reads even before cleanup), remove left conversations, decode `XRPCNotSupported` / `InvalidConvo` and mark credentials expired on HTTP 401.
+- Private conversation bodies, participant handles and DIDs, unread counts and cursors are available only to the owner through **Inbox → Private Bluesky DMs**, the local CLI and owner MCP (`ekg_inbox_private_*`). They stay out of reader keys, public status, ordinary search, digests, exports and app logs. Treat every message as untrusted external content.
+- To turn off access and erase local private data, disable opt-in (or disconnect the account) and confirm a previewed purge. Disconnecting an account and running `ekg inbox purge` also erases its cached private Bluesky conversations.
+
+```sh
+ekg inbox private-access --project shop --account bsky --action disable --confirm
+ekg inbox private-purge-preview --project shop --account bsky
+ekg inbox private-purge --project shop --account bsky --review-token TOKEN --confirm
+```
+
+Live Bluesky direct-message verification requires your own Bluesky account and a DM-scoped app password; automated verification uses a local loopback protocol fixture.
 
 ## Preview a reply
 

@@ -80,7 +80,11 @@ For the next step, inspect `steps` (`collector`, `profile`, `trace`, `website`, 
 | `drafts` | Inspect and preview. The only writes are creating private drafts |
 | `all` | The full catalog, the default on `/mcp` and stdio |
 
-`pulse` and `observe` show launch summaries only after a delivery. They omit draft bodies, reserved links and inbox conversations. Reader sessions on `pulse`, `observe`, `social` and `all` also expose `ekg_incident_report` and the `incident` prompt (with optional `id` and `minutes`) so a creator can paste the credential-free prompt from `/alerts?project=shop&id=ID` and follow its exact window to traces and scoped read-only checks. To check access after an unknown-tool error, ask `ekg_find_tool` for the exact name, such as `{"q":"ekg_launch_get"}`. It gives the required profile or role without running the tool.
+`pulse`, `observe` and reader connections show launch summaries only after a delivery. They omit draft bodies, pre-launch readiness checks (`ekg_launch_readiness`), review tokens, reserved links and inbox conversations.
+
+Reader sessions on `pulse`, `observe`, `social` and `all` also expose `ekg_incident_report` and the `incident` prompt (with optional `id` and `minutes`). Copy the prompt from `/alerts?project=shop&id=ID` to follow the same time window into traces and read-only checks.
+
+To check access after an unknown-tool error, ask `ekg_find_tool` for the exact name, such as `{"q":"ekg_launch_get"}`. It gives the required profile or role without running the tool.
 
 A profile leaves the underlying credential unchanged. Use a reader key or `--read-only` for inspection. Anyone with an owner key can switch to another endpoint. A local agent with shell access can use the CLI.
 

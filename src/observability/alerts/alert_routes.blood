@@ -14,12 +14,13 @@ priv struct AlertRoute {
 priv struct AlertDelivery {
     id:i64,project:str,account:str,network:str,incident_id:i64,transition:str,
     created_ms:i64,next_ms:i64,attempts:i64,state:str,note:str,
-    topic:str,subject:str,post_id:i64,thread_id:i64,inbox_id:i64,total:i64,deadline_ms:i64,issue_id:i64=0,
+    topic:str,subject:str,post_id:i64,thread_id:i64,inbox_id:i64,total:i64,deadline_ms:i64,
+    issue_id:i64=0,launch_id:i64=0,receipt_id:i64=0,receipt_state:str="",outcome:str="",destination_ref:str="",
 }
 
 priv fn alert_network(network: str) -> bool { names("slack discord telegram webhook").contains(network) }
 
-priv fn alert_topic(name:str) -> bool { names("incidents publishing auth inbox errors").contains(name) }
+priv fn alert_topic(name:str) -> bool { names("incidents publishing deliveries launches auth inbox errors").contains(name) }
 
 priv fn route_select() -> sql.Query {
     sql"""
@@ -31,7 +32,7 @@ priv fn route_select() -> sql.Query {
 priv fn route_info(r:RouteRow) -> AlertRoute {
     let topics:Vec<str> = []
     let selected=names(r.interests)
-    for topic in ["incidents","publishing","auth","inbox","errors"] { if selected.contains(topic) { topics.push(topic.clone()) } }
+    for topic in ["incidents","publishing","deliveries","launches","auth","inbox","errors"] { if selected.contains(topic) { topics.push(topic.clone()) } }
     AlertRoute {id:r.id,project:r.project.clone(),account:r.account.clone(),network:r.network.clone(),created_ms:r.created_ms,
         priority:r.priority.clone(),topics}
 }
@@ -46,19 +47,23 @@ priv fn alert_routes(project:str) -> Vec<AlertRoute> needs {sql.Db} fails {sql.E
 priv fn alert_history(project:str,limit:i64,topic:str="",destination:str="") -> Vec<AlertDelivery> needs {sql.Db} fails {sql.Error} {
     sql"""
         SELECT id,project,account,network,incident_id,transition,created_ms,next_ms,attempts,state,note,
-            'incidents' AS topic,'' AS subject,0 AS post_id,0 AS thread_id,0 AS inbox_id,1 AS total,0 AS deadline_ms,0 AS issue_id
+            'incidents' AS topic,'' AS subject,0 AS post_id,0 AS thread_id,0 AS inbox_id,1 AS total,0 AS deadline_ms,0 AS issue_id,
+            0 AS launch_id,0 AS receipt_id,'' AS receipt_state,'' AS outcome,'' AS destination_ref
         FROM routed_notices WHERE project=$project AND ($topic='' OR $topic='incidents') AND ($destination='' OR account=$destination)
         UNION ALL
         SELECT id,project,account,network,0 AS incident_id,transition,created_ms,next_ms,attempts,state,note,
-            topic,subject,post_id,thread_id,inbox_id,total,deadline_ms,0 AS issue_id
+            topic,subject,post_id,thread_id,inbox_id,total,deadline_ms,0 AS issue_id,
+            launch_id,receipt_id,receipt_state,outcome,destination_ref
         FROM social_notices WHERE project=$project AND ($topic='' OR topic=$topic) AND ($destination='' OR account=$destination)
         UNION ALL
         SELECT id,project,account,network,0 AS incident_id,cadence AS transition,created_ms,next_ms,attempts,state,note,
-            'digest' AS topic,CAST(schedule_id AS TEXT) AS subject,0 AS post_id,0 AS thread_id,0 AS inbox_id,1 AS total,slot_ms AS deadline_ms,0 AS issue_id
+            'digest' AS topic,CAST(schedule_id AS TEXT) AS subject,0 AS post_id,0 AS thread_id,0 AS inbox_id,1 AS total,slot_ms AS deadline_ms,0 AS issue_id,
+            0 AS launch_id,0 AS receipt_id,'' AS receipt_state,'' AS outcome,'' AS destination_ref
         FROM digest_notices WHERE project=$project AND ($topic='' OR $topic='digest') AND ($destination='' OR account=$destination)
         UNION ALL
         SELECT id,project,account,network,0 AS incident_id,transition,created_ms,next_ms,attempts,state,note,
-            'errors' AS topic,service AS subject,0 AS post_id,0 AS thread_id,0 AS inbox_id,occurrences AS total,0 AS deadline_ms,issue_id
+            'errors' AS topic,service AS subject,0 AS post_id,0 AS thread_id,0 AS inbox_id,occurrences AS total,0 AS deadline_ms,issue_id,
+            0 AS launch_id,0 AS receipt_id,'' AS receipt_state,'' AS outcome,'' AS destination_ref
         FROM error_notices WHERE project=$project AND ($topic='' OR $topic='errors') AND ($destination='' OR account=$destination)
         ORDER BY created_ms DESC,id DESC LIMIT $limit
         """.query_as<AlertDelivery>()?
@@ -70,7 +75,7 @@ priv fn alert_topics(raw:std.json.Value) -> Vec<str> fails {Invalid} {
     for value in items(raw) {
         let topic=string(value)
         if !value.is_str() || !alert_topic(topic) || out.contains(topic) {
-            fail Invalid {reason:"Choose each topic at most once from incidents, publishing, auth, inbox and errors"}
+            fail Invalid {reason:"Choose each topic at most once from incidents, publishing, deliveries, launches, auth, inbox and errors"}
         }
         out.push(topic)
     }
@@ -151,7 +156,12 @@ priv fn send_alert(cfg:Settings,task:AlertDelivery,message:str,path:str,payload:
     }
     if a.network=="webhook" {
         let headers=bearer(a.secret)
-        let prefix=if task.topic=="digest" {"ekg-digest"} else if task.topic=="incidents" {"ekg-alert"} else if task.topic=="errors" {"ekg-error"} else {"ekg-social"}
+        let prefix=if task.topic=="digest" {"ekg-digest"}
+            else if task.topic=="incidents" {"ekg-alert"}
+            else if task.topic=="errors" {"ekg-error"}
+            else if task.topic=="deliveries" {"ekg-delivery"}
+            else if task.topic=="launches" {"ekg-launch"}
+            else {"ekg-social"}
         headers.push("Idempotency-Key: $prefix-${task.id}-${task.created_ms}")
         let res=Transport.send(json_post(a.base,headers,payload))
         if accepted(res) {return sent("","")}
@@ -171,7 +181,8 @@ priv fn finish_alert(cfg:Settings,task:AlertDelivery,result:Delivery,t:i64) need
     let state=if result.state!="retry" {result.state.clone()} else if task.attempts>=5 {
         if result.ambiguous {"uncertain"} else {"failed"}
     } else {"pending"}
-    let delay=std.num.max<i64>(task.attempts*60,result.backoff_s)*1000
+    let base=match task.attempts { 1 => 5, 2 => 30, 3 => 120, _ => 300 }
+    let delay=std.num.max<i64>(base,result.backoff_s)*1000
     let table=if task.topic=="incidents" {sql"routed_notices"} else {sql"social_notices"}
     let _=sql"""
         UPDATE $table SET state=$state,note=${result.note},next_ms=${t+delay}
@@ -184,7 +195,7 @@ priv fn route_notice(cfg: Settings, t: i64) -> bool needs { sql.Db, Transport, s
         UPDATE routed_notices SET state='sending',attempts=attempts+1,next_ms=$t
         WHERE id=(SELECT id FROM routed_notices WHERE state='pending' AND next_ms<=$t ORDER BY next_ms,id LIMIT 1)
         AND state='pending' RETURNING *, 'incidents' AS topic,'' AS subject,0 AS post_id,0 AS thread_id,0 AS inbox_id,
-            1 AS total,0 AS deadline_ms,0 AS issue_id
+            1 AS total,0 AS deadline_ms,0 AS issue_id,0 AS launch_id,0 AS receipt_id,'' AS receipt_state,'' AS outcome,'' AS destination_ref
         """.returning_opt<AlertDelivery>()?
     let .Some(task) = job else { return false }
     let event = sql"${incident_query()} WHERE i.project=${task.project} AND i.id=${task.incident_id}".query_one<Incident>()?
@@ -208,7 +219,10 @@ priv fn route_notice(cfg: Settings, t: i64) -> bool needs { sql.Db, Transport, s
 
 priv fn alert_preferences(c:Panel,control:str,topics:Vec<str>,priority:str,label:str) -> str {
     let choices=""
-    for (key,description) in [("incidents","Incidents and recoveries"),("errors","New and regressed errors (enable below)"),("publishing","Failed or uncertain deliveries and paused threads"),
+    for (key,description) in [("incidents","Incidents and recoveries"),("errors","New and regressed errors (enable below)"),
+                             ("publishing","Failed or uncertain deliveries and paused threads"),
+                             ("deliveries","Delivery progress and confirmed completions"),
+                             ("launches","Completed launch summaries"),
                              ("auth","Expiring or rejected credentials"),("inbox","New replies and mentions, grouped by sync")] {
         let check=if topics.contains(key) {" checked"} else {""}
         choices.push("""
@@ -236,7 +250,10 @@ priv fn alert_subject(d:AlertDelivery) -> str {
         if d.incident_id>0 { return anchor(incident_detail_link(d.project,d.incident_id),"Incident #${d.incident_id}") }
         return "Incident #${d.incident_id}"
     }
-    let name=if d.topic=="publishing" {"Post #${d.post_id}"} else if d.topic=="inbox" {counted(d.total,"inbox item")} else {"Credential"}
+    if d.topic=="launches" {
+        return anchor(social_location(d),"Launch #${d.launch_id} · ${d.subject}")
+    }
+    let name=if d.topic=="publishing" || d.topic=="deliveries" {"Post #${d.post_id}"} else if d.topic=="inbox" {counted(d.total,"inbox item")} else {"Credential"}
     anchor(social_location(d),"$name · ${d.subject}")
 }
 
@@ -267,12 +284,13 @@ priv fn alerts_config(cfg: Settings, c: Panel) -> str needs { sql.Db } fails { s
     let history=""
     for d in alert_history(c.project,15)? {
         let event=d.transition.replace("_"," ")
+        if !d.receipt_state.is_empty() && d.receipt_state!=d.outcome { event.push(" (${d.receipt_state})") }
         history.push("""
             <tr><td>${alert_subject(d)}<br><small>${esc(event)}</small></td><td>${esc(d.account)}</td>
             <td>${badge(d.state)}<br><small>${esc(d.note)}</small></td><td>${ago(c.t,d.created_ms)}</td></tr>
             """)
     }
     let recent=table("Update|Channel|Delivery|When",history,"No notifications in this project yet.")
-    let channels=box("Notify a channel","$rows<div class=\"pad stack\">$hook$add<p>Social alerts contain local IDs and counts. Message text and credentials stay on the collector.</p></div>",anchor(link(c,"digests"),"Project digests →"))
+    let channels=box("Notify a channel","$rows<div class=\"pad stack\">$hook$add<p>Social and delivery alerts contain local IDs, states and counts. Message text, private provider details and credentials stay on the collector.</p></div>",anchor(link(c,"digests"),"Project digests →"))
     "<div class=\"columns\">$channels${box("Recent notifications",recent)}</div>"
 }
