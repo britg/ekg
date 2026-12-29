@@ -43,7 +43,7 @@ The response shows up to 64 events in recorded order, 64 children, 50 matching l
 
 The `sampling` field reports how the exporter sampled that span. A span attribute of `SampleRate=4` means one observation represents four requests on average. If the attribute is absent, ekg checks the [OpenTelemetry sampling threshold](https://opentelemetry.io/docs/specs/otel/trace/tracestate-probability-sampling/) in `tracestate`. A threshold of `ot=th:8` means a 50% probability. An explicit rate wins when both are present. Look for `conflict` if they disagree.
 
-`explicit_unsampled` means the source reports 100% coverage for this span. Unknown, malformed or unsupported evidence has no weight. This includes inconsistent explicit randomness, malformed [trace state members](https://www.w3.org/TR/trace-context/#tracestate-header-field-values) and weights above one million. ekg discards raw trace state and random values. Trace and span counts stay at the number received.
+`explicit_unsampled` means the source reports 100% coverage for this span. Unknown, malformed or unsupported evidence has no weight. This includes inconsistent explicit randomness, malformed [trace state members](https://www.w3.org/TR/trace-context/#tracestate-header-field-values) and weights above one million. If a nonzero threshold rounds to full coverage at floating-point precision, the span shows `threshold_precision` with no weight. ekg discards raw trace state and random values. Trace and span counts stay at the number received.
 
 ## Follow asynchronous work
 
