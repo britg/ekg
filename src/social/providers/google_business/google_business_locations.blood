@@ -1,0 +1,685 @@
+namespace ekg
+
+// Authorized location discovery, Voice of Merchant eligibility checks,
+// permanent location binding, OAuth subject verification and Accounts UI panel
+// for the native owner-only Google Business Profile integration.
+
+priv struct GbpAccountMeta {
+    name: str,
+    title: str = "",
+    kind: str = "",
+    role: str = "",
+    verification: str = "",
+}
+
+priv struct GbpPreflight {
+    status: i64,
+    note: str = "",
+    backoff_s: i64 = 0,
+}
+
+priv fn gbp_oauth_scopes() -> str {
+    GBP_OAUTH_SCOPE.clone()
+}
+
+priv fn gbp_oauth_login_mode(read_only: bool) -> str {
+    if read_only { "Inspect authorized Google Business Profile locations only (no publishing)" }
+    else { "List authorized locations and publish approved Google Business Profile local updates" }
+}
+
+priv fn gbp_oauth_login_requirements() -> str {
+    "Owner-only personal automation using your own Google Cloud project with approved Google Business Profile API access (enable My Business Account Management API, My Business Business Information API, My Business Verifications API, and Google My Business API v4). Never use this as an indirect third-party proxy. Use a Google Desktop client on loopback or a Web client with this exact HTTPS callback. Google Business Profile uses one scope (business.manage); read-only mode is enforced locally by ekg. Sign-in sends no updates."
+}
+
+priv fn gbp_api_headers(token: str) -> Vec<str> fails { Invalid } {
+    if token.is_empty() || !no_lines(token) || token != token.trim() {
+        fail Invalid { reason: "Missing Google Business Profile access token." }
+    }
+    ["Authorization: Bearer $token", "Accept: application/json"]
+}
+
+priv fn gbp_clean_text(raw: str, max_len: u64) -> str {
+    short(raw.replace("\u{0}", "").replace("\r", " ").replace("\n", " ").trim(), max_len)
+}
+
+priv fn gbp_owner_role_ok(kind: str, role: str) -> bool {
+    if kind == "USER_GROUP" { return false }
+    if kind == "PERSONAL" {
+        return role.is_empty() || role == "PRIMARY_OWNER" || role == "OWNER"
+    }
+    role == "PRIMARY_OWNER" || role == "OWNER"
+}
+
+priv fn gbp_parse_account_meta(row: std.json.Value) -> Option<GbpAccountMeta> {
+    if !row.is_object() { return .None }
+    let name = get(row, "name").trim()
+    if !gbp_valid_account_name(name) { return .None }
+    .Some(GbpAccountMeta {
+        name,
+        title: gbp_clean_text(get(row, "accountName"), 128),
+        kind: gbp_clean_text(get(row, "type"), 32),
+        role: gbp_clean_text(get(row, "role"), 32),
+        verification: gbp_clean_text(get(row, "verificationState"), 32),
+    })
+}
+
+priv fn gbp_list_accounts_raw(a: Account, token: str) -> (Vec<GbpAccountMeta>, bool, Reply) needs { Transport } fails { Invalid } {
+    let headers = gbp_api_headers(token)?
+    let out: Vec<GbpAccountMeta> = []
+    let seen: Vec<str> = []
+    let page_token = ""
+    let truncated = false
+    for _ in 0..GBP_MAX_PAGES {
+        let addr = "${gbp_account_root(a)}/accounts?pageSize=20"
+        if !page_token.is_empty() {
+            addr.push("&pageToken=${url(page_token)}")
+        }
+        let res = Transport.send(Outgoing { address: addr, headers: headers.clone(), timeout_ms: 10000 })
+        if !accepted(res) { return (out, false, res) }
+        let data = response_data(res)
+        if !data.is_object() {
+            fail Invalid { reason: "Google Business Profile returned an unreadable accounts response." }
+        }
+        let rows = field(data, "accounts")
+        if !rows.is_null() && !rows.is_array() {
+            fail Invalid { reason: "Google Business Profile returned an unexpected accounts list." }
+        }
+        for row in items(rows) {
+            if gbp_parse_account_meta(row) is .Some(meta) {
+                if seen.contains(meta.name) { continue }
+                seen.push(meta.name.clone())
+                out.push(meta)
+            }
+        }
+        let next = get(data, "nextPageToken").trim()
+        if next.is_empty() || next == page_token {
+            page_token = ""
+            break
+        }
+        if !no_lines(next) || next.len() > 2048 {
+            fail Invalid { reason: "Google Business Profile returned an invalid pagination token." }
+        }
+        page_token = next
+    }
+    if !page_token.is_empty() { truncated = true }
+    (out, truncated, Reply { status: 200 })
+}
+
+priv fn gbp_get_account_raw(a: Account, token: str, account_name: str) -> (Option<GbpAccountMeta>, Reply) needs { Transport } fails { Invalid } {
+    if !gbp_valid_account_name(account_name) {
+        fail Invalid { reason: "Invalid Google Business Profile account resource name." }
+    }
+    let headers = gbp_api_headers(token)?
+    let addr = "${gbp_account_root(a)}/$account_name"
+    let res = Transport.send(Outgoing { address: addr, headers, timeout_ms: 10000 })
+    if !accepted(res) { return (.None, res) }
+    let meta = gbp_parse_account_meta(response_data(res)) ??
+        fail Invalid { reason: "Google Business Profile returned an incomplete account record." }
+    if meta.name != account_name {
+        fail Invalid { reason: "Google Business Profile returned a different account than requested." }
+    }
+    (.Some(meta), res)
+}
+
+priv fn gbp_oauth_subject(a: Connection, access: str) -> (str, str) needs { Transport } fails { Invalid } {
+    let profile = Account {
+        id: a.id.clone(), network: "google-business", actor: a.actor.clone(),
+        channel: a.channel.clone(), managed: true,
+    }
+    if !a.actor.is_empty() {
+        let (meta_opt, res) = gbp_get_account_raw(profile, access, a.actor)?
+        if !accepted(res) {
+            fail Invalid { reason: "Google did not verify owner access to ${a.actor} (HTTP ${res.status}). Check Basic API access approval and business.manage scope." }
+        }
+        let meta = meta_opt ?? fail Invalid { reason: "Google did not return the requested Business Profile account." }
+        if !gbp_owner_role_ok(meta.kind, meta.role) {
+            fail Invalid { reason: "This Google login does not hold direct owner standing on ${meta.name}. ekg supports owner-only Google Business Profile access." }
+        }
+        if !a.channel.is_empty() {
+            let (found, loc_res) = gbp_find_location_under_account(profile, access, meta, a.channel)?
+            if !accepted(loc_res) {
+                fail Invalid { reason: "Google denied verification of ${a.channel} under ${meta.name} (HTTP ${loc_res.status})." }
+            }
+            if found.is_none() {
+                fail Invalid { reason: "Location ${a.channel} was not found under ${meta.name}. Verify the exact account and location IDs." }
+            }
+        }
+        return (meta.name.clone(), first(meta.title, meta.name))
+    }
+    let (accounts, _, res) = gbp_list_accounts_raw(profile, access)?
+    if !accepted(res) {
+        fail Invalid { reason: "Google did not verify Business Profile accounts (HTTP ${res.status}). Ensure My Business Account Management API is enabled and Basic API access is approved." }
+    }
+    let owners: Vec<GbpAccountMeta> = []
+    for item in accounts {
+        if gbp_owner_role_ok(item.kind, item.role) { owners.push(item.clone()) }
+    }
+    if owners.is_empty() {
+        fail Invalid { reason: "No owner-authorized Google Business Profile account was returned for this login. ekg supports owner-only access." }
+    }
+    // Prefer the PERSONAL account for a stable owner identity; fall back to the first owner account.
+    let chosen = owners[0].clone()
+    for item in owners {
+        if item.kind == "PERSONAL" { chosen = item.clone(); break }
+    }
+    (chosen.name.clone(), first(chosen.title, chosen.name))
+}
+
+priv fn gbp_apply_vom(mut loc: GoogleBusinessLocation, res: Reply) -> i64 {
+    if res.status == 401 { return 401 }
+    if res.status == 429 || res.status == 0 || res.status == 408 || res.status >= 500 {
+        return if res.status == 429 { 429 } else { 503 }
+    }
+    if res.status == 403 {
+        loc.has_voice_of_merchant = .Some(false)
+        loc.eligibility_reasons.push("Google denied Voice of Merchant verification status for this location (HTTP 403).")
+        return 200
+    }
+    if res.status == 404 {
+        loc.has_voice_of_merchant = .Some(false)
+        loc.eligibility_reasons.push("Location was not found by the Google Business Profile Verifications API (HTTP 404).")
+        return 200
+    }
+    if !accepted(res) {
+        loc.has_voice_of_merchant = .Some(false)
+        loc.eligibility_reasons.push("Google Business Profile verification check failed (HTTP ${res.status}).")
+        return 200
+    }
+    let data = response_data(res)
+    if !data.is_object() {
+        loc.has_voice_of_merchant = .Some(false)
+        loc.eligibility_reasons.push("Google Business Profile returned an unreadable verification state.")
+        return 200
+    }
+    let vom = field(data, "hasVoiceOfMerchant").as_bool()
+    let authority = field(data, "hasBusinessAuthority").as_bool()
+    if vom is .Some(v) { loc.has_voice_of_merchant = .Some(v) }
+    if authority is .Some(v) { loc.has_business_authority = .Some(v) }
+    if authority == .Some(false) {
+        loc.eligibility_reasons.push("Account lacks business authority over this location.")
+    }
+    if field(data, "verify").is_object() {
+        let pending = field(field(data, "verify"), "hasPendingVerification").as_bool() ?? false
+        if pending { loc.eligibility_reasons.push("Location verification is still pending in Google Business Profile.") }
+        else { loc.eligibility_reasons.push("Location must complete verification in Google Business Profile before posting.") }
+    }
+    if field(data, "waitForVoiceOfMerchant").is_object() {
+        loc.eligibility_reasons.push("Location is waiting for Voice of Merchant review to complete.")
+    }
+    if field(data, "resolveOwnershipConflict").is_object() {
+        loc.eligibility_reasons.push("Location has an unresolved ownership conflict in Google Business Profile.")
+    }
+    if field(data, "complyWithGuidelines").is_object() {
+        let reason = gbp_clean_text(get(field(data, "complyWithGuidelines"), "recommendationReason"), 64)
+        if !reason.is_empty() {
+            loc.eligibility_reasons.push("Location must comply with Google Business Profile guidelines ($reason).")
+        } else {
+            loc.eligibility_reasons.push("Location does not currently comply with Google Business Profile guidelines.")
+        }
+    }
+    200
+}
+
+priv fn gbp_evaluate_location(acct: GbpAccountMeta, row: std.json.Value) -> Option<GoogleBusinessLocation> {
+    if !row.is_object() { return .None }
+    let name = get(row, "name").trim()
+    if !gbp_valid_location_name(name) { return .None }
+    let title = gbp_clean_text(get(row, "title"), 128)
+    if title.is_empty() { title = name.clone() }
+    let store_code = gbp_clean_text(get(row, "storeCode"), 64)
+    let open_status = gbp_clean_text(get(field(row, "openInfo"), "status"), 32)
+    let meta = field(row, "metadata")
+    let place_id = gbp_clean_text(get(meta, "placeId"), 128)
+    let raw_maps = get(meta, "mapsUri").trim()
+    let maps_uri = if raw_maps.starts_with("https://") && allowed_address(raw_maps) && raw_maps.len() <= 512 { raw_maps } else { "" }
+    let meta_vom = field(meta, "hasVoiceOfMerchant").as_bool()
+
+    let loc = GoogleBusinessLocation {
+        account_name: acct.name.clone(),
+        account_title: acct.title.clone(),
+        account_type: acct.kind.clone(),
+        account_role: acct.role.clone(),
+        account_verification: acct.verification.clone(),
+        location_name: name,
+        title,
+        store_code,
+        place_id,
+        maps_uri,
+        open_status: open_status.clone(),
+        has_voice_of_merchant: meta_vom,
+    }
+
+    if !gbp_owner_role_ok(acct.kind, acct.role) {
+        loc.eligibility_reasons.push("Owner-only policy: requires direct owner standing on this Google Business Profile account (not a third-party manager or user group).")
+    }
+    if open_status == "CLOSED_PERMANENTLY" {
+        loc.eligibility_reasons.push("Location is marked CLOSED_PERMANENTLY.")
+    } else if open_status == "CLOSED_TEMPORARILY" {
+        loc.limitations.push("Location is marked CLOSED_TEMPORARILY; verify posting visibility in Google Business Profile.")
+    }
+    let dup = get(meta, "duplicateLocation").trim()
+    if !dup.is_empty() {
+        loc.eligibility_reasons.push("Location is flagged as a duplicate listing.")
+    }
+    let state = field(row, "locationState")
+    if field(meta, "isLocalPostApiDisabled").as_bool() == .Some(true) ||
+       field(state, "isLocalPostApiDisabled").as_bool() == .Some(true) {
+        loc.eligibility_reasons.push("Google has disabled the Local Posts API for this location (for example, chain or restricted listing).")
+    }
+    if field(meta, "canHaveLocalPost").as_bool() == .Some(false) {
+        loc.eligibility_reasons.push("Google reports this location cannot publish Local Posts.")
+    }
+    if field(state, "isSuspended").as_bool() == .Some(true) || field(state, "isDisabled").as_bool() == .Some(true) {
+        loc.eligibility_reasons.push("Location is suspended or disabled in Google Business Profile.")
+    }
+    if field(meta, "hasPendingEdits").as_bool() == .Some(true) {
+        loc.limitations.push("Location has pending profile edits under Google review.")
+    }
+    .Some(loc)
+}
+
+priv fn gbp_finalize_eligibility(mut loc: GoogleBusinessLocation) {
+    if loc.has_voice_of_merchant != .Some(true) {
+        let already = loc.eligibility_reasons.any({ r => r.contains("Voice of Merchant") || r.contains("verification") || r.contains("guidelines") || r.contains("ownership") })
+        if !already {
+            loc.eligibility_reasons.push("Location does not have confirmed Voice of Merchant standing (hasVoiceOfMerchant is not true).")
+        }
+    }
+    loc.eligible = loc.eligibility_reasons.is_empty()
+}
+
+priv fn gbp_check_location_vom(a: Account, token: str, mut loc: GoogleBusinessLocation) -> (i64, i64) needs { Transport } fails { Invalid } {
+    let headers = gbp_api_headers(token)?
+    let addr = "${gbp_verifications_root(a)}/${loc.location_name}/VoiceOfMerchantState"
+    let res = Transport.send(Outgoing { address: addr, headers, timeout_ms: 10000 })
+    let code = gbp_apply_vom(mut loc, res)
+    gbp_finalize_eligibility(mut loc)
+    (code, res.retry_after)
+}
+
+priv fn gbp_find_location_under_account(a: Account, token: str, acct: GbpAccountMeta, target_location: str)
+    -> (Option<GoogleBusinessLocation>, Reply) needs { Transport } fails { Invalid } {
+    let headers = gbp_api_headers(token)?
+    let page_token = ""
+    for _ in 0..GBP_MAX_PAGES {
+        let addr = "${gbp_info_root(a)}/${acct.name}/locations?readMask=${url(GBP_LOCATION_READ_MASK)}&pageSize=100"
+        if !page_token.is_empty() {
+            addr.push("&pageToken=${url(page_token)}")
+        }
+        let res = Transport.send(Outgoing { address: addr, headers: headers.clone(), timeout_ms: 10000 })
+        if !accepted(res) { return (.None, res) }
+        let data = response_data(res)
+        if !data.is_object() {
+            fail Invalid { reason: "Google Business Profile returned an unreadable locations response." }
+        }
+        for row in items(field(data, "locations")) {
+            if gbp_evaluate_location(acct, row) is .Some(loc) {
+                if loc.location_name == target_location {
+                    return (.Some(loc), Reply { status: 200 })
+                }
+            }
+        }
+        let next = get(data, "nextPageToken").trim()
+        if next.is_empty() || next == page_token { break }
+        if !no_lines(next) || next.len() > 2048 {
+            fail Invalid { reason: "Google Business Profile returned an invalid locations pagination token." }
+        }
+        page_token = next
+    }
+    (.None, Reply { status: 200 })
+}
+
+priv fn gbp_preflight_delivery(a: Account) -> GbpPreflight needs { Transport } {
+    let (acct_opt, acct_res) = gbp_get_account_raw(a, a.secret, a.actor) catch {
+        Invalid { reason } => return GbpPreflight { status: 400, note: reason }
+    }
+    if acct_res.status == 401 { return GbpPreflight { status: 401 } }
+    if acct_res.status == 429 || acct_res.status == 0 || acct_res.status == 408 || acct_res.status >= 500 {
+        return GbpPreflight {
+            status: if acct_res.status == 429 { 429 } else { 503 },
+            note: "Temporary error verifying Google Business Profile account before delivery.",
+            backoff_s: acct_res.retry_after,
+        }
+    }
+    if acct_res.status == 403 {
+        return GbpPreflight { status: 403, note: "Google denied access to ${a.actor} before delivery (HTTP 403). Verify owner permissions and API approval." }
+    }
+    if acct_res.status == 404 || acct_opt.is_none() {
+        return GbpPreflight { status: 404, note: "Google Business Profile account ${a.actor} was not found. Re-verify the target before retrying." }
+    }
+    let Some(acct) = acct_opt else { return GbpPreflight { status: 404, note: "Google Business Profile account unavailable." } }
+    if !gbp_owner_role_ok(acct.kind, acct.role) {
+        return GbpPreflight { status: 403, note: "Refused to send: this Google login no longer holds direct owner standing on ${acct.name}." }
+    }
+
+    let (loc_opt, loc_res) = gbp_find_location_under_account(a, a.secret, acct, a.channel) catch {
+        Invalid { reason } => return GbpPreflight { status: 400, note: reason }
+    }
+    if loc_res.status == 401 { return GbpPreflight { status: 401 } }
+    if loc_res.status == 429 || loc_res.status == 0 || loc_res.status == 408 || loc_res.status >= 500 {
+        return GbpPreflight {
+            status: if loc_res.status == 429 { 429 } else { 503 },
+            note: "Temporary error verifying Google Business Profile location before delivery.",
+            backoff_s: loc_res.retry_after,
+        }
+    }
+    if loc_res.status == 403 {
+        return GbpPreflight { status: 403, note: "Google denied access to locations under ${a.actor} before delivery (HTTP 403)." }
+    }
+    if loc_res.status != 200 {
+        return GbpPreflight { status: loc_res.status, note: "Could not verify ${a.channel} under ${a.actor} (HTTP ${loc_res.status})." }
+    }
+    let Some(loc) = loc_opt else {
+        return GbpPreflight { status: 404, note: "Refused to send: ${a.channel} is no longer an authorized location under ${a.actor}." }
+    }
+    let (vom_status, backoff_s) = gbp_check_location_vom(a, a.secret, mut loc) catch {
+        Invalid { reason } => return GbpPreflight { status: 400, note: reason }
+    }
+    if vom_status == 401 { return GbpPreflight { status: 401 } }
+    if vom_status == 429 || vom_status == 503 {
+        return GbpPreflight { status: vom_status, note: "Temporary error checking Voice of Merchant status before delivery.", backoff_s }
+    }
+    if !loc.eligible {
+        let detail = std.text.join(loc.eligibility_reasons, " ")
+        return GbpPreflight { status: 403, note: "Refused to send: ${a.channel} is not eligible for Local Posts. $detail" }
+    }
+    GbpPreflight { status: 200 }
+}
+
+priv fn gbp_standard_limitations() -> Vec<str> {
+    [
+        "Owner-only personal automation using your own approved Google Cloud project (never an indirect third-party proxy).",
+        "Supports STANDARD local updates only: summary up to 1,500 characters, optional single HTTPS call-to-action (or CALL), and optional single public HTTPS JPEG/PNG photo.",
+        "No EVENT, OFFER, product posts, videos, carousels, analytics, post imports, inbox, live edits or deletion in ekg.",
+        "Google moderates local posts (PROCESSING → LIVE or REJECTED); searchUrl may be unavailable while processing.",
+        "Live Google Business Profile API approval and test-location verification are tracked separately under #112.",
+    ]
+}
+
+priv fn gbp_profile(cfg: Settings, project: str, id: str, t: i64) -> Account
+    needs { sql.Db, std.sys.Fs, Transport } fails { Invalid, sql.Error } {
+    let a = account(connected(cfg, project)?, project, id) ?? fail Invalid { reason: "Unknown account in this project." }
+    if cfg.demo || a.network != "google-business" {
+        fail Invalid { reason: "Choose a connected Google Business Profile account outside the demo." }
+    }
+    if a.expired {
+        fail Invalid { reason: reconnect_hint(a) }
+    }
+    if a.secret.is_empty() {
+        fail Invalid { reason: gbp_publishing_hint(a) }
+    }
+    let access = refresh_access(cfg, a, t, false)
+    if access.problem == 401 {
+        deactivate_key(cfg, project, a, t)?
+        fail Invalid { reason: reconnect_hint(a) }
+    }
+    if access.problem != 0 {
+        fail Invalid { reason: "Could not renew Google Business Profile access. Try again later." }
+    }
+    access.profile
+}
+
+priv fn gbp_list_http_error(cfg: Settings, project: str, a: Account, res: Reply, context: str, t: i64)
+    needs { sql.Db, std.sys.Fs } fails { Invalid, sql.Error } {
+    if res.status == 401 {
+        deactivate_key(cfg, project, a, t)?
+        fail Invalid { reason: "Google Business Profile rejected the access token (HTTP 401). ${reconnect_hint(a)}" }
+    }
+    if res.status == 403 {
+        fail Invalid { reason: "Google denied $context (HTTP 403). Verify approved Basic API access, owner role, and business.manage scope." }
+    }
+    if res.status == 404 {
+        fail Invalid { reason: "Google Business Profile resource was not found during $context (HTTP 404)." }
+    }
+    if res.status == 429 {
+        fail Invalid { reason: "Google Business Profile rate limited $context (HTTP 429). Wait and try again." }
+    }
+    if res.status == 0 {
+        fail Invalid { reason: "Network error (${res.error}) during $context." }
+    }
+    fail Invalid { reason: "Google Business Profile returned HTTP ${res.status} during $context." }
+}
+
+priv fn gbp_locations(cfg: Settings, project: str, id: str, limit: i64, t: i64) -> GoogleBusinessLocations
+    needs { sql.Db, std.sys.Fs, Transport } fails { Invalid, sql.Error } {
+    let a = gbp_profile(cfg, project, id, t)?
+    let max_items = std.num.clamp<i64>(limit, 1, 100)
+    let bound = gbp_is_bound(a)
+    let locations: Vec<GoogleBusinessLocation> = []
+    let truncated = false
+
+    // Strictly scope discovery so a bound profile never enumerates or reveals other
+    // GBP accounts or sibling locations.
+    if bound {
+        let (acct_opt, acct_res) = gbp_get_account_raw(a, a.secret, a.actor)?
+        if !accepted(acct_res) { gbp_list_http_error(cfg, project, a, acct_res, "bound account lookup", t)? }
+        let acct = acct_opt ?? fail Invalid { reason: "Bound Google Business Profile account ${a.actor} was not returned." }
+        let (loc_opt, loc_res) = gbp_find_location_under_account(a, a.secret, acct, a.channel)?
+        if !accepted(loc_res) { gbp_list_http_error(cfg, project, a, loc_res, "bound location lookup", t)? }
+        if loc_opt is .Some(loc) {
+            let (vom_code, _) = gbp_check_location_vom(a, a.secret, mut loc)?
+            if vom_code == 401 { gbp_list_http_error(cfg, project, a, Reply { status: 401 }, "Voice of Merchant check", t)? }
+            if vom_code == 429 || vom_code == 503 {
+                fail Invalid { reason: "Temporary error checking Voice of Merchant status (HTTP $vom_code). Try again shortly." }
+            }
+            locations.push(loc)
+        } else {
+            let missing = GoogleBusinessLocation {
+                account_name: acct.name.clone(),
+                account_title: acct.title.clone(),
+                account_type: acct.kind.clone(),
+                account_role: acct.role.clone(),
+                account_verification: acct.verification.clone(),
+                location_name: a.channel.clone(),
+                title: a.channel.clone(),
+                eligible: false,
+                eligibility_reasons: ["Bound location ${a.channel} is no longer listed under ${a.actor}. Access may have been removed or moved."],
+            }
+            locations.push(missing)
+        }
+        return GoogleBusinessLocations {
+            account: a.id.clone(),
+            bound_account: a.actor.clone(),
+            bound_location: a.channel.clone(),
+            scoped_to_bound: true,
+            can_bind: false,
+            policy: GBP_POLICY_NOTE.clone(),
+            limitations: gbp_standard_limitations(),
+            locations,
+            truncated: false,
+            note: "Scoped to the bound location (${a.actor} · ${a.channel}) without revealing other profiles or locations. Add a separate ekg profile for another location.",
+        }
+    }
+
+    let accounts: Vec<GbpAccountMeta> = []
+    if !a.actor.is_empty() {
+        let (acct_opt, acct_res) = gbp_get_account_raw(a, a.secret, a.actor)?
+        if !accepted(acct_res) { gbp_list_http_error(cfg, project, a, acct_res, "account lookup", t)? }
+        if acct_opt is .Some(meta) { accounts.push(meta) }
+    } else {
+        let (list, trunc, res) = gbp_list_accounts_raw(a, a.secret)?
+        if !accepted(res) { gbp_list_http_error(cfg, project, a, res, "authorized accounts listing", t)? }
+        accounts = list
+        truncated = trunc
+    }
+
+    let seen: Vec<str> = []
+    for acct in accounts {
+        if locations.len().to_i64() >= max_items { truncated = true; break }
+        let page_token = ""
+        for _ in 0..GBP_MAX_PAGES {
+            if locations.len().to_i64() >= max_items { truncated = true; break }
+            let addr = "${gbp_info_root(a)}/${acct.name}/locations?readMask=${url(GBP_LOCATION_READ_MASK)}&pageSize=50"
+            if !page_token.is_empty() { addr.push("&pageToken=${url(page_token)}") }
+            let headers = gbp_api_headers(a.secret)?
+            let res = Transport.send(Outgoing { address: addr, headers, timeout_ms: 10000 })
+            if !accepted(res) {
+                if res.status == 401 { gbp_list_http_error(cfg, project, a, res, "location listing", t)? }
+                if res.status == 403 || res.status == 404 {
+                    if !a.actor.is_empty() { gbp_list_http_error(cfg, project, a, res, "location listing", t)? }
+                    break
+                }
+                gbp_list_http_error(cfg, project, a, res, "location listing", t)?
+            }
+            let data = response_data(res)
+            if !data.is_object() {
+                fail Invalid { reason: "Google Business Profile returned an unreadable locations response." }
+            }
+            for row in items(field(data, "locations")) {
+                if locations.len().to_i64() >= max_items { truncated = true; break }
+                if gbp_evaluate_location(acct, row) is .Some(loc) {
+                    let key = "${acct.name}/${loc.location_name}"
+                    if seen.contains(key) { continue }
+                    seen.push(key)
+                    let (vom_code, _) = gbp_check_location_vom(a, a.secret, mut loc)?
+                    if vom_code == 401 { gbp_list_http_error(cfg, project, a, Reply { status: 401 }, "Voice of Merchant check", t)? }
+                    if vom_code == 429 || vom_code == 503 {
+                        fail Invalid { reason: "Temporary error checking Voice of Merchant status (HTTP $vom_code). Try again shortly." }
+                    }
+                    locations.push(loc)
+                }
+            }
+            let next = get(data, "nextPageToken").trim()
+            if next.is_empty() || next == page_token { break }
+            if !no_lines(next) || next.len() > 2048 {
+                fail Invalid { reason: "Google Business Profile returned an invalid locations pagination token." }
+            }
+            page_token = next
+        }
+    }
+
+    let can_bind = a.managed && !bound
+    let note = if can_bind {
+        "Review location title, resource names, eligibility and limitations. Use ekg_google_business_bind with location_account, location and confirm=true on an eligible target. This binding is permanent for the profile."
+    } else {
+        "Host-configured profile: set actor (accounts/ID) and channel (locations/ID) to an eligible location in host configuration."
+    }
+    GoogleBusinessLocations {
+        account: a.id.clone(),
+        bound_account: a.actor.clone(),
+        bound_location: a.channel.clone(),
+        scoped_to_bound: false,
+        can_bind,
+        policy: GBP_POLICY_NOTE.clone(),
+        limitations: gbp_standard_limitations(),
+        locations,
+        truncated,
+        note,
+    }
+}
+
+priv fn gbp_bind(cfg: Settings, project: str, v: std.json.Value, t: i64) -> AccountInfo
+    needs { sql.Db, std.sys.Fs, Transport } fails { Invalid, sql.Error } {
+    let id = get(v, "account")
+    let acct_name = get(v, "location_account").trim()
+    let loc_name = get(v, "location").trim()
+    if !gbp_valid_account_name(acct_name) || !gbp_valid_location_name(loc_name) || !(field(v, "confirm").as_bool() ?? false) {
+        fail Invalid { reason: "Supply location_account (accounts/ID), location (locations/ID) from ekg_google_business_locations, and confirm=true." }
+    }
+    let a = gbp_profile(cfg, project, id, t)?
+    if !a.managed {
+        fail Invalid { reason: "This Google Business Profile destination is managed by the host." }
+    }
+    if a.actor == acct_name && a.channel == loc_name { return account_info(a) }
+    if !a.actor.is_empty() && a.actor != acct_name {
+        fail Invalid { reason: "This profile is bound to ${a.actor}. Add another profile for a different Google Business Profile account." }
+    }
+    if !a.channel.is_empty() {
+        fail Invalid { reason: "This profile already has a bound location (${a.channel}). Add another profile for a different location." }
+    }
+
+    // Verify ownership and posting eligibility live before binding.
+    let (acct_opt, acct_res) = gbp_get_account_raw(a, a.secret, acct_name)?
+    if !accepted(acct_res) { gbp_list_http_error(cfg, project, a, acct_res, "account verification", t)? }
+    let acct = acct_opt ?? fail Invalid { reason: "Google Business Profile account $acct_name was not found." }
+    if !gbp_owner_role_ok(acct.kind, acct.role) {
+        fail Invalid { reason: "Refused to bind: this Google login does not hold direct owner standing on $acct_name." }
+    }
+    let (loc_opt, loc_res) = gbp_find_location_under_account(a, a.secret, acct, loc_name)?
+    if !accepted(loc_res) { gbp_list_http_error(cfg, project, a, loc_res, "location verification", t)? }
+    let Some(loc) = loc_opt else {
+        fail Invalid { reason: "Location $loc_name was not found under $acct_name." }
+    }
+    let (vom_code, _) = gbp_check_location_vom(a, a.secret, mut loc)?
+    if vom_code == 401 { gbp_list_http_error(cfg, project, a, Reply { status: 401 }, "Voice of Merchant check", t)? }
+    if vom_code == 429 || vom_code == 503 {
+        fail Invalid { reason: "Temporary error verifying Voice of Merchant status (HTTP $vom_code). Try again shortly." }
+    }
+    if !loc.eligible {
+        let reasons = std.text.join(loc.eligibility_reasons, " ")
+        fail Invalid { reason: "Location $loc_name is not eligible for Local Posts: $reasons" }
+    }
+
+    std.sys.Fs.with_lock(credential_lock(cfg.home, id), .Exclusive) {
+        let latest = read_secret(secret_path(cfg.home, id))?
+        let profile = Account { id: id.clone(), network: "google-business", actor: a.actor.clone(), channel: a.channel.clone(), managed: true }
+        load_credential(mut profile, latest)
+        if profile.secret != a.secret || profile.subject_id != a.subject_id {
+            fail Invalid { reason: "Google Business Profile access changed. Review authorized locations again." }
+        }
+        let changed = sql"""
+            UPDATE connections SET actor=$acct_name, channel=$loc_name
+            WHERE id=$id AND project=$project AND enabled=1 AND network='google-business'
+              AND (actor='' OR actor=$acct_name) AND channel=''
+            """.exec()?
+        if changed != 1 {
+            fail Invalid { reason: "The profile changed. Review the destination under Accounts." }
+        }
+    } catch {
+        std.sys.IoError { .. } => fail Invalid { reason: "Cannot verify Google Business Profile access. Try again." }
+        err => fail err
+    }
+    let updated = account(connected(cfg, project)?, project, id) ?? fail Invalid { reason: "Profile disconnected." }
+    account_info(updated)
+}
+
+priv fn gbp_locations_panel(c: Panel, data: GoogleBusinessLocations) -> str {
+    let body = "<p>${esc(data.policy)}</p>"
+    if data.can_bind {
+        body.push("<p>Choose one eligible location for <b>${esc(data.account)}</b>. This choice is permanent for this profile. Add another profile for a different location.</p>")
+    } else if !data.bound_location.is_empty() {
+        body.push("<p>Bound destination · <code>${esc(data.bound_account)}</code> · <code>${esc(data.bound_location)}</code></p>")
+    }
+    let rows = ""
+    for loc in data.locations {
+        let status = if loc.eligible { badge("eligible") } else { badge("ineligible") }
+        let reasons = ""
+        for r in loc.eligibility_reasons { reasons.push("<p class=\"bad\">${esc(r)}</p>") }
+        for l in loc.limitations { reasons.push("<p class=\"warn\">${esc(l)}</p>") }
+        let action = if data.can_bind && loc.eligible {
+            """
+            ${form_open(c, "google_business_bind")}${hidden("account", data.account)}${hidden("location_account", loc.account_name)}${hidden("location", loc.location_name)}${hidden("confirm", "true")}
+            <button>Use this location</button></form>
+            """
+        } else { "" }
+        rows.push("""
+            <div class="between"><div><b>${esc(loc.title)}</b> $status<br>
+            <small>${esc(loc.account_name)} · ${esc(loc.location_name)}${if !loc.open_status.is_empty() { " · ${esc(loc.open_status)}" } else { "" }}</small>
+            $reasons</div>$action</div>
+            """)
+    }
+    if rows.is_empty() {
+        rows = empty_state("No authorized Google Business Profile locations were returned for this account.")
+    }
+    let notes = ""
+    for item in data.limitations { notes.push("<li>${esc(item)}</li>") }
+    body.push("<div class=\"stack\">$rows</div><ul>$notes</ul>${anchor(link(c, "accounts"), "Back to accounts")}")
+    box("Google Business Profile locations", body)
+}
+
+priv fn gbp_options_editor(selection: Option<GoogleBusinessOptions>, prefix: str) -> str {
+    let o = selection ?? GoogleBusinessOptions {}
+    let open = if selection.is_some() { " open" } else { "" }
+    let ctas = select_option("", "Automatic (LEARN_MORE when link set)", o.call_to_action)
+    for choice in names("LEARN_MORE BOOK ORDER SHOP SIGN_UP CALL") {
+        ctas.push(select_option(choice, choice, o.call_to_action))
+    }
+    """
+    <details$open><summary>Google Business Profile update settings</summary><div class="stack">
+    <p>STANDARD local update (up to 1,500 characters). Optional call-to-action uses the post's HTTPS Link field (except CALL).</p>
+    <div class="split-time">
+    <label>Call to action<select name="${attr(prefix)}google_business_call_to_action">$ctas</select></label>
+    <label>Language<input name="${attr(prefix)}google_business_language_code" placeholder="en-US" maxlength="35" value="${attr(o.language_code)}"></label>
+    </div></div></details>
+    """
+}
