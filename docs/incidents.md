@@ -22,8 +22,11 @@ ekg db repeats --project shop --min-calls 5
 ekg patterns --project shop --range 1h
 ekg issues --project shop --range 24h
 ekg incidents --project shop
+ekg incidents --project shop --id 1
 ekg health --project shop
 ```
+
+Use `--id` (or `ekg_incidents_list` with `id` / `/alerts?project=shop&id=1`) to open one incident directly in its project, even when more than 200 newer incidents have been recorded. Without `--id`, the recent list stays bounded.
 
 `ekg search --sort slowest` starts with root spans. Add `--span-scope project` for project entry spans or `--span-scope all` for downstream operations. The Errors view groups failures by source and cause, using exception type and application frames when available. Resolving a group hides it until a new failure occurs. Ignored groups stay quiet. Raw counts preserve every occurrence. Configure `EKG_ALERT_WEBHOOK` for incident notifications. For a customer-facing view, [publish a curated status page](monitoring.md#publish-a-status-page).
 
@@ -131,6 +134,12 @@ On upgrade, the first start indexes retained errors. When a group splits, each c
 Use `ekg issue detail --project shop --id ID` to inspect recent occurrences, exceptions, sanitized stack details, affected sessions, deployment labels and state transitions. **Issues** links the corresponding trace when one exists. Resolving or ignoring a group stops pending error notifications for it.
 
 Error notifications are opt-in. Create an alert route with `--topics incidents,errors` and inspect `ekg error-policy get --project shop`. Once the destination is approved, set the policy with `ekg error-policy set --project shop --enabled --environments production --services 'api*' --route-ids ID --daily-cap 20 --confirm`. Choose the actual route ID, service pattern and environment. The policy can filter first occurrences and regressions separately. Raw stacks stay out of notification payloads.
+
+## Combine related errors
+
+Open **Errors → Combine related error groups** and choose fingerprints from the same service and project. Review the primary group, traces, triage state, and duplicate notifications before confirming. Counts are live. New errors follow the combined group while each original fingerprint keeps its own history. A change to the selection, triage, or notification impact needs a fresh review.
+
+Agents can use `ekg_issue_combine_preview` with `issue_keys` and a `primary_issue_key`, then `ekg_issue_combine` with the same arguments, `review_token` and `confirm`. Inspect the audit trail with `ekg_issue_combines`. Use **Preview undo** on one member or **Preview undo all** on the primary to see the states and counts that will return. Changes made to the primary remain there after undo.
 
 ## Verify a fix on real traffic
 
