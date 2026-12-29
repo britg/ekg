@@ -1,0 +1,645 @@
+namespace ekg
+
+@derive(sql.Row)
+priv struct IncidentExampleRow {
+    id: i64,
+    at_ms: i64,
+    kind: str,
+    source: str,
+    name: str,
+    level: str,
+    value: f64,
+    http_status: i64,
+    trace_id: str,
+    span_id: str,
+}
+
+@derive(sql.Row)
+priv struct IncidentErrorRow {
+    id: i64,
+    issue_key: str,
+    source: str,
+    kind: str,
+    name: str,
+    state: str,
+    count: i64,
+    baseline_count: i64,
+    first_ms: i64,
+    last_ms: i64,
+    traces: i64,
+    sample_trace_id: str,
+    in_incident_scope: i64,
+}
+
+@derive(sql.Row)
+priv struct IncidentDeployRow {
+    id: i64,
+    at_ms: i64,
+    service: str,
+    version: str,
+    environment: str,
+    commit: str,
+    campaign: str,
+}
+
+@derive(sql.Row)
+priv struct IncidentLaunchRow {
+    kind: str,
+    launch_id: i64,
+    post_id: i64,
+    campaign: str,
+    first_sent_ms: i64,
+    last_sent_ms: i64,
+    delivered_posts: i64,
+    targets_csv: str,
+}
+
+priv fn incident_http_status_sql(alias: str = "signals") -> sql.Query {
+    if alias == "s" {
+        return sql"""
+            coalesce(cast(coalesce(json_extract(s.attrs,'$$."http.response.status_code"'),json_extract(s.attrs,'$$."http.status_code"'),json_extract(s.attrs,'$$.status')) AS INTEGER),0)
+            """
+    }
+    sql"""
+        coalesce(cast(coalesce(json_extract(signals.attrs,'$$."http.response.status_code"'),json_extract(signals.attrs,'$$."http.status_code"'),json_extract(signals.attrs,'$$.status')) AS INTEGER),0)
+        """
+}
+
+priv fn incident_services(
+    tx: sql.Tx,
+    project: str,
+    resolved: ResolvedOrigin,
+    inc: Incident,
+    wins: IncidentWindows,
+    t: i64,
+    limit: i64,
+) -> (Vec<IncidentServiceEvidence>, str, bool) needs { sql.Db } fails { sql.Error } {
+    if !wins.inc_available { return ([], "", false) }
+    let inc_w = Window { start: wins.incident.start_ms, end: wins.incident.end_ms }
+    let has_base = wins.base_available
+    let scan_start = if has_base { wins.baseline.start_ms } else { inc_w.start }
+    let inc_seconds = std.num.max<f64>(0.001, (inc_w.end - inc_w.start).to_f64() / 1000.0)
+    let base_seconds = if has_base {
+        std.num.max<f64>(0.001, (wins.baseline.end_ms - wins.baseline.start_ms).to_f64() / 1000.0)
+    } else { 1.0 }
+    let has_base_i: i64 = if has_base { 1 } else { 0 }
+    let comparable_i: i64 = if wins.comparable { 1 } else { 0 }
+    let raw_scope = resolved.raw_source.clone()
+
+    let rows = tx.query_as<IncidentServiceEvidence>(sql"""
+        WITH suppressed AS (${incident_suppressed_signals_sql(project, t, scan_start, inc_w.end)}),
+        sample AS (
+            SELECT s.id,s.at_ms,s.source,${release_environment()} AS environment,
+                CASE WHEN sup.sig_id IS NULL AND ${incident_valid_trace_sql("s")} THEN lower(s.trace_id) ELSE '' END AS safe_trace_id,
+                s.value AS ms,
+                CASE WHEN s.level IN ('error','fatal') AND sup.sig_id IS NULL THEN 1 ELSE 0 END AS failed,
+                CASE WHEN s.at_ms>=${inc_w.start} THEN 1 ELSE 0 END AS recent
+            FROM signals s LEFT JOIN suppressed sup ON sup.sig_id=s.id
+            WHERE s.project=$project AND s.at_ms>=$scan_start AND s.at_ms<${inc_w.end} AND ${release_inlet("s")}
+        ), ranked AS (
+            SELECT *,
+                row_number() OVER (PARTITION BY source,environment,recent ORDER BY ms,id) AS r,
+                count(*) OVER (PARTITION BY source,environment,recent) AS n,
+                row_number() OVER (
+                    PARTITION BY source,environment
+                    ORDER BY (CASE WHEN recent=1 AND safe_trace_id<>'' THEN 0 ELSE 1 END),
+                        failed DESC,
+                        (CASE WHEN failed=0 THEN ms ELSE 0 END) DESC,
+                        abs(at_ms-${inc.opened_ms}) ASC,
+                        at_ms DESC,
+                        id DESC
+                ) AS trace_rn
+            FROM sample
+        ), stats AS (
+            SELECT source,environment,
+                CASE WHEN $raw_scope='' OR source=$raw_scope THEN 1 ELSE 0 END AS in_incident_scope,
+                count(*)-sum(recent) AS requests_baseline,
+                sum(recent) AS requests_incident,
+                sum(failed*(1-recent)) AS errors_baseline,
+                sum(failed*recent) AS errors_incident,
+                max(ms) FILTER (WHERE recent=0 AND r=(n*95+99)/100) AS p95_baseline_ms,
+                max(ms) FILTER (WHERE recent=1 AND r=(n*95+99)/100) AS p95_incident_ms,
+                coalesce(max(CASE WHEN trace_rn=1 AND recent=1 THEN safe_trace_id ELSE '' END),'') AS sample_trace_id
+            FROM ranked GROUP BY source,environment
+        ), rates AS (
+            SELECT *,
+                CASE WHEN $has_base_i=1 THEN requests_baseline/$base_seconds ELSE NULL END AS rate_baseline,
+                requests_incident/$inc_seconds AS rate_incident,
+                CASE WHEN $has_base_i=1 THEN 100.0*errors_baseline/nullif(requests_baseline,0) ELSE NULL END AS error_baseline_pct,
+                100.0*errors_incident/nullif(requests_incident,0) AS error_incident_pct,
+                CASE WHEN $has_base_i=1 THEN p95_incident_ms-p95_baseline_ms ELSE NULL END AS p95_delta_ms
+            FROM stats
+        ), scored AS (
+            SELECT *,
+                CASE WHEN $has_base_i=1 THEN error_incident_pct-error_baseline_pct ELSE NULL END AS error_delta_pp,
+                CASE WHEN $has_base_i=1 AND min(requests_baseline,requests_incident)>=5 AND p95_delta_ms>=20 AND p95_incident_ms>=1.25*p95_baseline_ms THEN 1 ELSE 0 END AS latency_up,
+                CASE WHEN $has_base_i=1 AND min(requests_baseline,requests_incident)>=5 AND errors_incident>=2 AND error_incident_pct>=error_baseline_pct+1 THEN 1 ELSE 0 END AS error_rate_up,
+                CASE WHEN $comparable_i=1 AND requests_baseline>=5 AND rate_baseline>0 AND rate_incident<=rate_baseline*0.7 THEN 1 ELSE 0 END AS throughput_drop
+            FROM rates
+        )
+        SELECT source,environment,in_incident_scope,requests_baseline,requests_incident,
+            rate_baseline,rate_incident,errors_baseline,errors_incident,
+            error_baseline_pct,error_incident_pct,error_delta_pp,
+            p95_baseline_ms,p95_incident_ms,p95_delta_ms,
+            latency_up,error_rate_up,throughput_drop,sample_trace_id,'' AS dashboard_path
+        FROM scored
+        ORDER BY in_incident_scope DESC,(latency_up+error_rate_up+throughput_drop) DESC,
+            errors_incident DESC,requests_incident+requests_baseline DESC,source,environment
+        LIMIT ${limit + 1}
+        """)?
+    let cut = rows.len() > limit.to_u64()
+    let cap = std.num.min<u64>(rows.len(), limit.to_u64())
+    let out: Vec<IncidentServiceEvidence> = []
+    let raw_top = ""
+    for i in 0..cap {
+        let row = rows[i].clone()
+        let raw_src = row.source.clone()
+        if i == 0 { raw_top = raw_src.clone() }
+        let b = dashboard_link("services", project)
+        link_window(mut b, inc_w)
+        link_ident(mut b, "source", raw_src)
+        row.dashboard_path = link_finish(b).dashboard_path
+        row.source = incident_scrub_origin(resolved, raw_src, 256)
+        row.environment = sanitize_issue_text(row.environment, 128)
+        row.sample_trace_id = incident_valid_trace_id(row.sample_trace_id)
+        out.push(row)
+    }
+    (out, raw_top, cut)
+}
+
+priv fn incident_example_from_row(
+    project: str,
+    r: IncidentExampleRow,
+    resolved: ResolvedOrigin,
+    inc_w: Window,
+    in_scope: bool,
+    reason: str,
+) -> IncidentExample {
+    let tid = incident_valid_trace_id(r.trace_id)
+    let sid = incident_valid_span_id(r.span_id)
+    let path = if !tid.is_empty() {
+        trace_dashboard_handoff(project, tid, .Null, .Some(inc_w)).dashboard_path
+    } else { "" }
+    let dur: Option<f64> = if r.kind == "span" || r.kind == "check" || r.kind == "heartbeat" {
+        if r.value >= 0.0 && std.f64.is_finite(r.value) { .Some(r.value) } else { .None }
+    } else { .None }
+    let status = if r.kind == "heartbeat" { 0 } else { r.http_status }
+    IncidentExample {
+        id: r.id,
+        at_ms: r.at_ms,
+        at_utc: exact_utc_time(r.at_ms),
+        kind: r.kind.clone(),
+        source: incident_scrub_origin(resolved, r.source, 256),
+        name: incident_scrub_origin(resolved, r.name, 240),
+        level: r.level.clone(),
+        duration_ms: dur,
+        http_status: status,
+        trace_id: tid,
+        span_id: sid,
+        in_incident_scope: in_scope,
+        match_reason: reason.clone(),
+        dashboard_path: path,
+    }
+}
+
+priv fn incident_finish_examples(
+    project: str,
+    rows: Vec<IncidentExampleRow>,
+    resolved: ResolvedOrigin,
+    inc_w: Window,
+    limit: i64,
+    reason: str,
+) -> (Vec<IncidentExample>, bool) {
+    let cut = rows.len() > limit.to_u64()
+    let cap = std.num.min<u64>(rows.len(), limit.to_u64())
+    let out: Vec<IncidentExample> = []
+    for i in 0..cap {
+        out.push(incident_example_from_row(project, rows[i], resolved, inc_w, true, reason))
+    }
+    (out, cut)
+}
+
+priv fn incident_examples(
+    tx: sql.Tx,
+    project: str,
+    inc: Incident,
+    resolved: ResolvedOrigin,
+    wins: IncidentWindows,
+    t: i64,
+    limit: i64,
+) -> (Vec<IncidentExample>, bool) needs { sql.Db } fails { sql.Error } {
+    if !wins.inc_available { return ([], false) }
+    let inc_w = Window { start: wins.incident.start_ms, end: wins.incident.end_ms }
+    let suppressed = incident_suppressed_signals_sql(project, t, inc_w.start, inc_w.end)
+    let status_expr = incident_http_status_sql("signals")
+    let valid_sig_trace = incident_valid_trace_sql("signals")
+
+    if resolved.slo is .Some(s) {
+        let where = objective_condition(s, inc_w)
+        let good = good_condition(s)
+        let order = if s.metric == "latency" {
+            sql"signals.value DESC,($valid_sig_trace) DESC,abs(signals.at_ms-${inc.opened_ms}) ASC,signals.at_ms DESC,signals.id DESC"
+        } else {
+            sql"($valid_sig_trace) DESC,abs(signals.at_ms-${inc.opened_ms}) ASC,signals.at_ms DESC,signals.id DESC"
+        }
+        let rows = tx.query_as<IncidentExampleRow>(sql"""
+            WITH suppressed AS ($suppressed)
+            SELECT signals.id,signals.at_ms,signals.kind,signals.source,signals.name,signals.level,
+                signals.value,$status_expr AS http_status,signals.trace_id,signals.span_id
+            FROM signals LEFT JOIN suppressed sup ON sup.sig_id=signals.id
+            WHERE $where AND NOT ($good) AND sup.sig_id IS NULL
+            ORDER BY $order
+            LIMIT ${limit + 1}
+            """)?
+        let reason = if s.metric == "latency" { "slo_latency_miss" }
+            else if s.metric == "uptime" { "slo_check_failure" }
+            else { "slo_availability_failure" }
+        return incident_finish_examples(project, rows, resolved, inc_w, limit, reason)
+    }
+
+    if resolved.monitor is .Some(m) {
+        let rows = tx.query_as<IncidentExampleRow>(sql"""
+            WITH suppressed AS ($suppressed)
+            SELECT signals.id,signals.at_ms,signals.kind,signals.source,signals.name,signals.level,
+                signals.value,$status_expr AS http_status,signals.trace_id,signals.span_id
+            FROM signals LEFT JOIN suppressed sup ON sup.sig_id=signals.id
+            WHERE signals.project=$project AND signals.kind='check' AND signals.source=${m.name}
+              AND json_extract(signals.attrs,'$$.monitor_id')=${m.id}
+              AND signals.at_ms>=${inc_w.start} AND signals.at_ms<${inc_w.end}
+              AND signals.level IN ('error','fatal') AND sup.sig_id IS NULL
+            ORDER BY ($valid_sig_trace) DESC,abs(signals.at_ms-${inc.opened_ms}) ASC,signals.at_ms DESC,signals.id DESC
+            LIMIT ${limit + 1}
+            """)?
+        return incident_finish_examples(project, rows, resolved, inc_w, limit, "monitor_check_failure")
+    }
+
+    if resolved.heartbeat is .Some(hb) {
+        let valid_s_trace = incident_valid_trace_sql("s")
+        let rows = tx.query_as<IncidentExampleRow>(sql"""
+            WITH suppressed AS ($suppressed)
+            SELECT s.id,e.at_ms,s.kind,s.source,
+                coalesce(json_extract(s.attrs,'$$."heartbeat.outcome"'),s.name) AS name,
+                s.level,coalesce(cast(json_extract(s.attrs,'$$."heartbeat.duration_ms"') AS REAL),s.value) AS value,
+                0 AS http_status,
+                s.trace_id,s.span_id
+            FROM heartbeat_events e CROSS JOIN signals s ON s.id=e.signal_id
+            LEFT JOIN suppressed sup ON sup.sig_id=s.id
+            WHERE e.heartbeat_id=${hb.id} AND s.project=$project AND s.kind='heartbeat'
+              AND e.at_ms>=${inc_w.start} AND e.at_ms<${inc_w.end}
+              AND sup.sig_id IS NULL
+              AND (s.level IN ('error','fatal') OR json_extract(s.attrs,'$$."heartbeat.outcome"') IN ('fail','missed','timed_out'))
+            ORDER BY ($valid_s_trace) DESC,abs(e.at_ms-${inc.opened_ms}) ASC,e.at_ms DESC,s.id DESC
+            LIMIT ${limit + 1}
+            """)?
+        return incident_finish_examples(project, rows, resolved, inc_w, limit, "heartbeat_failure")
+    }
+
+    if resolved.rule is .Some(r) {
+        let cond = signal_where(rule_filter(r, inc_w))
+        let span_metric = names("p95_ms error_pct requests").contains(r.metric)
+        let entry_default = span_metric && r.span_scope != "root" && r.span_scope != "all"
+        let with_cte = if entry_default {
+            sql"WITH suppressed AS ($suppressed), ${local_server_children_cte_sql(project, inc_w.start, inc_w.end)}"
+        } else {
+            sql"WITH suppressed AS ($suppressed)"
+        }
+        let from_sql = if entry_default {
+            sql"FROM signals LEFT JOIN local_children lc ON lc.child_id=signals.id LEFT JOIN suppressed sup ON sup.sig_id=signals.id"
+        } else {
+            sql"FROM signals LEFT JOIN suppressed sup ON sup.sig_id=signals.id"
+        }
+        let scope_cond = if r.span_scope == "root" { sql"signals.parent_id=''" }
+            else if r.span_scope == "all" { sql"1=1" }
+            else { project_entry_span_sql("signals") }
+        let reason = "rule_scope_failure"
+        let where_extra = sql"signals.level IN ('error','fatal') AND signals.kind NOT IN ('post','reply','conversation')"
+        let order_sql = sql"(signals.kind='span') DESC,($valid_sig_trace) DESC,abs(signals.at_ms-${inc.opened_ms}) ASC,signals.at_ms DESC,signals.id DESC"
+        if r.metric == "p95_ms" {
+            let floor = r.warning_threshold ?? r.threshold
+            let lat_cond = if r.compare_to.is_empty() && r.direction == "above" && floor >= 0.0 {
+                sql"signals.value>=$floor"
+            } else { sql"signals.value>=0" }
+            where_extra = sql"signals.kind='span' AND $scope_cond AND $lat_cond"
+            order_sql = sql"signals.value DESC,($valid_sig_trace) DESC,abs(signals.at_ms-${inc.opened_ms}) ASC,signals.at_ms DESC,signals.id DESC"
+            reason = "rule_latency_sample"
+        } else if r.metric == "requests" {
+            where_extra = sql"signals.kind='span' AND $scope_cond"
+            order_sql = sql"(signals.level IN ('error','fatal')) DESC,($valid_sig_trace) DESC,abs(signals.at_ms-${inc.opened_ms}) ASC,signals.at_ms DESC,signals.id DESC"
+            reason = "rule_request_sample"
+        } else if r.metric == "error_pct" {
+            where_extra = sql"signals.kind='span' AND $scope_cond AND signals.level IN ('error','fatal')"
+            order_sql = sql"($valid_sig_trace) DESC,abs(signals.at_ms-${inc.opened_ms}) ASC,signals.at_ms DESC,signals.id DESC"
+            reason = "rule_error_sample"
+        } else if r.metric == "uptime_pct" {
+            where_extra = sql"signals.kind='check' AND signals.level IN ('error','fatal')"
+            order_sql = sql"($valid_sig_trace) DESC,abs(signals.at_ms-${inc.opened_ms}) ASC,signals.at_ms DESC,signals.id DESC"
+            reason = "rule_check_failure"
+        } else if r.metric == "logs" {
+            where_extra = sql"signals.kind='log'"
+            order_sql = sql"(signals.level IN ('error','fatal')) DESC,($valid_sig_trace) DESC,abs(signals.at_ms-${inc.opened_ms}) ASC,signals.at_ms DESC,signals.id DESC"
+            reason = "rule_log_sample"
+        } else if r.metric == "heartbeats" {
+            where_extra = sql"signals.kind='heartbeat'"
+            order_sql = sql"(signals.level IN ('error','fatal')) DESC,($valid_sig_trace) DESC,abs(signals.at_ms-${inc.opened_ms}) ASC,signals.at_ms DESC,signals.id DESC"
+            reason = "rule_heartbeat_sample"
+        } else if r.metric == "events" || r.metric == "clicks" || r.metric == "pageviews" {
+            let k = match r.metric { "events" => "event", "clicks" => "click", _ => "pageview" }
+            where_extra = sql"signals.kind=$k"
+            order_sql = sql"(signals.level IN ('error','fatal')) DESC,($valid_sig_trace) DESC,abs(signals.at_ms-${inc.opened_ms}) ASC,signals.at_ms DESC,signals.id DESC"
+            reason = "rule_scope_sample"
+        } else if r.metric.starts_with("metric_") {
+            where_extra = if r.unit.is_empty() {
+                sql"signals.kind='metric' AND ${recorded_metric()}"
+            } else {
+                sql"signals.kind='metric' AND ${recorded_metric()} AND signals.unit=${r.unit}"
+            }
+            order_sql = sql"(signals.level IN ('error','fatal')) DESC,($valid_sig_trace) DESC,abs(signals.at_ms-${inc.opened_ms}) ASC,signals.at_ms DESC,signals.id DESC"
+            reason = "rule_metric_sample"
+        } else if r.metric == "signals" {
+            where_extra = sql"signals.kind NOT IN ('post','reply','conversation')"
+            order_sql = sql"(signals.level IN ('error','fatal')) DESC,(signals.kind='span') DESC,($valid_sig_trace) DESC,abs(signals.at_ms-${inc.opened_ms}) ASC,signals.at_ms DESC,signals.id DESC"
+            reason = "rule_scope_sample"
+        }
+        let rows = tx.query_as<IncidentExampleRow>(sql"""
+            $with_cte
+            SELECT signals.id,signals.at_ms,signals.kind,signals.source,signals.name,signals.level,
+                signals.value,$status_expr AS http_status,signals.trace_id,signals.span_id
+            $from_sql
+            WHERE $cond AND $where_extra AND sup.sig_id IS NULL
+            ORDER BY $order_sql
+            LIMIT ${limit + 1}
+            """)?
+        return incident_finish_examples(project, rows, resolved, inc_w, limit, reason)
+    }
+
+    // Fallback for deleted/unknown origin: scope strictly by raw incident_scopes.source when present.
+    let raw_src = resolved.raw_source.clone()
+    let src_cond = if raw_src.is_empty() { sql"1=1" } else { sql"signals.source=$raw_src" }
+    let rows = tx.query_as<IncidentExampleRow>(sql"""
+        WITH suppressed AS ($suppressed)
+        SELECT signals.id,signals.at_ms,signals.kind,signals.source,signals.name,signals.level,
+            signals.value,$status_expr AS http_status,signals.trace_id,signals.span_id
+        FROM signals LEFT JOIN suppressed sup ON sup.sig_id=signals.id
+        WHERE signals.project=$project AND signals.at_ms>=${inc_w.start} AND signals.at_ms<${inc_w.end}
+          AND $src_cond AND signals.level IN ('error','fatal')
+          AND signals.kind NOT IN ('post','reply','conversation') AND sup.sig_id IS NULL
+        ORDER BY (signals.kind='span') DESC,($valid_sig_trace) DESC,abs(signals.at_ms-${inc.opened_ms}) ASC,signals.at_ms DESC,signals.id DESC
+        LIMIT ${limit + 1}
+        """)?
+    incident_finish_examples(project, rows, resolved, inc_w, limit, "incident_window_failure")
+}
+
+priv fn incident_error_groups(
+    tx: sql.Tx,
+    project: str,
+    resolved: ResolvedOrigin,
+    wins: IncidentWindows,
+    t: i64,
+    limit: i64,
+) -> (Vec<IncidentErrorGroup>, i64, bool) needs { sql.Db } fails { sql.Error } {
+    if !wins.inc_available { return ([], 0, false) }
+    let inc_w = Window { start: wins.incident.start_ms, end: wins.incident.end_ms }
+    let scan_start = if wins.base_available { wins.baseline.start_ms } else { inc_w.start }
+    let raw_scope = resolved.raw_source.clone()
+
+    let omitted = tx.scalar<i64>(sql"""
+        WITH mapped AS (
+            SELECT i.source,coalesce(m.primary_key,i.issue_key) AS issue_key
+            FROM signal_issues i
+            LEFT JOIN issue_combine_members m
+              ON m.project=i.project AND m.source=i.source AND m.member_key=i.issue_key AND m.undone_ms=0
+            WHERE i.project=$project AND i.at_ms>=${inc_w.start} AND i.at_ms<${inc_w.end}
+            GROUP BY i.source,coalesce(m.primary_key,i.issue_key)
+        )
+        SELECT count(*) FROM mapped g
+        JOIN (${issue_decisions_at(t)}) x
+          ON x.project=$project AND x.source=g.source AND x.issue_key=g.issue_key
+        WHERE x.state IN ('ignored','snoozed')
+        """)?
+    let rows = tx.query_as<IncidentErrorRow>(sql"""
+        WITH mapped AS (
+            SELECT i.id,i.source,coalesce(m.primary_key,i.issue_key) AS issue_key,i.at_ms,i.kind,
+                CASE WHEN ${incident_valid_trace_sql("i")} THEN lower(i.trace_id) ELSE '' END AS valid_trace_id,
+                CASE WHEN m.primary_key IS NULL THEN i.id ELSE 0 END AS primary_id
+            FROM signal_issues i
+            LEFT JOIN issue_combine_members m
+              ON m.project=i.project AND m.source=i.source AND m.member_key=i.issue_key AND m.undone_ms=0
+            WHERE i.project=$project AND i.at_ms>=$scan_start AND i.at_ms<${inc_w.end}
+        ), ranked AS (
+            SELECT *,
+                row_number() OVER (
+                    PARTITION BY source,issue_key
+                    ORDER BY (CASE WHEN at_ms>=${inc_w.start} AND valid_trace_id<>'' THEN 0 ELSE 1 END),
+                        at_ms DESC,id DESC
+                ) AS trace_rn
+            FROM mapped
+        ), groups AS (
+            SELECT max(id) FILTER (WHERE at_ms>=${inc_w.start}) AS id,
+                CASE WHEN max(primary_id) FILTER (WHERE at_ms>=${inc_w.start})>0
+                     THEN max(primary_id) FILTER (WHERE at_ms>=${inc_w.start})
+                     ELSE max(id) FILTER (WHERE at_ms>=${inc_w.start}) END AS label_id,
+                source,issue_key,
+                count(*) FILTER (WHERE at_ms>=${inc_w.start}) AS count,
+                count(*) FILTER (WHERE at_ms<${inc_w.start}) AS baseline_count,
+                min(at_ms) FILTER (WHERE at_ms>=${inc_w.start}) AS first_ms,
+                max(at_ms) FILTER (WHERE at_ms>=${inc_w.start}) AS last_ms,
+                count(DISTINCT nullif(valid_trace_id,'')) FILTER (WHERE at_ms>=${inc_w.start}) AS traces,
+                coalesce(max(CASE WHEN trace_rn=1 AND at_ms>=${inc_w.start} THEN valid_trace_id ELSE '' END),'') AS sample_trace_id,
+                count(DISTINCT kind) FILTER (WHERE at_ms>=${inc_w.start}) AS kind_count,
+                min(kind) FILTER (WHERE at_ms>=${inc_w.start}) AS first_kind
+            FROM ranked
+            GROUP BY source,issue_key
+            HAVING count(*) FILTER (WHERE at_ms>=${inc_w.start}) > 0
+        ), classified AS (
+            SELECT g.id,g.issue_key,g.source,
+                CASE WHEN g.kind_count>1 THEN 'mixed' ELSE g.first_kind END AS kind,
+                lbl.summary AS name,
+                CASE WHEN x.state='resolved' AND x.mode='' AND g.last_ms>x.changed_ms AND g.id>x.through_id AND (
+                         EXISTS (
+                             SELECT 1 FROM signal_issues e
+                             WHERE e.project=$project AND e.issue_key=g.issue_key AND e.source=g.source
+                               AND e.id>x.through_id AND e.at_ms>x.changed_ms AND e.at_ms<=${t}
+                         ) OR EXISTS (
+                             SELECT 1 FROM issue_combine_members em
+                             CROSS JOIN signal_issues e
+                               ON e.project=em.project AND e.issue_key=em.member_key AND e.source=em.source
+                             WHERE em.project=$project AND em.source=g.source AND em.primary_key=g.issue_key AND em.undone_ms=0
+                               AND e.id>x.through_id AND e.at_ms>x.changed_ms AND e.at_ms<=${t}
+                         )
+                     ) THEN 'regressed'
+                     ELSE coalesce(x.state,'open') END AS state,
+                g.count,g.baseline_count,g.first_ms,g.last_ms,g.traces,g.sample_trace_id,
+                CASE WHEN $raw_scope='' OR g.source=$raw_scope THEN 1 ELSE 0 END AS in_incident_scope
+            FROM groups g
+            JOIN signal_issues lbl ON lbl.id=g.label_id
+            LEFT JOIN (${issue_decisions_at(t)}) x
+              ON x.project=$project AND x.source=g.source AND x.issue_key=g.issue_key
+        )
+        SELECT id,issue_key,source,kind,name,state,count,baseline_count,first_ms,last_ms,traces,sample_trace_id,in_incident_scope
+        FROM classified
+        WHERE state NOT IN ('ignored','snoozed')
+        ORDER BY in_incident_scope DESC,state='regressed' DESC,count DESC,last_ms DESC,id DESC
+        LIMIT ${limit + 1}
+        """)?
+    let cut = rows.len() > limit.to_u64()
+    let cap = std.num.min<u64>(rows.len(), limit.to_u64())
+    let out: Vec<IncidentErrorGroup> = []
+    for i in 0..cap {
+        let r = rows[i]
+        let b = dashboard_link("issues", project)
+        link_window(mut b, inc_w)
+        link_hex(mut b, "issue_key", r.issue_key, 64)
+        out.push(IncidentErrorGroup {
+            id: r.id,
+            issue_key: r.issue_key.clone(),
+            fingerprint: short(r.issue_key, 12),
+            source: incident_scrub_origin(resolved, r.source, 256),
+            kind: r.kind.clone(),
+            name: incident_scrub_origin(resolved, r.name, 240),
+            state: r.state.clone(),
+            count: r.count,
+            baseline_count: r.baseline_count,
+            first_ms: r.first_ms,
+            last_ms: r.last_ms,
+            traces: r.traces,
+            sample_trace_id: incident_valid_trace_id(r.sample_trace_id),
+            in_incident_scope: r.in_incident_scope != 0,
+            dashboard_path: link_finish(b).dashboard_path,
+        })
+    }
+    (out, omitted, cut)
+}
+
+priv fn incident_deploys(
+    tx: sql.Tx,
+    project: str,
+    resolved: ResolvedOrigin,
+    inc: Incident,
+    wins: IncidentWindows,
+    minutes: i64,
+    limit: i64,
+) -> (Vec<IncidentDeployEvidence>, bool) needs { sql.Db } fails { sql.Error } {
+    if !wins.inc_available { return ([], false) }
+    let inc_w = Window { start: wins.incident.start_ms, end: wins.incident.end_ms }
+    let raw_scope = resolved.raw_source.clone()
+    let rows = tx.query_as<IncidentDeployRow>(sql"""
+        SELECT id,at_ms,source AS service,${release_version()} AS version,
+            ${release_environment()} AS environment,
+            coalesce(CAST(json_extract(attrs,'$$."vcs.ref.head.revision"') AS TEXT),'') AS commit,
+            campaign
+        FROM signals
+        WHERE project=$project AND kind='deploy' AND at_ms>=${inc_w.start} AND at_ms<${inc_w.end}
+        ORDER BY ($raw_scope<>'' AND source=$raw_scope) DESC,abs(at_ms-${inc.opened_ms}) ASC,id DESC
+        LIMIT ${limit + 1}
+        """)?
+    let cut = rows.len() > limit.to_u64()
+    let cap = std.num.min<u64>(rows.len(), limit.to_u64())
+    let out: Vec<IncidentDeployEvidence> = []
+    for i in 0..cap {
+        let r = rows[i]
+        let svc = incident_scrub_origin(resolved, r.service, 256)
+        let cmp = dashboard_link("compare", project)
+        link_int(mut cmp, "deploy_id", r.id)
+        link_int(mut cmp, "minutes", minutes)
+        out.push(IncidentDeployEvidence {
+            id: r.id,
+            at_ms: r.at_ms,
+            at_utc: exact_utc_time(r.at_ms),
+            offset_from_open_ms: r.at_ms - inc.opened_ms,
+            timing: incident_timing_label(r.at_ms, inc.opened_ms),
+            service: svc,
+            version: sanitize_issue_text(r.version, 256),
+            environment: sanitize_issue_text(r.environment, 128),
+            commit: sanitize_issue_text(r.commit, 128),
+            campaign: sanitize_issue_text(r.campaign, 128),
+            in_incident_scope: raw_scope.is_empty() || r.service == raw_scope,
+            evidence_note: "Timing overlap only; not proof of cause.",
+            dashboard_path: link_finish(cmp).dashboard_path,
+        })
+    }
+    (out, cut)
+}
+
+// Return only delivered launches and standalone delivered announcements (never drafts,
+// queued items, inbox replies, post bodies, media payloads or account credentials).
+priv fn incident_launches(
+    tx: sql.Tx,
+    project: str,
+    inc: Incident,
+    wins: IncidentWindows,
+    minutes: i64,
+    limit: i64,
+) -> (Vec<IncidentLaunchEvidence>, bool) needs { sql.Db } fails { sql.Error } {
+    if !wins.inc_available { return ([], false) }
+    let inc_w = Window { start: wins.incident.start_ms, end: wins.incident.end_ms }
+    let rows = tx.query_as<IncidentLaunchRow>(sql"""
+        WITH grouped_launches AS (
+            SELECT 'launch' AS kind,l.id AS launch_id,min(p.id) AS post_id,l.campaign,
+                min(p.sent_ms) AS first_sent_ms,max(p.sent_ms) AS last_sent_ms,
+                count(*) AS delivered_posts,
+                coalesce(group_concat(DISTINCT p.target),'') AS targets_csv
+            FROM launches l
+            JOIN launch_items li ON li.launch_id=l.id
+            JOIN posts p ON p.id=li.post_id
+            WHERE l.project=$project AND p.project=$project
+              AND p.sent_ms>=${inc_w.start} AND p.sent_ms<${inc_w.end}
+              AND p.state IN ('sent','simulated','unpublished')
+            GROUP BY l.id
+        ), standalone_posts AS (
+            SELECT 'post' AS kind,0 AS launch_id,p.id AS post_id,p.campaign,
+                p.sent_ms AS first_sent_ms,p.sent_ms AS last_sent_ms,
+                1 AS delivered_posts,p.target AS targets_csv
+            FROM posts p
+            LEFT JOIN launch_items li ON li.post_id=p.id
+            WHERE p.project=$project AND li.post_id IS NULL
+              AND p.sent_ms>=${inc_w.start} AND p.sent_ms<${inc_w.end}
+              AND p.state IN ('sent','simulated','unpublished')
+              AND (p.media='' OR (json_valid(p.media)
+                AND coalesce(cast(json_extract(p.media,'$$.inbox_id') AS INTEGER),0)=0
+                AND coalesce(cast(json_extract(p.media,'$$.reply_to') AS TEXT),'')=''))
+        ), combined AS (
+            SELECT * FROM grouped_launches
+            UNION ALL
+            SELECT * FROM standalone_posts
+        )
+        SELECT kind,launch_id,post_id,campaign,first_sent_ms,last_sent_ms,delivered_posts,targets_csv
+        FROM combined
+        ORDER BY abs(first_sent_ms-${inc.opened_ms}) ASC,first_sent_ms DESC,launch_id DESC,post_id DESC
+        LIMIT ${limit + 1}
+        """)?
+    let cut = rows.len() > limit.to_u64()
+    let cap = std.num.min<u64>(rows.len(), limit.to_u64())
+    let out: Vec<IncidentLaunchEvidence> = []
+    for i in 0..cap {
+        let r = rows[i]
+        let targets: Vec<str> = []
+        if !r.targets_csv.is_empty() {
+            for item in r.targets_csv.split(",") {
+                let clean = sanitize_issue_text(item.trim(), 64)
+                if !clean.is_empty() && !targets.contains(clean) && targets.len() < 12 {
+                    targets.push(clean)
+                }
+            }
+        }
+        let cmp = dashboard_link("compare", project)
+        if r.kind == "launch" && r.launch_id > 0 { link_int(mut cmp, "launch_id", r.launch_id) }
+        else if r.post_id > 0 { link_int(mut cmp, "post_id", r.post_id) }
+        link_int(mut cmp, "minutes", minutes)
+        out.push(IncidentLaunchEvidence {
+            kind: r.kind.clone(),
+            launch_id: r.launch_id,
+            post_id: r.post_id,
+            campaign: sanitize_issue_text(r.campaign, 128),
+            first_sent_ms: r.first_sent_ms,
+            last_sent_ms: r.last_sent_ms,
+            first_sent_utc: exact_utc_time(r.first_sent_ms),
+            offset_from_open_ms: r.first_sent_ms - inc.opened_ms,
+            timing: incident_timing_label(r.first_sent_ms, inc.opened_ms),
+            delivered_posts: r.delivered_posts,
+            targets,
+            evidence_note: "Timing overlap only; not proof of cause.",
+            dashboard_path: link_finish(cmp).dashboard_path,
+        })
+    }
+    (out, cut)
+}
