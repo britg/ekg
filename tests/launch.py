@@ -253,6 +253,10 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         assert outcome["affected_sessions"] == 1 and outcome["affected_without_goal"] == 1
         assert outcome["error_trace"]["trace_id"] == fail_trace and outcome["error_trace"]["span_id"] == backend_span
         assert outcome["error_trace"]["source"] == "checkout-api"
+        ranked = mcp_tool("ekg_post_outcomes", {"project": "shop", "rank_by": "affected_sessions"})
+        linked, untagged = ranked["items"]
+        assert linked["post_id"] == delivered["post_id"] and linked["goal_sessions"] == linked["affected_sessions"] == 1
+        assert linked["error_trace"]["trace_id"] == fail_trace and untagged["sessions"] is None
         assert all(token not in json.dumps(outcome) for token in (ctrl_trace, "billing-control", "other-campaign"))
 
         followup = next(step for step in outcomes["next"] if step["tool"] == "ekg_inspect_span")
