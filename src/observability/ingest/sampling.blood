@@ -36,7 +36,8 @@ priv enum SampleParse {
 priv fn tracestate_key(k: str) -> bool {
     k == "tracestate" || k == "trace_state" || k == "trace-state" ||
         k.ends_with(".tracestate") || k.ends_with("_tracestate") || k.ends_with("-tracestate") ||
-        k.ends_with(".trace_state") || k.ends_with("_trace_state") || k.ends_with("-trace-state")
+        k.ends_with(".trace_state") || k.ends_with("_trace_state") || k.ends_with("-trace_state") ||
+        k.ends_with(".trace-state") || k.ends_with("_trace-state") || k.ends_with("-trace-state")
 }
 
 priv fn strip_link_tracestate(links: std.json.Value) -> std.json.Value {
@@ -83,6 +84,34 @@ priv fn sampling_is_lower_hex(s: str) -> bool {
 
 priv fn sampling_hex_nibble(b: u8) -> u64 {
     if b >= '0' && b <= '9' { (b - '0').to_u64() } else { (b - 'a').to_u64() + 10u64 }
+}
+
+// Both operands use 56 bits. Thresholds may omit trailing zero nibbles.
+priv fn sampling_value56(s: str) -> u64 {
+    let value:u64 = 0
+    for i in 0..14u64 {
+        let digit = if i < s.len() { sampling_hex_nibble(s.byte(i)) } else { 0u64 }
+        value = value * 16u64 + digit
+    }
+    value
+}
+
+priv fn sampling_member_part(s:str, limit:u64, tenant:bool=false) -> bool {
+    if s.is_empty() || s.len() > limit { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' { continue }
+        if (i > 0 || tenant) && b >= '0' && b <= '9' { continue }
+        if i > 0 && (b == '_' || b == '-' || b == '*' || b == '/') { continue }
+        return false
+    }
+    true
+}
+
+priv fn sampling_member_key(k:str) -> bool {
+    let fields = k.split("@")
+    if fields.len() == 1 { return sampling_member_part(k,256) }
+    fields.len() == 2 && sampling_member_part(fields[0],241,true) && sampling_member_part(fields[1],14)
 }
 
 priv fn sampling_trim_ows(s: str) -> str {
@@ -231,6 +260,7 @@ priv fn parse_ot_value(ot_val: str) -> SampleParse {
     let seen = std.Set.new<str>()
     let has_th = false
     let th_raw = ""
+    let randomness:Option<u64> = .None
     for seg in ot_val.split(";") {
         if seg.is_empty() { return .Invalid("malformed_ot_entry") }
         let colon: Option<u64> = try seg.find(":")
@@ -242,6 +272,7 @@ priv fn parse_ot_value(ot_val: str) -> SampleParse {
         seen.insert(k.clone())
         if k == "rv" {
             if v.len() != 14 || !sampling_is_lower_hex(v) { return .Invalid("malformed_ot_entry") }
+            randomness = .Some(sampling_value56(v))
         } else if k == "th" {
             has_th = true
             th_raw = v
@@ -251,12 +282,8 @@ priv fn parse_ot_value(ot_val: str) -> SampleParse {
     if th_raw.is_empty() || th_raw.len() > 14 || !sampling_is_lower_hex(th_raw) {
         return .Invalid("invalid_ot_th")
     }
-    let t_val: u64 = 0
-    for i in 0..14u64 {
-        let nib: u64 = if i < th_raw.len() { sampling_hex_nibble(th_raw.byte(i)) } else { 0u64 }
-        t_val = t_val * 16u64 + nib
-    }
-    if t_val >= OTEL_MAX_THRESHOLD { return .Invalid("invalid_ot_th") }
+    let t_val = sampling_value56(th_raw)
+    if randomness is .Some(r) && r < t_val { return .Invalid("inconsistent_ot_threshold") }
     if t_val == 0 {
         return .Valid { rate: 1.0, probability: 1.0, unsampled: true }
     }
@@ -278,9 +305,10 @@ priv fn parse_tracestate_header(raw: str) -> SampleParse {
     if raw.len() > MAX_TRACESTATE_BYTES { return .Unsupported("tracestate_limit_exceeded") }
     for i in 0..raw.len() {
         let b = raw.byte(i)
-        if (b < 0x20 && b != 0x09) || b == 0x7f { return .Invalid("malformed_tracestate") }
+        if (b < 0x20 && b != 0x09) || b >= 0x7f { return .Invalid("malformed_tracestate") }
     }
     let members: u64 = 0
+    let seen_keys = std.Set.new<str>()
     let ot_count: u64 = 0
     let ot_val = ""
     let saw_tenant_ot = false
@@ -293,15 +321,19 @@ priv fn parse_tracestate_header(raw: str) -> SampleParse {
         let .Some(pos) = eq else { return .Invalid("malformed_tracestate") }
         let mkey = member[0..pos].clone()
         let mval = member[pos + 1..member.len()].clone()
-        if mkey.is_empty() { return .Invalid("malformed_tracestate") }
+        if !sampling_member_key(mkey) || mval.is_empty() || mval.contains("=") || mval.contains("\t") {
+            return .Invalid("malformed_tracestate")
+        }
+        if mkey != "ot" && (mval.len() > 256 || seen_keys.contains(mkey)) {
+            return .Invalid("malformed_tracestate")
+        }
+        seen_keys.insert(mkey.clone())
         if mkey == "ot" {
             ot_count += 1
             if ot_count > 1 { return .Invalid("duplicate_ot_entry") }
             ot_val = mval
         } else {
-            let low_key = lower(mkey)
-            if low_key == "ot" { return .Invalid("malformed_ot_entry") }
-            if low_key.ends_with("@ot") && mkey.len() > 3 { saw_tenant_ot = true }
+            if mkey.ends_with("@ot") { saw_tenant_ot = true }
         }
     }
     if ot_count == 0 {
@@ -398,7 +430,7 @@ priv fn derive_span_sampling(span: std.json.Value) -> SpanSampling {
                 out
             }
             .Invalid(reason) => {
-                let origin = if reason == "invalid_ot_th" { "ot_th" } else { "tracestate" }
+                let origin = if reason == "invalid_ot_th" || reason == "inconsistent_ot_threshold" { "ot_th" } else { "tracestate" }
                 let out = SpanSampling { status: "invalid", origin, reason }
                 out.note = sampling_note(out)
                 out
@@ -550,6 +582,7 @@ priv fn sampling_note(s: SpanSampling) -> str {
                 "malformed_ot_entry" => "malformed OpenTelemetry ot sub-key syntax"
                 "duplicate_ot_subkey" => "duplicate sub-keys inside ot tracestate"
                 "invalid_ot_th" => "ot=th must be 1 to 14 lowercase hexadecimal digits"
+                "inconsistent_ot_threshold" => "explicit randomness falls below the sampling threshold"
                 _ => "invalid sampling metadata"
             }
             "Sampling evidence rejected as invalid ($src: $detail). No weight assigned."
