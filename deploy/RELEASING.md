@@ -40,7 +40,7 @@ file ./ekg
 otool -l ./ekg | grep -A 3 LC_BUILD_VERSION
 codesign --verify --strict ./ekg
 export COPYFILE_DISABLE=1
-tar czf ekg-macos-arm64.tar.gz ekg LICENSE licenses README.md skills/ekg
+tar czf ekg-macos-arm64.tar.gz ekg LICENSE licenses README.md docs deploy skills/ekg
 EKG_TEST_ARCHIVE=ekg-macos-arm64.tar.gz sh tests/installer.sh
 ```
 
