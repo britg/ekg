@@ -85,25 +85,37 @@ priv fn cancel_pending_launch_notices(tx:sql.Tx,project:str,post_id:i64) needs {
         """)?
 }
 
-priv fn maybe_notify_launch(tx:sql.Tx,project:str,post_id:i64,t:i64) needs {sql.Db} fails {sql.Error} {
-    let launch_id=post_launch_id(tx,post_id)?
-    if launch_id<=0 { return }
-    let launch=tx.query_opt<Launch>(sql"SELECT * FROM launches WHERE id=$launch_id AND project=$project")? ?? return
-    let posts=tx.query_as<Post>(sql"""
-        SELECT p.* FROM launch_items li JOIN posts p ON p.id=li.post_id
-        WHERE li.launch_id=$launch_id AND p.project=$project ORDER BY li.post_id
-        """)?
-    if posts.is_empty() { return }
-    let targets:Vec<str> = []
+@derive(sql.Row)
+priv struct LaunchDeliveryState {
+    target:str,state:str,next_ms:i64,remote_id:str,url:str,note:str,
+}
+
+@derive(std.Json)
+priv struct LaunchReceipt {
+    project:str,launch_id:i64,total:i64,outcome:str,
+    delivered:i64,accepted:i64,failed:i64,uncertain:i64,cancelled:i64,
+}
+
+priv fn launch_delivery_sql(project:str,launch_id:i64) -> sql.Query {
+    sql"""
+        SELECT p.target,p.state,p.next_ms,p.remote_id,p.url,p.note
+        FROM launch_items li JOIN posts p ON p.id=li.post_id JOIN launches l ON l.id=li.launch_id
+        WHERE l.id=$launch_id AND l.project=$project AND p.project=$project ORDER BY li.post_id
+        """
+}
+
+// Both notifications and reader follow-ups use the current terminal states.
+// A retry reopens the launch until every destination settles again.
+priv fn completed_launch(project:str,launch_id:i64,posts:Vec<LaunchDeliveryState>) -> Option<LaunchReceipt> {
+    if posts.is_empty() { return .None }
     let delivered:i64=0
     let accepted_n:i64=0
     let failed_n:i64=0
     let uncertain_n:i64=0
     let cancelled_n:i64=0
     for sp in posts {
-        if names("draft queued sending processing retry waiting_parent simulated").contains(sp.state) { return }
-        if sp.state=="awaiting_creator" && sp.next_ms>0 { return }
-        targets.push(sp.target.clone())
+        if names("draft queued sending processing retry waiting_parent simulated").contains(sp.state) { return .None }
+        if sp.state=="awaiting_creator" && sp.next_ms>0 { return .None }
         if sp.state=="sent" || sp.state=="unpublished" {
             if delivery_sent_outcome(sp.remote_id,sp.url,sp.note)=="accepted" { accepted_n+=1 }
             else { delivered+=1 }
@@ -116,18 +128,40 @@ priv fn maybe_notify_launch(tx:sql.Tx,project:str,post_id:i64,t:i64) needs {sql.
         } else if sp.state=="cancelled" {
             cancelled_n+=1
         } else {
-            return
+            return .None
         }
     }
     let total=posts.len().to_i64()
     let succeeded=delivered+accepted_n
-    if succeeded==0 && failed_n==0 && uncertain_n==0 { return }
-    let (outcome,transition)=if delivered==total { ("delivered","launch_delivered") }
-        else if succeeded==total { ("accepted","launch_accepted") }
-        else if succeeded>0 { ("partial","launch_partial") }
-        else if uncertain_n>0 { ("uncertain","launch_uncertain") }
-        else { ("failed","launch_failed") }
-    let key="launch-$launch_id-$outcome-d$delivered-a$accepted_n-f$failed_n-u$uncertain_n-c$cancelled_n"
+    if succeeded==0 && failed_n==0 && uncertain_n==0 { return .None }
+    let outcome=if delivered==total { "delivered" }
+        else if succeeded==total { "accepted" }
+        else if succeeded>0 { "partial" }
+        else if uncertain_n>0 { "uncertain" }
+        else { "failed" }
+    .Some(LaunchReceipt {
+        project:project.clone(),launch_id,total,outcome,delivered,accepted:accepted_n,failed:failed_n,
+        uncertain:uncertain_n,cancelled:cancelled_n,
+    })
+}
+
+priv fn launch_receipt(project:str,id:i64) -> LaunchReceipt needs {sql.Db} fails {sql.Error,Invalid} {
+    if id<=0 {fail Invalid {reason:"Choose a positive launch ID."}}
+    let posts=launch_delivery_sql(project,id).query_as<LaunchDeliveryState>()?
+    completed_launch(project,id,posts) ?? fail Invalid {reason:"No completed launch receipt for this ID in this project."}
+}
+
+priv fn maybe_notify_launch(tx:sql.Tx,project:str,post_id:i64,t:i64) needs {sql.Db} fails {sql.Error} {
+    let launch_id=post_launch_id(tx,post_id)?
+    if launch_id<=0 { return }
+    let launch=tx.query_opt<Launch>(sql"SELECT * FROM launches WHERE id=$launch_id AND project=$project")? ?? return
+    let posts=tx.query_as<LaunchDeliveryState>(launch_delivery_sql(project,launch_id))?
+    let receipt=completed_launch(project,launch_id,posts) ?? return
+    let targets:Vec<str> = []
+    for post in posts { targets.push(post.target.clone()) }
+    let outcome=receipt.outcome.clone()
+    let transition="launch_$outcome"
+    let key="launch-$launch_id-$outcome-d${receipt.delivered}-a${receipt.accepted}-f${receipt.failed}-u${receipt.uncertain}-c${receipt.cancelled}"
     let _=tx.exec(sql"""
         UPDATE social_notices SET state='cancelled',note='Superseded by updated launch outcome'
         WHERE project=$project AND topic='launches' AND launch_id=$launch_id AND state='pending' AND event_key<>$key
@@ -141,11 +175,12 @@ priv fn maybe_notify_launch(tx:sql.Tx,project:str,post_id:i64,t:i64) needs {sql.
         """)?
     let destination_ref=std.text.join(targets,", ")
     let detail=std.json.encode(LaunchNoticeDetail {
-        targets,delivered,accepted:accepted_n,failed:failed_n,uncertain:uncertain_n,cancelled:cancelled_n,
+        targets,delivered:receipt.delivered,accepted:receipt.accepted,failed:receipt.failed,
+        uncertain:receipt.uncertain,cancelled:receipt.cancelled,
     })
     queue_social(tx,SocialNotice {
         project:project.clone(),topic:"launches",subject:launch.campaign.clone(),
-        transition:transition.clone(),key,launch_id,total,
+        transition:transition.clone(),key,launch_id,total:receipt.total,
         receipt_state:outcome.clone(),outcome:outcome.clone(),destination_ref,detail,
     },t)?
 }
@@ -220,8 +255,8 @@ priv fn grant_warnings(cfg:Settings,t:i64) needs {sql.Db,std.sys.Fs} fails {sql.
 
 priv fn social_action(d:AlertDelivery) -> str {
     if d.topic=="auth" {return "ekg_accounts_list"}
-    if d.topic=="inbox" {return "ekg_inbox_context"}
-    if d.topic=="launches" {return "ekg_launch_get"}
+    if d.topic=="inbox" {return "ekg_inbox_feeds"}
+    if d.topic=="launches" {return "ekg_launch_receipt"}
     if d.topic=="deliveries" {
         if d.thread_id>0 {return "ekg_thread_get"}
         return "ekg_post_receipts"
@@ -283,7 +318,7 @@ priv fn social_message(row:SocialNoticeRow) -> str {
         "grant_rejected" => "Credential rejected. Reconnect this account on the collector."
         "grant_expiring" => "Authorization expires ${stamp(d.deadline_ms)}. Renew the grant."
         "grant_expired" => "Authorization expired. Reconnect this account on the collector."
-        _ => "${counted(d.total,"new inbox item")} · review #${d.inbox_id}."
+        _ => "${counted(d.total,"new public inbox item")} · check feed health with ekg_inbox_feeds (owner context: #${d.inbox_id})."
     }
     let thread=if d.thread_id>0 {" · thread #${d.thread_id}"} else {""}
     "ekg · ${d.project} · ${d.subject}$thread\n$body\n${social_action(d)}"
@@ -316,6 +351,16 @@ priv fn social_payload(cfg:Settings,row:SocialNoticeRow) -> str {
          "total":${row.total},"delivered":${info.delivered},"accepted":${info.accepted},
          "failed":${info.failed},"uncertain":${info.uncertain},"cancelled":${info.cancelled},
          "created_ms":${row.created_ms},"tool":${j(tool)},"arguments":{"project":${j(row.project)},"id":${row.launch_id}},"url":${j(link)}}
+        """
+    }
+    if row.topic=="inbox" {
+        return """
+        {"event":${j(d.transition)},"topic":"inbox","project":${j(d.project)},"subject":${j(d.subject)},
+         "post_id":${d.post_id},"thread_id":${d.thread_id},"inbox_id":${d.inbox_id},"total":${d.total},
+         "deadline_ms":${d.deadline_ms},"created_ms":${d.created_ms},"tool":${j(tool)},
+         "arguments":{"project":${j(d.project)},"account":${j(d.subject)}},
+         "owner_tool":"ekg_inbox_context","owner_arguments":{"project":${j(d.project)},"id":${d.inbox_id}},
+         "url":${j(link)}}
         """
     }
     """

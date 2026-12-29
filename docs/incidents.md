@@ -124,7 +124,7 @@ A new route defaults to `incidents` only. Omitting `--topics` on an existing rou
 | `deliveries` | A post starts processing, is accepted or delivered, or has an uncertain outcome. Acceptance can still require moderation or creator action. |
 | `launches` | A launch reaches a final outcome. The summary lists delivered, accepted, failed, uncertain and cancelled counts. Fully cancelled launches stay quiet. |
 | `auth` | A credential is rejected, expires or approaches a known expiry. Renewable grants use the refresh deadline with seven days of warning. LinkedIn access-only grants also warn a week ahead. Other grants use a one-day warning. Choose a different account to receive its notices. |
-| `inbox` | Each sync that discovers new replies or mentions produces one count and a link to the latest item. The initial import skips items older than 24 hours or without a timestamp. Subsequent syncs skip known timestamps older than 24 hours. |
+| `inbox` | Each sync that discovers new public replies or mentions produces one count, a reader-safe `ekg_inbox_feeds` follow-up and an owner link to the latest item. Private direct messages do not trigger public inbox notifications. The initial import skips items older than 24 hours or without a timestamp. Subsequent syncs skip known timestamps older than 24 hours. |
 
 To receive individual receipts and one summary per completed launch, add `deliveries,launches` to your route’s topic list. For example, to keep the four topics above and add these two, use
 
@@ -135,9 +135,11 @@ ekg alerts history --project shop --account ops --topic launches
 
 Reopening a launch cancels a pending summary. When the remaining work finishes, ekg queues a fresh summary. Delivery and launch webhooks include local destination names, `outcome` and `receipt_state`. Use `tool` with `arguments` on the read-only MCP connection to inspect a receipt, thread or launch.
 
-Social webhooks include `topic`, `event`, `project`, `subject` (the source account or launch campaign), `created_ms`, `tool` and `url`. Depending on the topic they include local post, thread or inbox IDs, a count or an expiry time. Configure `EKG_ORIGIN` to include links. Post copy, reply text, author names, provider responses and credentials stay out of these notifications. Incident webhooks keep their existing `event` and `incident` fields.
+A launch webhook points to `ekg_launch_receipt`. Run `ekg launch receipt --project shop --id 12 --read-only` with the launch ID from the message. A receipt reports the current outcome and counts without exposing post copy, destination URLs or approval tokens. If a retry has reopened the launch, wait for the next completion notice. Only an owner can use `ekg_launch_get` to review the copy and schedule.
 
-Inspect `ekg alerts history` for failed or uncertain deliveries. Webhooks receive a stable `Idempotency-Key` on retry. Check the destination before retrying a post when the outcome is uncertain.
+Social webhooks include `topic`, `event`, `project`, `subject` (the source account or launch campaign), `created_ms`, `tool` and `url`. Inbox webhooks point `tool` and `arguments` to the reader-safe `ekg_inbox_feeds` check for that account and include `owner_tool` (`ekg_inbox_context`) with `owner_arguments` for owner-scoped inspection. Depending on the topic they include local post, thread or inbox IDs, a count or an expiry time. Configure `EKG_ORIGIN` to include links. Post copy, reply text, author names, provider responses and credentials stay out of these notifications. Incident webhooks keep their existing `event` and `incident` fields.
+
+Inspect `ekg alerts history` for failed or uncertain deliveries. Webhooks receive a stable `Idempotency-Key` on retry. Check the destination before retrying a post when the outcome is uncertain. Listing or changing alert routes (`ekg alerts list`, `add`, `remove`), filtering alert history by destination (`--account`) and inspecting `digest` delivery history require owner access. Readers can check incident, authorization, inbox and error alert status, timestamps and related local IDs. Destinations, networks and notes stay private. The `observe` profile keeps owner access to digest receipts and omits publishing, delivery and launch notices. Use an owner connection with the full profile for those notices.
 
 ## Investigate an error and notify a route
 
@@ -156,7 +158,11 @@ On upgrade, the first start indexes retained errors. When a group splits, each c
 
 Use `ekg issue detail --project shop --id ID` to inspect recent occurrences, exceptions, sanitized stack details, affected sessions, deployment labels and state transitions. **Issues** links the corresponding trace when one exists. Resolving or ignoring a group stops pending error notifications for it.
 
-Error notifications are opt-in. Create an alert route with `--topics incidents,errors` and inspect `ekg error-policy get --project shop`. Once the destination is approved, set the policy with `ekg error-policy set --project shop --enabled --environments production --services 'api*' --route-ids ID --daily-cap 20 --confirm`. Choose the actual route ID, service pattern and environment. The policy can filter first occurrences and regressions separately. Raw stacks stay out of notification payloads.
+Error notifications are opt-in. Create an alert route with `--topics incidents,errors` and inspect `ekg error-policy get --project shop` (reader access returns filters, daily cap usage and aggregate route counts while omitting private `route_ids`, destinations and networks; owner access includes `route_ids` and `active_routes`). Once the destination is approved, set the policy with `ekg error-policy set --project shop --enabled --environments production --services 'api*' --route-ids ID --daily-cap 20 --confirm`. Choose the actual route ID, service pattern and environment. The policy can filter first occurrences and regressions separately. Raw stacks stay out of notification payloads.
+
+A reader can investigate application errors and open their traces. Failed posts and replies appear only in the owner's error reports. If a group includes private delivery failures or a member with no retained evidence, readers see the remaining application errors separately. A snooze or verification for that mixed group stays private. The reader’s incident report and release check still count the visible application errors.
+
+Use an owner connection to preview triage or edit groups. The `observe` profile can edit application groups only. Use `all` to work on a group that includes a delivery failure.
 
 ## Combine related errors
 
