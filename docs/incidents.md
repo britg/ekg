@@ -109,10 +109,21 @@ A new route defaults to `incidents` only. Omitting `--topics` on an existing rou
 | --- | --- |
 | `incidents` | An eligible monitor, job heartbeat, rule or SLO opens, escalates or recovers |
 | `publishing` | A delivery fails, becomes uncertain or leaves a thread paused after a confirmed send |
+| `deliveries` | A post starts processing, is accepted or delivered, or has an uncertain outcome. Acceptance can still require moderation or creator action. |
+| `launches` | A launch reaches a final outcome. The summary lists delivered, accepted, failed, uncertain and cancelled counts. Fully cancelled launches stay quiet. |
 | `auth` | A credential is rejected, expires or approaches a known expiry. Renewable grants use the refresh deadline with seven days of warning. LinkedIn access-only grants also warn a week ahead. Other grants use a one-day warning. Choose a different account to receive its notices. |
 | `inbox` | Each sync that discovers new replies or mentions produces one count and a link to the latest item. The initial import skips items older than 24 hours or without a timestamp. Subsequent syncs skip known timestamps older than 24 hours. |
 
-Social webhooks include `topic`, `event`, `project`, `subject` (the source account), `created_ms`, `tool` and `url`. Depending on the topic they include local post, thread or inbox IDs, a count or an expiry time. Configure `EKG_ORIGIN` to include links. Post copy, reply text, author names, provider responses and credentials stay out of these notifications. Incident webhooks keep their existing `event` and `incident` fields.
+To receive individual receipts and one summary per completed launch, add `deliveries,launches` to your route’s topic list. For example, to keep the four topics above and add these two, use
+
+```sh
+ekg alerts add --project shop --account ops --topics incidents,publishing,auth,inbox,deliveries,launches --confirm
+ekg alerts history --project shop --account ops --topic launches
+```
+
+Reopening a launch cancels a pending summary. When the remaining work finishes, ekg queues a fresh summary. Delivery and launch webhooks include local destination names, `outcome` and `receipt_state`. Use `tool` with `arguments` on the read-only MCP connection to inspect a receipt, thread or launch.
+
+Social webhooks include `topic`, `event`, `project`, `subject` (the source account or launch campaign), `created_ms`, `tool` and `url`. Depending on the topic they include local post, thread or inbox IDs, a count or an expiry time. Configure `EKG_ORIGIN` to include links. Post copy, reply text, author names, provider responses and credentials stay out of these notifications. Incident webhooks keep their existing `event` and `incident` fields.
 
 Inspect `ekg alerts history` for failed or uncertain deliveries. Webhooks receive a stable `Idempotency-Key` on retry. Check the destination before retrying a post when the outcome is uncertain.
 
