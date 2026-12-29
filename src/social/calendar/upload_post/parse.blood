@@ -1,5 +1,42 @@
 namespace ekg
 
+priv fn up_slots_no_control_chars(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn up_slots_reject_duplicate_keys(v: std.json.Value, path: str, depth: u64) fails { Invalid } {
+    if depth > 16 {
+        fail Invalid { reason: "Upload-Post queue settings export is nested too deeply." }
+    }
+    match v {
+        .Object { keys, values } => {
+            let seen: Vec<str> = []
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let safe_k = short(k, 64)
+                let child_path = if path.is_empty() { safe_k } else { "$path.$safe_k" }
+                if seen.contains(k) {
+                    fail Invalid { reason: "Duplicate JSON key '$child_path' in Upload-Post queue settings export." }
+                }
+                seen.push(k.clone())
+                up_slots_reject_duplicate_keys(values[i].clone(), child_path, depth + 1)?
+            }
+        }
+        .List(_) => {
+            let arr = items(v)
+            for i in 0..arr.len() {
+                let child_path = if path.is_empty() { "[$i]" } else { "$path[$i]" }
+                up_slots_reject_duplicate_keys(arr[i].clone(), child_path, depth + 1)?
+            }
+        }
+        _ => {}
+    }
+}
+
 priv fn up_slots_scan_secrets_deep(v: std.json.Value, depth: u64, mut warnings: Vec<str>) {
     if depth > 12 { return }
     match v {
@@ -68,6 +105,7 @@ priv fn read_upload_post_slots_input(project: str, v: std.json.Value, apply: boo
             if value.encode().len() > UPLOAD_POST_SLOTS_MAX_BYTES {
                 fail Invalid { reason: "Upload-Post queue settings export exceeds the $UPLOAD_POST_SLOTS_MAX_BYTES byte limit." }
             }
+            up_slots_reject_duplicate_keys(value, "", 0)?
             has_export = true
             export = value.clone()
         } else if key == "review_token" {
@@ -114,7 +152,8 @@ priv fn up_slots_add_issue(
 priv fn up_slots_parse_clock_array(
     arr_val: std.json.Value,
     field_name: str,
-    enforce_bounds: bool,
+    allow_empty: bool,
+    reject_duplicates: bool,
     mut issues: Vec<UploadPostSlotIssue>,
 ) -> Vec<ParsedClockSlot> {
     let parsed: Vec<ParsedClockSlot> = []
@@ -127,10 +166,10 @@ priv fn up_slots_parse_clock_array(
         return parsed
     }
     let list = items(arr_val)
-    if enforce_bounds && list.is_empty() {
+    if !allow_empty && list.is_empty() {
         up_slots_add_issue(
             mut issues, "empty_slots", field_name, true,
-            "queue_settings.slots is empty; there are no configured fixed hours to import.",
+            "$field_name is empty; there are no configured fixed hours to import.",
             "Configure fixed queue hours in Upload-Post before exporting, or add slots directly with ekg_slot_add.",
         )
         return parsed
@@ -210,7 +249,7 @@ priv fn up_slots_parse_clock_array(
         }
         let hhmm = "${two_digits(h)}:${two_digits(m)}"
         if seen_times.contains(hhmm) {
-            if enforce_bounds {
+            if reject_duplicates {
                 up_slots_add_issue(
                     mut issues, "duplicate_source_slot", field_name, true,
                     "Duplicate time $hhmm appears more than once in $field_name.",
@@ -359,10 +398,11 @@ priv fn parse_upload_post_queue_settings(export: std.json.Value, t: i64)
     let .Object { keys: top_keys, values: top_vals } = export else {
         fail Invalid { reason: "Pass export as the JSON object returned by Upload-Post GET /api/uploadposts/queue/settings." }
     }
+    up_slots_reject_duplicate_keys(export, "", 0)?
     up_slots_scan_secrets_deep(export, 0, mut out.warnings)
 
-    let top_allowed = names("success queue_settings configured profile_username message")
     let rule_keys = names("timezone slots days_of_week max_posts_per_slot full_slots slots_mode effective_slots auto_slots auto_slots_info auto_platforms auto_slots_count")
+    let ambiguous_id_keys = names("user username profile profile_id account account_id platform platforms")
     let has_qs = false
     let qs = std.json.Value.Null
     let has_configured = false
@@ -389,16 +429,46 @@ priv fn parse_upload_post_queue_settings(export: std.json.Value, t: i64)
             has_configured = true
             configured_val = val.clone()
         } else if k == "profile_username" {
-            let prof = (val.as_str() ?? "").trim()
-            if !prof.is_empty() && no_lines(prof) {
-                out.source_profile = short(prof, 128)
+            out.has_source_profile = true
+            let .Some(raw_prof) = val.as_str() else {
+                up_slots_add_issue(
+                    mut out.issues, "invalid_profile_identity", "profile_username", true,
+                    "Top-level profile_username must be a non-empty single-line string (up to 128 characters).",
+                    "Remove malformed identity fields or export the unmodified GET /api/uploadposts/queue/settings JSON response.",
+                )
+                continue
             }
+            if raw_prof.is_empty() || raw_prof != raw_prof.trim() || raw_prof.len() > 128 || !up_slots_no_control_chars(raw_prof) {
+                up_slots_add_issue(
+                    mut out.issues, "invalid_profile_identity", "profile_username", true,
+                    "Top-level profile_username is malformed (must be a non-empty single-line string without leading/trailing whitespace or control characters, up to 128 characters).",
+                    "Remove malformed identity fields or export the unmodified GET /api/uploadposts/queue/settings JSON response.",
+                )
+                continue
+            }
+            out.source_profile = raw_prof.clone()
         } else if k == "message" {
-            // Optional informational message from Upload-Post response.
+            if !val.is_null() && !val.is_str() {
+                up_slots_add_issue(
+                    mut out.issues, "invalid_top_level_field", "message", true,
+                    "Top-level message must be a string or null.",
+                    "Export the unmodified GET /api/uploadposts/queue/settings JSON response.",
+                )
+            }
         } else if rule_keys.contains(k) {
             fail Invalid { reason: "Found '$k' at top level instead of inside queue_settings. Export the full GET /api/uploadposts/queue/settings JSON response (including top-level configured and queue_settings)." }
-        } else if !top_allowed.contains(k) {
-            out.warnings.push("Ignored unrecognized top-level field '$k' outside queue_settings.")
+        } else if ambiguous_id_keys.contains(k) {
+            up_slots_add_issue(
+                mut out.issues, "ambiguous_identity", short(k, 64), true,
+                "Unrecognized top-level identity/platform field '${short(k, 64)}' is not part of Upload-Post GET /api/uploadposts/queue/settings and creates an ambiguous destination scope. Rejecting before writing.",
+                "Export the unmodified GET /api/uploadposts/queue/settings JSON response and pass one explicit destination in account.",
+            )
+        } else {
+            up_slots_add_issue(
+                mut out.issues, "unsupported_top_level_field", short(k, 64), true,
+                "Unrecognized top-level setting '${short(k, 64)}' outside queue_settings is not mapped by ekg; rejecting to avoid silently dropping rules or mixing endpoint payloads.",
+                "Supply only the unmodified GET /api/uploadposts/queue/settings JSON response, or configure recurring windows manually with ekg_slot_add.",
+            )
         }
     }
 
@@ -648,24 +718,25 @@ priv fn parse_upload_post_queue_settings(export: std.json.Value, t: i64)
     }
     let scratch_issues: Vec<UploadPostSlotIssue> = []
     if auto_slots_val.is_array() {
-        auto_sel.auto_slots = up_slots_clock_times(up_slots_parse_clock_array(auto_slots_val, "queue_settings.auto_slots", false, mut scratch_issues))
+        auto_sel.auto_slots = up_slots_clock_times(up_slots_parse_clock_array(auto_slots_val, "queue_settings.auto_slots", true, false, mut scratch_issues))
     }
     let parsed_effective: Vec<ParsedClockSlot> = []
     let eff_issues: Vec<UploadPostSlotIssue> = []
     if !eff_val.is_null() {
-        parsed_effective = up_slots_parse_clock_array(eff_val, "queue_settings.effective_slots", false, mut eff_issues)
+        parsed_effective = up_slots_parse_clock_array(
+            eff_val,
+            "queue_settings.effective_slots",
+            mode_str != "fixed",
+            mode_str == "fixed",
+            mut eff_issues,
+        )
         auto_sel.effective_slots = up_slots_clock_times(parsed_effective)
     }
-
-    let has_auto_metadata = !auto_sel.auto_slots.is_empty() ||
-        auto_info_val.is_object() ||
-        !auto_sel.auto_platforms.is_empty() ||
-        !auto_count_val.is_null()
 
     if mode_str == "auto" {
         auto_sel.supported = false
         if has_slots && slots_val.is_array() {
-            let stored = up_slots_parse_clock_array(slots_val, "queue_settings.slots", false, mut scratch_issues)
+            let stored = up_slots_parse_clock_array(slots_val, "queue_settings.slots", true, false, mut scratch_issues)
             auto_sel.stored_fixed_slots = up_slots_clock_times(stored)
         }
         let detail_parts: Vec<str> = [
@@ -704,13 +775,15 @@ priv fn parse_upload_post_queue_settings(export: std.json.Value, t: i64)
                 "Export the full GET /api/uploadposts/queue/settings response with configured fixed slots.",
             )
         } else {
-            out.slots = up_slots_parse_clock_array(slots_val, "queue_settings.slots", true, mut out.issues)
+            out.slots = up_slots_parse_clock_array(slots_val, "queue_settings.slots", false, true, mut out.issues)
             auto_sel.stored_fixed_slots = up_slots_clock_times(out.slots)
         }
 
-        // Check effective_slots agreement if provided.
+        // Check effective_slots agreement and reject repeated/invalid entries if provided.
         if !eff_val.is_null() {
             if !eff_issues.is_empty() {
+                auto_sel.supported = false
+                auto_sel.note = eff_issues[0].detail.clone()
                 for ei in eff_issues { out.issues.push(ei.clone()) }
             } else if !out.slots.is_empty() && !up_slots_same_times(auto_sel.stored_fixed_slots, auto_sel.effective_slots) {
                 auto_sel.supported = false
@@ -723,16 +796,121 @@ priv fn parse_upload_post_queue_settings(export: std.json.Value, t: i64)
             }
         }
 
-        // Reject ambiguous auto-mode fields present in a fixed/omitted slots_mode export.
-        if has_auto_metadata {
+        // Validate auto_* metadata in fixed mode: allow documented inactive values
+        // (omitted, null, [] for arrays, {} for auto_slots_info) and reject any
+        // malformed or active automatic-slot settings.
+        let mode_desc = if mode_explicit { "slots_mode='fixed'" } else { "omitted slots_mode" }
+        let auto_notes: Vec<str> = []
+
+        if !auto_slots_val.is_null() {
+            if !auto_slots_val.is_array() {
+                let detail = "queue_settings.auto_slots is malformed in fixed mode (expected null or empty array [])."
+                auto_notes.push(detail.clone())
+                up_slots_add_issue(
+                    mut out.issues, "invalid_auto_metadata", "queue_settings.auto_slots", true, detail,
+                    "Export clean fixed queue settings from Upload-Post or add recurring windows explicitly with ekg_slot_add.",
+                )
+            } else {
+                let raw_auto = items(auto_slots_val)
+                if !raw_auto.is_empty() {
+                    let check_auto_issues: Vec<UploadPostSlotIssue> = []
+                    let _ = up_slots_parse_clock_array(auto_slots_val, "queue_settings.auto_slots", true, true, mut check_auto_issues)
+                    if !check_auto_issues.is_empty() {
+                        let detail = "queue_settings.auto_slots contains malformed entries in fixed mode: ${check_auto_issues[0].detail}"
+                        auto_notes.push(detail.clone())
+                        up_slots_add_issue(
+                            mut out.issues, "invalid_auto_metadata", "queue_settings.auto_slots", true, detail,
+                            "Export clean fixed queue settings from Upload-Post or add recurring windows explicitly with ekg_slot_add.",
+                        )
+                    } else {
+                        let detail = "Export includes active queue_settings.auto_slots (${std.text.join(auto_sel.auto_slots, ", ")}) alongside $mode_desc; rejecting as ambiguous."
+                        auto_notes.push(detail.clone())
+                        up_slots_add_issue(
+                            mut out.issues, "ambiguous_auto_fields", "queue_settings.auto_slots", true, detail,
+                            "Re-export clean fixed queue settings from Upload-Post or add recurring windows explicitly with ekg_slot_add.",
+                        )
+                    }
+                }
+            }
+        }
+
+        if !auto_plats_val.is_null() {
+            if !auto_plats_val.is_array() {
+                let detail = "queue_settings.auto_platforms is malformed in fixed mode (expected null or empty array [])."
+                auto_notes.push(detail.clone())
+                up_slots_add_issue(
+                    mut out.issues, "invalid_auto_metadata", "queue_settings.auto_platforms", true, detail,
+                    "Export clean fixed queue settings from Upload-Post or add recurring windows explicitly with ekg_slot_add.",
+                )
+            } else {
+                let raw_plats = items(auto_plats_val)
+                if !raw_plats.is_empty() {
+                    let bad_plat = for pv in raw_plats {
+                        let .Some(ps) = pv.as_str() else { break true }
+                        if ps.is_empty() || ps != ps.trim() || ps.len() > 64 || !up_slots_no_control_chars(ps) {
+                            break true
+                        }
+                    } else { false }
+                    if bad_plat {
+                        let detail = "queue_settings.auto_platforms contains malformed entries in fixed mode."
+                        auto_notes.push(detail.clone())
+                        up_slots_add_issue(
+                            mut out.issues, "invalid_auto_metadata", "queue_settings.auto_platforms", true, detail,
+                            "Export clean fixed queue settings from Upload-Post or add recurring windows explicitly with ekg_slot_add.",
+                        )
+                    } else {
+                        let detail = "Export includes active queue_settings.auto_platforms (${std.text.join(auto_sel.auto_platforms, ", ")}) alongside $mode_desc; rejecting as ambiguous."
+                        auto_notes.push(detail.clone())
+                        up_slots_add_issue(
+                            mut out.issues, "ambiguous_auto_fields", "queue_settings.auto_platforms", true, detail,
+                            "Re-export clean fixed queue settings from Upload-Post or add recurring windows explicitly with ekg_slot_add.",
+                        )
+                    }
+                }
+            }
+        }
+
+        if !auto_info_val.is_null() {
+            if auto_info_val is .Object { keys: info_keys, values: _ } {
+                if info_keys.len() > 0 {
+                    let detail = "Export includes non-empty queue_settings.auto_slots_info alongside $mode_desc; rejecting as ambiguous."
+                    auto_notes.push(detail.clone())
+                    up_slots_add_issue(
+                        mut out.issues, "ambiguous_auto_fields", "queue_settings.auto_slots_info", true, detail,
+                        "Re-export clean fixed queue settings from Upload-Post or add recurring windows explicitly with ekg_slot_add.",
+                    )
+                }
+            } else {
+                let detail = "queue_settings.auto_slots_info is malformed in fixed mode (expected null or empty object {})."
+                auto_notes.push(detail.clone())
+                up_slots_add_issue(
+                    mut out.issues, "invalid_auto_metadata", "queue_settings.auto_slots_info", true, detail,
+                    "Export clean fixed queue settings from Upload-Post or add recurring windows explicitly with ekg_slot_add.",
+                )
+            }
+        }
+
+        if !auto_count_val.is_null() {
+            if auto_count_val.as_i64() is .Some(cnt) && cnt >= 1 {
+                let detail = "Export includes active queue_settings.auto_slots_count=$cnt alongside $mode_desc; rejecting as ambiguous."
+                auto_notes.push(detail.clone())
+                up_slots_add_issue(
+                    mut out.issues, "ambiguous_auto_fields", "queue_settings.auto_slots_count", true, detail,
+                    "Re-export clean fixed queue settings from Upload-Post or add recurring windows explicitly with ekg_slot_add.",
+                )
+            } else {
+                let detail = "queue_settings.auto_slots_count is malformed in fixed mode (expected omitted or null)."
+                auto_notes.push(detail.clone())
+                up_slots_add_issue(
+                    mut out.issues, "invalid_auto_metadata", "queue_settings.auto_slots_count", true, detail,
+                    "Export clean fixed queue settings from Upload-Post or add recurring windows explicitly with ekg_slot_add.",
+                )
+            }
+        }
+
+        if !auto_notes.is_empty() {
             auto_sel.supported = false
-            let mode_desc = if mode_explicit { "slots_mode='fixed'" } else { "omitted slots_mode" }
-            auto_sel.note = "Export includes Upload-Post automatic-slot fields (auto_slots, auto_slots_info, auto_platforms or auto_slots_count) alongside $mode_desc. Per Upload-Post's queue API, those fields apply to auto mode only; rejecting as ambiguous."
-            up_slots_add_issue(
-                mut out.issues, "ambiguous_auto_fields", "queue_settings.auto_slots", true,
-                auto_sel.note.clone(),
-                "Re-export clean fixed queue settings from Upload-Post or add recurring windows explicitly with ekg_slot_add.",
-            )
+            auto_sel.note = std.text.join(auto_notes, " ")
         } else if auto_sel.supported {
             auto_sel.note = "Fixed manual slot schedule (slots_mode=fixed; no automatic Upload-Post slot recalculation)."
         }

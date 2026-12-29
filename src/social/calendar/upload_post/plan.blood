@@ -173,8 +173,28 @@ priv fn plan_upload_post_slots(
     let taken = taken_minutes(tx, project, a.id, t)?
 
     let warnings = parsed.warnings.clone()
+    let issues = parsed.issues.clone()
+    let actor_label = first(a.subject_handle, a.actor)
+    let dest_detail = if a.network == "upload-post" {
+        "upload-post bridge for profile '${a.actor}', channel '${a.channel}'"
+    } else if !actor_label.is_empty() {
+        "${a.network} ($actor_label)"
+    } else {
+        a.network.clone()
+    }
+    if a.network == "upload-post" && !parsed.source_profile.is_empty() && parsed.source_profile != a.actor {
+        up_slots_add_issue(
+            mut issues, "profile_mismatch", "profile_username", true,
+            "Export profile_username '${parsed.source_profile}' does not match Upload-Post bridge destination '${a.id}' (configured for profile '${a.actor}').",
+            "Choose the destination account matching '${parsed.source_profile}' or export queue settings for '${a.actor}'.",
+        )
+    } else if !parsed.has_source_profile {
+        warnings.push("Export does not include a profile identity and Upload-Post queue settings are profile-wide across platforms. Confirm that '${a.id}' ($dest_detail) is the intended destination before applying.")
+    } else if !parsed.source_profile.is_empty() && a.network != "upload-post" {
+        warnings.push("Upload-Post queue settings for profile '${parsed.source_profile}' are profile-wide across platforms. Confirm that '${a.id}' ($dest_detail) is the intended destination before applying.")
+    }
     if a.network == "upload-post" {
-        warnings.push("Destination '${a.id}' uses the upload-post bridge rather than a native connection. Imported slots still only govern ekg's local next_slot lookups.")
+        warnings.push("Destination '${a.id}' uses the upload-post bridge rather than a native connection. Upload-Post queue settings are profile-wide, while imported slots only govern ekg's local next_slot lookups for '${a.id}'.")
     }
     if queue_state.paused {
         let detail = if queue_state.pause_reason.is_empty() {
@@ -199,7 +219,6 @@ priv fn plan_upload_post_slots(
 
     let entries: Vec<UploadPostSlotEntry> = []
     let collisions: Vec<UploadPostSlotCollision> = []
-    let issues = parsed.issues.clone()
     let to_create: Vec<Slot> = []
     let unchanged: Vec<Slot> = []
     let matched_existing_ids: Vec<i64> = []
@@ -368,9 +387,11 @@ priv fn plan_upload_post_slots(
     let token = ""
     let expires_ms: i64 = 0
     let expires_at = ""
+    let acct_digest_hash = ""
     if can_import {
         let req_digest = up_slots_request_digest(project, a.id, input.export)?
         let acct_digest = up_slots_account_digest(tx, cfg, a)?
+        acct_digest_hash = content_digest(acct_digest)
         let token_parts: Vec<str> = [
             "upload-post-slots-v1",
             "$issued",
@@ -452,7 +473,7 @@ priv fn plan_upload_post_slots(
         guidance,
         next,
     }
-    UploadPostSlotsPlan { preview, to_create, unchanged }
+    UploadPostSlotsPlan { preview, account_digest: acct_digest_hash, to_create, unchanged }
 }
 
 priv fn preview_upload_post_slots(cfg: Settings, project: str, v: std.json.Value, t: i64)
@@ -477,6 +498,18 @@ priv fn up_slots_verify_present(existing: Vec<Slot>, expected: Vec<Slot>) -> boo
     true
 }
 
+priv fn up_slots_other_existing(current_slots: Vec<Slot>, imported: Vec<Slot>) -> Vec<Slot> {
+    let imported_ids: Vec<i64> = []
+    for s in imported { imported_ids.push(s.id) }
+    let preserved: Vec<Slot> = []
+    for s in current_slots {
+        if !imported_ids.contains(s.id) {
+            preserved.push(s.clone())
+        }
+    }
+    preserved
+}
+
 priv fn apply_upload_post_slots(cfg: Settings, project: str, v: std.json.Value, t: i64)
     -> UploadPostSlotsApplyResult needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Invalid } {
     let input = read_upload_post_slots_input(project, v, true)?
@@ -488,7 +521,7 @@ priv fn apply_upload_post_slots(cfg: Settings, project: str, v: std.json.Value, 
     sql.tx_write({ mut tx =>
         // Safe idempotent replay when this exact approved review_token was already applied.
         let prior = tx.query_opt<UploadPostSlotRunRow>(sql"""
-            SELECT request_digest, account, applied_ms, result_json
+            SELECT request_digest, account, account_digest, applied_ms, result_json
             FROM upload_post_slot_runs
             WHERE project=$project AND review_token_hash=$token_hash
             """)?
@@ -501,8 +534,15 @@ priv fn apply_upload_post_slots(cfg: Settings, project: str, v: std.json.Value, 
             if !managed_connection_matches(tx, project, a)? || !publish_capable(a) {
                 fail Invalid { reason: "Destination '${a.id}' changed or lost publishing access since preview. Preview again." }
             }
+            let live_acct_digest = content_digest(up_slots_account_digest(tx, cfg, a)?)
+            if prev.account_digest.is_empty() || !std.crypto.ct_eq(prev.account_digest, live_acct_digest) {
+                fail Invalid { reason: "Destination '${a.id}' identity changed since this review_token was applied. Run ekg_upload_post_slots_preview again." }
+            }
             let replayed = std.json.decode<UploadPostSlotsApplyResult>(prev.result_json) ??
                 fail Invalid { reason: "This review_token was already applied. Check ekg_slots_list before taking further action." }
+            if replayed.network != a.network {
+                fail Invalid { reason: "Destination '${a.id}' network changed since this review_token was applied. Run ekg_upload_post_slots_preview again." }
+            }
             let current_slots = slots_for_account(tx, project, a.id)?
             let expected_all: Vec<Slot> = []
             for s in replayed.created { expected_all.push(s.clone()) }
@@ -510,14 +550,16 @@ priv fn apply_upload_post_slots(cfg: Settings, project: str, v: std.json.Value, 
             if !up_slots_verify_present(current_slots, expected_all) {
                 fail Invalid { reason: "Local slots for '${a.id}' changed after this review_token was applied. Run ekg_upload_post_slots_preview again." }
             }
+            let live_preserved = up_slots_other_existing(current_slots, expected_all)
             let (live_queue, _) = up_slots_queue_state(tx, cfg, project, a.id, std.num.max<i64>(t, now()))?
             replayed.idempotent_replay = true
             replayed.created = []
             replayed.created_count = 0
             replayed.unchanged = expected_all
             replayed.unchanged_count = replayed.unchanged.len()
+            replayed.preserved_existing_slots = live_preserved
             replayed.queue_state = live_queue
-            replayed.guidance = "Idempotent replay: all ${replayed.unchanged_count} approved Upload-Post slot(s) already exist for '${a.id}'. No duplicate slots were created and existing reservations, drafts and queue pause state remain untouched."
+            replayed.guidance = "Idempotent replay: all ${replayed.unchanged_count} approved Upload-Post slot(s) already exist for '${a.id}' (${replayed.preserved_existing_slots.len()} other existing slot(s) preserved). No duplicate slots were created and existing reservations, drafts and queue pause state remain untouched."
             return replayed
         }
 
@@ -549,12 +591,17 @@ priv fn apply_upload_post_slots(cfg: Settings, project: str, v: std.json.Value, 
             if was_created { created_slots.push(saved) } else { unchanged_slots.push(saved) }
         }
 
+        let post_slots = slots_for_account(tx, project, plan.preview.account)?
+        let imported_all: Vec<Slot> = []
+        for s in created_slots { imported_all.push(s.clone()) }
+        for s in unchanged_slots { imported_all.push(s.clone()) }
+        let live_preserved = up_slots_other_existing(post_slots, imported_all)
         let (post_queue, _) = up_slots_queue_state(tx, cfg, project, plan.preview.account, commit_t)?
         let idempotent_noop = created_slots.is_empty()
         let guidance = if idempotent_noop {
-            "All ${unchanged_slots.len()} reviewed Upload-Post slot(s) already existed for '${plan.preview.account}'. No duplicate slots were created and existing reservations, drafts and queue pause state remain untouched."
+            "All ${unchanged_slots.len()} reviewed Upload-Post slot(s) already existed for '${plan.preview.account}' (${live_preserved.len()} other existing slot(s) preserved). No duplicate slots were created and existing reservations, drafts and queue pause state remain untouched."
         } else {
-            "Added ${created_slots.len()} recurring slot(s) for '${plan.preview.account}' (${unchanged_slots.len()} unchanged, ${plan.preview.preserved_existing_slots.len()} existing slot(s) preserved). Existing reservations, drafts and queue pause state were not modified. Repeating this exact request replays safely without duplicating slots."
+            "Added ${created_slots.len()} recurring slot(s) for '${plan.preview.account}' (${unchanged_slots.len()} unchanged, ${live_preserved.len()} existing slot(s) preserved). Existing reservations, drafts and queue pause state were not modified. Repeating this exact request replays safely without duplicating slots."
         }
 
         let next: Vec<AuditStep> = [
@@ -578,7 +625,7 @@ priv fn apply_upload_post_slots(cfg: Settings, project: str, v: std.json.Value, 
             unchanged_count: unchanged_slots.len(),
             created: created_slots,
             unchanged: unchanged_slots,
-            preserved_existing_slots: plan.preview.preserved_existing_slots,
+            preserved_existing_slots: live_preserved,
             queue_state: post_queue,
             warnings: plan.preview.warnings,
             guidance,
@@ -587,8 +634,8 @@ priv fn apply_upload_post_slots(cfg: Settings, project: str, v: std.json.Value, 
         let encoded = std.json.encode(result)
         let _ = tx.exec(sql"DELETE FROM upload_post_slot_runs WHERE applied_ms < ${commit_t - 30 * DAY}")?
         let _ = tx.exec(sql"""
-            INSERT INTO upload_post_slot_runs(project, review_token_hash, request_digest, account, applied_ms, result_json)
-            VALUES($project, $token_hash, $req_digest, ${result.account}, $commit_t, $encoded)
+            INSERT INTO upload_post_slot_runs(project, review_token_hash, request_digest, account, account_digest, applied_ms, result_json)
+            VALUES($project, $token_hash, $req_digest, ${result.account}, ${plan.account_digest}, $commit_t, $encoded)
             """)?
         result
     })?
