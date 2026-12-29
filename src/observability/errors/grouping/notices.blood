@@ -1,0 +1,569 @@
+namespace ekg
+
+@derive(sql.Row)
+priv struct CombineNoticeRow {
+    id: i64,
+    route_id: i64,
+    issue_id: i64,
+    transition: str,
+    event_key: str,
+    state: str,
+}
+
+@derive(sql.Row)
+priv struct FirstSeenEvidenceRow {
+    env_key: str,
+    route_id: i64,
+    kind: str,
+    at_ms: i64,
+}
+
+@derive(sql.Row, Copy)
+priv struct RouteBaselineRow {
+    route_id: i64,
+    baseline_id: i64,
+}
+
+@derive(sql.Row)
+priv struct BackfillGroupRow {
+    project: str,
+    source: str,
+    name: str,
+    env_key: str,
+    first_seen_ms: i64,
+    last_seen_ms: i64,
+}
+
+priv struct NoticeIdentity {
+    kind: str,
+    issue_key: str,
+    env_hash: str,
+    reg_epoch: i64,
+    reg_through_id: i64,
+}
+
+@derive(std.Json)
+priv struct CombineAlertImpact {
+    policy_enabled: bool,
+    service_in_scope: bool,
+    notify_first_seen: bool,
+    notify_regression: bool,
+    active_routes: i64,
+    prior_notices: i64,
+    notified_environments: i64,
+    pending_member_notices: i64,
+    duplicate_suppression: str,
+}
+
+priv fn parse_notice_event_key(event_key: str) -> Option<NoticeIdentity> {
+    let parts: Vec<str> = []
+    for p in event_key.split(":") { parts.push(p.clone()) }
+    if parts.len() == 3 && parts[0] == "first_seen" && parts[1].len() == 64 && parts[2].len() == 64 {
+        return .Some(NoticeIdentity {
+            kind: "first_seen",
+            issue_key: parts[1].clone(),
+            env_hash: parts[2].clone(),
+            reg_epoch: 0,
+            reg_through_id: 0,
+        })
+    }
+    if parts.len() == 5 && parts[0] == "regression" && parts[1].len() == 64 && parts[2].len() == 64 {
+        let epoch = std.num.parse_i64(parts[3]) ?? return .None
+        let through_id = std.num.parse_i64(parts[4]) ?? return .None
+        return .Some(NoticeIdentity {
+            kind: "regression",
+            issue_key: parts[1].clone(),
+            env_hash: parts[2].clone(),
+            reg_epoch: epoch,
+            reg_through_id: through_id,
+        })
+    }
+    .None
+}
+
+priv fn query_notices_for_key_tx(tx: sql.Tx, project: str, key: str)
+    -> Vec<CombineNoticeRow> needs { sql.Db } fails { sql.Error } {
+    let fs_lo = "first_seen:$key:"
+    let fs_hi = "first_seen:$key;"
+    let rg_lo = "regression:$key:"
+    let rg_hi = "regression:$key;"
+    tx.query_as<CombineNoticeRow>(sql"""
+        SELECT id,route_id,issue_id,transition,event_key,state FROM error_notices
+        WHERE project=$project AND event_key>=$fs_lo AND event_key<$fs_hi
+          AND state IN ('sent','pending','sending','uncertain')
+        UNION ALL
+        SELECT id,route_id,issue_id,transition,event_key,state FROM error_notices
+        WHERE project=$project AND event_key>=$rg_lo AND event_key<$rg_hi
+          AND state IN ('sent','pending','sending','uncertain')
+        ORDER BY id ASC
+        """)?
+}
+
+priv fn effective_route_baseline_tx(tx: sql.Tx, policy_baseline_id: i64, route_id: i64)
+    -> i64 needs { sql.Db } fails { sql.Error } {
+    let rb = tx.scalar_opt<i64>(sql"""
+        SELECT baseline_id FROM error_route_baselines WHERE route_id=$route_id
+        """)? ?? 0
+    std.num.max<i64>(policy_baseline_id, rb)
+}
+
+priv fn has_baseline_error_keys_tx(
+    tx: sql.Tx,
+    project: str,
+    baseline_id: i64,
+    source: str,
+    keys: Vec<str>,
+    env_hash: str,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    if baseline_id <= 0 { return false }
+    for k in keys {
+        let found = tx.scalar<i64>(sql"""
+            SELECT EXISTS(
+                SELECT 1 FROM signal_issues
+                WHERE project=$project AND issue_key=$k AND source=$source
+                  AND id<=$baseline_id AND env_key=$env_hash
+            )
+            """)?
+        if found == 1 { return true }
+    }
+    false
+}
+
+priv fn has_first_seen_evidence_tx(
+    tx: sql.Tx,
+    project: str,
+    service_hash: str,
+    keys: Vec<str>,
+    env_hash: str,
+    route_id: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    for k in keys {
+        let found = tx.scalar<i64>(sql"""
+            SELECT EXISTS(
+                SELECT 1 FROM error_first_seen_evidence
+                WHERE project=$project AND source=$service_hash AND issue_key=$k
+                  AND env_key=$env_hash AND (route_id=0 OR route_id=$route_id)
+            )
+            """)?
+        if found == 1 { return true }
+    }
+    false
+}
+
+priv fn record_first_seen_evidence_tx(
+    tx: sql.Tx,
+    project: str,
+    service_hash: str,
+    keys: Vec<str>,
+    env_hash: str,
+    route_id: i64,
+    kind: str,
+    t: i64,
+) needs { sql.Db } fails { sql.Error } {
+    for k in keys {
+        let _ = tx.exec(sql"""
+            INSERT INTO error_first_seen_evidence(project,source,issue_key,env_key,route_id,kind,at_ms)
+            VALUES($project,$service_hash,$k,$env_hash,$route_id,$kind,$t)
+            ON CONFLICT(project,source,issue_key,env_key,route_id) DO UPDATE SET
+                kind=CASE WHEN kind='sent' OR excluded.kind='sent' THEN 'sent'
+                          WHEN kind='uncertain' OR excluded.kind='uncertain' THEN 'uncertain'
+                          WHEN kind='baseline' OR excluded.kind='baseline' THEN 'baseline'
+                          ELSE kind END,
+                at_ms=max(at_ms,excluded.at_ms)
+            """)?
+    }
+}
+
+// Record real first-seen delivery evidence (sent or uncertain) for the route that
+// actually attempted delivery, covering the notice key, raw signal key, canonical
+// key and any currently combined members. Never call at enqueue or cancellation.
+priv fn record_first_seen_evidence_for_notice_tx(
+    tx: sql.Tx,
+    job: ErrorNoticeJob,
+    kind: str,
+    t: i64,
+) needs { sql.Db } fails { sql.Error } {
+    if job.transition != "error_first_seen" || (kind != "sent" && kind != "uncertain") { return }
+    let .Some(ident) = parse_notice_event_key(job.event_key) else { return }
+    if ident.kind != "first_seen" { return }
+    let sig = tx.query_opt<Signal>(sql"""
+        SELECT * FROM signals WHERE project=${job.project} AND id=${job.issue_id}
+        """)?
+    let source = if sig is .Some(s) { s.source.clone() } else { "" }
+    let raw_key = if sig is .Some(_) {
+        tx.scalar_opt<str>(sql"""
+            SELECT issue_key FROM signal_issues WHERE project=${job.project} AND id=${job.issue_id}
+            """)? ?? ""
+    } else { "" }
+    if source.is_empty() {
+        let fallback_src = tx.scalar_opt<str>(sql"""
+            SELECT source FROM signal_issues WHERE project=${job.project} AND issue_key=${ident.issue_key}
+            ORDER BY id DESC LIMIT 1
+            """)? ?? tx.scalar_opt<str>(sql"""
+            SELECT source FROM issue_decisions WHERE project=${job.project} AND issue_key=${ident.issue_key}
+            LIMIT 1
+            """)? ?? ""
+        if fallback_src.is_empty() { return }
+        source = fallback_src
+    }
+    let keys: Vec<str> = [ident.issue_key.clone()]
+    if !raw_key.is_empty() && !keys.contains(raw_key) { keys.push(raw_key.clone()) }
+    let anchor = if !raw_key.is_empty() { raw_key.clone() } else { ident.issue_key.clone() }
+    let canonical = canonical_issue_key_tx(tx, job.project, source, anchor)?
+    if !keys.contains(canonical) { keys.push(canonical.clone()) }
+    for mk in active_member_keys_tx(tx, job.project, source, canonical)? {
+        if !keys.contains(mk) { keys.push(mk.clone()) }
+    }
+    if ident.issue_key != canonical {
+        for mk in active_member_keys_tx(tx, job.project, source, ident.issue_key)? {
+            if !keys.contains(mk) { keys.push(mk.clone()) }
+        }
+    }
+    record_first_seen_evidence_tx(
+        tx, job.project, content_digest(source), keys, ident.env_hash, job.route_id, kind, t
+    )?
+}
+
+// One-time backfill for existing databases upgrading to per-route first-seen evidence.
+priv fn backfill_first_seen_evidence_tx(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let delivered = tx.query_as<ErrorNoticeJob>(sql"""
+        SELECT * FROM error_notices
+        WHERE transition='error_first_seen' AND state IN ('sent','uncertain')
+        ORDER BY id ASC
+        """)?
+    for job in delivered {
+        let at_ms = std.num.max<i64>(job.created_ms, job.next_ms)
+        record_first_seen_evidence_for_notice_tx(tx, job, job.state, at_ms)?
+    }
+    // Preserve legacy pre-fingerprint or retention-pruned group markers that have
+    // no error_notices rows at all (so never-delivered pending/cancelled notices
+    // are NOT promoted into permanent suppression).
+    let legacy = tx.query_as<BackfillGroupRow>(sql"""
+        SELECT project,source,name,env_key,first_seen_ms,last_seen_ms
+        FROM error_notice_groups
+        WHERE first_notified_ms<>0
+        """)?
+    for g in legacy {
+        let ek = "first_seen:${g.name}:${g.env_key}"
+        let has_notice = tx.scalar<i64>(sql"""
+            SELECT EXISTS(
+                SELECT 1 FROM error_notices WHERE project=${g.project} AND event_key=$ek
+            )
+            """)?
+        if has_notice == 1 { continue }
+        let at_ms = std.num.max<i64>(g.last_seen_ms, g.first_seen_ms)
+        let _ = tx.exec(sql"""
+            INSERT OR IGNORE INTO error_first_seen_evidence(project,source,issue_key,env_key,route_id,kind,at_ms)
+            VALUES(${g.project},${g.source},${g.name},${g.env_key},0,'legacy',$at_ms)
+            """)?
+    }
+}
+
+// Propagate only genuine first-seen evidence (real baselines, sent, uncertain, legacy)
+// across combined keys while preserving per-route separation. Never propagates
+// pending or cancelled notices.
+priv fn sync_first_seen_evidence_tx(
+    tx: sql.Tx,
+    project: str,
+    source: str,
+    source_keys: Vec<str>,
+    target_keys: Vec<str>,
+    t: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let service_hash = content_digest(source)
+    let policy = tx.query_opt<ErrorPolicyRow>(sql"""
+        SELECT * FROM error_notification_policies WHERE project=$project
+        """)?
+    let policy_baseline = if policy is .Some(p) { p.baseline_id } else { 0 }
+    if policy_baseline > 0 {
+        for sk in source_keys {
+            let envs = tx.query_as<CombineKeyRow>(sql"""
+                SELECT DISTINCT env_key AS issue_key FROM signal_issues
+                WHERE project=$project AND issue_key=$sk AND source=$source AND id<=$policy_baseline
+                """)?
+            for e in envs {
+                record_first_seen_evidence_tx(
+                    tx, project, service_hash, target_keys, e.issue_key, 0, "baseline", t
+                )?
+            }
+        }
+    }
+    let route_bases = tx.query_as<RouteBaselineRow>(sql"""
+        SELECT route_id,baseline_id FROM error_route_baselines
+        WHERE project=$project AND baseline_id>$policy_baseline
+        """)?
+    for rb in route_bases {
+        for sk in source_keys {
+            let envs = tx.query_as<CombineKeyRow>(sql"""
+                SELECT DISTINCT env_key AS issue_key FROM signal_issues
+                WHERE project=$project AND issue_key=$sk AND source=$source AND id<=${rb.baseline_id}
+                """)?
+            for e in envs {
+                record_first_seen_evidence_tx(
+                    tx, project, service_hash, target_keys, e.issue_key, rb.route_id, "baseline", t
+                )?
+            }
+        }
+    }
+    for sk in source_keys {
+        let notices = query_notices_for_key_tx(tx, project, sk)?
+        for n in notices {
+            if n.state != "sent" && n.state != "uncertain" { continue }
+            let .Some(ident) = parse_notice_event_key(n.event_key) else { continue }
+            if ident.kind != "first_seen" || ident.issue_key != sk { continue }
+            record_first_seen_evidence_tx(
+                tx, project, service_hash, target_keys, ident.env_hash, n.route_id, n.state, t
+            )?
+        }
+        let existing = tx.query_as<FirstSeenEvidenceRow>(sql"""
+            SELECT env_key,route_id,kind,at_ms FROM error_first_seen_evidence
+            WHERE project=$project AND source=$service_hash AND issue_key=$sk
+            """)?
+        for ev in existing {
+            record_first_seen_evidence_tx(
+                tx, project, service_hash, target_keys, ev.env_key, ev.route_id, ev.kind, std.num.max<i64>(ev.at_ms, t)
+            )?
+        }
+    }
+}
+
+priv struct PendingNoticeCandidate {
+    id: i64,
+    bucket: str,
+    kind: str,
+    is_primary: bool,
+    is_new_member: bool,
+    matches_primary_regression: bool,
+}
+
+priv fn regression_matches_primary(
+    ident: NoticeIdentity,
+    primary_key: str,
+    primary_changed: i64,
+    primary_through: i64,
+    state_after: str,
+) -> bool {
+    ident.kind == "regression" &&
+    (state_after == "resolved" || state_after == "regressed" || state_after == "verifying") &&
+    ident.issue_key == primary_key &&
+    ident.reg_epoch == primary_changed &&
+    ident.reg_through_id == primary_through
+}
+
+priv fn collect_duplicate_pending_ids_tx(
+    tx: sql.Tx,
+    project: str,
+    source: str,
+    policy_baseline_id: i64,
+    primary_key: str,
+    primary_changed: i64,
+    primary_through: i64,
+    all_keys: Vec<str>,
+    new_member_keys: Vec<str>,
+    state_after: str,
+) -> (i64, Vec<i64>) needs { sql.Db } fails { sql.Error } {
+    let service_hash = content_digest(source)
+    let prior_notices: i64 = 0
+    let active_buckets = std.Set.new<str>()
+    let pending: Vec<PendingNoticeCandidate> = []
+    let seen_ids = std.Set.new<i64>()
+    for k in all_keys {
+        let rows = query_notices_for_key_tx(tx, project, k)?
+        for r in rows {
+            if seen_ids.contains(r.id) { continue }
+            let .Some(ident) = parse_notice_event_key(r.event_key) else { continue }
+            if ident.issue_key != k { continue }
+            seen_ids.insert(r.id)
+            prior_notices += 1
+            let bucket = "${r.route_id}:${ident.kind}:${ident.env_hash}"
+            let matches_reg = regression_matches_primary(
+                ident, primary_key, primary_changed, primary_through, state_after
+            )
+            if r.state == "sent" || r.state == "sending" || r.state == "uncertain" {
+                if ident.kind == "first_seen" || matches_reg {
+                    active_buckets.insert(bucket)
+                }
+            } else if r.state == "pending" {
+                if ident.kind == "first_seen" && !active_buckets.contains(bucket) {
+                    let eff_base = effective_route_baseline_tx(tx, policy_baseline_id, r.route_id)?
+                    if has_first_seen_evidence_tx(tx, project, service_hash, all_keys, ident.env_hash, r.route_id)? ||
+                       has_baseline_error_keys_tx(tx, project, eff_base, source, all_keys, ident.env_hash)? {
+                        active_buckets.insert(bucket.clone())
+                    }
+                }
+                pending.push(PendingNoticeCandidate {
+                    id: r.id,
+                    bucket,
+                    kind: ident.kind.clone(),
+                    is_primary: ident.issue_key == primary_key,
+                    is_new_member: new_member_keys.contains(ident.issue_key),
+                    matches_primary_regression: matches_reg,
+                })
+            }
+        }
+    }
+    pending.sort_by { a, b => a.id.cmp(b.id) }
+    let to_cancel: Vec<i64> = []
+    let muted = state_after == "ignored" || state_after == "snoozed"
+    let kept_by_bucket = std.Map.new<str, i64>()
+    // Prefer keeping a primary pending notice when a bucket has no active sent/sending/uncertain
+    // or baseline suppression. Only regression notices matching the primary's key, reg_epoch and
+    // reg_through_id stay active; stale primary or member regressions cancel instead of retrying.
+    for p in pending {
+        if p.kind == "regression" {
+            if !p.matches_primary_regression || active_buckets.contains(p.bucket) { continue }
+            if !kept_by_bucket.contains(p.bucket) {
+                kept_by_bucket.insert(p.bucket.clone(), p.id)
+            }
+            continue
+        }
+        if muted { continue }
+        if active_buckets.contains(p.bucket) { continue }
+        if p.is_primary && !kept_by_bucket.contains(p.bucket) {
+            kept_by_bucket.insert(p.bucket.clone(), p.id)
+        }
+    }
+    for p in pending {
+        if p.kind == "regression" {
+            if !p.matches_primary_regression || active_buckets.contains(p.bucket) {
+                to_cancel.push(p.id)
+                continue
+            }
+            if kept_by_bucket.get_cloned(p.bucket) is .Some(winner) {
+                if winner != p.id { to_cancel.push(p.id) }
+            } else {
+                kept_by_bucket.insert(p.bucket.clone(), p.id)
+            }
+            continue
+        }
+        if muted || active_buckets.contains(p.bucket) {
+            to_cancel.push(p.id)
+            continue
+        }
+        if kept_by_bucket.get_cloned(p.bucket) is .Some(winner) {
+            if winner != p.id { to_cancel.push(p.id) }
+        } else {
+            kept_by_bucket.insert(p.bucket.clone(), p.id)
+        }
+    }
+    to_cancel.sort_by { a, b => a.cmp(b) }
+    (prior_notices, to_cancel)
+}
+
+priv fn cancel_duplicate_notices_tx(tx: sql.Tx, project: str, to_cancel: Vec<i64>)
+    -> i64 needs { sql.Db } fails { sql.Error } {
+    let suppressed: i64 = 0
+    for nid in to_cancel {
+        suppressed += tx.exec(sql"""
+            UPDATE error_notices
+            SET state='cancelled',note='Combined into primary error group'
+            WHERE id=$nid AND project=$project AND state='pending'
+            """)?
+    }
+    suppressed
+}
+
+// Cancel pending primary-keyed notices whose triggering signal belongs to a member
+// being detached by undo. Notices triggered by the primary or remaining members stay active.
+priv fn cancel_uncombined_member_notices_tx(
+    tx: sql.Tx,
+    project: str,
+    source: str,
+    primary_key: str,
+    detaching_keys: Vec<str>,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    let cancelled: i64 = 0
+    let rows = query_notices_for_key_tx(tx, project, primary_key)?
+    for r in rows {
+        if r.state != "pending" { continue }
+        let .Some(ident) = parse_notice_event_key(r.event_key) else { continue }
+        if ident.issue_key != primary_key { continue }
+        let raw_key = tx.scalar_opt<str>(sql"""
+            SELECT issue_key FROM signal_issues
+            WHERE project=$project AND source=$source AND id=${r.issue_id}
+            """)? ?? ""
+        if !raw_key.is_empty() && detaching_keys.contains(raw_key) {
+            cancelled += tx.exec(sql"""
+                UPDATE error_notices
+                SET state='cancelled',note='Combined error group undone'
+                WHERE id=${r.id} AND project=$project AND state='pending'
+                """)?
+        }
+    }
+    cancelled
+}
+
+priv fn combine_alert_impact_tx(
+    cfg: Settings,
+    tx: sql.Tx,
+    project: str,
+    source: str,
+    primary_key: str,
+    primary_changed: i64,
+    primary_through: i64,
+    all_keys: Vec<str>,
+    new_member_keys: Vec<str>,
+    state_after: str,
+) -> (CombineAlertImpact, Vec<i64>) needs { sql.Db } fails { sql.Error } {
+    let policy = tx.query_opt<ErrorPolicyRow>(sql"""
+        SELECT * FROM error_notification_policies WHERE project=$project
+        """)? ?? default_error_policy_row(project)
+    let services = parse_error_patterns_json(policy.services_json)
+    let exclude_services = parse_error_patterns_json(policy.exclude_services_json)
+    let svc_low = lower(source.trim())
+    let service_in_scope = (services.is_empty() || (!svc_low.is_empty() && matches_any_error_pattern(services, svc_low))) &&
+        !(!svc_low.is_empty() && !exclude_services.is_empty() && matches_any_error_pattern(exclude_services, svc_low))
+    let allowed_routes = parse_error_route_ids_json(policy.route_ids_json)
+    let routes = eligible_error_routes(tx, project, allowed_routes)?
+    let usable_routes: i64 = 0
+    for r in routes {
+        if error_policy_route_usable(cfg, project, r) { usable_routes += 1 }
+    }
+    let svc_hash = content_digest(source)
+    let env_set = std.Set.new<str>()
+    for k in all_keys {
+        let envs = tx.query_as<CombineKeyRow>(sql"""
+            SELECT DISTINCT env_key AS issue_key FROM error_first_seen_evidence
+            WHERE project=$project AND source=$svc_hash AND issue_key=$k
+            """)?
+        for e in envs { env_set.insert(e.issue_key.clone()) }
+        if policy.baseline_id > 0 {
+            let base_envs = tx.query_as<CombineKeyRow>(sql"""
+                SELECT DISTINCT env_key AS issue_key FROM signal_issues
+                WHERE project=$project AND source=$source AND issue_key=$k AND id<=${policy.baseline_id}
+                """)?
+            for e in base_envs { env_set.insert(e.issue_key.clone()) }
+        }
+        let notices = query_notices_for_key_tx(tx, project, k)?
+        for n in notices {
+            if n.state != "sent" && n.state != "sending" && n.state != "uncertain" { continue }
+            let .Some(ident) = parse_notice_event_key(n.event_key) else { continue }
+            if ident.kind == "first_seen" && ident.issue_key == k {
+                env_set.insert(ident.env_hash.clone())
+            }
+        }
+    }
+    let (prior_notices, duplicate_pending) = collect_duplicate_pending_ids_tx(
+        tx, project, source, policy.baseline_id, primary_key, primary_changed, primary_through,
+        all_keys, new_member_keys, state_after
+    )?
+    let dup_note = if policy.enabled == 0 {
+        "Project error notifications are currently disabled. Combined fingerprints still share one alert bucket if enabled later."
+    } else if !service_in_scope {
+        "This service is currently excluded by the project's error notification policy. Combined fingerprints share one alert bucket if brought into scope."
+    } else {
+        "Combined fingerprints share one alert bucket per environment under the primary key. Delivered or baseline environments suppress duplicate first-seen alerts per destination, and regressions notify at most once per resolution epoch across all combined fingerprints."
+    }
+    let impact = CombineAlertImpact {
+        policy_enabled: policy.enabled == 1,
+        service_in_scope,
+        notify_first_seen: policy.notify_first_seen == 1,
+        notify_regression: policy.notify_regression == 1,
+        active_routes: usable_routes,
+        prior_notices,
+        notified_environments: env_set.len().to_i64(),
+        pending_member_notices: duplicate_pending.len().to_i64(),
+        duplicate_suppression: dup_note,
+    }
+    (impact, duplicate_pending)
+}

@@ -177,21 +177,74 @@ priv fn note_error_ingest(mut tx:sql.Tx,batch:Vec<Signal>) needs {sql.Db} fails 
     }
 }
 
-priv fn has_baseline_error(
+priv fn route_eligible_for_error_notice_tx(
     tx: sql.Tx,
-    project: str,
-    baseline_id: i64,
+    current: ErrorPolicyRow,
+    r: ErrorRouteRef,
     source: str,
-    key: str,
-    env_key: str,
+    service_key: str,
+    error_key: str,
+    group_keys: Vec<str>,
+    env_hash: str,
+    is_regression: bool,
+    event_key: str,
+    t: i64,
 ) -> bool needs { sql.Db } fails { sql.Error } {
-    if baseline_id <= 0 { return false }
-    let found = tx.scalar_opt<i64>(sql"""
-        SELECT 1 FROM signal_issues
-        WHERE project=$project AND id<=$baseline_id AND source=$source AND issue_key=$key AND env_key=${content_digest(env_key)}
-        LIMIT 1
-        """)?
-    found.is_some()
+    if is_regression {
+        let rows = tx.query_as<ErrorNoticeJob>(sql"""
+            SELECT * FROM error_notices
+            WHERE project=${current.project} AND route_id=${r.id} AND event_key=$event_key AND state<>'cancelled'
+            ORDER BY id ASC
+            """)?
+        for row in rows {
+            if row.state != "pending" { return false }
+            if error_notice_route_still_valid_tx(tx, row, t)? { return false }
+            let _ = tx.exec(sql"""
+                UPDATE error_notices SET state='cancelled',note='Route or policy no longer active'
+                WHERE id=${row.id} AND state='pending'
+                """)?
+        }
+        return true
+    }
+    let eff_base = effective_route_baseline_tx(tx, current.baseline_id, r.id)?
+    if eff_base > 0 && has_baseline_error_keys_tx(tx, current.project, eff_base, source, group_keys, env_hash)? {
+        let mark_route: i64 = if current.baseline_id > 0 &&
+            has_baseline_error_keys_tx(tx, current.project, current.baseline_id, source, group_keys, env_hash)? {
+            0
+        } else { r.id }
+        record_first_seen_evidence_tx(tx, current.project, service_key, group_keys, env_hash, mark_route, "baseline", t)?
+        return false
+    }
+    if has_first_seen_evidence_tx(tx, current.project, service_key, group_keys, env_hash, r.id)? {
+        return false
+    }
+    for k in group_keys {
+        let ek = "first_seen:$k:$env_hash"
+        let rows = tx.query_as<ErrorNoticeJob>(sql"""
+            SELECT * FROM error_notices
+            WHERE project=${current.project} AND route_id=${r.id} AND event_key=$ek AND state<>'cancelled'
+            ORDER BY id ASC
+            """)?
+        for row in rows {
+            if row.state == "sent" || row.state == "uncertain" {
+                record_first_seen_evidence_for_notice_tx(tx, row, row.state, t)?
+                return false
+            }
+            if row.state == "sending" { return false }
+            if row.state == "failed" {
+                if k == error_key { return false }
+                continue
+            }
+            if row.state == "pending" {
+                if error_notice_route_still_valid_tx(tx, row, t)? { return false }
+                let _ = tx.exec(sql"""
+                    UPDATE error_notices SET state='cancelled',note='Route or policy no longer active'
+                    WHERE id=${row.id} AND state='pending'
+                    """)?
+            }
+        }
+    }
+    true
 }
 
 priv fn eligible_error_routes(tx: sql.Tx, project: str, allowed_ids: Vec<i64>) -> Vec<ErrorRouteRef>
@@ -251,7 +304,8 @@ priv fn evaluate_project_error_notices(policy: ErrorPolicyRow, t: i64, batch_lim
             }
             if routes.is_empty() { continue }
 
-            let error_key=tx.scalar<str>(sql"SELECT issue_key FROM signal_issues WHERE project=${current.project} AND id=${s.id}")?
+            let raw_key=tx.scalar<str>(sql"SELECT issue_key FROM signal_issues WHERE project=${current.project} AND id=${s.id}")?
+            let error_key=canonical_issue_key_tx(tx, current.project, s.source, raw_key)?
             let issue_state = tx.query_opt<IssueStateRow>(sql"""
                 SELECT state,changed_ms,through_id FROM issue_decisions
                 WHERE project=${current.project} AND source=${s.source} AND issue_key=$error_key
@@ -289,21 +343,16 @@ priv fn evaluate_project_error_notices(policy: ErrorPolicyRow, t: i64, batch_lim
 
             let service_key=content_digest(s.source)
             let environment_key=content_digest(env_key)
+            let group_keys=active_group_keys_tx(tx, current.project, s.source, error_key)?
             let existing = tx.query_opt<ErrorGroupRow>(sql"""
                 SELECT * FROM error_notice_groups
                 WHERE project=${current.project} AND source=$service_key AND name=$error_key AND env_key=$environment_key
                 """)?
             let g = existing ?? ErrorGroupRow {
-                project: current.project.clone(), source:service_key, name:error_key.clone(), env_key:environment_key,
+                project: current.project.clone(), source:service_key.clone(), name:error_key.clone(), env_key:environment_key.clone(),
                 seen_count: 0, first_seen_ms: 0, first_notified_ms: 0, first_capped: 0,
                 reg_epoch: 0, reg_through_id: 0, reg_count: 0,reg_first_ms:0, reg_notified_ms: 0, reg_capped: 0,
                 last_signal_id: 0, last_seen_ms: 0,
-            }
-
-            if existing.is_none() && !is_regression && current.baseline_id > 0 {
-                if has_baseline_error(tx, current.project, current.baseline_id, s.source, error_key, env_key)? {
-                    g.first_notified_ms = -1
-                }
             }
 
             let fire = false
@@ -324,7 +373,7 @@ priv fn evaluate_project_error_notices(policy: ErrorPolicyRow, t: i64, batch_lim
                 g.reg_first_ms=std.num.min<i64>(g.reg_first_ms,s.at_ms)
                 g.last_signal_id = s.id
                 g.last_seen_ms = std.num.max<i64>(g.last_seen_ms,s.at_ms)
-                if current.notify_regression == 1 && g.reg_notified_ms == 0 && g.reg_capped == 0 && g.reg_count >= current.min_occurrences {
+                if current.notify_regression == 1 && g.reg_capped == 0 && g.reg_count >= current.min_occurrences {
                     fire = true
                     transition = "error_regression"
                     occurrences = g.reg_count
@@ -335,7 +384,7 @@ priv fn evaluate_project_error_notices(policy: ErrorPolicyRow, t: i64, batch_lim
                 g.seen_count += 1
                 g.last_signal_id = s.id
                 g.last_seen_ms = std.num.max<i64>(g.last_seen_ms,s.at_ms)
-                if current.notify_first_seen == 1 && g.first_notified_ms == 0 && g.first_capped == 0 && g.seen_count >= current.min_occurrences {
+                if current.notify_first_seen == 1 && g.first_capped == 0 && g.seen_count >= current.min_occurrences {
                     fire = true
                     transition = "error_first_seen"
                     occurrences = g.seen_count
@@ -344,51 +393,60 @@ priv fn evaluate_project_error_notices(policy: ErrorPolicyRow, t: i64, batch_lim
             }
 
             if fire {
-                let budget = tx.query_opt<ErrorDayBudgetRow>(sql"""
-                    SELECT used,capped FROM error_notice_days WHERE project=${current.project} AND utc_day=$day
-                    """)? ?? ErrorDayBudgetRow { used: 0, capped: 0 }
-                if budget.used >= current.daily_cap {
-                    let _ = tx.exec(sql"""
-                        INSERT INTO error_notice_days(project,utc_day,used,capped,updated_ms)
-                        VALUES(${current.project},$day,0,1,$t)
-                        ON CONFLICT(project,utc_day) DO UPDATE SET capped=capped+1,updated_ms=$t
-                        """)?
-                    if is_regression { g.reg_capped = 1 } else { g.first_capped = 1 }
+                let event_key = if is_regression {
+                    "regression:$error_key:$environment_key:${g.reg_epoch}:${g.reg_through_id}"
                 } else {
-                    let fp = short(error_key,12)
-                    let env_hash = content_digest(env_key)
-                    let event_key = if is_regression {
-                        "regression:$error_key:$env_hash:${g.reg_epoch}:${g.reg_through_id}"
-                    } else {
-                        "first_seen:$error_key:$env_hash"
+                    "first_seen:$error_key:$environment_key"
+                }
+                let target_routes: Vec<ErrorRouteRef> = []
+                for r in routes {
+                    if r.project != current.project { continue }
+                    if route_eligible_for_error_notice_tx(
+                        tx, current, r, s.source, service_key, error_key, group_keys,
+                        environment_key, is_regression, event_key, t
+                    )? {
+                        target_routes.push(r.clone())
                     }
-                    let service_label = safe_error_service(s.source)
-                    let env_label = safe_error_environment(raw_env)
-                    let level = if s.level == "fatal" { "fatal" } else { "error" }
-                    let kind = redact_error_label(s.kind, 24)
-                    let inserted: i64 = 0
-                    for r in routes {
-                        if r.project != current.project { continue }
-                        let n = tx.exec(sql"""
-                            INSERT OR IGNORE INTO error_notices(
-                                project,account,network,route_id,event_key,transition,
-                                service,environment,fingerprint,level,kind,issue_id,
-                                occurrences,first_seen_ms,created_ms,next_ms)
-                            VALUES(${current.project},${r.account},${r.network},${r.id},$event_key,$transition,
-                                $service_label,$env_label,$fp,$level,$kind,${s.id},
-                                $occurrences,$first_ms,$t,$t)
-                            """)?
-                        inserted += n
-                    }
-                    if inserted > 0 {
+                }
+                if !target_routes.is_empty() {
+                    let budget = tx.query_opt<ErrorDayBudgetRow>(sql"""
+                        SELECT used,capped FROM error_notice_days WHERE project=${current.project} AND utc_day=$day
+                        """)? ?? ErrorDayBudgetRow { used: 0, capped: 0 }
+                    if budget.used >= current.daily_cap {
                         let _ = tx.exec(sql"""
                             INSERT INTO error_notice_days(project,utc_day,used,capped,updated_ms)
-                            VALUES(${current.project},$day,1,0,$t)
-                            ON CONFLICT(project,utc_day) DO UPDATE SET used=used+1,updated_ms=$t
+                            VALUES(${current.project},$day,0,1,$t)
+                            ON CONFLICT(project,utc_day) DO UPDATE SET capped=capped+1,updated_ms=$t
                             """)?
-                        queued += inserted
+                        if is_regression { g.reg_capped = 1 } else { g.first_capped = 1 }
+                    } else {
+                        let fp = short(error_key,12)
+                        let service_label = safe_error_service(s.source)
+                        let env_label = safe_error_environment(raw_env)
+                        let level = if s.level == "fatal" { "fatal" } else { "error" }
+                        let kind = redact_error_label(s.kind, 24)
+                        let inserted: i64 = 0
+                        for r in target_routes {
+                            let n = tx.exec(sql"""
+                                INSERT OR IGNORE INTO error_notices(
+                                    project,account,network,route_id,event_key,transition,
+                                    service,environment,fingerprint,level,kind,issue_id,
+                                    occurrences,first_seen_ms,created_ms,next_ms)
+                                VALUES(${current.project},${r.account},${r.network},${r.id},$event_key,$transition,
+                                    $service_label,$env_label,$fp,$level,$kind,${s.id},
+                                    $occurrences,$first_ms,$t,$t)
+                                """)?
+                            inserted += n
+                        }
+                        if inserted > 0 {
+                            let _ = tx.exec(sql"""
+                                INSERT INTO error_notice_days(project,utc_day,used,capped,updated_ms)
+                                VALUES(${current.project},$day,1,0,$t)
+                                ON CONFLICT(project,utc_day) DO UPDATE SET used=used+1,updated_ms=$t
+                                """)?
+                            queued += inserted
+                        }
                     }
-                    if is_regression { g.reg_notified_ms = t } else { g.first_notified_ms = t }
                 }
             }
 
@@ -474,43 +532,135 @@ priv fn finish_error_notice(cfg: Settings, job: ErrorNoticeJob, result: Delivery
     if result.unauthorized {
         if account(cfg, job.project, job.account) is .Some(a) { deactivate_key(cfg, job.project, a, t)? }
     }
-    let state = if result.state != "retry" { result.state.clone() }
-        else if job.attempts >= 5 { if result.ambiguous { "uncertain" } else { "failed" } }
-        else { "pending" }
     let delay = std.num.max<i64>(job.attempts * 60, result.backoff_s) * 1000
     let safe_note = redact_error_label(result.note, 200)
-    let _ = sql"""
-        UPDATE error_notices SET state=$state,note=$safe_note,next_ms=${t + delay}
-        WHERE id=${job.id} AND state='sending' AND attempts=${job.attempts}
-        """.exec()?
+    sql.tx_write({ mut tx =>
+        let state = if result.state == "sent" || result.state == "uncertain" {
+            result.state.clone()
+        } else if result.state == "failed" {
+            if !error_notice_route_still_valid_tx(tx, job, t)? { "cancelled" } else { "failed" }
+        } else if result.state != "retry" {
+            result.state.clone()
+        } else if job.attempts >= 5 && result.ambiguous {
+            "uncertain"
+        } else if !error_notice_route_still_valid_tx(tx, job, t)? {
+            "cancelled"
+        } else if job.attempts >= 5 {
+            "failed"
+        } else {
+            "pending"
+        }
+        let note = if state == "cancelled" { "Route or policy no longer active" } else { safe_note.clone() }
+        let updated = tx.exec(sql"""
+            UPDATE error_notices SET state=$state,note=$note,next_ms=${t + delay}
+            WHERE id=${job.id} AND state='sending' AND attempts=${job.attempts}
+            """)?
+        if updated == 1 && job.transition == "error_first_seen" && (state == "sent" || state == "uncertain") {
+            record_first_seen_evidence_for_notice_tx(tx, job, state, t)?
+        }
+    })?
 }
 
-priv fn error_notice_route_still_valid(d: ErrorNoticeJob) -> bool needs { sql.Db } fails { sql.Error } {
-    let policy = sql"""
+priv fn error_notice_route_still_valid_tx(tx: sql.Tx, d: ErrorNoticeJob, t: i64) -> bool
+    needs { sql.Db } fails { sql.Error } {
+    let policy = tx.query_opt<ErrorPolicyRow>(sql"""
         SELECT * FROM error_notification_policies WHERE project=${d.project} AND enabled=1
-        """.query_opt<ErrorPolicyRow>()? ?? return false
+        """)? ?? return false
     if d.transition=="error_first_seen" && policy.notify_first_seen!=1 || d.transition=="error_regression" && policy.notify_regression!=1 {return false}
     if d.occurrences<policy.min_occurrences {return false}
-    let s=sql"SELECT * FROM signals WHERE project=${d.project} AND id=${d.issue_id}".query_opt<Signal>()? ?? return false
+    let .Some(ident) = parse_notice_event_key(d.event_key) else { return false }
+    let s=tx.query_opt<Signal>(sql"SELECT * FROM signals WHERE project=${d.project} AND id=${d.issue_id}")? ?? return false
     let env_key=normalize_error_env_key(error_signal_env(s.attrs))
     if !matches_error_scope(parse_error_patterns_json(policy.services_json),parse_error_patterns_json(policy.exclude_services_json),
             parse_error_patterns_json(policy.environments_json),parse_error_patterns_json(policy.exclude_environments_json),s.source,env_key) {return false}
-    let state=sql"""
+    if ident.env_hash != content_digest(env_key) { return false }
+    let raw_key=tx.scalar_opt<str>(sql"SELECT issue_key FROM signal_issues WHERE project=${d.project} AND id=${s.id}")? ?? ""
+    if raw_key.is_empty() { return false }
+    let canonical_key=canonical_issue_key_tx(tx, d.project, s.source, raw_key)?
+    let state=tx.query_opt<IssueStateRow>(sql"""
         SELECT state,changed_ms,through_id FROM issue_decisions
         WHERE project=${d.project} AND source=${s.source}
-          AND issue_key=(SELECT issue_key FROM signal_issues WHERE project=${d.project} AND id=${s.id})
-        """.query_opt<IssueStateRow>()?
-    if state is .Some(st) {
-        if st.state=="ignored" || st.through_id>=s.id || st.state=="resolved" && st.changed_ms>=s.at_ms {return false}
+          AND issue_key=$canonical_key
+        """)?
+    if d.transition == "error_regression" {
+        if ident.kind != "regression" || ident.issue_key != canonical_key { return false }
+        let .Some(st) = state else { return false }
+        if st.state != "resolved" && st.state != "verifying" { return false }
+        if ident.reg_epoch != st.changed_ms || ident.reg_through_id != st.through_id { return false }
+        if s.at_ms <= st.changed_ms || s.id <= st.through_id { return false }
+        if st.state == "verifying" {
+            let matched_watch = tx.scalar<i64>(sql"""
+                SELECT EXISTS(SELECT 1 FROM issue_watches w JOIN signals ON signals.id=${s.id}
+                    WHERE w.project=${d.project} AND w.source=${s.source} AND w.issue_key=$canonical_key
+                      AND w.action='verify'
+                      AND w.version=${release_version()} AND (w.environment='' OR w.environment=${release_environment()}))
+                """)?
+            if matched_watch == 0 { return false }
+        }
+        let dup_reg = tx.scalar<i64>(sql"""
+            SELECT EXISTS(
+                SELECT 1 FROM error_notices n
+                WHERE n.project=${d.project} AND n.route_id=${d.route_id}
+                  AND n.id<>${d.id} AND n.event_key=${d.event_key}
+                  AND n.state IN ('sent','sending','uncertain')
+            )
+            """)?
+        if dup_reg == 1 { return false }
+    } else if d.transition == "error_first_seen" {
+        if ident.kind != "first_seen" { return false }
+        if ident.issue_key != canonical_key && ident.issue_key != raw_key { return false }
+        if state is .Some(st) {
+            if st.state == "ignored" || st.through_id >= s.id || (st.state == "resolved" && st.changed_ms >= s.at_ms) {
+                return false
+            }
+            if st.state == "snoozed" {
+                let until = tx.scalar_opt<i64>(sql"""
+                    SELECT until_ms FROM issue_watches
+                    WHERE project=${d.project} AND source=${s.source} AND issue_key=$canonical_key AND action='snooze'
+                    """)? ?? 0
+                if s.at_ms < until || t < until { return false }
+            }
+        }
+        let group_keys = active_group_keys_tx(tx, d.project, s.source, canonical_key)?
+        let eff_base = effective_route_baseline_tx(tx, policy.baseline_id, d.route_id)?
+        if eff_base > 0 && has_baseline_error_keys_tx(tx, d.project, eff_base, s.source, group_keys, ident.env_hash)? {
+            return false
+        }
+        if has_first_seen_evidence_tx(tx, d.project, content_digest(s.source), group_keys, ident.env_hash, d.route_id)? {
+            return false
+        }
+        let dup_first_seen = tx.scalar<i64>(sql"""
+            SELECT EXISTS(
+                SELECT 1 FROM error_notices n
+                WHERE n.project=${d.project} AND n.route_id=${d.route_id}
+                  AND n.id<>${d.id} AND n.state IN ('sent','sending','uncertain')
+                  AND n.event_key IN (
+                      SELECT 'first_seen:' || $canonical_key || ':' || ${ident.env_hash}
+                      UNION ALL
+                      SELECT 'first_seen:' || member_key || ':' || ${ident.env_hash}
+                      FROM issue_combine_members
+                      WHERE project=${d.project} AND source=${s.source} AND primary_key=$canonical_key AND undone_ms=0
+                  )
+            )
+            """)?
+        if dup_first_seen == 1 { return false }
+    } else {
+        return false
     }
     let allowed = parse_error_route_ids_json(policy.route_ids_json)
     if !allowed.is_empty() && !allowed.contains(d.route_id) { return false }
-    let matched = sql"""
+    let matched = tx.scalar<i64>(sql"""
         SELECT count(*) FROM alert_routes r JOIN alert_topics s ON s.route_id=r.id
         WHERE r.id=${d.route_id} AND r.project=${d.project} AND r.account=${d.account}
           AND r.network=${d.network} AND s.topic='errors'
-        """.scalar<i64>()?
+        """)?
     matched == 1
+}
+
+priv fn error_notice_route_still_valid(d: ErrorNoticeJob, t: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, { mut tx =>
+        error_notice_route_still_valid_tx(tx, d, t)?
+    })?
 }
 
 // Durable delivery worker step patterned after social_delivery.
@@ -522,7 +672,7 @@ priv fn error_notice_delivery(cfg: Settings, t: i64) -> bool
         AND state='pending' RETURNING *
         """.returning_opt<ErrorNoticeJob>()?
     let .Some(d) = job else { return false }
-    if !error_notice_route_still_valid(d)? {
+    if !error_notice_route_still_valid(d, t)? {
         let _ = sql"""
             UPDATE error_notices SET state='cancelled',note='Route or policy no longer active'
             WHERE id=${d.id} AND state='sending' AND attempts=${d.attempts}
@@ -547,14 +697,35 @@ priv fn error_notice_work(cfg: Settings, t: i64) -> bool
 
 // Maintenance hook for maintain() in worker.blood.
 priv fn recover_error_notices(t: i64, retention_days: i64 = 0) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"""
-        UPDATE error_notices SET state='uncertain',note='Interrupted during error notification delivery'
-        WHERE state='sending' AND next_ms<${t - HOUR}
-        """.exec()?
+    sql.tx_write({ mut tx =>
+        let interrupted = tx.query_as<ErrorNoticeJob>(sql"""
+            SELECT * FROM error_notices WHERE state='sending' AND next_ms<${t - HOUR}
+            """)?
+        let _ = tx.exec(sql"""
+            UPDATE error_notices SET state='uncertain',note='Interrupted during error notification delivery'
+            WHERE state='sending' AND next_ms<${t - HOUR}
+            """)?
+        for job in interrupted {
+            if job.transition == "error_first_seen" {
+                record_first_seen_evidence_for_notice_tx(tx, job, "uncertain", t)?
+            }
+        }
+    })?
     if retention_days > 0 {
         let cutoff = t - DAY * retention_days
         let cutoff_day = error_policy_day(cutoff)
         let _=sql"DELETE FROM error_notice_groups WHERE rowid IN (SELECT rowid FROM error_notice_groups WHERE last_seen_ms<$cutoff LIMIT 5000)".exec()?
+        let _ = sql"""
+            DELETE FROM error_first_seen_evidence WHERE rowid IN (
+                SELECT e.rowid FROM error_first_seen_evidence e
+                WHERE e.at_ms<$cutoff
+                  AND NOT EXISTS (
+                      SELECT 1 FROM error_notice_groups g
+                      WHERE g.project=e.project AND g.source=e.source AND g.name=e.issue_key AND g.env_key=e.env_key
+                  )
+                LIMIT 5000
+            )
+            """.exec()?
         let _ = sql"DELETE FROM error_notice_days WHERE utc_day<$cutoff_day".exec()?
         let _ = sql"""
             DELETE FROM error_notices WHERE id IN
