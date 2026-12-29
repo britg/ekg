@@ -1,0 +1,1015 @@
+namespace ekg
+
+// Preview, bound single-use approval tokens, live execution recheck,
+// duplicate-approval blocking, read-only reconciliation, body-free receipt
+// listing, hidden-text privacy and disconnect/purge helpers for Threads reply
+// moderation (#198).
+
+priv fn threads_mod_push_unique(mut list: Vec<str>, item: str) {
+    if !item.is_empty() && !list.contains(item) { list.push(item.clone()) }
+}
+
+priv fn threads_mod_parse_action(raw: str) -> (str, bool, str, str) fails { Invalid } {
+    match lower(raw.trim()) {
+        "hide" => ("hide", true, "HIDDEN", "hidden")
+        "restore" => ("restore", false, "UNHUSHED", "visible")
+        _ => fail Invalid { reason: "Choose action hide or restore. Threads reply moderation is reversible and never deletes or bans." }
+    }
+}
+
+priv fn threads_mod_blocker_label(code: str) -> str {
+    match code {
+        "account_read_only" => "account grant is read-only and lacks threads_manage_replies"
+        "account_expired" => "account credential expired or was revoked"
+        "missing_credential" => "account credential is missing on the collector host"
+        "invalid_account_actor" => "account is missing a verified numeric Threads user ID"
+        "credential_identity_mismatch" => "Threads token identity does not match the configured profile"
+        "credential_unauthorized" => "Threads rejected the access token"
+        "credential_unverified" => "Threads could not verify the connected profile"
+        "missing_permission" => "credential lacks required Threads reply-management permissions (threads_read_replies / threads_manage_replies)"
+        "parent_missing" => "original owned Threads post tracking record is missing or inactive"
+        "parent_unavailable" => "parent Threads post could not be verified on Threads"
+        "parent_not_owned" => "parent Threads post is not owned by the verified Threads account"
+        "parent_invalid" => "parent object is not an owned root Threads post"
+        "invalid_reply_id" | "reply_unavailable" => "reply could not be verified on Threads"
+        "not_a_reply" => "target Threads object is not a reply"
+        "reply_parent_mismatch" => "reply does not belong to the verified owned parent post"
+        "reply_parent_unverified" => "reply parent relationship could not be verified on Threads"
+        "nested_reply_unsupported" => "nested replies cannot be moderated individually via Threads /manage_reply"
+        "self_reply" => "cannot hide or restore this account's own reply"
+        "unknown_hide_status" => "current Threads hide_status could not be verified"
+        "non_reversible_hide_status" => "reply is in a non-reversible moderation state on Threads"
+        "already_hidden" => "reply is already hidden on Threads"
+        "already_visible" => "reply is already visible on Threads"
+        "action_in_progress" => "another moderation action for this reply is in progress"
+        "uncertain_action_exists" => "an earlier moderation action for this reply is uncertain and requires reconciliation"
+        "provider_rate_limited" => "Threads rate limited verification"
+        "provider_unavailable" => "Threads verification is temporarily unavailable"
+        _ => code.replace("_", " ")
+    }
+}
+
+priv fn threads_mod_blocker_summary(blockers: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for code in blockers { parts.push(threads_mod_blocker_label(code)) }
+    std.text.join(parts, ", ")
+}
+
+priv fn threads_mod_dedupe_key(project: str, verified_owner_id: str, reply_remote_id: str) -> str {
+    if verified_owner_id.is_empty() || reply_remote_id.is_empty() { return "" }
+    content_digest(launch_tuple([
+        "threads-reply-moderation-v1",
+        project.clone(),
+        "threads",
+        verified_owner_id.clone(),
+        reply_remote_id.clone(),
+    ]))
+}
+
+priv struct ThreadsModBindingInput {
+    project: str,
+    inbox_id: i64,
+    track_id: i64,
+    parent_remote_id: str,
+    reply_remote_id: str,
+    verified_owner_id: str,
+    action: str,
+    current_hide_status: str,
+    current_visibility: str,
+    intended_hide_status: str,
+    intended_visibility: str,
+}
+
+priv fn threads_mod_binding_hash(a: Account, input: ThreadsModBindingInput) -> str {
+    let ro = if a.read_only { "1" } else { "0" }
+    content_digest(launch_tuple([
+        "threads-reply-moderation-binding-v1",
+        input.project.clone(),
+        a.id.clone(),
+        a.network.clone(),
+        graph_root(a),
+        launch_binding(a),
+        a.subject_id.clone(),
+        a.grant_identity.clone(),
+        ro,
+        content_digest(a.secret),
+        "${input.inbox_id}",
+        "${input.track_id}",
+        input.parent_remote_id.clone(),
+        input.reply_remote_id.clone(),
+        input.verified_owner_id.clone(),
+        input.action.clone(),
+        input.current_hide_status.clone(),
+        input.current_visibility.clone(),
+        input.intended_hide_status.clone(),
+        input.intended_visibility.clone(),
+    ]))
+}
+
+priv struct ThreadsReplyStateUpdate {
+    project: str,
+    account_id: str,
+    reply_remote_id: str,
+    parent_remote_id: str,
+    hide_status: str,
+    at_ms: i64,
+}
+
+priv fn threads_mod_save_reply_state_in_tx(
+    tx: sql.Tx,
+    u: ThreadsReplyStateUpdate,
+) needs { sql.Db } fails { sql.Error } {
+    let norm = threads_hide_status_normalize(u.hide_status)
+    if norm.is_empty() || u.reply_remote_id.is_empty() { return }
+    let vis = threads_visibility_of(norm)
+    let _ = tx.exec(sql"""
+        INSERT INTO inbox_threads_reply_state(
+            project, account, reply_remote_id, parent_remote_id, hide_status, visibility, updated_ms
+        ) VALUES(
+            ${u.project}, ${u.account_id}, ${u.reply_remote_id}, ${u.parent_remote_id}, $norm, $vis, ${u.at_ms}
+        )
+        ON CONFLICT(project, account, reply_remote_id) DO UPDATE SET
+            parent_remote_id=CASE WHEN excluded.parent_remote_id<>'' THEN excluded.parent_remote_id ELSE parent_remote_id END,
+            hide_status=excluded.hide_status,
+            visibility=excluded.visibility,
+            updated_ms=excluded.updated_ms
+        """)?
+}
+
+priv fn threads_mod_reply_visibility(project: str, account_id: str, reply_remote_id: str) -> str
+    needs { sql.Db } fails { sql.Error } {
+    if reply_remote_id.is_empty() { return "" }
+    sql"""
+        SELECT visibility FROM inbox_threads_reply_state
+        WHERE project=$project AND account=$account_id AND reply_remote_id=$reply_remote_id
+        """.scalar_opt<str>()? ?? ""
+}
+
+priv fn threads_mod_reply_hidden_in_tx(tx: sql.Tx, project: str, account_id: str, reply_remote_id: str) -> bool
+    needs { sql.Db } fails { sql.Error } {
+    if reply_remote_id.is_empty() { return false }
+    let vis = tx.scalar_opt<str>(sql"""
+        SELECT visibility FROM inbox_threads_reply_state
+        WHERE project=$project AND account=$account_id AND reply_remote_id=$reply_remote_id
+        """)? ?? ""
+    vis == "hidden" || vis == "restricted"
+}
+
+priv fn threads_mod_find_blocking_receipt_in_tx(
+    tx: sql.Tx,
+    project: str,
+    dedupe_key: str,
+) -> Option<ThreadsModerationReceipt> needs { sql.Db } fails { sql.Error } {
+    if dedupe_key.is_empty() { return .None }
+    let row = tx.query_opt<ThreadsModerationRow>(sql"""
+        SELECT * FROM inbox_threads_moderations
+        WHERE project=$project AND dedupe_key=$dedupe_key
+          AND state IN ('sending', 'uncertain') AND erased=0
+        ORDER BY id DESC LIMIT 1
+        """)?
+    if row is .Some(r) { return .Some(threads_moderation_to_receipt(r)) }
+    .None
+}
+
+priv fn threads_mod_active_receipt_for_item(project: str, inbox_id: i64) -> Option<ThreadsModerationReceipt>
+    needs { sql.Db } fails { sql.Error } {
+    let row = sql"""
+        SELECT * FROM inbox_threads_moderations
+        WHERE project=$project AND inbox_id=$inbox_id
+          AND state IN ('sending', 'uncertain') AND erased=0
+        ORDER BY id DESC LIMIT 1
+        """.query_opt<ThreadsModerationRow>()?
+    if row is .Some(r) { return .Some(threads_moderation_to_receipt(r)) }
+    .None
+}
+
+priv struct ThreadsModLocalState {
+    track_id: i64 = 0,
+    parent_remote_id: str = "",
+    blockers: Vec<str> = [],
+    warnings: Vec<str> = [],
+    existing_receipt: Option<ThreadsModerationReceipt> = .None,
+}
+
+priv fn threads_mod_local_state(
+    project: str,
+    a: Account,
+    item: InboxItem,
+) -> ThreadsModLocalState needs { sql.Db } fails { sql.Error } {
+    let blockers: Vec<str> = []
+    let warnings: Vec<str> = []
+    let track_id: i64 = 0
+    let parent_remote_id = ""
+    let local_self = false
+    let local_nested = false
+    let existing_receipt: Option<ThreadsModerationReceipt> = .None
+
+    let expected_owner = threads_expected_owner(a) ?? ""
+    let pre_dedupe_key = threads_mod_dedupe_key(project, expected_owner, item.remote_id)
+
+    sql.tx_with(.ReadOnly, { mut tx =>
+        if item.track_id > 0 {
+            let track = tx.query_opt<Tracked>(sql"""
+                SELECT * FROM tracked_posts
+                WHERE project=$project AND id=${item.track_id} AND account=${a.id}
+                """)?
+            if track is .Some(tp) {
+                if tp.active != 1 || tp.network != "threads" || tp.platform != post_platform(a) {
+                    threads_mod_push_unique(mut blockers, "parent_missing")
+                    threads_mod_push_unique(mut warnings, "The tracked Threads parent post is inactive or changed account.")
+                } else if !item.root_id.is_empty() && item.root_id != tp.remote_id {
+                    threads_mod_push_unique(mut blockers, "reply_parent_mismatch")
+                    threads_mod_push_unique(mut warnings, "The reply's root post ID does not match the tracked Threads parent post.")
+                } else {
+                    track_id = tp.id
+                    parent_remote_id = tp.remote_id.clone()
+                }
+            } else {
+                threads_mod_push_unique(mut blockers, "parent_missing")
+                threads_mod_push_unique(mut warnings, "The original tracked Threads parent post is missing.")
+            }
+        } else if !item.root_id.is_empty() {
+            let track = tx.query_opt<Tracked>(sql"""
+                SELECT * FROM tracked_posts
+                WHERE project=$project AND account=${a.id} AND active=1
+                  AND network='threads' AND remote_id=${item.root_id}
+                LIMIT 1
+                """)?
+            if track is .Some(tp) {
+                track_id = tp.id
+                parent_remote_id = tp.remote_id.clone()
+            } else {
+                threads_mod_push_unique(mut blockers, "parent_missing")
+                threads_mod_push_unique(mut warnings, "Threads reply moderation requires an active tracked owned parent post in this project.")
+            }
+        } else {
+            threads_mod_push_unique(mut blockers, "parent_missing")
+            threads_mod_push_unique(mut warnings, "Threads reply moderation requires an active tracked owned parent post in this project.")
+        }
+
+        let author_meta = tx.query_opt<InboxAuthorMeta>(sql"""
+            SELECT a.inbox_id, a.author_key, a.identity_kind, a.is_nested, s.self_key, s.binding
+            FROM inbox_item_authors a
+            JOIN inbox_author_salts s ON s.project=a.project AND s.account=a.account
+            WHERE a.inbox_id=${item.id} AND a.project=$project AND a.account=${a.id}
+            """)?
+        if author_meta is .Some(m) {
+            if !m.author_key.is_empty() && !m.self_key.is_empty() && m.author_key == m.self_key {
+                local_self = true
+            }
+            if m.is_nested != 0 {
+                local_nested = true
+            }
+        }
+
+        existing_receipt = threads_mod_find_blocking_receipt_in_tx(tx, project, pre_dedupe_key)?
+        if existing_receipt.is_none() {
+            let by_item = tx.query_opt<ThreadsModerationRow>(sql"""
+                SELECT * FROM inbox_threads_moderations
+                WHERE project=$project AND inbox_id=${item.id}
+                  AND state IN ('sending', 'uncertain') AND erased=0
+                ORDER BY id DESC LIMIT 1
+                """)?
+            if by_item is .Some(r) {
+                existing_receipt = .Some(threads_moderation_to_receipt(r))
+            }
+        }
+    })?
+
+    if expected_owner.is_empty() {
+        threads_mod_push_unique(mut blockers, "invalid_account_actor")
+        threads_mod_push_unique(mut warnings, "Threads reply moderation requires a verified numeric Threads user ID in actor or OAuth identity.")
+    }
+    if a.read_only {
+        threads_mod_push_unique(mut blockers, "account_read_only")
+        threads_mod_push_unique(mut warnings, "This Threads connection is read-only and does not include threads_manage_replies. Reconnect with full reply-management permissions.")
+    }
+    if a.expired {
+        threads_mod_push_unique(mut blockers, "account_expired")
+        threads_mod_push_unique(mut warnings, reconnect_hint(a))
+    }
+    if a.secret.is_empty() {
+        threads_mod_push_unique(mut blockers, "missing_credential")
+        threads_mod_push_unique(mut warnings, "Store a Threads credential on the collector host before moderating replies.")
+    }
+    if parent_remote_id.is_empty() || !social_comment_pos_digits(parent_remote_id, 64) {
+        threads_mod_push_unique(mut blockers, "parent_missing")
+        threads_mod_push_unique(mut warnings, "Missing a valid numeric Threads parent post ID.")
+    }
+    if !social_comment_pos_digits(item.remote_id, 64) || (!parent_remote_id.is_empty() && item.remote_id == parent_remote_id) {
+        threads_mod_push_unique(mut blockers, "invalid_reply_id")
+        threads_mod_push_unique(mut warnings, "Inbox item does not have a valid numeric Threads reply ID.")
+    }
+    if local_self {
+        threads_mod_push_unique(mut blockers, "self_reply")
+        threads_mod_push_unique(mut warnings, "Cannot hide or restore this account's own reply.")
+    }
+    if local_nested || (!item.parent_id.is_empty() && !parent_remote_id.is_empty() && item.parent_id != parent_remote_id) {
+        threads_mod_push_unique(mut blockers, "nested_reply_unsupported")
+        threads_mod_push_unique(mut warnings, "Meta's /manage_reply endpoint only moderates top-level replies directly under the owned parent post, not nested replies.")
+    }
+    if existing_receipt is .Some(rec) {
+        if rec.state == "uncertain" {
+            threads_mod_push_unique(mut blockers, "uncertain_action_exists")
+            threads_mod_push_unique(
+                mut warnings,
+                "An earlier moderation action on this reply has an uncertain outcome (receipt #${rec.id}). Run inbox_threads_moderation_reconcile to verify live hide_status before taking further action; ekg will not retry automatically.",
+            )
+        } else {
+            threads_mod_push_unique(mut blockers, "action_in_progress")
+            threads_mod_push_unique(
+                mut warnings,
+                "Another moderation action on this reply is already in progress (receipt #${rec.id}).",
+            )
+        }
+    }
+
+    ThreadsModLocalState { track_id, parent_remote_id, blockers, warnings, existing_receipt }
+}
+
+priv fn threads_mod_evaluate(
+    cfg: Settings,
+    project: str,
+    inbox_id: i64,
+    raw_action: str,
+    t: i64,
+) -> ThreadsModerationEvaluation needs { sql.Db, std.sys.Fs, Transport } fails { sql.Error, Invalid } {
+    if cfg.demo {
+        fail Invalid { reason: "Threads reply moderation is disabled in the demo." }
+    }
+    if inbox_id <= 0 {
+        fail Invalid { reason: "Provide a positive inbox reply id from this project." }
+    }
+    let (action, hide_param, intended_hide_status, intended_visibility) = threads_mod_parse_action(raw_action)?
+    let item = sql"""
+        SELECT * FROM inbox_items
+        WHERE project=$project AND id=$inbox_id AND state<>'expired'
+        """.query_opt<InboxItem>()? ?? fail Invalid { reason: "Choose an active inbox reply from this project." }
+    if item.network != "threads" {
+        fail Invalid { reason: "Threads reply moderation is supported only on direct Threads inbox replies." }
+    }
+    let ready_cfg = connected(cfg, project)?
+    let a = account(ready_cfg, project, item.account) ?? fail Invalid {
+        reason: "Account disconnected. Reconnect ${item.account} before moderating Threads replies.",
+    }
+    if a.network != "threads" || post_platform(a) != item.platform {
+        fail Invalid { reason: "Connected account ${item.account} no longer matches this reply's direct Threads profile." }
+    }
+
+    let api_host = threads_mod_api_host(a)
+    let local = threads_mod_local_state(project, a, item)?
+    let blockers = local.blockers
+    let warnings = local.warnings
+    let existing_receipt = local.existing_receipt
+    let expected_owner = threads_expected_owner(a) ?? ""
+    let pre_dedupe_key = threads_mod_dedupe_key(project, expected_owner, item.remote_id)
+
+    let verified_owner_id = ""
+    let verified_username = ""
+    let current_hide_status = ""
+    let current_visibility = "unknown"
+    let has_replies = false
+    let live_reply_text = ""
+
+    if blockers.is_empty() {
+        let live = threads_mod_verify_live(
+            ready_cfg,
+            project,
+            a,
+            local.parent_remote_id,
+            item.remote_id,
+            action,
+            false,
+            t,
+        )?
+        verified_owner_id = live.verified_owner_id
+        verified_username = live.verified_username
+        current_hide_status = live.current_hide_status
+        current_visibility = live.current_visibility
+        has_replies = live.has_replies
+        live_reply_text = live.live_reply_text
+        for b in live.blockers { threads_mod_push_unique(mut blockers, b) }
+        for w in live.warnings { threads_mod_push_unique(mut warnings, w) }
+        if account(connected(cfg, project)?, project, a.id) is .Some(refreshed) {
+            a = refreshed
+        }
+    }
+
+    let dedupe_owner = first(verified_owner_id, expected_owner)
+    let dedupe_key = threads_mod_dedupe_key(project, dedupe_owner, item.remote_id)
+    if existing_receipt.is_none() && !dedupe_key.is_empty() && dedupe_key != pre_dedupe_key {
+        existing_receipt = sql.tx_with(.ReadOnly, { mut tx =>
+            threads_mod_find_blocking_receipt_in_tx(tx, project, dedupe_key)?
+        })?
+        if existing_receipt is .Some(rec) {
+            if rec.state == "uncertain" {
+                threads_mod_push_unique(mut blockers, "uncertain_action_exists")
+                threads_mod_push_unique(
+                    mut warnings,
+                    "An earlier moderation action on this reply has an uncertain outcome (receipt #${rec.id}). Run inbox_threads_moderation_reconcile first.",
+                )
+            } else {
+                threads_mod_push_unique(mut blockers, "action_in_progress")
+                threads_mod_push_unique(
+                    mut warnings,
+                    "Another moderation action on this reply is already in progress (receipt #${rec.id}).",
+                )
+            }
+        }
+    }
+
+    let binding_hash = if blockers.is_empty() {
+        threads_mod_binding_hash(a, ThreadsModBindingInput {
+            project: project.clone(),
+            inbox_id: item.id,
+            track_id: local.track_id,
+            parent_remote_id: local.parent_remote_id.clone(),
+            reply_remote_id: item.remote_id.clone(),
+            verified_owner_id: verified_owner_id.clone(),
+            action: action.clone(),
+            current_hide_status: current_hide_status.clone(),
+            current_visibility: current_visibility.clone(),
+            intended_hide_status: intended_hide_status.clone(),
+            intended_visibility: intended_visibility.clone(),
+        })
+    } else { "" }
+
+    let reply_remote_id = item.remote_id.clone()
+    ThreadsModerationEvaluation {
+        account: a,
+        item,
+        track_id: local.track_id,
+        api_host,
+        action,
+        hide_param,
+        verified_owner_id,
+        verified_username,
+        parent_remote_id: local.parent_remote_id,
+        reply_remote_id,
+        current_hide_status,
+        current_visibility,
+        intended_hide_status,
+        intended_visibility,
+        has_replies,
+        live_reply_text,
+        dedupe_key,
+        binding_hash,
+        blockers,
+        warnings,
+        existing_receipt,
+    }
+}
+
+priv fn inbox_threads_moderation_preview(
+    cfg: Settings,
+    project: str,
+    v: std.json.Value,
+    t: i64,
+    scope: ToolScope,
+) -> ThreadsModerationPreview needs { sql.Db, std.sys.Fs, Transport, std.sys.Random } fails { sql.Error, Invalid } {
+    inbox_require_owner(scope, "Previewing Threads reply moderation")?
+    let id = integer(v, "id", 0)
+    let eval = threads_mod_evaluate(cfg, project, id, get(v, "action"), t)?
+    let can_apply = eval.blockers.is_empty()
+    let review_token = ""
+    let expires_ms: i64 = 0
+
+    // Persist observed hide_status (and scrub local body if Threads already reports hidden).
+    if !eval.current_hide_status.is_empty() {
+        sql.tx_write({ mut tx =>
+            threads_mod_save_reply_state_in_tx(tx, ThreadsReplyStateUpdate {
+                project: project.clone(),
+                account_id: eval.account.id.clone(),
+                reply_remote_id: eval.reply_remote_id.clone(),
+                parent_remote_id: eval.parent_remote_id.clone(),
+                hide_status: eval.current_hide_status.clone(),
+                at_ms: t,
+            })?
+            if eval.current_visibility == "hidden" || eval.current_visibility == "restricted" {
+                let _ = tx.exec(sql"""
+                    UPDATE inbox_items SET body=''
+                    WHERE project=$project AND account=${eval.account.id} AND id=${eval.item.id} AND body<>''
+                    """)?
+            }
+        })?
+    }
+
+    if can_apply {
+        let raw_token = token() ?? fail Invalid { reason: "Could not issue a Threads reply moderation review token." }
+        let token_hash = content_digest(raw_token)
+        let deadline = t + THREADS_MODERATION_PREVIEW_TTL_MS
+        sql.tx_write({ mut tx =>
+            let _ = tx.exec(sql"DELETE FROM inbox_threads_moderation_reviews WHERE expires_ms<=$t")?
+            let _ = tx.exec(sql"""
+                INSERT INTO inbox_threads_moderation_reviews(
+                    token_hash, project, account, inbox_id, dedupe_key,
+                    action, current_hide_status, intended_hide_status,
+                    binding_hash, created_ms, expires_ms
+                ) VALUES(
+                    $token_hash, $project, ${eval.account.id}, ${eval.item.id}, ${eval.dedupe_key},
+                    ${eval.action}, ${eval.current_hide_status}, ${eval.intended_hide_status},
+                    ${eval.binding_hash}, $t, $deadline
+                )
+                """)?
+        })?
+        review_token = raw_token
+        expires_ms = deadline
+    }
+
+    let endpoint_path = if eval.reply_remote_id.is_empty() { "" } else { "/${eval.reply_remote_id}/manage_reply" }
+    let note = if can_apply {
+        "Threads reply moderation preview only. Nothing was changed on Threads. This action is reversible (${eval.action}, hide=${if eval.hide_param { "true" } else { "false" }}) and never deletes or bans. Pass this exact id, action, review_token and confirm=true to ekg_inbox_threads_moderation_apply before expiry. Reply body text is omitted from moderation previews and receipts."
+    } else {
+        "Threads reply moderation preview only. Action is blocked: ${threads_mod_blocker_summary(eval.blockers)}. No request was sent to /manage_reply."
+    }
+
+    ThreadsModerationPreview {
+        preview_only: true,
+        reversible: true,
+        deletes_or_bans: false,
+        body_redacted: true,
+        project: project.clone(),
+        inbox_id: eval.item.id,
+        track_id: eval.track_id,
+        account: eval.account.id.clone(),
+        network: "threads",
+        api_host: eval.api_host,
+        endpoint_path,
+        action: eval.action,
+        hide_param: eval.hide_param,
+        required_permissions: threads_mod_required_permissions(),
+        verified_owner_id: eval.verified_owner_id,
+        verified_username: eval.verified_username,
+        parent_remote_id: eval.parent_remote_id,
+        reply_remote_id: eval.reply_remote_id,
+        current_hide_status: eval.current_hide_status,
+        current_visibility: eval.current_visibility,
+        intended_hide_status: eval.intended_hide_status,
+        intended_visibility: eval.intended_visibility,
+        has_replies: eval.has_replies,
+        can_apply,
+        blockers: eval.blockers,
+        warnings: eval.warnings,
+        review_token,
+        expires_ms,
+        expires_at: if expires_ms > 0 { stamp(expires_ms) } else { "" },
+        existing_receipt: eval.existing_receipt,
+        note,
+    }
+}
+
+priv fn inbox_threads_moderation_apply(
+    cfg: Settings,
+    project: str,
+    v: std.json.Value,
+    t: i64,
+    scope: ToolScope,
+) -> ThreadsModerationApplyResult needs { sql.Db, std.sys.Fs, Transport, std.sys.Clock } fails { sql.Error, Invalid } {
+    inbox_require_owner(scope, "Applying Threads reply moderation")?
+    if cfg.demo {
+        fail Invalid { reason: "Threads reply moderation is disabled in the demo." }
+    }
+    if !(field(v, "confirm").as_bool() is .Some(true)) {
+        fail Invalid { reason: "Preview with ekg_inbox_threads_moderation_preview and set confirm=true only after explicit owner approval." }
+    }
+    let id = integer(v, "id", 0)
+    if id <= 0 {
+        fail Invalid { reason: "Provide a positive inbox reply id from this project." }
+    }
+    let (action, hide_param, intended_hide_status, intended_visibility) = threads_mod_parse_action(get(v, "action"))?
+    let raw_token = get(v, "review_token").trim()
+    if raw_token.len() != 64 || !slug(raw_token) {
+        fail Invalid { reason: "Invalid or missing review_token. Run ekg_inbox_threads_moderation_preview first." }
+    }
+    let token_hash = content_digest(raw_token)
+
+    // Fast-fail if the review token is unknown, used, superseded, wrong scope/action, or expired.
+    let saved_review = sql"""
+        SELECT * FROM inbox_threads_moderation_reviews
+        WHERE token_hash=$token_hash AND project=$project AND inbox_id=$id AND action=$action
+        """.query_opt<ThreadsModerationReviewRow>()?
+    let review = saved_review ?? fail Invalid {
+        reason: "Review token is unknown, already used, superseded, or belongs to a different project, reply or action. Run ekg_inbox_threads_moderation_preview again.",
+    }
+    if review.expires_ms <= t {
+        let _ = sql"DELETE FROM inbox_threads_moderation_reviews WHERE token_hash=$token_hash".exec()?
+        fail Invalid { reason: "Threads reply moderation preview expired. Run ekg_inbox_threads_moderation_preview again before confirming." }
+    }
+
+    // Revalidate everything live at execution time (account, credential, permissions,
+    // verified owner, owned parent, top-level reply and current hide_status).
+    let eval = threads_mod_evaluate(cfg, project, id, action, t)?
+    if !eval.blockers.is_empty() {
+        fail Invalid { reason: "Cannot $action Threads reply: ${threads_mod_blocker_summary(eval.blockers)}" }
+    }
+    if review.current_hide_status != eval.current_hide_status ||
+       review.intended_hide_status != eval.intended_hide_status ||
+       review.intended_hide_status != intended_hide_status {
+        fail Invalid { reason: "Reply visibility changed after preview. Run ekg_inbox_threads_moderation_preview again." }
+    }
+    if !std.crypto.ct_eq(review.binding_hash, eval.binding_hash) ||
+       !std.crypto.ct_eq(review.dedupe_key, eval.dedupe_key) ||
+       review.account != eval.account.id {
+        fail Invalid { reason: "Account, credential, parent ownership or reply state changed after preview. Run ekg_inbox_threads_moderation_preview again." }
+    }
+
+    // Atomically consume the single-use review token, invalidate sibling pending
+    // approvals for this reply (preventing duplicate approvals), and reserve the
+    // body-free receipt row BEFORE any POST to /{reply-id}/manage_reply.
+    let send_t = std.num.max<i64>(t, now())
+    let reserved = sql.tx_write({ mut tx =>
+        let active_item = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM inbox_items
+            WHERE project=$project AND id=$id AND account=${eval.account.id} AND state<>'expired'
+            """)?
+        if active_item != 1 {
+            fail Invalid { reason: "Reply is no longer available in this project. No request was sent." }
+        }
+        let active_track = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM tracked_posts
+            WHERE project=$project AND id=${eval.track_id} AND account=${eval.account.id}
+              AND active=1 AND network='threads' AND remote_id=${eval.parent_remote_id}
+            """)?
+        if active_track != 1 {
+            fail Invalid { reason: "Tracked Threads parent post changed or became inactive before execution. No request was sent." }
+        }
+        if eval.account.managed {
+            let conn_ok = tx.scalar<i64>(sql"""
+                SELECT count(*) FROM connections
+                WHERE project=$project AND id=${eval.account.id} AND enabled=1
+                  AND network='threads' AND actor=${eval.account.actor} AND base=${eval.account.base}
+                """)?
+            if conn_ok != 1 {
+                fail Invalid { reason: "Account changed or was disconnected before execution. No request was sent." }
+            }
+        }
+        let exp_count = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM expired_credentials
+            WHERE project=$project AND account=${eval.account.id}
+            """)?
+        if exp_count > 0 {
+            fail Invalid { reason: "Account credential was marked expired before execution. No request was sent." }
+        }
+        let consumed = tx.exec(sql"""
+            DELETE FROM inbox_threads_moderation_reviews
+            WHERE token_hash=$token_hash AND project=$project AND account=${eval.account.id}
+              AND inbox_id=$id AND dedupe_key=${eval.dedupe_key} AND action=$action
+              AND current_hide_status=${eval.current_hide_status}
+              AND intended_hide_status=${eval.intended_hide_status}
+              AND binding_hash=${eval.binding_hash}
+              AND expires_ms>$send_t
+            """)?
+        if consumed != 1 {
+            fail Invalid { reason: "Threads reply moderation preview expired, was already used, or no longer matches. Run ekg_inbox_threads_moderation_preview again." }
+        }
+        // Invalidate all sibling previews for this reply to block duplicate approvals.
+        let _ = tx.exec(sql"""
+            DELETE FROM inbox_threads_moderation_reviews
+            WHERE project=$project AND dedupe_key=${eval.dedupe_key}
+            """)?
+        tx.returning_opt<ThreadsModerationRow>(sql"""
+            INSERT OR IGNORE INTO inbox_threads_moderations(
+                project, account, inbox_id, track_id, dedupe_key, token_hash,
+                parent_remote_id, reply_remote_id, verified_owner_id,
+                action, before_hide_status, target_hide_status, observed_hide_status,
+                state, http_status, note, reconciled, erased, created_ms, updated_ms
+            ) VALUES(
+                $project, ${eval.account.id}, ${eval.item.id}, ${eval.track_id},
+                ${eval.dedupe_key}, $token_hash,
+                ${eval.parent_remote_id}, ${eval.reply_remote_id}, ${eval.verified_owner_id},
+                $action, ${eval.current_hide_status}, $intended_hide_status, '',
+                'sending', 0, 'Sending reversible Threads reply moderation request.', 0, 0, $send_t, $send_t
+            )
+            RETURNING *
+            """)? ?? fail Invalid {
+                reason: "Another moderation action for this reply is already in progress, already applied for this approval, or has an uncertain outcome. Inspect ekg_inbox_threads_moderations and reconcile before retrying.",
+            }
+    })?
+
+    // Execute the SINGLE direct POST /{reply-id}/manage_reply call (zero retries).
+    let fresh_cfg = connected(cfg, project)?
+    let fresh_acct = account(fresh_cfg, project, eval.account.id) ?? eval.account.clone()
+    let outcome = threads_mod_post_manage_reply(fresh_acct, eval.reply_remote_id, hide_param)
+    let done_t = std.num.max<i64>(send_t, now())
+    if outcome.unauthorized {
+        deactivate_key(cfg, project, fresh_acct, done_t)?
+    }
+    let observed = if outcome.state == "applied" { intended_hide_status.clone() } else { "" }
+    let finalized = sql.tx_write({ mut tx =>
+        let row = tx.returning_one<ThreadsModerationRow>(sql"""
+            UPDATE inbox_threads_moderations
+            SET state=${outcome.state}, observed_hide_status=$observed,
+                http_status=${outcome.http_status}, note=${outcome.note}, updated_ms=$done_t
+            WHERE id=${reserved.id} AND project=$project AND state='sending'
+            RETURNING *
+            """)?
+        if outcome.state == "applied" {
+            threads_mod_save_reply_state_in_tx(tx, ThreadsReplyStateUpdate {
+                project: project.clone(),
+                account_id: eval.account.id.clone(),
+                reply_remote_id: eval.reply_remote_id.clone(),
+                parent_remote_id: eval.parent_remote_id.clone(),
+                hide_status: intended_hide_status.clone(),
+                at_ms: done_t,
+            })?
+            if intended_visibility == "hidden" {
+                // Keep hidden text private: clear stored body in inbox_items.
+                let _ = tx.exec(sql"""
+                    UPDATE inbox_items SET body=''
+                    WHERE project=$project AND account=${eval.account.id} AND id=${eval.item.id}
+                    """)?
+            }
+        }
+        row
+    })?
+
+    // If restore succeeded, refresh visible body from the live reply when readable.
+    if outcome.state == "applied" && intended_visibility == "visible" {
+        let refresh = threads_mod_verify_live(
+            fresh_cfg,
+            project,
+            fresh_acct,
+            eval.parent_remote_id,
+            eval.reply_remote_id,
+            action,
+            true,
+            done_t,
+        )?
+        if refresh.current_visibility == "visible" && !refresh.live_reply_text.is_empty() {
+            sql.tx_write({ mut tx =>
+                let _ = tx.exec(sql"""
+                    UPDATE inbox_items SET body=${refresh.live_reply_text}
+                    WHERE project=$project AND account=${eval.account.id} AND id=${eval.item.id} AND state<>'expired'
+                    """)?
+            })?
+        }
+    }
+
+    let receipt = threads_moderation_to_receipt(finalized)
+    ThreadsModerationApplyResult {
+        applied: receipt.state == "applied",
+        uncertain: receipt.state == "uncertain",
+        rejected: receipt.state == "rejected",
+        reversible: true,
+        deletes_or_bans: false,
+        body_omitted: true,
+        note: receipt.note.clone(),
+        receipt,
+    }
+}
+
+priv fn inbox_threads_moderation_reconcile(
+    cfg: Settings,
+    project: str,
+    v: std.json.Value,
+    t: i64,
+    scope: ToolScope,
+) -> ThreadsModerationReconcileResult needs { sql.Db, std.sys.Fs, Transport, std.sys.Clock } fails { sql.Error, Invalid } {
+    inbox_require_owner(scope, "Reconciling Threads reply moderation")?
+    if cfg.demo {
+        fail Invalid { reason: "Threads reply moderation is disabled in the demo." }
+    }
+    if !(field(v, "confirm").as_bool() is .Some(true)) {
+        fail Invalid { reason: "Set confirm=true to run a read-only live reconciliation check on this uncertain Threads moderation receipt." }
+    }
+    let id = integer(v, "id", 0)
+    if id <= 0 {
+        fail Invalid { reason: "Provide a positive moderation receipt id from ekg_inbox_threads_moderations." }
+    }
+
+    let row = sql"""
+        SELECT * FROM inbox_threads_moderations
+        WHERE project=$project AND id=$id AND erased=0
+        """.query_opt<ThreadsModerationRow>()? ?? fail Invalid {
+            reason: "Choose an active Threads moderation receipt from this project.",
+        }
+    if row.state == "sending" && t < row.created_ms + 5 * MINUTE {
+        fail Invalid { reason: "This moderation action may still be in progress. Wait five minutes before reconciling." }
+    }
+    if row.state != "uncertain" && row.state != "sending" {
+        fail Invalid { reason: "Receipt #${row.id} is already finalized (${row.state}). No reconciliation is needed." }
+    }
+    if row.parent_remote_id.is_empty() || row.reply_remote_id.is_empty() {
+        fail Invalid { reason: "Receipt #${row.id} was minimized after purge and cannot be reconciled remotely." }
+    }
+
+    let ready_cfg = connected(cfg, project)?
+    let a = account(ready_cfg, project, row.account) ?? fail Invalid {
+        reason: "Reconnect ${row.account} before reconciling receipt #${row.id}.",
+    }
+    if a.network != "threads" {
+        fail Invalid { reason: "Account ${row.account} is no longer a direct Threads profile." }
+    }
+    if a.expired {
+        fail Invalid { reason: reconnect_hint(a) }
+    }
+    if a.secret.is_empty() {
+        fail Invalid { reason: "Store the Threads credential for ${row.account} before reconciling." }
+    }
+
+    // Read-only live verification ONLY (GET /me, GET /{parent}, GET /{reply}). Zero POST calls!
+    let live = threads_mod_verify_live(
+        ready_cfg,
+        project,
+        a,
+        row.parent_remote_id,
+        row.reply_remote_id,
+        row.action,
+        true,
+        t,
+    )?
+    if !live.verified_owner_id.is_empty() && !row.verified_owner_id.is_empty() && live.verified_owner_id != row.verified_owner_id {
+        fail Invalid { reason: "Authenticated Threads owner (${live.verified_owner_id}) no longer matches the owner recorded on receipt #${row.id}. Reconnect the original Threads account." }
+    }
+    if !live.blockers.is_empty() {
+        fail Invalid { reason: "Could not reconcile receipt #${row.id} from live Threads state: ${threads_mod_blocker_summary(live.blockers)}" }
+    }
+
+    let target_vis = threads_visibility_of(row.target_hide_status)
+    let before_vis = threads_visibility_of(row.before_hide_status)
+    let observed_status = live.current_hide_status.clone()
+    let observed_vis = live.current_visibility.clone()
+    let done_t = std.num.max<i64>(t, now())
+
+    let (next_state, note) = if observed_vis == target_vis {
+        (
+            "applied",
+            "Reconciled via read-only live Threads check (hide_status=$observed_status): the ${row.action} change is live. No write request was sent.",
+        )
+    } else if observed_vis == before_vis {
+        (
+            "unchanged",
+            "Reconciled via read-only live Threads check (hide_status=$observed_status): the reply remained unchanged. The uncertain lock is cleared; run a fresh preview if you still want to ${row.action}.",
+        )
+    } else {
+        fail Invalid {
+            reason: "Live Threads hide_status ($observed_status) did not match either the before or target visibility for receipt #${row.id}.",
+        }
+    }
+
+    let updated = sql.tx_write({ mut tx =>
+        let saved = tx.returning_opt<ThreadsModerationRow>(sql"""
+            UPDATE inbox_threads_moderations
+            SET state=$next_state, observed_hide_status=$observed_status,
+                reconciled=1, note=$note, updated_ms=$done_t
+            WHERE id=${row.id} AND project=$project AND state IN ('uncertain', 'sending') AND erased=0
+            RETURNING *
+            """)? ?? fail Invalid { reason: "Receipt #${row.id} changed state before reconciliation completed." }
+        threads_mod_save_reply_state_in_tx(tx, ThreadsReplyStateUpdate {
+            project: project.clone(),
+            account_id: row.account.clone(),
+            reply_remote_id: row.reply_remote_id.clone(),
+            parent_remote_id: row.parent_remote_id.clone(),
+            hide_status: observed_status.clone(),
+            at_ms: done_t,
+        })?
+        if row.inbox_id > 0 {
+            if observed_vis == "hidden" {
+                let _ = tx.exec(sql"""
+                    UPDATE inbox_items SET body=''
+                    WHERE project=$project AND account=${row.account} AND id=${row.inbox_id}
+                    """)?
+            } else if observed_vis == "visible" && !live.live_reply_text.is_empty() {
+                let _ = tx.exec(sql"""
+                    UPDATE inbox_items SET body=${live.live_reply_text}
+                    WHERE project=$project AND account=${row.account} AND id=${row.inbox_id} AND state<>'expired'
+                    """)?
+            }
+        }
+        saved
+    })?
+
+    let receipt = threads_moderation_to_receipt(updated)
+    ThreadsModerationReconcileResult {
+        reconciled: true,
+        state: receipt.state.clone(),
+        observed_hide_status: receipt.observed_hide_status.clone(),
+        observed_visibility: receipt.observed_visibility.clone(),
+        body_omitted: true,
+        note: receipt.note.clone(),
+        receipt,
+    }
+}
+
+priv fn inbox_threads_moderations_list(
+    project: str,
+    v: std.json.Value,
+    limit: i64,
+    scope: ToolScope,
+) -> ThreadsModerationList needs { sql.Db } fails { sql.Error, Invalid } {
+    inbox_require_owner(scope, "Inspecting Threads reply moderation receipts")?
+    let id = integer(v, "id", 0)
+    let inbox_id = integer(v, "inbox_id", 0)
+    let account_id = get(v, "account").trim()
+    let state = first(lower(get(v, "state").trim()), "all")
+    if id < 0 || inbox_id < 0 {
+        fail Invalid { reason: "Receipt and inbox IDs must be non-negative integers." }
+    }
+    if !account_id.is_empty() && !slug(account_id) {
+        fail Invalid { reason: "Invalid account slug." }
+    }
+    if !names("all applied unchanged uncertain sending rejected").contains(state) {
+        fail Invalid { reason: "Choose state all, applied, unchanged, uncertain, sending or rejected." }
+    }
+    let rows = sql"""
+        SELECT * FROM inbox_threads_moderations
+        WHERE project=$project
+          AND ($id=0 OR id=$id)
+          AND ($inbox_id=0 OR inbox_id=$inbox_id)
+          AND ($account_id='' OR account=$account_id)
+          AND ($state='all' OR state=$state)
+        ORDER BY id DESC
+        LIMIT $limit
+        """.query_as<ThreadsModerationRow>()?
+    let out: Vec<ThreadsModerationReceipt> = []
+    for r in rows { out.push(threads_moderation_to_receipt(r)) }
+    ThreadsModerationList { project: project.clone(), count: out.len(), body_omitted: true, items: out }
+}
+
+priv struct ThreadsModPurgeCounts {
+    reviews: i64 = 0,
+    sending: i64 = 0,
+    reply_states: i64 = 0,
+    receipts_minimized: i64 = 0,
+    receipts_preserved: i64 = 0,
+    uncertain: i64 = 0,
+    total: i64 = 0,
+    max_id: i64 = 0,
+    sum_id: i64 = 0,
+}
+
+priv fn threads_mod_purge_counts_in_tx(
+    tx: sql.Tx,
+    project: str,
+    account_id: str,
+) -> ThreadsModPurgeCounts needs { sql.Db } fails { sql.Error } {
+    let reviews = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_threads_moderation_reviews WHERE project=$project AND account=$account_id
+        """)?
+    let sending = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_threads_moderations
+        WHERE project=$project AND account=$account_id AND state='sending'
+        """)?
+    let reply_states = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_threads_reply_state WHERE project=$project AND account=$account_id
+        """)?
+    let receipts_minimized = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_threads_moderations
+        WHERE project=$project AND account=$account_id
+          AND (state='rejected' OR (state IN ('applied','unchanged','uncertain')
+               AND (erased=0 OR inbox_id<>0 OR parent_remote_id<>'' OR reply_remote_id<>'')))
+        """)?
+    let receipts_preserved = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_threads_moderations
+        WHERE project=$project AND account=$account_id AND state IN ('applied','unchanged','uncertain')
+        """)?
+    let uncertain = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_threads_moderations
+        WHERE project=$project AND account=$account_id AND state='uncertain' AND erased=0
+        """)?
+    let stats = tx.query_one<InboxPurgeIdStats>(sql"""
+        SELECT count(*) AS total, coalesce(max(id),0) AS max_id, coalesce(sum(id),0) AS sum_id
+        FROM inbox_threads_moderations WHERE project=$project AND account=$account_id
+        """)?
+    ThreadsModPurgeCounts {
+        reviews,
+        sending,
+        reply_states,
+        receipts_minimized,
+        receipts_preserved,
+        uncertain,
+        total: stats.total,
+        max_id: stats.max_id,
+        sum_id: stats.sum_id,
+    }
+}
+
+priv fn threads_mod_erase_in_tx(
+    tx: sql.Tx,
+    project: str,
+    account_id: str,
+    t: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        DELETE FROM inbox_threads_moderation_reviews WHERE project=$project AND account=$account_id
+        """)?
+    let _ = tx.exec(sql"""
+        DELETE FROM inbox_threads_reply_state WHERE project=$project AND account=$account_id
+        """)?
+    let _ = tx.exec(sql"""
+        DELETE FROM inbox_threads_moderations
+        WHERE project=$project AND account=$account_id AND state='rejected'
+        """)?
+    let _ = tx.exec(sql"""
+        UPDATE inbox_threads_moderations
+        SET inbox_id=0, parent_remote_id='', reply_remote_id='', erased=1,
+            note=CASE
+                WHEN state='uncertain' THEN 'Conversation erased. Uncertain Threads moderation receipt minimized.'
+                ELSE 'Conversation erased. Body-free Threads moderation receipt minimized.'
+            END,
+            updated_ms=$t
+        WHERE project=$project AND account=$account_id
+          AND state IN ('applied','unchanged','uncertain')
+          AND (erased=0 OR inbox_id<>0 OR parent_remote_id<>'' OR reply_remote_id<>'')
+        """)?
+}

@@ -1,0 +1,429 @@
+namespace ekg
+
+// Direct Meta Threads Graph API verification and reversible reply moderation:
+// - GET  /{ver}/me?fields=id,username
+// - GET  /{ver}/{parent-id}?fields=id,owner,is_reply,media_product_type,permalink,timestamp
+// - GET  /{ver}/{reply-id}?fields=id,text,owner,username,is_reply,is_reply_owned_by_me,root_post,replied_to,hide_status,has_replies,timestamp,permalink
+// - POST /{ver}/{reply-id}/manage_reply  (form body: hide=true|false, Bearer token)
+//
+// Never calls DELETE or any ban/block/restrict endpoint. Never retries
+// ambiguous writes automatically.
+
+priv struct ThreadsModLiveCheck {
+    ok: bool = false,
+    verified_owner_id: str = "",
+    verified_username: str = "",
+    current_hide_status: str = "",
+    current_visibility: str = "unknown",
+    has_replies: bool = false,
+    live_reply_text: str = "",
+    blockers: Vec<str> = [],
+    warnings: Vec<str> = [],
+}
+
+priv struct ThreadsModPostOutcome {
+    state: str,
+    http_status: i64 = 0,
+    note: str = "",
+    unauthorized: bool = false,
+}
+
+priv fn threads_mod_required_permissions() -> Vec<str> {
+    ["threads_basic", "threads_read_replies", "threads_manage_replies"]
+}
+
+priv fn threads_mod_api_host(a: Account) -> str {
+    let root = graph_root(a)
+    let parts = root.split("/")
+    if parts.len() >= 3 { "${parts[0]}//${parts[2]}" } else { root }
+}
+
+priv fn threads_mod_status(res: Reply) -> i64 {
+    if res.status <= 0 || res.status >= 500 || res.status == 408 { return res.status }
+    facebook_oauth_classify_status(res)
+}
+
+priv fn threads_mod_is_permission_error(res: Reply) -> bool {
+    if res.status == 403 { return true }
+    if facebook_oauth_parse_error(res) is .Some(err) {
+        if err.code == 10 || (err.code >= 200 && err.code <= 299) { return true }
+    }
+    false
+}
+
+priv fn threads_mod_push_blocker(mut out: ThreadsModLiveCheck, code: str, warning: str) {
+    if !out.blockers.contains(code) { out.blockers.push(code.clone()) }
+    if !warning.is_empty() && !out.warnings.contains(warning) { out.warnings.push(warning.clone()) }
+}
+
+priv fn threads_mod_get(
+    cfg: Settings,
+    project: str,
+    a: Account,
+    path: str,
+    t: i64,
+) -> Reply needs { sql.Db, std.sys.Fs, Transport } fails { sql.Error } {
+    read_authorized(cfg, project, a, t) { authorized =>
+        let res = Transport.send(Outgoing {
+            address: "${graph_root(authorized)}/$path",
+            headers: ["Authorization: Bearer ${authorized.secret}", "Accept: application/json"],
+            timeout_ms: 10000,
+        })
+        res.status = threads_mod_status(res)
+        res
+    }?
+}
+
+priv fn threads_mod_extract_ref_id(row: std.json.Value, key: str) -> str {
+    let v = field(row, key)
+    if v.is_object() { return inbox_json_id(v, "id").trim() }
+    inbox_json_id(row, key).trim()
+}
+
+priv fn threads_mod_classify_read_error(
+    res: Reply,
+    a: Account,
+    subject: str,
+    missing_code: str,
+    mut out: ThreadsModLiveCheck,
+) {
+    if res.status == 401 {
+        threads_mod_push_blocker(mut out, "credential_unauthorized", reconnect_hint(a))
+        return
+    }
+    if threads_mod_is_permission_error(res) {
+        threads_mod_push_blocker(
+            mut out,
+            "missing_permission",
+            "Threads denied access while verifying $subject (HTTP ${res.status}). Reconnect with threads_basic, threads_read_replies and threads_manage_replies.",
+        )
+        return
+    }
+    if res.status == 404 {
+        threads_mod_push_blocker(
+            mut out,
+            missing_code,
+            "Threads reported that $subject is unavailable or no longer exists (HTTP 404).",
+        )
+        return
+    }
+    if res.status == 429 {
+        threads_mod_push_blocker(
+            mut out,
+            "provider_rate_limited",
+            "Threads rate limited verification of $subject (HTTP 429). Wait for cooldown before retrying.",
+        )
+        return
+    }
+    if res.status == 400 && facebook_oauth_parse_error(res) is .Some(err) && err.code == 100 {
+        threads_mod_push_blocker(
+            mut out,
+            missing_code,
+            "Threads rejected verification of $subject (Graph error 100). Verify reply ID, parent post and granted scopes.",
+        )
+        return
+    }
+    threads_mod_push_blocker(
+        mut out,
+        "provider_unavailable",
+        "Could not verify $subject with Threads (HTTP ${res.status}).",
+    )
+}
+
+priv fn threads_mod_verify_live(
+    cfg: Settings,
+    project: str,
+    a: Account,
+    parent_remote_id: str,
+    reply_remote_id: str,
+    action: str,
+    for_reconcile: bool,
+    t: i64,
+) -> ThreadsModLiveCheck needs { sql.Db, std.sys.Fs, Transport } fails { sql.Error } {
+    let out = ThreadsModLiveCheck {}
+
+    // 1. Verify authenticated Threads profile identity matches expected owner.
+    let me_res = threads_mod_get(cfg, project, a, "me?fields=id,username", t)?
+    if !accepted(me_res) || me_res.invalid_text || facebook_oauth_parse_error(me_res).is_some() {
+        threads_mod_classify_read_error(me_res, a, "the connected Threads profile", "credential_unverified", mut out)
+        return out
+    }
+    let me = response_data(me_res)
+    let owner_id = threads_verify_owner(a, me) catch {
+        Invalid { reason } => {
+            threads_mod_push_blocker(mut out, "credential_identity_mismatch", reason)
+            return out
+        }
+    }
+    out.verified_owner_id = owner_id.clone()
+    out.verified_username = short(get(me, "username").replace("\u{0}", "").trim(), 128)
+
+    // 2. Verify the parent Threads post exists and is owned by the verified Threads user.
+    let parent_res = threads_mod_get(
+        cfg,
+        project,
+        a,
+        "${url(parent_remote_id)}?fields=id,owner,is_reply,media_product_type,permalink,timestamp",
+        t,
+    )?
+    if !accepted(parent_res) || parent_res.invalid_text || facebook_oauth_parse_error(parent_res).is_some() {
+        threads_mod_classify_read_error(parent_res, a, "the parent Threads post", "parent_unavailable", mut out)
+        return out
+    }
+    let parent = response_data(parent_res)
+    if !parent.is_object() || inbox_json_id(parent, "id").trim() != parent_remote_id {
+        threads_mod_push_blocker(
+            mut out,
+            "parent_unavailable",
+            "Threads returned a different parent post ID than requested.",
+        )
+        return out
+    }
+    let parent_owner = threads_post_owner(parent)
+    if !social_comment_pos_digits(parent_owner, 64) || parent_owner != owner_id {
+        threads_mod_push_blocker(
+            mut out,
+            "parent_not_owned",
+            "Parent Threads post $parent_remote_id is not owned by the verified Threads account ($owner_id).",
+        )
+        return out
+    }
+    let product = get(parent, "media_product_type").trim()
+    if !product.is_empty() && product != "THREADS" {
+        threads_mod_push_blocker(
+            mut out,
+            "parent_invalid",
+            "Parent object is not a Threads post (media_product_type=$product).",
+        )
+        return out
+    }
+    if field(parent, "is_reply").as_bool() is .Some(true) {
+        threads_mod_push_blocker(
+            mut out,
+            "parent_invalid",
+            "Target parent $parent_remote_id is itself a reply rather than an owned root Threads post.",
+        )
+        return out
+    }
+
+    // 3. Verify the target reply directly under the verified owned parent and read live hide_status.
+    let reply_fields = "id,text,owner,username,is_reply,is_reply_owned_by_me,root_post,replied_to,hide_status,has_replies,timestamp,permalink"
+    let reply_res = threads_mod_get(
+        cfg,
+        project,
+        a,
+        "${url(reply_remote_id)}?fields=$reply_fields",
+        t,
+    )?
+    if !accepted(reply_res) || reply_res.invalid_text || facebook_oauth_parse_error(reply_res).is_some() {
+        threads_mod_classify_read_error(reply_res, a, "the target Threads reply", "reply_unavailable", mut out)
+        return out
+    }
+    let reply = response_data(reply_res)
+    if !reply.is_object() || inbox_json_id(reply, "id").trim() != reply_remote_id {
+        threads_mod_push_blocker(
+            mut out,
+            "reply_unavailable",
+            "Threads returned a different reply ID than requested.",
+        )
+        return out
+    }
+    if field(reply, "is_reply").as_bool() is .Some(false) {
+        threads_mod_push_blocker(
+            mut out,
+            "not_a_reply",
+            "Threads object $reply_remote_id is not a reply.",
+        )
+    }
+
+    let root_id = threads_mod_extract_ref_id(reply, "root_post")
+    let replied_to_id = threads_mod_extract_ref_id(reply, "replied_to")
+    if !root_id.is_empty() && root_id != parent_remote_id {
+        threads_mod_push_blocker(
+            mut out,
+            "reply_parent_mismatch",
+            "Threads reply $reply_remote_id belongs to a different root post than verified parent $parent_remote_id.",
+        )
+    }
+    if replied_to_id.is_empty() {
+        threads_mod_push_blocker(
+            mut out,
+            "reply_parent_unverified",
+            "Threads did not confirm replied_to for reply $reply_remote_id; cannot verify top-level parent relationship.",
+        )
+    } else if replied_to_id != parent_remote_id {
+        threads_mod_push_blocker(
+            mut out,
+            "nested_reply_unsupported",
+            "Meta's /manage_reply endpoint only moderates top-level replies directly under the owned parent post, not nested replies.",
+        )
+    }
+
+    let reply_owner = threads_post_owner(reply)
+    let owned_by_me = field(reply, "is_reply_owned_by_me").as_bool() ?? false
+    if owned_by_me || (!reply_owner.is_empty() && reply_owner == owner_id) {
+        threads_mod_push_blocker(
+            mut out,
+            "self_reply",
+            "Cannot hide or restore this account's own reply.",
+        )
+    }
+
+    let norm_status = threads_hide_status_normalize(get(reply, "hide_status"))
+    let vis = threads_visibility_of(norm_status)
+    out.current_hide_status = norm_status.clone()
+    out.current_visibility = vis.clone()
+    out.has_replies = field(reply, "has_replies").as_bool() ?? false
+
+    // Keep hidden text private: only capture live text in memory when visible
+    // (used exclusively to refresh a restored reply back into the owner inbox).
+    if vis == "visible" {
+        out.live_reply_text = short(get(reply, "text").replace("\u{0}", "").trim(), 8192)
+    }
+
+    if vis == "unknown" {
+        threads_mod_push_blocker(
+            mut out,
+            "unknown_hide_status",
+            "Threads did not return a recognized hide_status for reply $reply_remote_id; current visibility could not be verified.",
+        )
+    } else if vis == "restricted" {
+        threads_mod_push_blocker(
+            mut out,
+            "non_reversible_hide_status",
+            "Threads reports hide_status=$norm_status, which cannot be reversibly toggled with hide/restore.",
+        )
+    } else if !for_reconcile {
+        if action == "hide" && vis == "hidden" {
+            threads_mod_push_blocker(
+                mut out,
+                "already_hidden",
+                "Reply $reply_remote_id is already hidden on Threads (hide_status=$norm_status). Preview restore if you want to make it visible again.",
+            )
+        } else if action == "restore" && vis == "visible" {
+            threads_mod_push_blocker(
+                mut out,
+                "already_visible",
+                "Reply $reply_remote_id is already visible on Threads (hide_status=$norm_status). Preview hide if you want to hide it.",
+            )
+        }
+    }
+
+    if !for_reconcile && action == "hide" && out.has_replies {
+        let note = "Hiding this top-level Threads reply also hides all nested replies underneath it until restored."
+        if !out.warnings.contains(note) { out.warnings.push(note) }
+    }
+
+    out.ok = out.blockers.is_empty()
+    out
+}
+
+priv fn threads_mod_post_manage_reply(
+    a: Account,
+    reply_remote_id: str,
+    hide_param: bool,
+) -> ThreadsModPostOutcome needs { Transport } {
+    let hide_value = if hide_param { "true" } else { "false" }
+    let verb = if hide_param { "hide" } else { "restore" }
+    let req = form_post(
+        "${graph_root(a)}/${url(reply_remote_id)}/manage_reply",
+        bearer(a.secret),
+        [("hide", hide_value.clone())],
+    )
+    req.timeout_ms = 12000
+    let res = Transport.send(req)
+    classify_page_reply(a, mut res)
+    res.status = threads_mod_status(res)
+
+    if res.status == 0 || res.status == 408 || res.status >= 500 {
+        return ThreadsModPostOutcome {
+            state: "uncertain",
+            http_status: res.status,
+            note: "Threads reply $verb request ended with an ambiguous transport or server result (HTTP ${res.status}). ekg did not retry automatically; run inbox_threads_moderation_reconcile to verify live hide_status before taking further action.",
+        }
+    }
+    if res.status == 401 {
+        return ThreadsModPostOutcome {
+            state: "rejected",
+            http_status: 401,
+            note: reconnect_hint(a),
+            unauthorized: true,
+        }
+    }
+    if threads_mod_is_permission_error(res) {
+        return ThreadsModPostOutcome {
+            state: "rejected",
+            http_status: res.status,
+            note: "Threads denied reply moderation (HTTP ${res.status}). Verify threads_manage_replies permission and reconnect this account.",
+        }
+    }
+    if res.status == 429 {
+        return ThreadsModPostOutcome {
+            state: "rejected",
+            http_status: 429,
+            note: "Threads rate limited reply moderation (HTTP 429). Wait for cooldown and run a fresh preview; ekg did not retry automatically.",
+        }
+    }
+    if !accepted(res) {
+        return ThreadsModPostOutcome {
+            state: "rejected",
+            http_status: res.status,
+            note: "Threads rejected the reply $verb request (HTTP ${res.status}). No retry was attempted.",
+        }
+    }
+    if res.invalid_text {
+        return ThreadsModPostOutcome {
+            state: "uncertain",
+            http_status: res.status,
+            note: "Threads accepted the reply $verb request with an unreadable response body. ekg did not retry automatically; run inbox_threads_moderation_reconcile to check live hide_status.",
+        }
+    }
+    let data = response_data(res)
+    if !data.is_object() {
+        return ThreadsModPostOutcome {
+            state: "uncertain",
+            http_status: res.status,
+            note: "Threads returned a non-JSON response to the reply $verb request. Run inbox_threads_moderation_reconcile to check live hide_status.",
+        }
+    }
+    if field(data, "error").is_object() {
+        let err_status = facebook_oauth_classify_status(res)
+        if err_status == 401 {
+            return ThreadsModPostOutcome {
+                state: "rejected",
+                http_status: 401,
+                note: reconnect_hint(a),
+                unauthorized: true,
+            }
+        }
+        if err_status == 403 {
+            return ThreadsModPostOutcome {
+                state: "rejected",
+                http_status: 403,
+                note: "Threads denied reply moderation (missing threads_manage_replies permission).",
+            }
+        }
+        return ThreadsModPostOutcome {
+            state: "rejected",
+            http_status: err_status,
+            note: "Threads returned an error payload for reply $verb. No retry was attempted.",
+        }
+    }
+    if field(data, "success").as_bool() is .Some(true) {
+        let note = if hide_param {
+            "Reply hidden on Threads (POST /manage_reply hide=true). Hidden reply text is kept private in ekg; run a fresh restore preview to unhide."
+        } else {
+            "Reply restored on Threads (POST /manage_reply hide=false)."
+        }
+        return ThreadsModPostOutcome {
+            state: "applied",
+            http_status: res.status,
+            note,
+        }
+    }
+    ThreadsModPostOutcome {
+        state: "uncertain",
+        http_status: res.status,
+        note: "Threads did not return success=true for reply $verb (HTTP ${res.status}). ekg did not retry automatically; run inbox_threads_moderation_reconcile to check live hide_status.",
+    }
+}
