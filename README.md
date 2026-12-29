@@ -1,5 +1,7 @@
 # ekg
 
+[![BloodPkg](https://bloodpkg.org/badge/britg/ekg.svg)](https://bloodpkg.org/pkg/britg/ekg/)
+
 **Does your project have life?** See whether a release reached people, what they did next and where the service failed them. One self-hosted [Blood](https://blood-lang.org/) binary runs the OpenTelemetry collector, dashboard, MCP server and social scheduler. Your data stays in local SQLite.
 
 ## Give this to your agent
