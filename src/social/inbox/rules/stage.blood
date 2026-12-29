@@ -1,0 +1,574 @@
+namespace ekg
+
+// Live private draft staging for newly imported comments and stable suggestion
+// inspection for #15 review UI.
+//
+// Invariants:
+// - Evaluates ONLY newly inserted comments (never replays, never backfills).
+// - Enforces live account capability, owner verification, tracked post status,
+//   rule binding, post-specific precedence, per-author cooldowns, rolling 24h
+//   rule budget and per-account pending draft cap inside the sync write tx.
+// - Creates private drafts ONLY (posts.state = 'draft'); never queues or sends.
+
+priv struct ActiveRuleCandidate {
+    row: InboxReplyRuleRow,
+    keywords: Vec<str>,
+    patterns: Vec<Vec<str>>,
+}
+
+priv fn inbox_suggestion_ref(id: i64) -> str {
+    "$INBOX_RULE_SUGGESTION_PREFIX$id"
+}
+
+priv fn inbox_rule_comment_already_answered(
+    tx: sql.Tx,
+    project: str,
+    account_id: str,
+    inbox_id: i64,
+    remote_id: str,
+    self_key: str,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let has_suggestion = tx.scalar<i64>(sql"""
+        SELECT EXISTS(
+            SELECT 1 FROM inbox_reply_suggestions
+            WHERE project=$project AND account=$account_id
+              AND (inbox_id=$inbox_id OR ($remote_id<>'' AND remote_id=$remote_id))
+        )
+        """)?
+    if has_suggestion != 0 { return true }
+    let has_post = tx.scalar<i64>(sql"""
+        SELECT EXISTS(
+            SELECT 1 FROM posts
+            WHERE project=$project AND target=$account_id
+              AND state NOT IN ('cancelled','failed')
+              AND json_valid(media)
+              AND (
+                json_extract(media,'$$.inbox_id')=$inbox_id
+                OR ($remote_id<>'' AND json_extract(media,'$$.parent_required')=1
+                    AND json_extract(media,'$$.reply_to')=$remote_id)
+              )
+        )
+        """)?
+    if has_post != 0 { return true }
+    if !remote_id.is_empty() && !self_key.is_empty() {
+        let has_self_reply = tx.scalar<i64>(sql"""
+            SELECT EXISTS(
+                SELECT 1 FROM inbox_items i
+                JOIN inbox_item_authors a
+                  ON a.inbox_id=i.id AND a.project=i.project AND a.account=i.account
+                WHERE i.project=$project AND i.account=$account_id AND i.state<>'expired'
+                  AND i.parent_id=$remote_id AND a.identity_kind='provider_id'
+                  AND a.author_key=$self_key
+            )
+            """)?
+        if has_self_reply != 0 { return true }
+    }
+    false
+}
+
+priv struct CooldownCheckScope {
+    project: str,
+    account_id: str,
+    author_key: str,
+    self_key: str,
+}
+
+priv fn inbox_rule_author_in_cooldown(
+    tx: sql.Tx,
+    scope: CooldownCheckScope,
+    cooldown_since: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    if scope.author_key.is_empty() { return true }
+    let recent_suggestion = tx.scalar<i64>(sql"""
+        SELECT EXISTS(
+            SELECT 1 FROM inbox_reply_suggestions
+            WHERE project=${scope.project} AND account=${scope.account_id}
+              AND author_key=${scope.author_key} AND created_ms>$cooldown_since
+        )
+        """)?
+    if recent_suggestion != 0 { return true }
+    let recent_post = tx.scalar<i64>(sql"""
+        SELECT EXISTS(
+            SELECT 1 FROM posts p
+            WHERE p.project=${scope.project} AND p.target=${scope.account_id}
+              AND p.state NOT IN ('cancelled','failed')
+              AND p.created_ms>$cooldown_since
+              AND json_valid(p.media)
+              AND (
+                json_extract(p.media,'$$.inbox_id') IN (
+                    SELECT inbox_id FROM inbox_item_authors
+                    WHERE project=${scope.project} AND account=${scope.account_id} AND author_key=${scope.author_key}
+                )
+                OR (
+                    json_extract(p.media,'$$.parent_required')=1
+                    AND json_extract(p.media,'$$.reply_to') IN (
+                        SELECT i.remote_id FROM inbox_items i
+                        JOIN inbox_item_authors a
+                          ON a.inbox_id=i.id AND a.project=i.project AND a.account=i.account
+                        WHERE i.project=${scope.project} AND i.account=${scope.account_id}
+                          AND a.author_key=${scope.author_key} AND i.remote_id<>''
+                    )
+                )
+              )
+        )
+        """)?
+    if recent_post != 0 { return true }
+    if !scope.self_key.is_empty() {
+        let recent_self_reply = tx.scalar<i64>(sql"""
+            SELECT EXISTS(
+                SELECT 1 FROM inbox_items r
+                JOIN inbox_item_authors ra
+                  ON ra.inbox_id=r.id AND ra.project=r.project AND ra.account=r.account
+                JOIN inbox_items orig
+                  ON orig.project=r.project AND orig.account=r.account AND orig.remote_id=r.parent_id
+                JOIN inbox_item_authors oa
+                  ON oa.inbox_id=orig.id AND oa.project=orig.project AND oa.account=orig.account
+                WHERE r.project=${scope.project} AND r.account=${scope.account_id} AND r.state<>'expired'
+                  AND r.parent_id<>'' AND ra.identity_kind='provider_id' AND ra.author_key=${scope.self_key}
+                  AND oa.author_key=${scope.author_key}
+                  AND (CASE
+                      WHEN r.created_ms>0 AND r.imported_ms>0 THEN min(r.created_ms, r.imported_ms)
+                      WHEN r.created_ms>0 THEN r.created_ms
+                      ELSE r.imported_ms
+                  END)>$cooldown_since
+            )
+            """)?
+        if recent_self_reply != 0 { return true }
+    }
+    false
+}
+
+priv fn inbox_rule_stage_for_new_comments(
+    mut tx: sql.Tx,
+    project: str,
+    source: FeedSource,
+    mut inserted: Vec<InboxRuleNewComment>,
+    keys: InboxAuthorSalt,
+    t: i64,
+) needs { sql.Db } fails { sql.Error } {
+    if inserted.is_empty() { return }
+    let a = source.profile.clone()
+    let rule_rows = tx.query_as<InboxReplyRuleRow>(sql"""
+        SELECT * FROM inbox_reply_rules
+        WHERE project=$project AND account=${a.id} AND state='active'
+        ORDER BY CASE WHEN track_id>0 THEN 0 ELSE 1 END ASC, precedence DESC, id ASC
+        """)?
+    if rule_rows.is_empty() { return }
+
+    // Re-verify live account connection, credentials, tracked post and owner
+    // identity inside the write transaction before staging any private draft.
+    if a.managed {
+        let conn = tx.query_opt<Connection>(sql"""
+            SELECT * FROM connections WHERE project=$project AND id=${a.id} AND enabled=1
+            """)?
+        let .Some(r) = conn else {
+            pause_inbox_rules_for_account(tx, project, a.id, "Account disconnected", t)?
+            return
+        }
+        if r.network != a.network || r.actor != a.actor || r.channel != a.channel ||
+           r.base != a.base || r.version != a.version {
+            pause_inbox_rules_for_account(tx, project, a.id, "Account configuration changed", t)?
+            return
+        }
+    }
+    let blocked = tx.scalar_opt<i64>(sql"""
+        SELECT 1 FROM expired_credentials WHERE project=$project AND account=${a.id}
+        """)?
+    if blocked.is_some() { a.expired = true }
+    if tx.query_opt<Sync>(sql"""
+        SELECT * FROM sync_state WHERE project=$project AND account=${a.id}
+        """)? is .Some(st) {
+        a.sync = st
+    }
+    let tracked: Option<Tracked> = if source.track_id > 0 {
+        tx.query_opt<Tracked>(sql"""
+            SELECT * FROM tracked_posts WHERE project=$project AND id=${source.track_id} AND account=${a.id}
+            """)?
+    } else { .None }
+    let platform = post_platform(a)
+    let owner = inbox_rule_owner_evidence(project, .Some(a.clone()), .Some(keys.clone()))
+    let cap = inbox_rule_account_capability(.Some(a.clone()), .Some(a.clone()), false, a.network, platform, tracked, owner, t)
+    if !cap.connected || cap.disabled || !cap.can_reply || !cap.owner_verified || !cap.reasons.is_empty() ||
+       keys.salt.is_empty() || owner.self_key.is_empty() {
+        return
+    }
+    let current_binding = inbox_rule_account_binding(a, owner.self_key, keys.salt)
+
+    let candidates: Vec<ActiveRuleCandidate> = []
+    for row in rule_rows {
+        if row.network != a.network || row.platform != platform || row.binding != current_binding {
+            continue
+        }
+        if row.track_id > 0 {
+            let rule_tp: Option<Tracked> = if tracked is .Some(tp) && tp.id == row.track_id {
+                .Some(tp.clone())
+            } else {
+                tx.query_opt<Tracked>(sql"""
+                    SELECT * FROM tracked_posts
+                    WHERE project=$project AND id=${row.track_id} AND account=${a.id}
+                    """)?
+            }
+            let .Some(tp) = rule_tp else { continue }
+            if tp.active == 0 || tp.remote_id != row.track_remote_id { continue }
+            if !cap.post_inbox { continue }
+        }
+        let reply_check = try inbox_rule_check_reply_text(row.network, row.platform, row.reply_text)
+        let .Ok(reply_view) = reply_check else { continue }
+        if !reply_view.valid { continue }
+        let raw_keywords = inbox_rule_decode_keywords(row.keywords_json)
+        let parsed = try inbox_rule_parse_keywords(raw_keywords)
+        let .Ok((keywords, patterns)) = parsed else { continue }
+        candidates.push(ActiveRuleCandidate { row: row.clone(), keywords, patterns })
+    }
+    if candidates.is_empty() { return }
+
+    let pending_account = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_reply_suggestions s
+        JOIN posts p ON p.id=s.post_id
+        WHERE s.project=$project AND s.account=${a.id} AND s.state='pending' AND p.state='draft'
+        """)?
+    if pending_account >= INBOX_RULE_MAX_PENDING_PER_ACCOUNT { return }
+
+    let resumed_newest_walk_started_ms: i64 = if inbox_is_newest_first(a, source.track_id > 0) {
+        tx.scalar_opt<i64>(sql"""
+            SELECT walk_started_ms FROM inbox_sync_state
+            WHERE project=$project AND account=${a.id} AND track_id=${source.track_id}
+              AND cursor_kind<>'' AND (cursor_token<>'' OR cursor_page>0)
+            """)? ?? 0
+    } else { 0 }
+
+    // Evaluate newly inserted comments chronologically so the earliest eligible
+    // comment from an author wins when multiple comments arrive on one page.
+    inserted.sort_by { x, y =>
+        if x.item.created_ms == y.item.created_ms { x.item.id.cmp(y.item.id) }
+        else { x.item.created_ms.cmp(y.item.created_ms) }
+    }
+
+    let track_active_val: i64 = if tracked is .Some(tp) { tp.active } else { 1 }
+    let track_remote_val: str = if tracked is .Some(tp) { tp.remote_id.clone() } else { source.remote.clone() }
+
+    for entry in inserted {
+        if pending_account >= INBOX_RULE_MAX_PENDING_PER_ACCOUNT { break }
+        let item = entry.item
+        if item.state == "archived" || item.state == "expired" || item.created_ms <= 0 || item.body.trim().is_empty() {
+            continue
+        }
+        let author_row = tx.query_opt<InboxRuleItemAuthorRow>(sql"""
+            SELECT author_key, identity_kind, is_nested FROM inbox_item_authors
+            WHERE inbox_id=${item.id} AND project=$project AND account=${a.id}
+            """)?
+        let .Some(ar) = author_row else { continue }
+        let scan_row = InboxRuleScanRow {
+            id: item.id, project: item.project.clone(), account: item.account.clone(),
+            network: item.network.clone(), platform: item.platform.clone(), track_id: item.track_id,
+            remote_id: item.remote_id.clone(), root_id: item.root_id.clone(), parent_id: item.parent_id.clone(),
+            kind: item.kind.clone(), author: item.author.clone(), body: item.body.clone(), url: item.url.clone(),
+            campaign: item.campaign.clone(), state: item.state.clone(),
+            created_ms: item.created_ms, imported_ms: item.imported_ms,
+            author_key: ar.author_key.clone(), identity_kind: ar.identity_kind.clone(),
+            author_is_nested: ar.is_nested, track_active: track_active_val,
+            track_remote_id: track_remote_val.clone(),
+        }
+        let safe = inbox_public(item)
+        let author_check = inbox_rule_classify_author(scan_row, safe.author, true, owner)
+        if author_check.author_state != "known" || author_check.author_key.is_empty() || !author_check.reason.is_empty() {
+            continue
+        }
+        let nested = inbox_rule_row_nested(scan_row)
+        if nested { continue }
+
+        let effective_track_id = item.track_id
+        if !item.parent_id.is_empty() && !names("wordpress devto youtube linkedin instagram facebook").contains(item.platform) {
+            let parent_track = tx.scalar_opt<i64>(sql"""
+                SELECT id FROM tracked_posts
+                WHERE project=$project AND account=${a.id} AND active=1 AND remote_id=${item.parent_id}
+                ORDER BY id DESC LIMIT 1
+                """)?
+            if parent_track is .Some(pt) { effective_track_id = pt }
+        }
+        if effective_track_id == 0 && (!item.root_id.is_empty() || !item.parent_id.is_empty()) {
+            effective_track_id = tx.scalar_opt<i64>(sql"""
+                SELECT id FROM tracked_posts
+                WHERE project=$project AND account=${a.id} AND active=1
+                  AND ((${item.parent_id}<>'' AND remote_id=${item.parent_id})
+                    OR (${item.root_id}<>'' AND remote_id=${item.root_id}))
+                ORDER BY CASE WHEN ${item.parent_id}<>'' AND remote_id=${item.parent_id} THEN 0 ELSE 1 END ASC, id DESC LIMIT 1
+                """)? ?? 0
+        }
+
+        // Select the highest-precedence active rule whose keywords match.
+        // Post-specific rules strictly precede account-wide rules; if the
+        // highest-precedence matching rule is blocked by budget, cooldown, age
+        // or activation watermark, fail closed instead of falling through.
+        let winner_idx: Option<u64> = .None
+        let winner_matched: Vec<str> = []
+        for idx in 0..candidates.len() {
+            let cand = candidates[idx]
+            if cand.row.track_id > 0 && cand.row.track_id != effective_track_id {
+                continue
+            }
+            let matched = inbox_rule_match_keywords(item.body, cand.keywords.view_of(), cand.patterns.view_of())
+            if !matched.is_empty() {
+                winner_idx = .Some(idx)
+                winner_matched = matched
+                break
+            }
+        }
+        let .Some(w_idx) = winner_idx else { continue }
+        let winner = candidates[w_idx]
+
+        // Skip comments existing before enable/resume, comments created or
+        // received before activation or inside a pause/resume gap, and older
+        // pages of a newest-first walk that began before the rule was enabled
+        // or resumed.
+        let min_created_ms = std.num.max<i64>(winner.row.enabled_ms, winner.row.watermark_created_ms)
+        if item.id <= winner.row.watermark_inbox_id || item.created_ms < min_created_ms ||
+           (item.imported_ms > 0 && item.imported_ms < min_created_ms) {
+            continue
+        }
+        if resumed_newest_walk_started_ms > 0 && resumed_newest_walk_started_ms < min_created_ms {
+            continue
+        }
+
+        let already_answered = inbox_rule_comment_already_answered(
+            tx, project, a.id, item.id, item.remote_id, owner.self_key,
+        )?
+        if already_answered { continue }
+
+        let spec = KeywordRuleSpec {
+            keywords: winner.keywords.clone(), patterns: winner.patterns.clone(),
+            reply_text: winner.row.reply_text.clone(), max_age_hours: winner.row.max_age_hours,
+        }
+        let target_valid = inbox_rule_target_valid(a, item, winner.row.reply_text)
+        let decision = inbox_rule_eval_comment(
+            item, spec, t, winner_matched, author_check.reason, nested, cap,
+            true, target_valid, true, already_answered, false,
+        )
+        if !decision.qualifies { continue }
+
+        let cooldown_since = std.num.min<i64>(t, item.created_ms) - winner.row.cooldown_hours * HOUR
+        let cooldown_scope = CooldownCheckScope {
+            project: project.clone(), account_id: a.id.clone(),
+            author_key: author_check.author_key.clone(), self_key: owner.self_key.clone(),
+        }
+        if inbox_rule_author_in_cooldown(tx, cooldown_scope, cooldown_since)? {
+            continue
+        }
+
+        let budget_since = t - DAY
+        let used_24h = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM inbox_reply_suggestions
+            WHERE rule_id=${winner.row.id} AND created_ms>$budget_since
+            """)?
+        if used_24h >= winner.row.daily_cap { continue }
+
+        // Stage ONE private draft only (state='draft', never 'queued' or sent).
+        let parent = if a.network == "youtube" { first(item.parent_id, item.remote_id) } else { item.remote_id.clone() }
+        let media = Attachments {
+            reply_to: parent,
+            parent_required: true,
+            inbox_id: item.id,
+            inbox_root: item.root_id.clone(),
+            inbox_network: item.network.clone(),
+            inbox_platform: item.platform.clone(),
+        }
+        let probe = Draft {
+            text: winner.row.reply_text.clone(), campaign: item.campaign.clone(), media: media.clone(),
+            targets: [a.id.clone()], draft: true,
+        }
+        if (try validate_inbox_copy(a, probe)).is_err() { continue }
+
+        let dedupe = "inbox-rule-suggestion:${item.id}"
+        let note = "Suggested by keyword rule #${winner.row.id}. Private draft only; review before sending."
+        let media_json = std.json.encode(media)
+        let post_row = tx.returning_opt<Id>(sql"""
+            INSERT INTO posts(project,created_ms,due_ms,target,body,media,campaign,state,next_ms,note,dedupe)
+            VALUES($project,$t,$t,${a.id},${winner.row.reply_text},$media_json,${item.campaign},'draft',$t,$note,$dedupe)
+            ON CONFLICT(project,target,dedupe) DO NOTHING
+            RETURNING id
+            """)?
+        let .Some(staged_post) = post_row else { continue }
+
+        let matched_json = std.json.encode(winner_matched)
+        let sug_row = tx.returning_opt<Id>(sql"""
+            INSERT INTO inbox_reply_suggestions(
+                project, account, network, platform, track_id, rule_id, rule_revision, rule_name,
+                inbox_id, remote_id, author_key, post_id, matched_keywords_json, suggested_text,
+                state, created_ms, updated_ms
+            )
+            VALUES(
+                $project, ${a.id}, ${item.network}, ${item.platform}, $effective_track_id,
+                ${winner.row.id}, ${winner.row.revision}, ${winner.row.name},
+                ${item.id}, ${item.remote_id}, ${author_check.author_key}, ${staged_post.id},
+                $matched_json, ${winner.row.reply_text}, 'pending', $t, $t
+            )
+            ON CONFLICT DO NOTHING
+            RETURNING id
+            """)?
+        if sug_row.is_none() {
+            // Roll back the orphaned draft post if a remote_id/inbox_id conflict occurred.
+            let _ = tx.exec(sql"DELETE FROM posts WHERE id=${staged_post.id} AND state='draft'")?
+            continue
+        }
+        let _ = tx.exec(sql"""
+            UPDATE inbox_reply_rules
+            SET drafts_created=drafts_created+1, last_draft_ms=$t
+            WHERE id=${winner.row.id}
+            """)?
+        pending_account += 1
+    }
+}
+
+priv fn inbox_suggestion_effective_state(row_state: str, post_state: str) -> str {
+    if row_state == "pending" && post_state == "draft" { return "pending" }
+    if row_state == "pending" && !post_state.is_empty() && post_state != "draft" { return post_state.clone() }
+    row_state.clone()
+}
+
+priv fn inbox_suggestion_to_view(row: InboxSuggestionJoinRow) -> InboxSuggestionView {
+    let raw_item = InboxItem {
+        id: row.inbox_id, project: row.project.clone(), account: row.account.clone(),
+        network: row.network.clone(), platform: row.platform.clone(), track_id: row.track_id,
+        remote_id: row.remote_id.clone(), root_id: row.comment_root_id.clone(),
+        parent_id: row.comment_parent_id.clone(), kind: row.comment_kind.clone(),
+        author: row.comment_author.clone(), body: row.comment_body.clone(), url: row.comment_url.clone(),
+        campaign: row.comment_campaign.clone(), state: row.comment_state.clone(),
+        created_ms: row.comment_created_ms, imported_ms: row.comment_imported_ms,
+    }
+    let safe = inbox_public(raw_item)
+    let effective_state = inbox_suggestion_effective_state(row.state, row.post_state)
+    let dash = "/inbox?project=${url(row.project)}&context=${row.inbox_id}#item-${row.inbox_id}"
+    InboxSuggestionView {
+        id: row.id,
+        suggestion_ref: inbox_suggestion_ref(row.id),
+        post_id: row.post_id,
+        state: effective_state,
+        draft_state: row.post_state.clone(),
+        private_draft_only: row.post_state == "draft",
+        project: row.project.clone(),
+        account: row.account.clone(),
+        network: row.network.clone(),
+        platform: row.platform.clone(),
+        track_id: row.track_id,
+        rule: InboxSuggestionRuleRef {
+            id: row.rule_id,
+            name: row.rule_name.clone(),
+            revision: row.rule_revision,
+            state: row.rule_state.clone(),
+            track_id: row.rule_track_id,
+            keywords: inbox_rule_decode_keywords(row.rule_keywords_json),
+        },
+        matched_keywords: inbox_rule_decode_keywords(row.matched_keywords_json),
+        comment: InboxSuggestionCommentRef {
+            id: row.inbox_id,
+            kind: safe.kind,
+            state: safe.state,
+            author: safe.author,
+            body: safe.body,
+            url: safe.url,
+            created_ms: row.comment_created_ms,
+            created_at: if row.comment_created_ms > 0 { stamp(row.comment_created_ms) } else { "" },
+        },
+        suggested_reply_text: row.post_body.clone(),
+        original_suggested_text: row.suggested_text.clone(),
+        destination: InboxSuggestionDestination {
+            account: row.account.clone(),
+            network: row.network.clone(),
+            platform: row.platform.clone(),
+            track_id: row.track_id,
+        },
+        created_ms: row.created_ms,
+        created_at: if row.created_ms > 0 { stamp(row.created_ms) } else { "" },
+        updated_ms: row.updated_ms,
+        updated_at: if row.updated_ms > 0 { stamp(row.updated_ms) } else { "" },
+        dashboard_path: dash,
+    }
+}
+
+priv fn inbox_suggestions_list(project: str, v: std.json.Value, limit: i64) -> InboxSuggestionPage
+    needs { sql.Db } fails { sql.Error, Invalid } {
+    let id = integer(v, "id", 0)
+    let account_id = get(v, "account").trim()
+    let track_id = integer(v, "track_id", 0)
+    let rule_id = integer(v, "rule_id", 0)
+    let inbox_id = integer(v, "inbox_id", 0)
+    let before = integer(v, "before", 0)
+    let state = first(get(v, "state"), "pending")
+    if id < 0 || track_id < 0 || rule_id < 0 || inbox_id < 0 || before < 0 {
+        fail Invalid { reason: "Filter identifiers must be non-negative integers" }
+    }
+    if !account_arg_valid(account_id) {
+        fail Invalid { reason: "Invalid account id" }
+    }
+    if !names("pending all").contains(state) {
+        fail Invalid { reason: "Choose pending or all" }
+    }
+    let fetch_limit = limit + 1
+    sql.tx_with(.ReadOnly, { mut tx =>
+        let rows = tx.query_as<InboxSuggestionJoinRow>(sql"""
+            SELECT
+                s.id, s.project, s.account, s.network, s.platform, s.track_id,
+                s.rule_id, s.rule_revision, s.rule_name,
+                coalesce(r.state, 'removed') AS rule_state,
+                coalesce(r.track_id, 0) AS rule_track_id,
+                coalesce(r.keywords_json, '[]') AS rule_keywords_json,
+                s.inbox_id, s.remote_id, s.post_id,
+                coalesce(p.body, s.suggested_text) AS post_body,
+                coalesce(p.state, '') AS post_state,
+                s.matched_keywords_json, s.suggested_text, s.state,
+                s.created_ms, s.updated_ms,
+                coalesce(i.kind, 'comment') AS comment_kind,
+                coalesce(i.state, 'expired') AS comment_state,
+                coalesce(i.author, '') AS comment_author,
+                coalesce(i.body, '') AS comment_body,
+                coalesce(i.url, '') AS comment_url,
+                coalesce(i.created_ms, 0) AS comment_created_ms,
+                coalesce(i.imported_ms, 0) AS comment_imported_ms,
+                coalesce(i.root_id, '') AS comment_root_id,
+                coalesce(i.parent_id, '') AS comment_parent_id,
+                coalesce(i.campaign, '') AS comment_campaign
+            FROM inbox_reply_suggestions s
+            JOIN posts p ON p.id=s.post_id
+            LEFT JOIN inbox_reply_rules r ON r.id=s.rule_id
+            LEFT JOIN inbox_items i ON i.id=s.inbox_id AND i.project=s.project
+            WHERE s.project=$project
+              AND ($id=0 OR s.id=$id)
+              AND ($account_id='' OR s.account=$account_id)
+              AND ($track_id=0 OR s.track_id=$track_id)
+              AND ($rule_id=0 OR s.rule_id=$rule_id)
+              AND ($inbox_id=0 OR s.inbox_id=$inbox_id)
+              AND ($before=0 OR s.id<$before)
+              AND ($state='all' OR (s.state='pending' AND p.state='draft'))
+            ORDER BY s.id DESC
+            LIMIT $fetch_limit
+            """)?
+        let pending_count = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM inbox_reply_suggestions s
+            JOIN posts p ON p.id=s.post_id
+            WHERE s.project=$project AND s.state='pending' AND p.state='draft'
+              AND ($account_id='' OR s.account=$account_id)
+              AND ($track_id=0 OR s.track_id=$track_id)
+              AND ($rule_id=0 OR s.rule_id=$rule_id)
+            """)?
+        let page: Vec<InboxSuggestionView> = []
+        let used: u64 = 0
+        let last: i64 = 0
+        for row in rows {
+            if page.len() >= limit.to_u64() { break }
+            let view = inbox_suggestion_to_view(row)
+            let bytes = std.json.encode(view).len() + 1
+            if !page.is_empty() && used + bytes > INBOX_RULE_MAX_RESPONSE_BYTES { break }
+            used += bytes
+            last = view.id
+            page.push(view)
+        }
+        let next_before = if rows.len() > page.len() { last } else { 0 }
+        InboxSuggestionPage {
+            count: page.len(),
+            pending_count,
+            next_before,
+            untrusted_content: true,
+            items: page,
+        }
+    })?
+}
