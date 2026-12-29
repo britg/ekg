@@ -8,19 +8,65 @@ Before a busy launch, [measure ingestion, report latency and disk usage together
 
 Use this path to run ekg on a small Linux host without compiling Blood. It requires Docker with BuildKit. The [release Dockerfile](release/Dockerfile) downloads the [0.17.0 archive](https://github.com/britg/ekg/releases/tag/v0.17.0) for Linux x86-64 or arm64 and checks its SHA-256 digest against the value pinned in this checkout. The image runs as user 10001. It needs a writable `/data` volume for credentials, SQLite and media.
 
-For a private first run, start in the repository root. Replace `orbit` with your project.
+### Standalone install from any directory
+
+First check `docker ps -a` and `docker volume ls`. Reuse the intended container and its volume. If stopped, run `docker start ekg` with its actual name, then skip to the checks below. Never start a second writer on the same volume. Verify the effective project before sending data.
+
+For a **new** install, replace `orbit` and choose an unused local port. This example requires Docker with BuildKit, curl and either sha256sum or shasum. It needs no checkout, local ekg binary or Blood compiler. The immutable Dockerfile pins both Linux release archives.
 
 ```sh
-docker build -t ekg:0.17.0 deploy/release
-docker volume create ekg-data
-docker run -d --name ekg --read-only --cap-drop ALL \
-  --security-opt no-new-privileges --tmpfs /tmp:mode=1777,noexec,nosuid,size=64m \
-  -e EKG_PROJECT=orbit -p 127.0.0.1:7331:7331 -v ekg-data:/data ekg:0.17.0
+(
+  set -eu
+  recipe=$(mktemp)
+  trap 'rm -f "$recipe"' EXIT
+  curl -fsSL https://raw.githubusercontent.com/britg/ekg/cab5d8c0aeeafeea242df53d20ceacb8d4515641/deploy/release/Dockerfile -o "$recipe"
+  digest=7c48c51cee9838f0808aeaf79af24d5b9f7d9c3404a3b7274e4a85e311045654
+  if command -v sha256sum >/dev/null; then
+    echo "$digest  $recipe" | sha256sum -c -
+  else
+    echo "$digest  $recipe" | shasum -a 256 -c -
+  fi
+  docker build -t ekg:0.17.0 - < "$recipe"
+  docker volume create ekg-data
+  docker run -d --name ekg --restart unless-stopped --read-only --cap-drop ALL \
+    --security-opt no-new-privileges --tmpfs /tmp:mode=1777,noexec,nosuid,size=64m \
+    -e EKG_PROJECT=orbit -p 127.0.0.1:7331:7331 -v ekg-data:/data ekg:0.17.0
+)
+```
+
+### Connect from the Docker host
+
+```sh
+docker port ekg 7331/tcp
 docker exec ekg ekg version
 docker exec ekg ekg doctor --json
 ```
 
-Check `running` and `listener.same_database`. The [dashboard](http://127.0.0.1:7331/) is available on the host. Read `docker exec ekg ekg key owner` in a private terminal to sign in. Stop and start the container with `docker stop ekg` and `docker start ekg`. Reuse `ekg-data` when replacing it.
+Wait for startup and confirm `running`, `listener.same_database` and `setup.project`. Use the **published** address from `docker port` on the host. For `127.0.0.1:17331:7331`, use `http://127.0.0.1:17331` for the dashboard, MCP and OTLP/HTTP exporter. Doctor and environment snippets inside the container see port 7331 and container paths. Leave the internal port unchanged. Use HTTPS for a remote collector.
+
+- **Owner** signs into the dashboard. Give the user the plain URL (`http://127.0.0.1:7331/` by default). On macOS the user can run `docker exec ekg ekg key owner | tr -d '\r\n' | pbcopy` privately, paste into the login form and clear the clipboard. Elsewhere use a private terminal and a trusted credential manager. Never put credentials in a link, transcript or agent output.
+- **Reader** authorizes inspection over MCP. Configure Streamable HTTP at `http://127.0.0.1:7331/mcp/setup` with a Bearer credential from the client's private secret store. A reader cannot sign into the dashboard. For stdio use `docker exec -i ekg ekg mcp --profile setup --read-only` as the host command without a TTY. This uses the existing volume and starts no second collector. Either way, call `ekg_setup_status` with the intended project.
+- **Ingest** is the only key for the application exporter. Pass it privately via the app's secret store. Keep it out of browser bundles.
+
+For a host-side connectivity check set the published URL below. Run in a private shell with tracing disabled. curl reads the header from stdin so no key appears in the command line.
+
+```sh
+origin=http://127.0.0.1:7331
+ekg_header() {
+  printf 'Authorization: Bearer '
+  docker exec ekg ekg key "$1" | tr -d '\r\n'
+  printf '\n'
+}
+ekg_header reader | curl -fsS -H @- -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ekg_setup_status","arguments":{"project":"orbit"}}}' "$origin/mcp/setup"
+ekg_header ingest | curl -fsS -H @- -H 'Content-Type: application/json' -H 'X-Ekg-Project: orbit' \
+  -d '{"resourceSpans":[]}' "$origin/v1/traces"
+```
+
+Expect a successful setup result and an empty OTLP response (`{}`). This empty export checks routing and authentication without creating signals or an extra project. It does not prove application instrumentation. On a fresh install the trace step remains pending. Use the real app and the original trace verification arguments next.
+
+Stop and start the container with `docker stop ekg` and `docker start ekg`. Reuse `ekg-data` when replacing it.
 
 For a public hostname, **use the Compose instructions below instead of starting a second collector**. Choose one deployment for a project. The standalone Docker command and Compose create different volumes by default.
 
