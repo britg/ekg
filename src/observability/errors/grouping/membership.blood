@@ -348,65 +348,152 @@ priv fn load_group_meta_tx(tx: sql.Tx, project: str, key: str)
     saved ?? fail Invalid { reason: "Error group ${short(key,12)} was not found in project $project." }
 }
 
-priv fn project_watch_for_keys_tx(tx: sql.Tx, w: IssueWatch, keys: Vec<str>)
-    -> IssueWatch needs { sql.Db } fails { sql.Error } {
-    if w.action != "verify" { return w.clone() }
+@derive(sql.Row, Copy)
+priv struct RetainedWatchReg {
+    id: i64,
+    at_ms: i64,
+}
+
+priv fn earlier_watch_regression(a_ms: i64, a_id: i64, b_ms: i64, b_id: i64) -> bool {
+    a_ms > 0 && (b_ms == 0 || a_ms < b_ms || (a_ms == b_ms && a_id < b_id))
+}
+
+priv fn retained_watch_evidence_tx(tx: sql.Tx, w: IssueWatch, raw_key: str, latest: i64)
+    -> WatchEvidenceRow needs { sql.Db } fails { sql.Error } {
+    let reg = tx.query_opt<RetainedWatchReg>(sql"""
+        SELECT s.id,s.at_ms
+        FROM signals s
+        WHERE s.id IN (
+            SELECT id FROM signal_issues
+            WHERE project=${w.project} AND issue_key=$raw_key AND source=${w.source}
+              AND id>${w.through_id} AND at_ms>${w.started_ms} AND at_ms<=$latest
+        )
+          AND ${release_version()}=${w.version}
+          AND (${w.environment}='' OR ${release_environment()}=${w.environment})
+        ORDER BY s.at_ms ASC,s.id ASC LIMIT 1
+        """)?
+    let (reg_ms, reg_id): (i64, i64) = if reg is .Some(r) { (r.at_ms, r.id) } else { (0, 0) }
+    let other = tx.scalar<i64>(sql"""
+        SELECT count(*)
+        FROM signals s
+        WHERE s.id IN (
+            SELECT id FROM signal_issues
+            WHERE project=${w.project} AND issue_key=$raw_key AND source=${w.source}
+              AND id>${w.through_id} AND at_ms>${w.started_ms} AND at_ms<=$latest
+        )
+          AND NOT (${release_version()}=${w.version}
+                   AND (${w.environment}='' OR ${release_environment()}=${w.environment}))
+          AND ($reg_ms=0 OR s.at_ms<$reg_ms)
+        """)?
+    WatchEvidenceRow {
+        raw_key: raw_key.clone(),
+        regressed_ms: reg_ms,
+        regressed_id: reg_id,
+        other_errors: other,
+    }
+}
+
+priv fn resolve_watch_evidence_tx(tx: sql.Tx, w: IssueWatch, keys: Vec<str>, t: i64)
+    -> (IssueWatch, Vec<WatchEvidenceRow>) needs { sql.Db } fails { sql.Error } {
+    if w.action != "verify" { return (w.clone(), []) }
+    let latest = if t > 0 { t + 5 * MINUTE } else { MAX_TIME }
     let rows = tx.query_as<WatchEvidenceRow>(sql"""
         SELECT raw_key,regressed_ms,regressed_id,other_errors
         FROM issue_watch_evidence
         WHERE project=${w.project} AND source=${w.source} AND watch_key=${w.issue_key}
         ORDER BY regressed_ms ASC,regressed_id ASC,raw_key ASC
         """)?
-    let current_valid = false
+    let existing = std.Map.new<str, WatchEvidenceRow>()
+    for r in rows { existing.insert(r.raw_key.clone(), r.clone()) }
+    let best_ms: i64 = 0
+    let best_id: i64 = 0
     if w.regressed_ms > 0 {
         let tracked_owner: Option<str> = for r in rows {
             if r.regressed_id == w.regressed_id && r.regressed_ms == w.regressed_ms {
                 break .Some(r.raw_key.clone())
             }
         } else { .None }
-        if tracked_owner is .Some(owner) {
-            current_valid = keys.contains(owner)
+        let current_valid = if tracked_owner is .Some(owner) {
+            keys.contains(owner)
         } else if w.regressed_id > 0 {
             let sig_key = tx.scalar_opt<str>(sql"""
                 SELECT issue_key FROM signal_issues
                 WHERE project=${w.project} AND source=${w.source} AND id=${w.regressed_id}
                 """)? ?? ""
             // Preserve expired legacy evidence whose signal row was pruned by retention.
-            current_valid = sig_key.is_empty() || keys.contains(sig_key)
+            sig_key.is_empty() || keys.contains(sig_key)
         } else {
-            current_valid = true
+            true
+        }
+        if current_valid {
+            best_ms = w.regressed_ms
+            best_id = w.regressed_id
         }
     }
-    let best_ms: i64 = if current_valid { w.regressed_ms } else { 0 }
-    let best_id: i64 = if current_valid { w.regressed_id } else { 0 }
-    let found_reg = current_valid
+    let merged: Vec<WatchEvidenceRow> = []
     let total_other: i64 = 0
-    for r in rows {
-        if !keys.contains(r.raw_key) { continue }
-        total_other += r.other_errors
-        if !current_valid && r.regressed_ms > 0 {
-            if !found_reg || r.regressed_ms < best_ms || (r.regressed_ms == best_ms && r.regressed_id < best_id) {
-                best_ms = r.regressed_ms
-                best_id = r.regressed_id
-                found_reg = true
-            }
+    for k in keys {
+        let ret = retained_watch_evidence_tx(tx, w, k, latest)?
+        let (k_ms, k_id, k_other): (i64, i64, i64) = if existing.get_view(k) is .Some(s) {
+            (s.regressed_ms, s.regressed_id, s.other_errors)
+        } else { (0, 0, 0) }
+        if earlier_watch_regression(ret.regressed_ms, ret.regressed_id, k_ms, k_id) {
+            k_ms = ret.regressed_ms
+            k_id = ret.regressed_id
+        }
+        k_other = std.num.max<i64>(k_other, ret.other_errors)
+        if earlier_watch_regression(k_ms, k_id, best_ms, best_id) {
+            best_ms = k_ms
+            best_id = k_id
+        }
+        total_other += k_other
+        if k_ms > 0 || k_other > 0 {
+            merged.push(WatchEvidenceRow {
+                raw_key: k.clone(),
+                regressed_ms: k_ms,
+                regressed_id: k_id,
+                other_errors: k_other,
+            })
         }
     }
-    let other_errors = if rows.is_empty() { w.other_errors } else { total_other }
-    IssueWatch {
+    let other_errors = if rows.is_empty() && total_other == 0 { w.other_errors } else { total_other }
+    (IssueWatch {
         regressed_ms: best_ms,
         regressed_id: best_id,
         other_errors,
         ..w.clone()
-    }
+    }, merged)
 }
 
-priv fn sync_primary_watch_tx(tx: sql.Tx, project: str, source: str, primary_key: str, active_keys: Vec<str>)
+priv fn project_watch_for_keys_tx(tx: sql.Tx, w: IssueWatch, keys: Vec<str>, t: i64)
+    -> IssueWatch needs { sql.Db } fails { sql.Error } {
+    resolve_watch_evidence_tx(tx, w, keys, t)?.0
+}
+
+priv fn sync_primary_watch_tx(tx: sql.Tx, project: str, source: str, primary_key: str, active_keys: Vec<str>, t: i64)
     needs { sql.Db } fails { sql.Error } {
     let existing = tx.query_opt<IssueWatch>(watch_lookup(project, source, primary_key))?
     let .Some(w) = existing else { return }
     if w.action != "verify" { return }
-    let next = project_watch_for_keys_tx(tx, w, active_keys)?
+    let (next, merged) = resolve_watch_evidence_tx(tx, w, active_keys, t)?
+    for ev in merged {
+        let _ = tx.exec(sql"""
+            INSERT INTO issue_watch_evidence(project,source,watch_key,raw_key,regressed_ms,regressed_id,other_errors)
+            VALUES($project,$source,$primary_key,${ev.raw_key},${ev.regressed_ms},${ev.regressed_id},${ev.other_errors})
+            ON CONFLICT(project,source,watch_key,raw_key) DO UPDATE SET
+                regressed_ms=CASE
+                    WHEN excluded.regressed_ms>0 AND (issue_watch_evidence.regressed_ms=0
+                         OR excluded.regressed_ms<issue_watch_evidence.regressed_ms
+                         OR (excluded.regressed_ms=issue_watch_evidence.regressed_ms AND excluded.regressed_id<issue_watch_evidence.regressed_id))
+                    THEN excluded.regressed_ms ELSE issue_watch_evidence.regressed_ms END,
+                regressed_id=CASE
+                    WHEN excluded.regressed_ms>0 AND (issue_watch_evidence.regressed_ms=0
+                         OR excluded.regressed_ms<issue_watch_evidence.regressed_ms
+                         OR (excluded.regressed_ms=issue_watch_evidence.regressed_ms AND excluded.regressed_id<issue_watch_evidence.regressed_id))
+                    THEN excluded.regressed_id ELSE issue_watch_evidence.regressed_id END,
+                other_errors=max(issue_watch_evidence.other_errors,excluded.other_errors)
+            """)?
+    }
     if next.regressed_ms != w.regressed_ms || next.regressed_id != w.regressed_id || next.other_errors != w.other_errors {
         let _ = tx.exec(sql"""
             UPDATE issue_watches
@@ -430,7 +517,7 @@ priv fn raw_group_state_tx(tx: sql.Tx, project: str, source: str, key: str, t: i
         changed_ms = st.changed_ms
         through_id = st.through_id
         if watch is .Some(active) {
-            let projected = project_watch_for_keys_tx(tx, active, keys)?
+            let projected = project_watch_for_keys_tx(tx, active, keys, t)?
             state = watch_state(projected, t)
             watch = .Some(projected)
         } else if st.state == "resolved" {
