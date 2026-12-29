@@ -1,0 +1,61 @@
+#!/bin/sh
+set -eu
+root=$(pwd)
+sandbox=$(mktemp -d)
+cleanup() {
+  if [ -n "${pid:-}" ]; then
+    kill -INT "$pid" 2>/dev/null || true
+    wait "$pid" || true
+  fi
+  rm -rf "$sandbox"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+# Isolate both project and user-level Convex state. Never read a developer's deployment.
+export PATH="$(dirname "$(node -p 'process.execPath')"):$PATH"
+export HOME="$sandbox/home" TMPDIR="$sandbox" CONVEX_AGENT_MODE=anonymous
+unset CONVEX_DEPLOYMENT CONVEX_URL CONVEX_SITE_URL CONVEX_DEPLOY_KEY CONVEX_SELF_HOSTED_URL CONVEX_SELF_HOSTED_ADMIN_KEY XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME
+mkdir -p "$HOME" "$sandbox/convex"
+cp convex/*.ts "$sandbox/convex/"
+cp package.json package-lock.json tsconfig.json "$sandbox/"
+ln -s "$root/node_modules" "$sandbox/node_modules"
+cd "$sandbox"
+node --input-type=module <<'JS'
+import {createServer} from "node:net";
+import {readFileSync,writeFileSync} from "node:fs";
+for (const port of [3210,3211,18470]) {
+  const server = createServer();
+  await new Promise((ok,fail) => server.once("error",fail).listen(port,"127.0.0.1",ok));
+  server.close();
+}
+const file = "convex/providers.ts";
+const url = "https://oauth2.googleapis.com/token";
+const source = readFileSync(file,"utf8");
+if (!source.includes(url)) throw new Error("Missing test provider route");
+writeFileSync(file, source.replace(url,"http://127.0.0.1:18470/token"));
+JS
+convex=node_modules/.bin/convex
+"$convex" dev --once --typecheck disable
+test -f .convex/local/default/convex_local_backend.sqlite3
+grep -qx 'CONVEX_SITE_URL=http://127.0.0.1:3211' .env.local
+cat > .env.test <<ENV
+CONNECT_ORIGIN=http://127.0.0.1:3211
+PAIRING_KEY=$(openssl rand -base64 32)
+YOUTUBE_ENABLED=true
+YOUTUBE_CLIENT_ID=local-provider
+YOUTUBE_CLIENT_SECRET=local-secret
+ENV
+"$convex" env set --from-file .env.test >/dev/null
+"$convex" dev --typecheck disable >dev.log 2>&1 &
+pid=$!
+for attempt in $(seq 1 60); do
+  if curl -fs http://127.0.0.1:3211/v1/status | grep -q '"youtube":{"read":true'; then
+    node --test "$root/test/pairing.test.mjs"
+    exit
+  fi
+  kill -0 "$pid" || break
+  sleep 1
+done
+echo 'Isolated local backend unavailable' >&2
+exit 1
