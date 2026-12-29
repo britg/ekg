@@ -89,9 +89,9 @@ ekg post outcomes --project shop --campaign spring --rank-by conversion_pct --mi
 
 Rank by `goal_sessions` (default), `sessions`, `conversion_pct`, `affected_sessions` or `recent`. A session counts once per launch link, even if it completes the goal twice. A visit with an error can still convert. The red part of the bar counts only visits that hit an error and never reached the goal. Follow **Failed trace** to inspect a linked request.
 
-A post without a verified launch link has no attributed count. A tracked destination with page views and no tagged landings has zero observed visits. Missing goal coverage leaves the conversion rate blank. Provider totals use the last retained sample for each post between delivery and the window end. Check its timestamp before comparing networks. Shared links cannot prove who saw a post.
+A post without a verified launch link has no attributed count. When no visits land, ekg reports zero only if the site is active, the redirect works and there are no rejected or unmatched events. Open **Link details** to investigate missing coverage. Missing goal coverage leaves the conversion rate blank. Provider totals use the last retained sample for each post between delivery and the window end. Check its timestamp before comparing networks. Shared links cannot prove who saw a post.
 
-The report ranks up to 250 matching deliveries before paging. Narrow the window, `--campaign` or `--account` if more match. Use `--limit` for 1–50 rows (default 10). Follow `next` to keep the exact bounds. For a fixed window pass both `--from-ms` (inclusive) and `--to-ms` (exclusive), up to 30 days.
+The report ranks up to 250 original posts before paging. It counts a thread once and excludes replies, first comments and reposts. Narrow the window, `--campaign` or `--account` if more match. Use `--limit` for 1–50 rows (default 10). Follow `next` to keep the exact bounds. For a fixed window pass both `--from-ms` (inclusive) and `--to-ms` (exclusive), up to 30 days.
 
 ## Follow a delivered link
 
