@@ -71,7 +71,7 @@ ekg youtube playlist-preview --project shop --account studio-yt --video-id VIDEO
 
 ## Publish an Instagram Story or Reel
 
-In **Accounts**, check **Publishing quota**. In **Compose → Customize by account**, open **Instagram settings**. An agent can read the same [publishing limit](https://developers.facebook.com/docs/instagram-platform/instagram-graph-api/reference/ig-user/content_publishing_limit/) with `ekg_creator_options`. Missing limits stay unknown. A check does not reserve a slot on Instagram.
+In **Accounts**, check **Publishing quota**. In **Compose → Customize by account**, open **Instagram settings**. An agent can read the same [Instagram publishing limit](https://developers.facebook.com/docs/instagram-platform/instagram-graph-api/reference/ig-user/content_publishing_limit/) or [Threads publishing limit](https://developers.facebook.com/docs/threads/troubleshooting#rate-limiting) (`quota_usage`, `config`, `reply_quota_usage`, `reply_config`) with `ekg_creator_options`. Missing limits stay unknown, no reset time is invented and a check does not reserve a slot. For Threads, the latest bound snapshot is shown read-only in **Accounts**, post previews and launch readiness without auto-refreshing.
 
 ```sh
 ekg creator-options --project shop --account studio

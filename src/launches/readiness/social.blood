@@ -20,9 +20,48 @@ priv fn readiness_binding_verified(checks: Vec<ReadinessBindingCheck>, post_id: 
     false
 }
 
+priv fn readiness_find_threads_quota(list: Vec<ThreadsQuota>, target: str) -> Option<ThreadsQuota> {
+    for q in list {
+        if q.account == target { return .Some(q.clone()) }
+    }
+    .None
+}
+
+priv fn readiness_threads_demand(bundle: LaunchBundle, binding_checks: Vec<ReadinessBindingCheck>,
+    quotas: Vec<ThreadsQuota>, pending: Vec<ThreadsPendingCount>, target: str, q: ThreadsQuota) -> ThreadsQuotaDemand {
+    let owner_key = if !q.verified_owner.is_empty() { q.verified_owner.clone() } else { "" }
+    let matched_accounts: Vec<str> = []
+    let planned_posts: i64 = 0
+    let planned_replies: i64 = 0
+    for copy in bundle.copies {
+        let ct = copy.draft.targets[0]
+        if !readiness_binding_verified(binding_checks, copy.meta.post_id) { continue }
+        let same_group = if ct == target {
+            true
+        } else if !owner_key.is_empty() {
+            readiness_find_threads_quota(quotas, ct) is .Some(oq) && oq.verified_owner == owner_key
+        } else { false }
+        if !same_group { continue }
+        if !matched_accounts.contains(ct) { matched_accounts.push(ct.clone()) }
+        let (p_cnt, r_cnt) = threads_post_demand_from_attachments(copy.draft.media)
+        planned_posts += p_cnt
+        planned_replies += r_cnt
+    }
+    let queued_posts: i64 = 0
+    let queued_replies: i64 = 0
+    for p in pending {
+        if matched_accounts.contains(p.account) {
+            queued_posts += p.queued_posts
+            queued_replies += p.queued_replies
+        }
+    }
+    ThreadsQuotaDemand { planned_posts, planned_replies, queued_posts, queued_replies }
+}
+
 priv fn readiness_social(cfg: Settings, project: str, bundle: LaunchBundle, t: i64,
     plan: LaunchDeliveryPlan, freshness_all: Vec<AccountFreshness>,
     queue_statuses: Vec<QueuePauseStatus>, binding_checks: Vec<ReadinessBindingCheck>,
+    threads_quotas: Vec<ThreadsQuota>, threads_pending: Vec<ThreadsPendingCount>,
     precomputed_items: Option<Vec<LaunchItem>>)
     -> (LaunchSocialReadiness, Vec<str>, Vec<str>)
     needs { sql.Db, std.sys.Fs } fails { sql.Error } {
@@ -50,6 +89,9 @@ priv fn readiness_social(cfg: Settings, project: str, bundle: LaunchBundle, t: i
     let stale_feeds: i64 = 0
     let analytics_auth_issues: i64 = 0
     let credential_issues: i64 = 0
+    let quota_issues: i64 = 0
+    let stale_quotas: i64 = 0
+    let unobserved_quotas: i64 = 0
     let binding_changed_count: i64 = 0
     let disconnected_count: i64 = 0
     let sync_targets: i64 = 0
@@ -102,6 +144,8 @@ priv fn readiness_social(cfg: Settings, project: str, bundle: LaunchBundle, t: i
         let comment_fits = false
         let copy_valid = false
         let approval_eligible = false
+        let dest_threads_quota: Option<ThreadsQuota> = .None
+        let quota_needs_accounts = false
 
         let due_ms_val: i64 = 0
         let item_scheduled_at = ""
@@ -323,11 +367,53 @@ priv fn readiness_social(cfg: Settings, project: str, bundle: LaunchBundle, t: i
                             if wmsg == TIKTOK_REVIEW && approval_requirement == "tiktok_review" { continue }
                             if wmsg == REDDIT_REVIEW && approval_requirement == "reddit_review" { continue }
                             if !publish_capable(a) && wmsg == publishing_hint(a) { continue }
+                            if a.network == "threads" && (wmsg.starts_with("$target · Threads ") ||
+                                wmsg.starts_with("$target · stale Threads ") ||
+                                wmsg.starts_with("$target · clock-skewed Threads ") ||
+                                wmsg.starts_with("$target · previous Threads quota ")) { continue }
                             push_bounded(mut dest_warnings, wmsg, READINESS_MAX_DEST_NOTES)
                         }
                         copy_valid = fits && comment_fits && view.media_ready
                         approval_eligible = delivery_ready && dest_blockers.is_empty() &&
                             launch_destination_approval_eligible(a, copy.state, fits, comment_fits, view.media_ready)
+                    }
+                }
+
+                // Threads publishing quota (strictly read-only from the same snapshot; never auto-refreshes).
+                if a.network == "threads" {
+                    dest_threads_quota = readiness_find_threads_quota(threads_quotas, target)
+                    if dest_threads_quota is .Some(q) {
+                        let demand = readiness_threads_demand(bundle, binding_checks, threads_quotas, threads_pending, target, q)
+                        let assessment = assess_threads_quota(q, demand, target, plan.delivery)
+                        if assessment.identity_issue && q.freshness != "stale" && q.freshness != "clock_skew" {
+                            quota_issues += 1
+                            quota_needs_accounts = true
+                            for item in assessment.warnings {
+                                push_bounded(mut dest_blockers, item, READINESS_MAX_DEST_NOTES)
+                                push_bounded(mut blockers, item)
+                            }
+                            approval_eligible = false
+                        } else {
+                            if assessment.exhausted || assessment.insufficient || assessment.unavailable || assessment.partial || assessment.binding_changed {
+                                quota_issues += 1
+                                quota_needs_accounts = true
+                            }
+                            if assessment.stale {
+                                stale_quotas += 1
+                                quota_needs_accounts = true
+                            }
+                            if assessment.unobserved {
+                                unobserved_quotas += 1
+                                quota_needs_accounts = true
+                            }
+                            for item in assessment.warnings {
+                                push_bounded(mut dest_warnings, item, READINESS_MAX_DEST_NOTES)
+                                push_bounded(mut warnings, item)
+                            }
+                        }
+                        for item in assessment.notes {
+                            push_bounded(mut notes, item)
+                        }
                     }
                 }
             }
@@ -357,7 +443,7 @@ priv fn readiness_social(cfg: Settings, project: str, bundle: LaunchBundle, t: i
         let item_ready = approval_eligible && copy_valid && !delivery_held
         if item_ready { ready_destinations += 1 }
 
-        let dest_path = if !dest_blockers.is_empty() || credential_state == "expiring_soon" || credential_state == "renewal_failing" || feed_stalled || feed_state == "auth_required" {
+        let dest_path = if !dest_blockers.is_empty() || credential_state == "expiring_soon" || credential_state == "renewal_failing" || feed_stalled || feed_state == "auth_required" || quota_needs_accounts {
             link_finish(dashboard_link("accounts", project)).dashboard_path
         } else if qstatus.paused {
             let b = dashboard_link("calendar", project)
@@ -383,25 +469,26 @@ priv fn readiness_social(cfg: Settings, project: str, bundle: LaunchBundle, t: i
             due_ms: positive_time(due_ms_val), scheduled_at: item_scheduled_at,
             local_time: item_local, timezone: item_tz,
             characters, suggested_limit, comment_characters, media_ready,
+            threads_quota: dest_threads_quota,
             blockers: dest_blockers, warnings: dest_warnings, dashboard_path: dest_path,
         })
     }
 
     let unverified_destinations = binding_changed_count + disconnected_count
     let social_health = if !blockers.is_empty() { "blocked" }
-        else if held_queues > 0 || stale_feeds > 0 || analytics_auth_issues > 0 || paused_feeds > 0 || !warnings.is_empty() { "attention" }
+        else if held_queues > 0 || stale_feeds > 0 || stale_quotas > 0 || quota_issues > 0 || analytics_auth_issues > 0 || paused_feeds > 0 || !warnings.is_empty() { "attention" }
         else { "healthy" }
-    let social_freshness = if stale_feeds > 0 { "stale" }
+    let social_freshness = if stale_feeds > 0 || stale_quotas > 0 { "stale" }
         else if analytics_auth_issues > 0 { "auth_required" }
         else if paused_feeds > 0 { "paused" }
         else if waiting_feeds > 0 { "waiting" }
-        else if sync_targets == 0 && unverified_destinations > 0 { "unobserved" }
+        else if sync_targets == 0 && (unverified_destinations > 0 || unobserved_quotas > 0) { "unobserved" }
         else if sync_targets == 0 { "not_applicable" }
         else if unobserved_feeds == sync_targets { "unobserved" }
         else if fresh_feeds > 0 { "fresh" }
         else { "unobserved" }
     let social_uncertainty = if (sync_targets > 0 && unobserved_feeds == sync_targets) || (sync_targets == 0 && unverified_destinations > 0) { "unobserved" }
-        else if unobserved_feeds > 0 || stale_feeds > 0 || analytics_auth_issues > 0 || paused_feeds > 0 || waiting_feeds > 0 || manual_only_feeds > 0 || external_media_unverified || unverified_destinations > 0 { "partial" }
+        else if unobserved_feeds > 0 || stale_feeds > 0 || stale_quotas > 0 || quota_issues > 0 || unobserved_quotas > 0 || analytics_auth_issues > 0 || paused_feeds > 0 || waiting_feeds > 0 || manual_only_feeds > 0 || external_media_unverified || unverified_destinations > 0 { "partial" }
         else { "none" }
 
     if sync_targets == 0 && unverified_destinations == 0 {
@@ -430,6 +517,7 @@ priv fn readiness_social(cfg: Settings, project: str, bundle: LaunchBundle, t: i
         ready_destinations,
         approval_eligible_destinations,
         held_queues, stale_feeds, analytics_auth_issues, credential_issues,
+        quota_issues, stale_quotas, unobserved_quotas,
         destinations, notes,
     }
     (social, blockers, warnings)
