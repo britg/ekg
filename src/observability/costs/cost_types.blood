@@ -1,0 +1,691 @@
+namespace ekg
+
+priv const COST_MAX_BYTES: u64 = 524_288
+priv const COST_MAX_ROWS: u64 = 500
+priv const COST_PREVIEW_MAX_ITEMS: u64 = 200
+priv const COST_PREVIEW_MAX_ERRORS: u64 = 100
+priv const COST_PREVIEW_TTL_MS: i64 = 10 * MINUTE
+priv const COST_MAX_AMOUNT_MICROS: i64 = 1_000_000_000_000_000
+
+priv fn migrate_costs() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+        CREATE TABLE IF NOT EXISTS cost_project_state (
+            project TEXT PRIMARY KEY,
+            state_version INTEGER NOT NULL DEFAULT 0,
+            last_import_id INTEGER NOT NULL DEFAULT 0,
+            updated_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS cost_imports (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project TEXT NOT NULL,
+            format TEXT NOT NULL,
+            statement_label TEXT NOT NULL DEFAULT '',
+            statement_digest TEXT NOT NULL,
+            review_token_hash TEXT NOT NULL,
+            imported_ms INTEGER NOT NULL,
+            row_count INTEGER NOT NULL,
+            added_count INTEGER NOT NULL,
+            updated_count INTEGER NOT NULL,
+            unchanged_count INTEGER NOT NULL,
+            summary_json TEXT NOT NULL,
+            UNIQUE(project, review_token_hash)
+        );
+        CREATE INDEX IF NOT EXISTS cost_imports_project ON cost_imports(project, id DESC);
+        CREATE TABLE IF NOT EXISTS cost_lines (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            external_id TEXT NOT NULL,
+            cost_date TEXT NOT NULL,
+            currency TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            amount_micros INTEGER NOT NULL,
+            service TEXT NOT NULL DEFAULT '',
+            version TEXT NOT NULL DEFAULT '',
+            note TEXT NOT NULL DEFAULT '',
+            revision INTEGER NOT NULL DEFAULT 1,
+            first_import_id INTEGER NOT NULL REFERENCES cost_imports(id),
+            last_import_id INTEGER NOT NULL REFERENCES cost_imports(id),
+            created_ms INTEGER NOT NULL,
+            updated_ms INTEGER NOT NULL,
+            UNIQUE(project, provider, external_id)
+        );
+        CREATE INDEX IF NOT EXISTS cost_lines_project_date ON cost_lines(project, cost_date DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS cost_lines_project_provider ON cost_lines(project, provider, cost_date DESC);
+        CREATE INDEX IF NOT EXISTS cost_lines_project_service ON cost_lines(project, service, version, cost_date DESC);
+        CREATE INDEX IF NOT EXISTS cost_lines_project_currency ON cost_lines(project, currency, cost_date DESC);
+        CREATE TABLE IF NOT EXISTS cost_line_revisions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            line_id INTEGER NOT NULL REFERENCES cost_lines(id) ON DELETE CASCADE,
+            import_id INTEGER NOT NULL REFERENCES cost_imports(id),
+            project TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            external_id TEXT NOT NULL,
+            revision INTEGER NOT NULL,
+            action TEXT NOT NULL,
+            cost_date TEXT NOT NULL,
+            currency TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            amount_micros INTEGER NOT NULL,
+            service TEXT NOT NULL DEFAULT '',
+            version TEXT NOT NULL DEFAULT '',
+            note TEXT NOT NULL DEFAULT '',
+            recorded_ms INTEGER NOT NULL,
+            UNIQUE(line_id, revision)
+        );
+        CREATE INDEX IF NOT EXISTS cost_line_revisions_import ON cost_line_revisions(project, import_id, id);
+        """)?
+}
+
+@derive(std.Json)
+priv struct CostFieldError {
+    field: str,
+    code: str,
+    message: str,
+}
+
+@derive(std.Json)
+priv struct CostRowError {
+    row: i64,
+    line: i64 = 0,
+    provider: str = "",
+    external_id: str = "",
+    errors: Vec<CostFieldError> = [],
+}
+
+@derive(std.Json)
+priv struct CostCurrencySummary {
+    currency: str,
+    line_count: u64 = 0,
+    added_count: u64 = 0,
+    updated_count: u64 = 0,
+    unchanged_count: u64 = 0,
+    charges_micros: i64 = 0,
+    charges_amount: str = "0.00",
+    fees_micros: i64 = 0,
+    fees_amount: str = "0.00",
+    credits_micros: i64 = 0,
+    credits_amount: str = "0.00",
+    corrections_micros: i64 = 0,
+    corrections_amount: str = "0.00",
+    statement_net_micros: i64 = 0,
+    statement_net_amount: str = "0.00",
+    delta_micros: i64 = 0,
+    delta_amount: str = "0.00",
+}
+
+@derive(std.Json)
+priv struct CostRowPreview {
+    row: i64,
+    line: i64 = 0,
+    status: str,
+    date: str = "",
+    provider: str = "",
+    external_id: str = "",
+    currency: str = "",
+    kind: str = "",
+    amount_micros: i64 = 0,
+    amount: str = "",
+    service: str = "",
+    version: str = "",
+    note: str = "",
+    previous_revision: i64 = 0,
+    previous_amount_micros: Option<i64> = .None,
+    previous_amount: str = "",
+    previous_currency: str = "",
+    previous_kind: str = "",
+    changed_fields: Vec<str> = [],
+    errors: Vec<CostFieldError> = [],
+}
+
+@derive(std.Json)
+priv struct CostImportPreview {
+    project: str,
+    format: str,
+    statement_label: str = "",
+    statement_digest: str = "",
+    current_state_version: i64 = 0,
+    total_rows: u64 = 0,
+    valid_rows: u64 = 0,
+    invalid_rows: u64 = 0,
+    added_count: u64 = 0,
+    updated_count: u64 = 0,
+    unchanged_count: u64 = 0,
+    can_apply: bool = false,
+    review_token: str = "",
+    expires_at: str = "",
+    currency_totals: Vec<CostCurrencySummary> = [],
+    items_truncated: bool = false,
+    items: Vec<CostRowPreview> = [],
+    errors_truncated: bool = false,
+    errors: Vec<CostRowError> = [],
+    note: str = "",
+}
+
+@derive(std.Json)
+priv struct CostImportResult {
+    applied: bool = true,
+    idempotent_replay: bool = false,
+    project: str,
+    import_id: i64 = 0,
+    state_version: i64 = 0,
+    format: str,
+    statement_label: str = "",
+    statement_digest: str = "",
+    imported_ms: i64 = 0,
+    imported_at: str = "",
+    total_rows: u64 = 0,
+    added_count: u64 = 0,
+    updated_count: u64 = 0,
+    unchanged_count: u64 = 0,
+    currency_totals: Vec<CostCurrencySummary> = [],
+    note: str = "",
+}
+
+@derive(sql.Row, Copy)
+priv struct CostProjectStateRow {
+    state_version: i64,
+    last_import_id: i64,
+}
+
+@derive(sql.Row)
+priv struct CostLineRow {
+    id: i64,
+    project: str,
+    provider: str,
+    external_id: str,
+    cost_date: str,
+    currency: str,
+    kind: str,
+    amount_micros: i64,
+    service: str,
+    version: str,
+    note: str,
+    revision: i64,
+    first_import_id: i64,
+    last_import_id: i64,
+    created_ms: i64,
+    updated_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct CostImportRow {
+    id: i64,
+    project: str,
+    format: str,
+    statement_label: str,
+    statement_digest: str,
+    review_token_hash: str,
+    imported_ms: i64,
+    row_count: i64,
+    added_count: i64,
+    updated_count: i64,
+    unchanged_count: i64,
+    summary_json: str,
+}
+
+@derive(std.Json)
+priv struct CostLineView {
+    id: i64,
+    project: str,
+    date: str,
+    provider: str,
+    external_id: str,
+    currency: str,
+    kind: str,
+    amount_micros: i64,
+    amount: str,
+    service: str,
+    version: str,
+    note: str,
+    revision: i64,
+    first_import_id: i64,
+    last_import_id: i64,
+    created_at: str,
+    updated_at: str,
+}
+
+@derive(std.Json)
+priv struct CostListResult {
+    project: str,
+    count: u64,
+    next_before: i64 = 0,
+    items: Vec<CostLineView> = [],
+    note: str = "Approved invoiced cost lines (current revision only). Kept separate from instrumented AI token estimates.",
+}
+
+@derive(std.Json)
+priv struct CostImportProvenance {
+    id: i64,
+    project: str,
+    format: str,
+    statement_label: str,
+    statement_digest: str,
+    imported_ms: i64,
+    imported_at: str,
+    row_count: i64,
+    added_count: i64,
+    updated_count: i64,
+    unchanged_count: i64,
+    currency_totals: Vec<CostCurrencySummary> = [],
+}
+
+@derive(std.Json)
+priv struct CostImportsResult {
+    project: str,
+    count: u64,
+    next_before: i64 = 0,
+    items: Vec<CostImportProvenance> = [],
+    note: str = "Provenance trail for approved statement imports. Uploaded statement files and local paths are not retained.",
+}
+
+priv struct CostRawRow {
+    row: i64,
+    line: i64 = 0,
+    date: str = "",
+    provider: str = "",
+    external_id: str = "",
+    currency: str = "",
+    kind: str = "",
+    amount_raw: str = "",
+    has_amount: bool = false,
+    micros_raw: str = "",
+    has_micros: bool = false,
+    service: str = "",
+    version: str = "",
+    note: str = "",
+    parse_errors: Vec<CostFieldError> = [],
+}
+
+priv struct ParsedCostStatement {
+    format: str,
+    label: str = "",
+    rows: Vec<CostRawRow> = [],
+}
+
+priv struct NormalizedCostRow {
+    row: i64,
+    line: i64 = 0,
+    cost_date: str,
+    provider: str,
+    external_id: str,
+    currency: str,
+    kind: str,
+    amount_micros: i64,
+    service: str,
+    version: str,
+    note: str,
+}
+
+// --- Exact arithmetic, decimal money, civil date, currency & secret checks ---
+
+priv fn cost_checked_add(a: i64, b: i64) -> Option<i64> {
+    if b > 0 && a > std.i64.MAX - b { return .None }
+    if b < 0 && a < std.i64.MIN - b { return .None }
+    .Some(a + b)
+}
+
+priv fn format_micros(micros: i64) -> str {
+    let neg = micros < 0
+    let abs_v: u64 = if neg {
+        if micros == std.i64.MIN { 9_223_372_036_854_775_808u64 } else { (-micros).to_u64() }
+    } else {
+        micros.to_u64()
+    }
+    let whole = abs_v / 1_000_000u64
+    let frac = abs_v % 1_000_000u64
+    let d0 = frac / 100_000u64
+    let d1 = (frac / 10_000u64) % 10u64
+    let d2 = (frac / 1_000u64) % 10u64
+    let d3 = (frac / 100u64) % 10u64
+    let d4 = (frac / 10u64) % 10u64
+    let d5 = frac % 10u64
+    let fbuf = "$d0$d1$d2$d3$d4$d5"
+    let keep: u64 = 6
+    while keep > 2 && fbuf.byte(keep - 1) == '0' { keep -= 1 }
+    let sign = if neg { "-" } else { "" }
+    "$sign$whole.${fbuf[0..keep]}"
+}
+
+priv fn parse_cost_amount_micros(raw: str) -> Result<i64, str> {
+    let s = raw.trim()
+    if s.is_empty() { return .Err("Amount is required.") }
+    if s.len() > 32 { return .Err("Amount is too long.") }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 'e' || b == 'E' {
+            return .Err("Scientific notation is not allowed; use exact fixed decimal notation with up to 6 decimal places.")
+        }
+    }
+    if s.byte(0) == '+' {
+        return .Err("Omit leading '+'; use plain fixed decimal notation such as 12.34 or -5.00.")
+    }
+    let neg = s.byte(0) == '-'
+    let body: view str = if neg { s[1..s.len()] } else { s[0..s.len()] }
+    if body.is_empty() { return .Err("Amount is missing digits.") }
+
+    let dot_idx: Option<u64> = .None
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if b == '.' {
+            if dot_idx.is_some() { return .Err("Amount contains multiple decimal points.") }
+            dot_idx = .Some(i)
+        } else if !exk_is_digit(b) {
+            return .Err("Amount must be a plain fixed decimal number without currency symbols, commas or spaces.")
+        }
+    }
+
+    let whole_part: view str = if dot_idx is .Some(d) { body[0..d] } else { body }
+    let frac_part: view str = if dot_idx is .Some(d) { body[d + 1..body.len()] } else { "" }
+
+    if whole_part.is_empty() {
+        return .Err("Include a leading zero before the decimal point (e.g. 0.50).")
+    }
+    if whole_part.len() > 1 && whole_part.byte(0) == '0' {
+        return .Err("Remove redundant leading zeros from amount.")
+    }
+    if whole_part.len() > 10 {
+        return .Err("Amount exceeds maximum supported magnitude (1,000,000,000.000000).")
+    }
+    if dot_idx.is_some() {
+        if frac_part.is_empty() {
+            return .Err("Remove trailing decimal point or include fractional digits.")
+        }
+        if frac_part.len() > 6 {
+            return .Err("Amount exceeds 6 decimal places (micros); refusing to round.")
+        }
+    }
+
+    let whole = std.num.parse_u64(whole_part) ?? return .Err("Invalid integer digits in amount.")
+    if whole > 1_000_000_000u64 {
+        return .Err("Amount exceeds maximum supported magnitude (1,000,000,000.000000).")
+    }
+    let frac: u64 = 0
+    let scale: u64 = 100_000
+    for i in 0..frac_part.len() {
+        let digit = (frac_part.byte(i) - '0').to_u64()
+        frac += digit * scale
+        scale /= 10
+    }
+    let total = whole * 1_000_000u64 + frac
+    if total > COST_MAX_AMOUNT_MICROS.to_u64() {
+        return .Err("Amount exceeds maximum supported magnitude (1,000,000,000.000000).")
+    }
+    if neg && total == 0 {
+        return .Err("Negative zero is not allowed; use 0 or 0.00.")
+    }
+    let signed = total.to_i64()
+    .Ok(if neg { -signed } else { signed })
+}
+
+priv fn parse_cost_micros_int(raw: str) -> Result<i64, str> {
+    let s = raw.trim()
+    if s.is_empty() { return .Err("amount_micros is required.") }
+    if s.len() > 24 { return .Err("amount_micros is too long.") }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 'e' || b == 'E' {
+            return .Err("Scientific notation is not allowed in amount_micros; use an exact integer.")
+        }
+        if b == '.' {
+            return .Err("amount_micros must be an exact integer with no decimal point.")
+        }
+    }
+    if s.byte(0) == '+' {
+        return .Err("Omit leading '+' in amount_micros.")
+    }
+    let neg = s.byte(0) == '-'
+    let body: view str = if neg { s[1..s.len()] } else { s[0..s.len()] }
+    if body.is_empty() { return .Err("amount_micros is missing digits.") }
+    if body.len() > 1 && body.byte(0) == '0' {
+        return .Err("Remove redundant leading zeros from amount_micros.")
+    }
+    for i in 0..body.len() {
+        if !exk_is_digit(body.byte(i)) {
+            return .Err("amount_micros must be an exact signed integer.")
+        }
+    }
+    let mag = std.num.parse_u64(body) ?? return .Err("amount_micros exceeds supported bounds.")
+    if mag > COST_MAX_AMOUNT_MICROS.to_u64() {
+        return .Err("amount_micros exceeds maximum supported magnitude (±1000000000000000).")
+    }
+    if neg && mag == 0 {
+        return .Err("Negative zero is not allowed; use 0.")
+    }
+    let signed = mag.to_i64()
+    .Ok(if neg { -signed } else { signed })
+}
+
+priv fn is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+priv fn civil_days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+        4 | 6 | 9 | 11 => 30
+        2 => if is_leap_year(y) { 29 } else { 28 }
+        _ => 0
+    }
+}
+
+priv fn parse_civil_date(raw: str) -> Result<str, str> {
+    let s = raw.trim()
+    if s.len() != 10 || s.byte(4) != '-' || s.byte(7) != '-' {
+        return .Err("Use an exact daily civil date in YYYY-MM-DD format (no timestamps or offsets).")
+    }
+    let ys = s[0..4]
+    let ms = s[5..7]
+    let ds = s[8..10]
+    if !exk_is_all_digits(ys) || !exk_is_all_digits(ms) || !exk_is_all_digits(ds) {
+        return .Err("Use an exact daily civil date in YYYY-MM-DD format.")
+    }
+    let y = std.num.parse_i64(ys) ?? return .Err("Invalid year in civil date.")
+    let m = std.num.parse_i64(ms) ?? return .Err("Invalid month in civil date.")
+    let d = std.num.parse_i64(ds) ?? return .Err("Invalid day in civil date.")
+    if y < 1970 || y > 2100 {
+        return .Err("Civil date year must be between 1970 and 2100.")
+    }
+    if m < 1 || m > 12 {
+        return .Err("Civil date month must be 01–12.")
+    }
+    let max_d = civil_days_in_month(y, m)
+    if d < 1 || d > max_d {
+        return .Err("Invalid calendar day '$s' for month $ms in year $ys.")
+    }
+    .Ok(s)
+}
+
+priv fn parse_currency_code(raw: str) -> Result<str, str> {
+    let s = raw.trim()
+    if s.len() != 3 {
+        return .Err("Supply an explicit 3-letter ISO 4217 currency code (e.g. USD, EUR, GBP).")
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..3u64 {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b)
+        } else if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            return .Err("Currency must be a 3-letter ASCII ISO 4217 code (no symbols or digits).")
+        }
+    }
+    .Ok(out.to_str() ?? "")
+}
+
+priv fn parse_cost_kind(raw: str) -> Result<str, str> {
+    let k = lower(raw.trim())
+    match k {
+        "charge" | "fee" | "credit" | "correction" => .Ok(k)
+        "" => .Err("Kind is required; choose charge, fee, credit or correction.")
+        _ => .Err("Choose charge, fee, credit or correction for kind.")
+    }
+}
+
+priv fn cost_has_control_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7F { return true }
+    }
+    false
+}
+
+priv fn cost_has_whitespace(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20 || b == 0x7F { return true }
+    }
+    false
+}
+
+priv fn cost_looks_like_path(s: str) -> bool {
+    if exk_is_fs_path_token(s) { return true }
+    let low = lower(s)
+    if low.contains("/users/") || low.contains("/home/") || low.contains("/private/") ||
+       low.contains("/etc/") || low.contains("/var/") || low.contains("/tmp/") ||
+       low.contains("c:\\") || low.contains("file://") {
+        return true
+    }
+    false
+}
+
+priv fn cost_has_secret(raw: str) -> bool {
+    if raw.is_empty() { return false }
+    let low = lower(raw)
+    if low.contains("-----begin ") || low.contains("bearer ") ||
+       low.contains("authorization:") || low.contains("x-api-key:") {
+        return true
+    }
+    if exk_find(low, "://") is .Some(sep) {
+        let rest: view str = low[sep + 3..low.len()]
+        let slash = rest.find("/") ?? rest.len()
+        if rest[0..slash].contains("@") { return true }
+    }
+    let after_basic = false
+    let start: u64 = 0
+    let n = raw.len()
+    while start < n {
+        while start < n {
+            let b = raw.byte(start)
+            if b == ' ' || b == '\t' || b == ',' || b == ';' || b == '"' || b == '\'' || b == '(' || b == ')' {
+                start += 1
+            } else { break }
+        }
+        if start >= n { break }
+        let end = start
+        while end < n {
+            let b = raw.byte(end)
+            if b == ' ' || b == '\t' || b == ',' || b == ';' || b == '"' || b == '\'' || b == '(' || b == ')' {
+                break
+            }
+            end += 1
+        }
+        let tok = raw[start..end].clone()
+        if exk_is_secret_token(tok) || exk_is_email(tok) { return true }
+        if after_basic {
+            // A Basic authorization value encodes a user and password separated by a colon.
+            let bytes = std.bytes.of_str(tok)
+            let decoded = std.enc.base64_decode_vec(bytes.view_of(), .Standard) ?? []
+            let pair = std.text.from_utf8(decoded) ?? ""
+            if pair.contains(":") && !cost_has_control_byte(pair) { return true }
+        }
+        after_basic = lower(tok) == "basic"
+        if exk_find(tok, "=") is .Some(eq) && eq > 0 && eq + 1 < tok.len() {
+            let k = tok[0..eq].clone()
+            let val = tok[eq + 1..tok.len()].clone()
+            if exk_is_sensitive_kv_key(k) || exk_is_secret_token(val) { return true }
+        }
+        if exk_find(tok, ":") is .Some(col) && col > 0 && col + 1 < tok.len() {
+            let k = tok[0..col].clone()
+            let val = tok[col + 1..tok.len()].clone()
+            if exk_is_sensitive_kv_key(k) || exk_is_secret_token(val) { return true }
+        }
+        start = end
+    }
+    false
+}
+
+priv fn validate_cost_provider(raw: str) -> Result<str, str> {
+    let p = lower(raw.trim())
+    if p.is_empty() || p.len() > 64 {
+        return .Err("Provider is required and must be 1–64 characters.")
+    }
+    let first_b = p.byte(0)
+    if !((first_b >= 'a' && first_b <= 'z') || (first_b >= '0' && first_b <= '9')) {
+        return .Err("Provider must start with a letter or digit and use [a-z0-9._-].")
+    }
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.') {
+            return .Err("Provider must use only letters, digits, dots, dashes or underscores.")
+        }
+    }
+    if cost_has_secret(raw.trim()) || cost_has_secret(p) {
+        return .Err("Rejected value that looks like a secret, credential or private identifier.")
+    }
+    .Ok(p)
+}
+
+priv fn validate_cost_external_id(raw: str) -> Result<str, str> {
+    let id = raw.trim()
+    if id.is_empty() || id.len() > 128 {
+        return .Err("external_id is required and must be 1–128 characters.")
+    }
+    if cost_has_whitespace(id) || cost_has_control_byte(id) {
+        return .Err("external_id must be a single printable token without whitespace or control characters.")
+    }
+    if cost_has_secret(id) || cost_looks_like_path(id) {
+        return .Err("Rejected value that looks like a secret, credential or private path.")
+    }
+    .Ok(id)
+}
+
+priv fn validate_cost_service(raw: str) -> Result<str, str> {
+    let s = raw.trim()
+    if s.is_empty() { return .Ok("") }
+    if !slug(s) {
+        return .Err("Service must be 1–64 letters, digits, dots, dashes or underscores (or empty for unallocated spend).")
+    }
+    if cost_has_secret(s) {
+        return .Err("Rejected value that looks like a secret or credential.")
+    }
+    .Ok(s)
+}
+
+priv fn validate_cost_version(raw: str) -> Result<str, str> {
+    let v = raw.trim()
+    if v.is_empty() { return .Ok("") }
+    if v.len() > 64 || cost_has_whitespace(v) || cost_has_control_byte(v) {
+        return .Err("Version must be 1–64 printable characters without whitespace.")
+    }
+    if cost_has_secret(v) || cost_looks_like_path(v) {
+        return .Err("Rejected value that looks like a secret, credential or private path.")
+    }
+    .Ok(v)
+}
+
+priv fn validate_cost_note(raw: str) -> Result<str, str> {
+    let s = raw.trim()
+    if s.is_empty() { return .Ok("") }
+    if s.len() > 160 || cost_has_control_byte(s) {
+        return .Err("Note must be a single line up to 160 bytes.")
+    }
+    if cost_has_secret(s) || cost_looks_like_path(s) {
+        return .Err("Rejected value that looks like a secret, credential or private path.")
+    }
+    .Ok(s)
+}
+
+priv fn validate_cost_label(raw: str) -> str fails { Invalid } {
+    let s = raw.trim()
+    if s.is_empty() { return "" }
+    if s.len() > 80 || cost_has_control_byte(s) {
+        fail Invalid { reason: "Statement label must be a single line up to 80 bytes." }
+    }
+    if cost_has_secret(s) || cost_looks_like_path(s) {
+        fail Invalid { reason: "Statement label must not contain secrets, credentials or local filesystem paths." }
+    }
+    s
+}

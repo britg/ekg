@@ -15,7 +15,7 @@ A [CLI command](cli/cli.blood) or [MCP call](agents/mcp.blood) selects an operat
 | Commands, agent profiles and tools | [cli](cli/), [agents](agents/) |
 | Project health and launch comparisons | [reports](reports/), [digests](reports/digests/) |
 | Launch planning, delivery and links | [launches](launches/) |
-| Telemetry and troubleshooting | [ingest](observability/ingest/), [signals](observability/signals/), [traces](observability/traces/), [errors](observability/errors/), [metrics](observability/metrics/), [AI usage](observability/ai/) |
+| Telemetry and troubleshooting | [ingest](observability/ingest/), [signals](observability/signals/), [traces](observability/traces/), [errors](observability/errors/), [metrics](observability/metrics/), [AI usage](observability/ai/), [costs](observability/costs/) |
 | Service operations | [uptime](observability/uptime/), [alerts](observability/alerts/), [objectives](observability/objectives/), [status pages](observability/status/), [hosts](observability/hosts/), [releases](observability/releases/) |
 | Website activity | [browser](product/browser/), [journeys](product/journeys/), [search](product/search/), [source maps](product/sourcemaps/) |
 | Social connections | [accounts](social/accounts/), [OAuth](social/oauth/), [providers](social/providers/) |
