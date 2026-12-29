@@ -11,7 +11,11 @@ priv struct BskyChatConvoPreview {
     from_self: bool = false,
     text: str = "",
     deleted: bool = false,
+    unavailable: bool = false,
+    unavailable_reason: str = "",
     at_ms: i64 = 0,
+    last_inbound_at_ms: i64 = 0,
+    unavailable_count: i64 = 0,
 }
 
 priv fn bsky_chat_member_label(members: Vec<BskyChatParticipant>, did: str) -> (str, bool) {
@@ -61,6 +65,18 @@ priv fn bsky_chat_derive_convo_preview(
     self_did: str,
     cutoff: i64,
 ) -> BskyChatConvoPreview needs { sql.Db } fails { sql.Error } {
+    let last_inbound_at_ms = sql"""
+        SELECT coalesce(max(sent_at_ms), 0) FROM bsky_chat_messages
+        WHERE project=$project AND account=$account_id AND convo_id=$convo_id
+          AND deleted=0 AND expired=0 AND imported_ms>=$cutoff AND sent_at_ms>=$cutoff
+          AND from_self=0 AND ($self_did='' OR sender_did<>$self_did)
+        """.scalar<i64>()?
+    let unavailable_count = sql"""
+        SELECT count(*) FROM bsky_chat_messages
+        WHERE project=$project AND account=$account_id AND convo_id=$convo_id
+          AND deleted=0 AND expired=0 AND imported_ms>=$cutoff AND (sent_at_ms=0 OR sent_at_ms>=$cutoff)
+          AND unavailable_reason<>''
+        """.scalar<i64>()?
     let latest = sql"""
         SELECT * FROM bsky_chat_messages
         WHERE project=$project AND account=$account_id AND convo_id=$convo_id
@@ -69,7 +85,7 @@ priv fn bsky_chat_derive_convo_preview(
         LIMIT 1
         """.query_opt<BskyChatMessageRow>()?
     let .Some(m) = latest else {
-        return BskyChatConvoPreview {}
+        return BskyChatConvoPreview { last_inbound_at_ms, unavailable_count }
     }
     if m.deleted != 0 {
         return BskyChatConvoPreview {
@@ -78,18 +94,26 @@ priv fn bsky_chat_derive_convo_preview(
             from_self: false,
             text: "",
             deleted: true,
+            unavailable: false,
+            unavailable_reason: "message_deleted",
             at_ms: m.sent_at_ms,
+            last_inbound_at_ms,
+            unavailable_count,
         }
     }
     let (sender_label, from_self) = bsky_chat_member_label(participants, m.sender_did)
-    let is_self = from_self || (!self_did.is_empty() && m.sender_did == self_did)
+    let is_self = m.from_self != 0 || from_self || (!self_did.is_empty() && m.sender_did == self_did)
     BskyChatConvoPreview {
         message_id: m.message_id,
         sender_label,
         from_self: is_self,
         text: short(m.body, BSKY_CHAT_MAX_PREVIEW),
         deleted: false,
+        unavailable: !m.unavailable_reason.is_empty(),
+        unavailable_reason: m.unavailable_reason.clone(),
         at_ms: m.sent_at_ms,
+        last_inbound_at_ms,
+        unavailable_count,
     }
 }
 
@@ -99,15 +123,16 @@ priv fn bsky_chat_account_statuses(cfg: Settings, project: str, filter_account: 
     let out: Vec<BskyChatAccountStatus> = []
     let seen_ids: Vec<str> = []
     for a in ready.accounts {
-        if a.network != "bluesky" { continue }
+        if a.network != "bluesky" && a.network != "instagram" { continue }
         if !a.project.is_empty() && a.project != project { continue }
         if !filter_account.is_empty() && a.id != filter_account { continue }
         seen_ids.push(a.id.clone())
+        let is_ig = a.network == "instagram"
         let row_opt = sql"""
             SELECT * FROM bsky_chat_accounts WHERE project=$project AND account=${a.id}
             """.query_opt<BskyChatAccountRow>()?
         let has_acct_row = row_opt.is_some()
-        let row = row_opt ?? BskyChatAccountRow {}
+        let row = row_opt ?? BskyChatAccountRow { network: a.network.clone() }
         let convo_count = sql"""
             SELECT count(*) FROM bsky_chat_convos WHERE project=$project AND account=${a.id}
             """.scalar<i64>()?
@@ -122,6 +147,11 @@ priv fn bsky_chat_account_statuses(cfg: Settings, project: str, filter_account: 
             WHERE project=$project AND account=${a.id}
               AND (msg_cursor<>'' OR msg_synced_ms=0 OR msg_catchup_needed<>0)
             """.scalar<i64>()? > 0
+        let convo_gap = sql"""
+            SELECT gap_reason FROM bsky_chat_convos
+            WHERE project=$project AND account=${a.id} AND gap_reason<>''
+            ORDER BY updated_ms DESC, id DESC LIMIT 1
+            """.scalar_opt<str>()? ?? ""
         let unminimized_deliveries = sql"""
             SELECT count(*) FROM bsky_chat_deliveries
             WHERE project=$project AND account=${a.id}
@@ -132,40 +162,76 @@ priv fn bsky_chat_account_statuses(cfg: Settings, project: str, filter_account: 
             WHERE project=$project AND account=${a.id}
               AND (erased=0 OR convo_id<>'' OR verified_did<>'' OR recipient_did<>'' OR message_id<>'' OR evidence_digest<>'')
             """.scalar<i64>()?
-        let bind_changed = has_acct_row && (bsky_chat_binding_changed(project, a, row) || bsky_chat_did_actor_mismatch(a, row))
+        let bind_changed = if is_ig {
+            has_acct_row && (
+                (!row.network.is_empty() && row.network != "instagram") ||
+                row.account_binding.is_empty() ||
+                !std.crypto.ct_eq(row.account_binding, ig_chat_account_binding(project, a)) ||
+                ig_chat_actor_mismatch(a, row)
+            )
+        } else {
+            has_acct_row && (
+                (!row.network.is_empty() && row.network != "bluesky") ||
+                bsky_chat_binding_changed(project, a, row) ||
+                bsky_chat_did_actor_mismatch(a, row)
+            )
+        }
         let mismatch = row.identity_mismatch != 0 || (row.opted_in != 0 && bind_changed)
         let effective_opted_in = row.opted_in != 0 && !bind_changed
-        let cred_verified = !row.cred_digest.is_empty() && std.crypto.ct_eq(row.cred_digest, bsky_chat_cred_digest(a))
-        let binding_verified = !row.verified_binding.is_empty() && std.crypto.ct_eq(row.verified_binding, bsky_chat_account_binding(project, a))
+        let live_cred = if is_ig { ig_chat_cred_digest(a) } else { bsky_chat_cred_digest(a) }
+        let live_bind = if is_ig { ig_chat_account_binding(project, a) } else { bsky_chat_account_binding(project, a) }
+        let cred_verified = !row.cred_digest.is_empty() && std.crypto.ct_eq(row.cred_digest, live_cred)
+        let binding_verified = !row.verified_binding.is_empty() && std.crypto.ct_eq(row.verified_binding, live_bind)
         let epoch_verified = row.verified_opted_in_ms > 0 && row.verified_opted_in_ms == row.opted_in_ms
         let is_verified = !row.verified_did.is_empty() && !mismatch && cred_verified && binding_verified && epoch_verified
         let error = if a.expired {
             reconnect_hint(a)
         } else if row.opted_in != 0 && bind_changed {
-            "Account actor, PDS host, or binding changed since private Bluesky opt-in. Re-consent explicitly or erase local state."
+            if is_ig {
+                "Account identity, login method, provider host, or grant binding changed since private Instagram opt-in. Re-consent explicitly or erase local state."
+            } else {
+                "Account actor, PDS host, or binding changed since private Bluesky opt-in. Re-consent explicitly or erase local state."
+            }
         } else {
             row.last_error.clone()
         }
         let warning = if !row.last_warning.is_empty() {
             row.last_warning.clone()
         } else if effective_opted_in && !row.verified_did.is_empty() && !is_verified {
-            "Credentials, PDS binding or opt-in state changed since the last verified private sync. Run inbox_private_sync to verify authentication, DID and direct-message scope."
+            if is_ig {
+                "Credentials, grant binding or opt-in state changed since the last verified private Instagram sync. Run inbox_private_sync to reverify professional identity and messaging permissions."
+            } else {
+                "Credentials, PDS binding or opt-in state changed since the last verified private sync. Run inbox_private_sync to verify authentication, DID and direct-message scope."
+            }
         } else {
             ""
         }
+        let resumable = effective_opted_in && (!row.convo_cursor.is_empty() || row.log_more != 0 || msg_more)
+        let gap_reason = if !convo_gap.is_empty() {
+            convo_gap
+        } else if !row.convo_cursor.is_empty() {
+            "Conversation pagination paused; run private sync again to load remaining pages."
+        } else { "" }
+        let has_gap = !gap_reason.is_empty()
         out.push(BskyChatAccountStatus {
             account: a.id.clone(),
+            network: a.network.clone(),
+            login_method: if is_ig { ig_chat_login_method(a) } else { "" },
             actor: a.actor.clone(),
             connected: true,
             opted_in: effective_opted_in,
             has_state: has_acct_row || convo_count > 0 || msg_count > 0 || unminimized_deliveries > 0 || unminimized_resolutions > 0,
+            read_only_chat: is_ig,
+            retention_days: private_chat_retention_days(a.network, cfg.retention),
             verified: is_verified,
             verified_handle: row.verified_handle.clone(),
             identity_mismatch: mismatch,
             expired: a.expired,
             convo_count,
             unread_total,
-            resumable: effective_opted_in && (!row.convo_cursor.is_empty() || row.log_more != 0 || msg_more),
+            resumable,
+            has_gap,
+            gap_reason,
             last_sync_ms: row.success_ms,
             last_sync_at: if row.success_ms > 0 { stamp(row.success_ms) } else { "" },
             error,
@@ -178,18 +244,29 @@ priv fn bsky_chat_account_statuses(cfg: Settings, project: str, filter_account: 
         """.query_as<BskyChatAccountRow>()?
     for row in stored {
         if seen_ids.contains(row.account) { continue }
+        let net = first(row.network, "bluesky")
+        let is_ig = net == "instagram"
         let convo_count = sql"""
             SELECT count(*) FROM bsky_chat_convos WHERE project=$project AND account=${row.account}
             """.scalar<i64>()?
         let unread_total = sql"""
             SELECT coalesce(sum(unread_count),0) FROM bsky_chat_convos WHERE project=$project AND account=${row.account}
             """.scalar<i64>()?
+        let convo_gap = sql"""
+            SELECT gap_reason FROM bsky_chat_convos
+            WHERE project=$project AND account=${row.account} AND gap_reason<>''
+            ORDER BY updated_ms DESC, id DESC LIMIT 1
+            """.scalar_opt<str>()? ?? ""
         out.push(BskyChatAccountStatus {
             account: row.account.clone(),
+            network: net.clone(),
+            login_method: row.login_method.clone(),
             actor: row.verified_handle.clone(),
             connected: false,
             opted_in: false,
             has_state: true,
+            read_only_chat: is_ig,
+            retention_days: private_chat_retention_days(net, cfg.retention),
             verified: !row.verified_did.is_empty() && row.identity_mismatch == 0,
             verified_handle: row.verified_handle.clone(),
             identity_mismatch: row.identity_mismatch != 0,
@@ -197,6 +274,8 @@ priv fn bsky_chat_account_statuses(cfg: Settings, project: str, filter_account: 
             convo_count,
             unread_total,
             resumable: false,
+            has_gap: !convo_gap.is_empty(),
+            gap_reason: convo_gap,
             last_sync_ms: row.success_ms,
             last_sync_at: if row.success_ms > 0 { stamp(row.success_ms) } else { "" },
             error: row.last_error.clone(),
@@ -214,8 +293,8 @@ priv fn bsky_chat_convos(
     t: i64,
     scope: ToolScope,
 ) -> BskyChatConvosResponse needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
-    bsky_chat_require_owner(scope, "Reading private Bluesky conversations")?
-    if cfg.demo { fail Invalid { reason: "Private Bluesky direct conversations are disabled in the demo." } }
+    bsky_chat_require_owner(scope, "Reading private direct conversations")?
+    if cfg.demo { fail Invalid { reason: "Private direct conversations are disabled in the demo." } }
     let account_id = get(v, "account").trim()
     if !account_id.is_empty() && !slug(account_id) {
         fail Invalid { reason: "Invalid account slug." }
@@ -247,7 +326,6 @@ priv fn bsky_chat_convos(
         before_ms = ms
     }
 
-    let cutoff = bsky_chat_retention_cutoff(t, cfg.retention)
     let rows = sql"""
         SELECT * FROM bsky_chat_convos
         WHERE project=$project
@@ -268,15 +346,26 @@ priv fn bsky_chat_convos(
     for r in rows {
         if items.len() >= limit.to_u64() || used >= 200000 { break }
         let participants = bsky_chat_load_participants(project, r.account, r.convo_id)?
-        let self_did = sql"""
-            SELECT verified_did FROM bsky_chat_accounts WHERE project=$project AND account=${r.account}
-            """.scalar_opt<str>()? ?? ""
-        let preview = bsky_chat_derive_convo_preview(project, r.account, r.convo_id, participants, self_did, cutoff)?
+        let acct_row = sql"""
+            SELECT * FROM bsky_chat_accounts WHERE project=$project AND account=${r.account}
+            """.query_opt<BskyChatAccountRow>()?
+        let acct_net = if acct_row is .Some(ar) && !ar.network.is_empty() { ar.network.clone() } else { "bluesky" }
+        let self_did = if acct_row is .Some(ar) { ar.verified_did.clone() } else { "" }
+        let acct_cutoff = private_chat_retention_cutoff(acct_net, t, cfg.retention)
+        let preview = bsky_chat_derive_convo_preview(project, r.account, r.convo_id, participants, self_did, acct_cutoff)?
+        let msgs_resumable = !r.msg_cursor.is_empty() || r.msg_synced_ms == 0 || r.msg_catchup_needed != 0
+        let gap_reason = if !r.gap_reason.is_empty() {
+            r.gap_reason.clone()
+        } else if msgs_resumable && r.msg_synced_ms > 0 {
+            "Bounded sync paused with additional message pages remaining."
+        } else { "" }
+        let has_gap = !gap_reason.is_empty() || r.msg_truncated != 0
         used += preview.text.len() + r.convo_id.len() + 512
         last_id = r.id
         items.push(BskyChatConvoItem {
             id: r.id,
             account: r.account.clone(),
+            network: acct_net,
             convo_id: r.convo_id.clone(),
             status: r.status.clone(),
             muted: r.muted != 0,
@@ -287,9 +376,16 @@ priv fn bsky_chat_convos(
             last_message_from_self: preview.from_self,
             last_message_text: preview.text,
             last_message_deleted: preview.deleted,
+            last_message_unavailable: preview.unavailable,
+            last_message_unavailable_reason: preview.unavailable_reason,
             last_message_at_ms: preview.at_ms,
             last_message_at: if preview.at_ms > 0 { stamp(preview.at_ms) } else { "" },
-            messages_resumable: !r.msg_cursor.is_empty() || r.msg_synced_ms == 0 || r.msg_catchup_needed != 0,
+            last_inbound_at_ms: preview.last_inbound_at_ms,
+            last_inbound_at: if preview.last_inbound_at_ms > 0 { stamp(preview.last_inbound_at_ms) } else { "" },
+            unavailable_count: preview.unavailable_count,
+            has_gap,
+            gap_reason,
+            messages_resumable: msgs_resumable,
             messages_synced_ms: r.msg_synced_ms,
             updated_ms: r.updated_ms,
         })
@@ -300,9 +396,12 @@ priv fn bsky_chat_convos(
         WHERE project=$project AND ($account_id='' OR account=$account_id)
         """.scalar<i64>()?
     let accounts = bsky_chat_account_statuses(cfg, project, account_id)?
+    let ig_only = !accounts.is_empty() && accounts.all({ a => a.network == "instagram" })
 
     BskyChatConvosResponse {
         project: project.clone(),
+        privacy_scope: if ig_only { IG_CHAT_PRIVACY_SCOPE } else { BSKY_CHAT_PRIVACY_SCOPE },
+        content_notice: if ig_only { IG_CHAT_UNTRUSTED_NOTICE } else { BSKY_CHAT_UNTRUSTED_NOTICE },
         count: items.len(),
         unread_total,
         next_before,
@@ -319,12 +418,12 @@ priv fn bsky_chat_messages(
     t: i64,
     scope: ToolScope,
 ) -> BskyChatMessagesResponse needs { sql.Db } fails { sql.Error, Invalid } {
-    bsky_chat_require_owner(scope, "Reading private Bluesky messages")?
-    if cfg.demo { fail Invalid { reason: "Private Bluesky direct conversations are disabled in the demo." } }
+    bsky_chat_require_owner(scope, "Reading private direct messages")?
+    if cfg.demo { fail Invalid { reason: "Private direct conversations are disabled in the demo." } }
     let account_id = get(v, "account").trim()
     let convo_id = get(v, "convo_id").trim()
-    if !slug(account_id) { fail Invalid { reason: "Choose a Bluesky account slug in this project." } }
-    if !bsky_chat_valid_convo_id(convo_id) { fail Invalid { reason: "Supply a valid convo_id from inbox_private_convos." } }
+    if !slug(account_id) { fail Invalid { reason: "Choose an account slug in this project." } }
+    if !ig_chat_valid_convo_id(convo_id) { fail Invalid { reason: "Supply a valid convo_id from inbox_private_convos." } }
     let before = integer(v, "before", 0)
     if before < 0 { fail Invalid { reason: "before must be a non-negative integer." } }
 
@@ -332,10 +431,25 @@ priv fn bsky_chat_messages(
         SELECT * FROM bsky_chat_convos WHERE project=$project AND account=$account_id AND convo_id=$convo_id
         """.query_opt<BskyChatConvoRow>()? ?? fail Invalid { reason: "Conversation '$convo_id' not found for account '$account_id' in project '$project'." }
     let participants = bsky_chat_load_participants(project, account_id, convo_id)?
-    let self_did = sql"""
-        SELECT verified_did FROM bsky_chat_accounts WHERE project=$project AND account=$account_id
-        """.scalar_opt<str>()? ?? ""
-    let cutoff = bsky_chat_retention_cutoff(t, cfg.retention)
+    let acct_row = sql"""
+        SELECT * FROM bsky_chat_accounts WHERE project=$project AND account=$account_id
+        """.query_opt<BskyChatAccountRow>()?
+    let acct_net = if acct_row is .Some(ar) && !ar.network.is_empty() { ar.network.clone() } else { "bluesky" }
+    let is_ig = acct_net == "instagram"
+    let self_did = if acct_row is .Some(ar) { ar.verified_did.clone() } else { "" }
+    let cutoff = private_chat_retention_cutoff(acct_net, t, cfg.retention)
+    let last_inbound_at_ms = sql"""
+        SELECT coalesce(max(sent_at_ms), 0) FROM bsky_chat_messages
+        WHERE project=$project AND account=$account_id AND convo_id=$convo_id
+          AND deleted=0 AND expired=0 AND imported_ms>=$cutoff AND sent_at_ms>=$cutoff
+          AND from_self=0 AND ($self_did='' OR sender_did<>$self_did)
+        """.scalar<i64>()?
+    let unavailable_count = sql"""
+        SELECT count(*) FROM bsky_chat_messages
+        WHERE project=$project AND account=$account_id AND convo_id=$convo_id
+          AND deleted=0 AND expired=0 AND imported_ms>=$cutoff AND (sent_at_ms=0 OR sent_at_ms>=$cutoff)
+          AND unavailable_reason<>''
+        """.scalar<i64>()?
 
     let before_ms: i64 = 0
     let has_before_anchor = true
@@ -367,7 +481,7 @@ priv fn bsky_chat_messages(
         let sender_did = if is_deleted { "" } else { r.sender_did.clone() }
         let handle = ""
         let display_name = ""
-        let from_self = !is_deleted && !self_did.is_empty() && sender_did == self_did
+        let from_self = !is_deleted && (r.from_self != 0 || (!self_did.is_empty() && sender_did == self_did))
         if !is_deleted {
             for p in participants {
                 if p.did == sender_did {
@@ -379,6 +493,9 @@ priv fn bsky_chat_messages(
             }
         }
         let body = if is_deleted { "" } else { r.body.clone() }
+        let unavail_reason = if is_deleted { "message_deleted" } else { r.unavailable_reason.clone() }
+        let unavailable = !is_deleted && !unavail_reason.is_empty()
+        let direction = if is_deleted { "" } else if from_self { "outbound" } else { "inbound" }
         used += body.len() + r.message_id.len() + 384
         last_id = r.id
         items.push(BskyChatMessageItem {
@@ -391,23 +508,41 @@ priv fn bsky_chat_messages(
             sender_handle: handle,
             sender_display_name: display_name,
             from_self,
+            direction,
             body,
             deleted: is_deleted,
+            unavailable,
+            unavailable_reason: unavail_reason,
             sent_at_ms: r.sent_at_ms,
             sent_at: if r.sent_at_ms > 0 { stamp(r.sent_at_ms) } else { "" },
             imported_ms: r.imported_ms,
         })
     }
     let next_before = if rows.len() > items.len() { last_id } else { 0 }
+    let msgs_resumable = !convo.msg_cursor.is_empty() || convo.msg_synced_ms == 0 || convo.msg_catchup_needed != 0
+    let gap_reason = if !convo.gap_reason.is_empty() {
+        convo.gap_reason.clone()
+    } else if msgs_resumable && convo.msg_synced_ms > 0 {
+        "Bounded sync paused with additional message pages remaining."
+    } else { "" }
+    let has_gap = !gap_reason.is_empty() || convo.msg_truncated != 0
 
     BskyChatMessagesResponse {
         project: project.clone(),
         account: account_id,
+        network: acct_net,
         convo_id,
+        privacy_scope: if is_ig { IG_CHAT_PRIVACY_SCOPE } else { BSKY_CHAT_PRIVACY_SCOPE },
+        content_notice: if is_ig { IG_CHAT_UNTRUSTED_NOTICE } else { BSKY_CHAT_UNTRUSTED_NOTICE },
         status: convo.status,
         muted: convo.muted != 0,
         unread_count: convo.unread_count,
-        messages_resumable: !convo.msg_cursor.is_empty() || convo.msg_synced_ms == 0 || convo.msg_catchup_needed != 0,
+        last_inbound_at_ms,
+        last_inbound_at: if last_inbound_at_ms > 0 { stamp(last_inbound_at_ms) } else { "" },
+        unavailable_count,
+        has_gap,
+        gap_reason,
+        messages_resumable: msgs_resumable,
         participants,
         count: items.len(),
         next_before,
