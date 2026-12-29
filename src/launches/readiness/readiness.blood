@@ -1,0 +1,296 @@
+namespace ekg
+
+priv fn readiness_validate_inputs(v: std.json.Value, t: i64, scope: ToolScope) -> ReadinessInputs needs { std.sys.Fs } fails { Invalid } {
+    if scope.read_only {
+        fail Invalid { reason: "This operation requires owner access" }
+    }
+    let id = integer(v, "id", 0)
+    if id <= 0 {
+        fail Invalid { reason: "Choose an existing launch draft id from ekg_launches_list" }
+    }
+    let range = first(get(v, "range"), "24h")
+    if !names("15m 1h 6h 24h 7d 30d").contains(range) {
+        fail Invalid { reason: "Choose range 15m, 1h, 6h, 24h, 7d or 30d" }
+    }
+    let source = get(v, "source").trim()
+    if source.len() > 256 || !no_lines(source) {
+        fail Invalid { reason: "Use a single-line source up to 256 bytes" }
+    }
+    let environment = get(v, "environment").trim()
+    if environment.len() > 128 || !no_lines(environment) {
+        fail Invalid { reason: "Use a single-line environment up to 128 bytes" }
+    }
+    let plan = launch_delivery_plan(v, t)?
+    ReadinessInputs { id, range, source, environment, plan }
+}
+
+// Guard against combining a normalized RFC 3339 UTC/offset timestamp with a
+// non-empty timezone, which local_schedule rejects.
+priv fn readiness_launch_handoff(project: str, q: ReadinessHandoffArgs) -> DashboardHandoff {
+    let b = dashboard_link("launches", project)
+    link_int(mut b, "id", q.id)
+    if !q.range.is_empty() { link_range(mut b, q.range, "24h") }
+    if !q.source.is_empty() { link_ident(mut b, "source", q.source) }
+    if !q.environment.is_empty() { link_ident(mut b, "environment", q.environment, 128) }
+    if q.delivery == "slots" || q.delivery == "time" { link_push(mut b, "delivery", q.delivery) }
+    if q.delivery == "time" && !q.scheduled_at.is_empty() {
+        let local_wall = q.scheduled_at.len() == 16 || q.scheduled_at.len() == 19
+        link_text(mut b, "scheduled_at", q.scheduled_at)
+        if local_wall && !q.timezone.is_empty() && q.timezone != "UTC" {
+            link_text(mut b, "timezone", q.timezone)
+        }
+    }
+    link_finish(b)
+}
+
+priv fn readiness_build(cfg: Settings, project: str, inputs: ReadinessInputs, w: Window, t: i64,
+    scope: ToolScope, snap: ReadinessSnapshot, precomputed_items: Option<Vec<LaunchItem>>)
+    -> LaunchReadiness needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let id = inputs.id
+    let range = inputs.range.clone()
+    let source = inputs.source.clone()
+    let environment = inputs.environment.clone()
+    let plan_delivery = inputs.plan.clone()
+    let l = snap.bundle.launch.clone()
+    let link_mode = if l.origin.is_empty() { "direct" } else { "redirect" }
+
+    let (technical, tech_blockers, tech_warnings) = readiness_technical(cfg, project, w, range, source, environment, t, snap)
+    let (social, social_blockers, social_warnings) = readiness_social(cfg, project, snap.bundle, t, plan_delivery, snap.account_freshness, snap.queue_statuses, snap.binding_checks, precomputed_items)?
+
+    let blockers: Vec<str> = []
+    for item in tech_blockers { push_bounded(mut blockers, item, 14) }
+    for item in social_blockers { push_bounded(mut blockers, item, 14) }
+    let warnings: Vec<str> = []
+    for item in tech_warnings { push_bounded(mut warnings, item, 14) }
+    for item in social_warnings { push_bounded(mut warnings, item, 14) }
+
+    let health = if technical.health == "unhealthy" || social.health == "blocked" { "unhealthy" }
+        else if technical.health == "watch" || social.health == "attention" { "watch" }
+        else if technical.health == "unobserved" { "unobserved" }
+        else { "healthy" }
+
+    let freshness = if technical.freshness == "clock_skew" { "clock_skew" }
+        else if technical.freshness == "stale" || social.freshness == "stale" { "stale" }
+        else if social.freshness == "auth_required" { "auth_required" }
+        else if technical.freshness == "delayed" || social.freshness == "paused" { "delayed" }
+        else if technical.freshness == "unobserved" || social.freshness == "unobserved" || social.freshness == "waiting" { "unobserved" }
+        else { "fresh" }
+
+    let uncertainty = if technical.uncertainty == "unobserved" || social.uncertainty == "unobserved" { "unobserved" }
+        else if technical.uncertainty == "low_sample" { "low_sample" }
+        else if technical.uncertainty == "partial" || social.uncertainty == "partial" { "partial" }
+        else { "none" }
+
+    // Incomplete, partial, unobserved, stale or auth-blocked evidence must never
+    // produce a "ready" verdict.
+    let status = if !blockers.is_empty() { "blocked" }
+        else if !warnings.is_empty() || health == "unhealthy" || health == "watch" ||
+            names("stale clock_skew delayed auth_required").contains(freshness) { "attention" }
+        else if health == "unobserved" || names("unobserved waiting paused").contains(freshness) || uncertainty != "none" { "uncertain" }
+        else { "ready" }
+
+    let limits: Vec<str> = [
+        "Read-only local check: no destination URL was fetched, no provider API was called, no posts were queued and no review_token was minted.",
+        "Database signals, active errors, monitors, incidents, objectives, heartbeats, ingest freshness, launch drafts and queue pauses were read from one consistent read-only snapshot; local credential files, media assets and collector lock state are read from host storage independently.",
+        "Evidence is bounded to top $READINESS_MAX_ERRORS active error groups, $READINESS_MAX_MONITORS monitors, $READINESS_MAX_INCIDENTS incidents and $READINESS_MAX_BUDGETS live-ranked error budgets in the $range window.",
+    ]
+    if technical.context.objectives_unevaluated > 0 {
+        limits.push("Live error-budget evaluation was bounded to ${technical.context.objectives_evaluated} of ${technical.objectives_total} objectives (${counted(technical.context.objectives_unevaluated, "unevaluated")}); inspect ekg_slos_list.")
+    }
+    if technical.errors_truncated || technical.monitors_truncated || technical.incidents_truncated || technical.objectives_truncated {
+        limits.push("Additional matching technical items exist beyond the bounded summary; use the private investigation links or follow-up tools for full lists.")
+    }
+    if !source.is_empty() || !environment.is_empty() {
+        limits.push("Telemetry signals and active errors are scoped to source='${first(source, "*")}', environment='${first(environment, "*")}'. Uptime checks and ingest_activity do not carry deployment.environment tags.")
+    }
+
+    let dest_summary = if social.held_queues > 0 {
+        "${social.approval_eligible_destinations}/${social.destination_count} destinations eligible for approval (${counted(social.held_queues, "held queue")})"
+    } else {
+        "${social.ready_destinations}/${social.destination_count} destinations ready"
+    }
+    let summary = match status {
+        "blocked" => "Launch #$id (${l.campaign}) has ${counted(blockers.len().to_i64(), "blocker")}. Technical health is ${technical.health}; social readiness is ${social.health}. Resolve blockers before approving delivery."
+        "attention" => "Launch #$id (${l.campaign}) needs review (${counted(warnings.len().to_i64(), "warning")}; $dest_summary). Health is $health, freshness is $freshness, uncertainty is $uncertainty."
+        "uncertain" => "Launch #$id (${l.campaign}) has no observed blockers, but evidence is incomplete (health: $health, freshness: $freshness, uncertainty: $uncertainty; $dest_summary). Verify coverage before approving delivery."
+        _ => "Launch #$id (${l.campaign}) appears ready ($dest_summary; technical health ${technical.health}, freshness $freshness). Scheduling remains an explicit owner approval."
+    }
+
+    let handoff = readiness_launch_handoff(project, ReadinessHandoffArgs {
+        id, range: range.clone(), source: source.clone(), environment: environment.clone(),
+        delivery: plan_delivery.delivery.clone(),
+        scheduled_at: plan_delivery.input_scheduled_at.clone(),
+        timezone: plan_delivery.input_timezone.clone(),
+    })
+
+    let investigation_links: Vec<ReadinessLink> = []
+    push_readiness_link(mut investigation_links, "Launch #$id review", "launch", handoff.dashboard_path)
+    for m in technical.monitors {
+        if m.state == "incident" {
+            push_readiness_link(mut investigation_links, "Failing monitor · ${m.name}", "monitor", m.dashboard_path)
+        }
+    }
+    for m in technical.monitors {
+        if names("stale watch recovering pending paused").contains(m.state) {
+            push_readiness_link(mut investigation_links, "Monitor (${m.state}) · ${m.name}", "monitor", m.dashboard_path)
+        }
+    }
+    for inc in technical.incidents {
+        if inc.state != "resolved" {
+            push_readiness_link(mut investigation_links, "Incident #${inc.id} · ${inc.name}", "incident", inc.dashboard_path)
+        }
+    }
+    for inc in technical.incidents {
+        if inc.state == "resolved" {
+            push_readiness_link(mut investigation_links, "Recovered incident #${inc.id} · ${inc.name}", "incident", inc.dashboard_path)
+            break
+        }
+    }
+    if !technical.top_errors.is_empty() {
+        let top = technical.top_errors[0]
+        push_readiness_link(mut investigation_links, "Top error · ${top.source}", "error", top.dashboard_path)
+        if !top.trace_id.is_empty() {
+            let th = trace_dashboard_handoff(project, top.trace_id, std.json.Value.Null, .Some(w))
+            push_readiness_link(mut investigation_links, "Example failing trace", "trace", th.dashboard_path)
+        }
+    }
+    if !source.is_empty() {
+        let sb = dashboard_link("services", project)
+        link_range(mut sb, range, "24h")
+        link_window(mut sb, w)
+        link_ident(mut sb, "source", source)
+        push_readiness_link(mut investigation_links, "Service · $source", "service", link_finish(sb).dashboard_path)
+    }
+    for b in technical.error_budgets {
+        if names("critical warning").contains(b.status) || (b.budget_remaining_pct is .Some(rem) && rem <= 25.0) {
+            push_readiness_link(mut investigation_links, "SLO · ${b.name}", "slo", b.dashboard_path)
+        }
+    }
+    if technical.freshness != "fresh" {
+        let cb = dashboard_link("collector", project)
+        if !source.is_empty() { link_ident(mut cb, "source", source) }
+        push_readiness_link(mut investigation_links, "Collector freshness", "freshness", link_finish(cb).dashboard_path)
+    }
+    if social.held_queues > 0 {
+        let qb = dashboard_link("calendar", project)
+        link_fragment(mut qb, "queue-pauses")
+        push_readiness_link(mut investigation_links, "Paused queues", "queue", link_finish(qb).dashboard_path)
+    }
+    if social.credential_issues > 0 || social.stale_feeds > 0 || social.analytics_auth_issues > 0 {
+        push_readiness_link(mut investigation_links, "Connected accounts", "accounts", link_finish(dashboard_link("accounts", project)).dashboard_path)
+    }
+
+    // Read-only follow-up calls (bounded and executable against the active scope).
+    let next_plan = NextCalls { scope: scope.clone(), project: project.clone(), range: "", window: .Some(w), ops: operations() }
+    for m in technical.monitors {
+        if names("incident stale watch recovering").contains(m.state) {
+            let a = std.json.object()
+            a.push("id", std.json.Value.from_i64(m.id))
+            offer(mut next_plan, "monitor_get", "Inspect ${m.state} uptime monitor ${m.name}.", a.finish())
+            break
+        }
+    }
+    for inc in technical.incidents {
+        if inc.state != "resolved" {
+            let a = std.json.object()
+            a.push("id", std.json.Value.from_i64(inc.id))
+            offer(mut next_plan, "incidents_list", "Inspect active incident #${inc.id} (${inc.name}).", a.finish())
+            break
+        }
+    }
+    if !technical.top_errors.is_empty() {
+        let top = technical.top_errors[0]
+        let a = std.json.object()
+        a.push("issue_key", quoted(top.issue_key))
+        a.push("from_ms", std.json.Value.from_i64(w.start))
+        a.push("to_ms", std.json.Value.from_i64(w.end))
+        offer(mut next_plan, "issue_detail", "Inspect the top active error group for ${top.source}.", a.finish())
+        if !top.trace_id.is_empty() {
+            offer(mut next_plan, "trace", "Inspect a failing trace for ${top.source}.", audit_arg("trace_id", top.trace_id))
+        }
+    }
+    if !source.is_empty() {
+        let a = std.json.object()
+        a.push("source", quoted(source))
+        a.push("from_ms", std.json.Value.from_i64(w.start))
+        a.push("to_ms", std.json.Value.from_i64(w.end))
+        offer(mut next_plan, "diagnose_service", "Inspect endpoints, latency and dependencies for $source.", a.finish())
+    }
+    for b in technical.error_budgets {
+        if names("critical warning").contains(b.status) || b.total < b.min_events {
+            let a = std.json.object()
+            a.push("id", std.json.Value.from_i64(b.id))
+            offer(mut next_plan, "slo_get", "Inspect error budget and burn windows for ${b.name}.", a.finish())
+            break
+        }
+    }
+    if technical.freshness != "fresh" {
+        let a = std.json.object()
+        if !source.is_empty() { a.push("source", quoted(source)) }
+        offer(mut next_plan, "ingest_freshness", "Verify telemetry arrival times before treating quiet signals as healthy.", a.finish())
+    }
+    if environment.is_empty() && technical.mixed_environments && !technical.context.observed_production_environments.is_empty() {
+        let obs_env = technical.context.observed_production_environments[0]
+        let a = std.json.object()
+        a.push("id", std.json.Value.from_i64(id))
+        a.push("range", quoted(range))
+        if !source.is_empty() { a.push("source", quoted(source)) }
+        a.push("environment", quoted(obs_env))
+        if plan_delivery.delivery != "now" { a.push("delivery", quoted(plan_delivery.delivery)) }
+        if plan_delivery.delivery == "time" {
+            a.push("scheduled_at", quoted(plan_delivery.input_scheduled_at))
+            if !plan_delivery.input_timezone.is_empty() {
+                a.push("timezone", quoted(plan_delivery.input_timezone))
+            }
+        }
+        offer(mut next_plan, "launch_readiness", "Re-run readiness isolated to observed environment '$obs_env'.", a.finish())
+    }
+    if social.held_queues > 0 {
+        offer(mut next_plan, "queue_pauses_list", "Inspect paused publishing queues and held posts before resuming.")
+    }
+    if social.credential_issues > 0 || social.stale_feeds > 0 || social.analytics_auth_issues > 0 {
+        offer(mut next_plan, "accounts_list", "Inspect account credentials, feed freshness and retry windows.")
+    }
+    let has_binding_changed = social.destinations.any({ d => d.credential_state == "binding_changed" })
+    if has_binding_changed {
+        offer(mut next_plan, "launches_list", "List launches before starting a new draft and review for the replacement destination account.")
+    } else {
+        let get_args = std.json.object()
+        get_args.push("id", std.json.Value.from_i64(id))
+        if plan_delivery.delivery != "now" { get_args.push("delivery", quoted(plan_delivery.delivery)) }
+        if plan_delivery.delivery == "time" {
+            get_args.push("scheduled_at", quoted(plan_delivery.input_scheduled_at))
+            if !plan_delivery.input_timezone.is_empty() {
+                get_args.push("timezone", quoted(plan_delivery.input_timezone))
+            }
+        }
+        offer(mut next_plan, "launch_get", "Review exact draft copy, destinations and mint a review_token when ready to schedule.", get_args.finish())
+    }
+    let scheduling_note = if has_binding_changed {
+        "Read-only check only. At least one destination account binding changed since this draft was saved; this draft cannot be scheduled. Start a new launch draft and complete a fresh review for the current accounts."
+    } else {
+        "Read-only check only. Draft posts remain private and unscheduled, and no review_token was minted. Use ekg_launch_get to review copy and mint a review_token before ekg_launch_schedule."
+    }
+
+    LaunchReadiness {
+        id, project: project.clone(), campaign: l.campaign.clone(), link_mode,
+        checked_ms: t, checked_at: exact_utc_time(t), range, window: w,
+        scope: ReadinessScope { source, environment },
+        status, health, freshness, uncertainty, summary,
+        blockers, warnings, limits,
+        scheduling_note,
+        technical, social,
+        dashboard_path: handoff.dashboard_path, dashboard_note: handoff.dashboard_note,
+        investigation_links, next: next_plan.calls,
+    }
+}
+
+priv fn launch_readiness(cfg: Settings, project: str, v: std.json.Value, t: i64, scope: ToolScope)
+    -> LaunchReadiness needs { sql.Db, std.sys.Fs } fails { Invalid, sql.Error } {
+    let inputs = readiness_validate_inputs(v, t, scope)?
+    let w = window(inputs.range, t + 1)
+    let snap = sql.tx_with(.ReadOnly, { mut tx =>
+        readiness_snapshot(tx, cfg, project, inputs.id, .None, w, inputs.source, inputs.environment, t)?
+    })?
+    readiness_build(cfg, project, inputs, w, t, scope, snap, .None)?
+}
