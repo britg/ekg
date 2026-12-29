@@ -53,6 +53,8 @@ ekg doctor --json
 
 The remaining examples assume `ekg` is on your PATH. Open [127.0.0.1:7331](http://127.0.0.1:7331/) and sign in with the owner key. The default data directory is `~/.ekg`. Use `ekg key owner` in a private terminal. The separate `reader` key grants read-only tool access. The `ingest` key can submit events and telemetry. Keys cover the entire instance. Projects are filters within it.
 
+On dashboard pages, direct API reads and writes, and OTLP exports, select a project with `?project=shop` or `X-Ekg-Project: shop`. If you supply both or repeat a selector, all names must agree. A conflict returns HTTP 400 before data is read or recorded. With no selector, ekg uses the collector’s default project.
+
 ## Connect an agent
 
 Use the registration command from `ekg init --project shop --json` to preserve the executable path, project and collector settings. It starts with the `setup` profile. For a read-only connection, append `--read-only`. These examples use the default installation. Point your agent host at the absolute path of the binary. Stdio shares the database with the running collector. Run `ekg up --json` for background jobs and ingestion. Check `ekg_setup_status.http_running` from the agent.
@@ -62,6 +64,8 @@ codex mcp add ekg -- "$(command -v ekg)" mcp --profile setup
 # Or, in Claude Code
 claude mcp add --transport stdio ekg -- "$(command -v ekg)" mcp --profile setup
 ```
+
+For project-specific MCP calls and `/api/tools/*`, pass `project` in the tool arguments, for example `{"project":"shop"}`. These tools use the server’s configured project when the argument is absent. A URL or header does not set the tool’s project.
 
 For Streamable HTTP, connect to your collector’s `/mcp/setup` using a Bearer token from your client’s secret store. The generated HTTP commands expect `EKG_READ_TOKEN`. For explicitly approved changes use the separate `http_owner_cmd` variant and provide `EKG_TOKEN` privately to the MCP client. Neither key belongs in a prompt or a browser snippet. The collector serves [agent instructions](http://127.0.0.1:7331/llms.txt), a [skill](http://127.0.0.1:7331/SKILL.md) and an [OpenAPI document](http://127.0.0.1:7331/openapi.json). Try the MCP prompts `setup`, `life`, `organic`, `digest`, `compare`, `incident`, `status`, `ai`, `release`, `launch`, `announce`, `thread`, `correct`, `inbox` and `dashboard`. Read `ekg://setup`, `ekg://profiles`, `ekg://integrations` and `ekg://dashboards` for the bundled guides.
 
