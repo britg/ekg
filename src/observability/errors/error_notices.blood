@@ -186,12 +186,21 @@ priv fn has_baseline_error(
     env_key: str,
 ) -> bool needs { sql.Db } fails { sql.Error } {
     if baseline_id <= 0 { return false }
-    let found = tx.scalar_opt<i64>(sql"""
-        SELECT 1 FROM signal_issues
-        WHERE project=$project AND id<=$baseline_id AND source=$source AND issue_key=$key AND env_key=${content_digest(env_key)}
-        LIMIT 1
+    let env_hash = content_digest(env_key)
+    let found = tx.scalar<i64>(sql"""
+        SELECT (EXISTS (
+            SELECT 1 FROM signal_issues
+            WHERE project=$project AND issue_key=$key AND source=$source
+              AND id<=$baseline_id AND env_key=$env_hash
+        ) OR EXISTS (
+            SELECT 1 FROM issue_combine_members em
+            CROSS JOIN signal_issues e
+              ON e.project=em.project AND e.issue_key=em.member_key AND e.source=em.source
+            WHERE em.project=$project AND em.source=$source AND em.primary_key=$key AND em.undone_ms=0
+              AND e.id<=$baseline_id AND e.env_key=$env_hash
+        ))
         """)?
-    found.is_some()
+    found == 1
 }
 
 priv fn eligible_error_routes(tx: sql.Tx, project: str, allowed_ids: Vec<i64>) -> Vec<ErrorRouteRef>
@@ -251,7 +260,8 @@ priv fn evaluate_project_error_notices(policy: ErrorPolicyRow, t: i64, batch_lim
             }
             if routes.is_empty() { continue }
 
-            let error_key=tx.scalar<str>(sql"SELECT issue_key FROM signal_issues WHERE project=${current.project} AND id=${s.id}")?
+            let raw_key=tx.scalar<str>(sql"SELECT issue_key FROM signal_issues WHERE project=${current.project} AND id=${s.id}")?
+            let error_key=canonical_issue_key_tx(tx, current.project, s.source, raw_key)?
             let issue_state = tx.query_opt<IssueStateRow>(sql"""
                 SELECT state,changed_ms,through_id FROM issue_decisions
                 WHERE project=${current.project} AND source=${s.source} AND issue_key=$error_key
@@ -294,14 +304,26 @@ priv fn evaluate_project_error_notices(policy: ErrorPolicyRow, t: i64, batch_lim
                 WHERE project=${current.project} AND source=$service_key AND name=$error_key AND env_key=$environment_key
                 """)?
             let g = existing ?? ErrorGroupRow {
-                project: current.project.clone(), source:service_key, name:error_key.clone(), env_key:environment_key,
+                project: current.project.clone(), source:service_key.clone(), name:error_key.clone(), env_key:environment_key.clone(),
                 seen_count: 0, first_seen_ms: 0, first_notified_ms: 0, first_capped: 0,
                 reg_epoch: 0, reg_through_id: 0, reg_count: 0,reg_first_ms:0, reg_notified_ms: 0, reg_capped: 0,
                 last_signal_id: 0, last_seen_ms: 0,
             }
 
-            if existing.is_none() && !is_regression && current.baseline_id > 0 {
-                if has_baseline_error(tx, current.project, current.baseline_id, s.source, error_key, env_key)? {
+            if g.first_notified_ms == 0 && !is_regression {
+                let member_notified = tx.scalar_opt<i64>(sql"""
+                    SELECT 1 FROM error_notice_groups
+                    WHERE project=${current.project} AND source=$service_key AND env_key=$environment_key
+                      AND first_notified_ms<>0
+                      AND name IN (
+                          SELECT $error_key
+                          UNION ALL
+                          SELECT member_key FROM issue_combine_members
+                          WHERE project=${current.project} AND source=${s.source} AND primary_key=$error_key AND undone_ms=0
+                      )
+                    LIMIT 1
+                    """)?
+                if member_notified.is_some() || (current.baseline_id > 0 && has_baseline_error(tx, current.project, current.baseline_id, s.source, error_key, env_key)?) {
                     g.first_notified_ms = -1
                 }
             }
@@ -413,6 +435,21 @@ priv fn evaluate_project_error_notices(policy: ErrorPolicyRow, t: i64, batch_lim
                     last_signal_id=excluded.last_signal_id,
                     last_seen_ms=excluded.last_seen_ms
                 """)?
+            // Keep all active combined members suppressed for this environment once
+            // the canonical group has accounted for first-seen, even if only the primary fired.
+            if g.first_notified_ms != 0 {
+                sync_active_member_first_seen_tx(tx, ActiveMemberFirstSeen {
+                    project: current.project.clone(),
+                    source: s.source.clone(),
+                    service_key: service_key.clone(),
+                    canonical_key: error_key.clone(),
+                    raw_key: raw_key.clone(),
+                    env_key: environment_key.clone(),
+                    signal_id: s.id,
+                    at_ms: s.at_ms,
+                    now_ms: t,
+                })?
+            }
         }
 
         let more: i64 = if batch.len().to_i64() >= limit { 1 } else { 0 }
@@ -485,23 +522,73 @@ priv fn finish_error_notice(cfg: Settings, job: ErrorNoticeJob, result: Delivery
         """.exec()?
 }
 
-priv fn error_notice_route_still_valid(d: ErrorNoticeJob) -> bool needs { sql.Db } fails { sql.Error } {
+priv fn error_notice_route_still_valid(d: ErrorNoticeJob, t: i64) -> bool needs { sql.Db } fails { sql.Error } {
     let policy = sql"""
         SELECT * FROM error_notification_policies WHERE project=${d.project} AND enabled=1
         """.query_opt<ErrorPolicyRow>()? ?? return false
     if d.transition=="error_first_seen" && policy.notify_first_seen!=1 || d.transition=="error_regression" && policy.notify_regression!=1 {return false}
     if d.occurrences<policy.min_occurrences {return false}
+    let .Some(ident) = parse_notice_event_key(d.event_key) else { return false }
     let s=sql"SELECT * FROM signals WHERE project=${d.project} AND id=${d.issue_id}".query_opt<Signal>()? ?? return false
     let env_key=normalize_error_env_key(error_signal_env(s.attrs))
     if !matches_error_scope(parse_error_patterns_json(policy.services_json),parse_error_patterns_json(policy.exclude_services_json),
             parse_error_patterns_json(policy.environments_json),parse_error_patterns_json(policy.exclude_environments_json),s.source,env_key) {return false}
+    if ident.env_hash != content_digest(env_key) { return false }
+    let raw_key=sql"SELECT issue_key FROM signal_issues WHERE project=${d.project} AND id=${s.id}".scalar_opt<str>()? ?? ""
+    if raw_key.is_empty() { return false }
+    let canonical_key=canonical_issue_key(d.project, s.source, raw_key)?
     let state=sql"""
         SELECT state,changed_ms,through_id FROM issue_decisions
         WHERE project=${d.project} AND source=${s.source}
-          AND issue_key=(SELECT issue_key FROM signal_issues WHERE project=${d.project} AND id=${s.id})
+          AND issue_key=$canonical_key
         """.query_opt<IssueStateRow>()?
-    if state is .Some(st) {
-        if st.state=="ignored" || st.through_id>=s.id || st.state=="resolved" && st.changed_ms>=s.at_ms {return false}
+    if d.transition == "error_regression" {
+        if ident.kind != "regression" || ident.issue_key != canonical_key { return false }
+        let .Some(st) = state else { return false }
+        if st.state != "resolved" && st.state != "verifying" { return false }
+        if ident.reg_epoch != st.changed_ms || ident.reg_through_id != st.through_id { return false }
+        if s.at_ms <= st.changed_ms || s.id <= st.through_id { return false }
+        if st.state == "verifying" {
+            let matched_watch = sql"""
+                SELECT EXISTS(SELECT 1 FROM issue_watches w JOIN signals ON signals.id=${s.id}
+                    WHERE w.project=${d.project} AND w.source=${s.source} AND w.issue_key=$canonical_key
+                      AND w.action='verify'
+                      AND w.version=${release_version()} AND (w.environment='' OR w.environment=${release_environment()}))
+                """.scalar<i64>()?
+            if matched_watch == 0 { return false }
+        }
+    } else if d.transition == "error_first_seen" {
+        if ident.kind != "first_seen" { return false }
+        if ident.issue_key != canonical_key && ident.issue_key != raw_key { return false }
+        if state is .Some(st) {
+            if st.state == "ignored" || st.through_id >= s.id || (st.state == "resolved" && st.changed_ms >= s.at_ms) {
+                return false
+            }
+            if st.state == "snoozed" {
+                let until = sql"""
+                    SELECT until_ms FROM issue_watches
+                    WHERE project=${d.project} AND source=${s.source} AND issue_key=$canonical_key AND action='snooze'
+                    """.scalar_opt<i64>()? ?? 0
+                if s.at_ms < until || t < until { return false }
+            }
+        }
+        let dup_first_seen = sql"""
+            SELECT EXISTS(
+                SELECT 1 FROM error_notices n
+                WHERE n.project=${d.project} AND n.route_id=${d.route_id}
+                  AND n.id<>${d.id} AND n.state IN ('sent','sending')
+                  AND n.event_key IN (
+                      SELECT 'first_seen:' || $canonical_key || ':' || ${ident.env_hash}
+                      UNION ALL
+                      SELECT 'first_seen:' || member_key || ':' || ${ident.env_hash}
+                      FROM issue_combine_members
+                      WHERE project=${d.project} AND source=${s.source} AND primary_key=$canonical_key AND undone_ms=0
+                  )
+            )
+            """.scalar<i64>()?
+        if dup_first_seen == 1 { return false }
+    } else {
+        return false
     }
     let allowed = parse_error_route_ids_json(policy.route_ids_json)
     if !allowed.is_empty() && !allowed.contains(d.route_id) { return false }
@@ -522,7 +609,7 @@ priv fn error_notice_delivery(cfg: Settings, t: i64) -> bool
         AND state='pending' RETURNING *
         """.returning_opt<ErrorNoticeJob>()?
     let .Some(d) = job else { return false }
-    if !error_notice_route_still_valid(d)? {
+    if !error_notice_route_still_valid(d, t)? {
         let _ = sql"""
             UPDATE error_notices SET state='cancelled',note='Route or policy no longer active'
             WHERE id=${d.id} AND state='sending' AND attempts=${d.attempts}
