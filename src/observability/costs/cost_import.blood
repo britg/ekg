@@ -1,0 +1,323 @@
+namespace ekg
+
+priv fn apply_cost_import(
+    cfg: Settings,
+    project: str,
+    v: std.json.Value,
+    t: i64,
+    scope: ToolScope,
+) -> CostImportResult needs { sql.Db } fails { sql.Error, Invalid } {
+    if scope.read_only {
+        fail Invalid { reason: "Importing billing statements requires owner access." }
+    }
+    let input = read_cost_import_input(v, true)?
+    let (issued, _) = cost_parse_review_token(input.review_token)?
+    let token_hash = content_digest(input.review_token)
+
+    sql.tx_write({ mut tx =>
+        let plan = plan_cost_import(tx, project, input)?
+        if plan.invalid_rows > 0 || plan.valid_rows == 0 {
+            fail Invalid { reason: "Statement has ${plan.invalid_rows} invalid row(s). Fix all errors and run ekg_costs_import_preview again. No costs were changed." }
+        }
+
+        // Check for an idempotent replay of an already-applied review_token.
+        let prior = tx.query_opt<CostImportRow>(sql"""
+            SELECT * FROM cost_imports WHERE project=$project AND review_token_hash=$token_hash
+            """)?
+        if prior is .Some(prev) {
+            if prev.statement_digest == plan.statement_digest &&
+               prev.statement_label == plan.statement_label &&
+               plan.added_count == 0 && plan.updated_count == 0 {
+                return CostImportResult {
+                    applied: true,
+                    idempotent_replay: true,
+                    project: plan.project,
+                    import_id: prev.id,
+                    state_version: plan.state_version,
+                    format: plan.format,
+                    statement_label: plan.statement_label,
+                    statement_digest: plan.statement_digest,
+                    imported_ms: prev.imported_ms,
+                    imported_at: stamp(prev.imported_ms),
+                    total_rows: plan.total_rows,
+                    added_count: 0,
+                    updated_count: 0,
+                    unchanged_count: plan.unchanged_count,
+                    currency_totals: plan.currency_totals,
+                    note: "Idempotent replay: this exact reviewed import was already applied as import #${prev.id}. No changes were made.",
+                }
+            }
+            fail Invalid { reason: "Current project costs changed after this review was applied. Run ekg_costs_import_preview again before confirming." }
+        }
+
+        if issued > t {
+            fail Invalid { reason: "Invalid review_token timestamp. Run ekg_costs_import_preview again before confirming." }
+        }
+        if t - issued >= COST_PREVIEW_TTL_MS {
+            fail Invalid { reason: "Preview expired after ten minutes. Run ekg_costs_import_preview again before confirming." }
+        }
+
+        let expected = cost_review_token(issued, cfg, plan)
+        if expected.is_empty() || !std.crypto.ct_eq(input.review_token, expected) {
+            fail Invalid { reason: "Preview is stale or inputs changed since review. Run ekg_costs_import_preview again before confirming." }
+        }
+
+        if plan.added_count == 0 && plan.updated_count == 0 {
+            return CostImportResult {
+                applied: true,
+                idempotent_replay: true,
+                project: plan.project,
+                state_version: plan.state_version,
+                format: plan.format,
+                statement_label: plan.statement_label,
+                statement_digest: plan.statement_digest,
+                total_rows: plan.total_rows,
+                added_count: 0,
+                updated_count: 0,
+                unchanged_count: plan.unchanged_count,
+                currency_totals: plan.currency_totals,
+                note: "All ${plan.unchanged_count} row(s) already match current stored costs. No changes were made.",
+            }
+        }
+
+        let summary_json = std.json.encode(plan.currency_totals)
+        let batch = tx.returning_one<Id>(sql"""
+            INSERT INTO cost_imports(
+                project, format, statement_label, statement_digest, review_token_hash,
+                imported_ms, row_count, added_count, updated_count, unchanged_count, summary_json
+            )
+            VALUES(
+                $project, ${plan.format}, ${plan.statement_label}, ${plan.statement_digest}, $token_hash,
+                $t, ${plan.total_rows.to_i64()}, ${plan.added_count.to_i64()},
+                ${plan.updated_count.to_i64()}, ${plan.unchanged_count.to_i64()}, $summary_json
+            )
+            RETURNING id
+            """)?
+        let import_id = batch.id
+
+        for item in plan.planned {
+            let n = item.normalized
+            if item.status == "added" {
+                let inserted = tx.returning_one<Id>(sql"""
+                    INSERT INTO cost_lines(
+                        project, provider, external_id, cost_date, currency, kind,
+                        amount_micros, service, version, note, revision,
+                        first_import_id, last_import_id, created_ms, updated_ms
+                    )
+                    VALUES(
+                        $project, ${n.provider}, ${n.external_id}, ${n.cost_date}, ${n.currency}, ${n.kind},
+                        ${n.amount_micros}, ${n.service}, ${n.version}, ${n.note}, 1,
+                        $import_id, $import_id, $t, $t
+                    )
+                    RETURNING id
+                    """)?
+                let _ = tx.exec(sql"""
+                    INSERT INTO cost_line_revisions(
+                        line_id, import_id, project, provider, external_id, revision, action,
+                        cost_date, currency, kind, amount_micros, service, version, note, recorded_ms
+                    )
+                    VALUES(
+                        ${inserted.id}, $import_id, $project, ${n.provider}, ${n.external_id}, 1, 'added',
+                        ${n.cost_date}, ${n.currency}, ${n.kind}, ${n.amount_micros},
+                        ${n.service}, ${n.version}, ${n.note}, $t
+                    )
+                    """)?
+            } else if item.status == "updated" {
+                let next_rev = item.previous_revision + 1
+                let changed = tx.exec(sql"""
+                    UPDATE cost_lines
+                    SET cost_date=${n.cost_date}, currency=${n.currency}, kind=${n.kind},
+                        amount_micros=${n.amount_micros}, service=${n.service},
+                        version=${n.version}, note=${n.note}, revision=$next_rev,
+                        last_import_id=$import_id, updated_ms=$t
+                    WHERE id=${item.existing_id} AND project=$project AND revision=${item.previous_revision}
+                    """)?
+                if changed != 1 {
+                    fail Invalid { reason: "Concurrent cost update detected. Run ekg_costs_import_preview again before confirming." }
+                }
+                let _ = tx.exec(sql"""
+                    INSERT INTO cost_line_revisions(
+                        line_id, import_id, project, provider, external_id, revision, action,
+                        cost_date, currency, kind, amount_micros, service, version, note, recorded_ms
+                    )
+                    VALUES(
+                        ${item.existing_id}, $import_id, $project, ${n.provider}, ${n.external_id}, $next_rev, 'updated',
+                        ${n.cost_date}, ${n.currency}, ${n.kind}, ${n.amount_micros},
+                        ${n.service}, ${n.version}, ${n.note}, $t
+                    )
+                    """)?
+            }
+        }
+
+        let next_state_version = plan.state_version + 1
+        let _ = tx.exec(sql"""
+            INSERT INTO cost_project_state(project, state_version, last_import_id, updated_ms)
+            VALUES($project, $next_state_version, $import_id, $t)
+            ON CONFLICT(project) DO UPDATE SET
+                state_version=excluded.state_version,
+                last_import_id=excluded.last_import_id,
+                updated_ms=excluded.updated_ms
+            """)?
+
+        CostImportResult {
+            applied: true,
+            idempotent_replay: false,
+            project: plan.project,
+            import_id,
+            state_version: next_state_version,
+            format: plan.format,
+            statement_label: plan.statement_label,
+            statement_digest: plan.statement_digest,
+            imported_ms: t,
+            imported_at: stamp(t),
+            total_rows: plan.total_rows,
+            added_count: plan.added_count,
+            updated_count: plan.updated_count,
+            unchanged_count: plan.unchanged_count,
+            currency_totals: plan.currency_totals,
+            note: "Applied import #$import_id atomically (${plan.added_count} added, ${plan.updated_count} updated, ${plan.unchanged_count} unchanged). Uploaded statement files are not retained.",
+        }
+    })?
+}
+
+priv fn cost_unwrap_filter(res: Result<str, str>) -> str fails { Invalid } {
+    match res {
+        .Ok(val) => val.clone()
+        .Err(msg) => fail Invalid { reason: msg.clone() }
+    }
+}
+
+priv fn list_costs(project: str, v: std.json.Value, limit: i64) -> CostListResult needs { sql.Db } fails { sql.Error, Invalid } {
+    let where = sql"project=$project"
+    let raw_provider = get(v, "provider").trim()
+    if !raw_provider.is_empty() {
+        let p = cost_unwrap_filter(validate_cost_provider(raw_provider))?
+        where = sql"$where AND provider=$p"
+    }
+    let raw_service = get(v, "service").trim()
+    if !raw_service.is_empty() {
+        let s = cost_unwrap_filter(validate_cost_service(raw_service))?
+        where = sql"$where AND service=$s"
+    }
+    let raw_version = get(v, "version").trim()
+    if !raw_version.is_empty() {
+        let ver = cost_unwrap_filter(validate_cost_version(raw_version))?
+        where = sql"$where AND version=$ver"
+    }
+    let raw_currency = get(v, "currency").trim()
+    if !raw_currency.is_empty() {
+        let cur = cost_unwrap_filter(parse_currency_code(raw_currency))?
+        where = sql"$where AND currency=$cur"
+    }
+    let raw_kind = get(v, "kind").trim()
+    if !raw_kind.is_empty() {
+        let k = cost_unwrap_filter(parse_cost_kind(raw_kind))?
+        where = sql"$where AND kind=$k"
+    }
+    let from_date = ""
+    let raw_from = get(v, "from_date").trim()
+    if !raw_from.is_empty() {
+        from_date = cost_unwrap_filter(parse_civil_date(raw_from))?
+        where = sql"$where AND cost_date>=$from_date"
+    }
+    let to_date = ""
+    let raw_to = get(v, "to_date").trim()
+    if !raw_to.is_empty() {
+        to_date = cost_unwrap_filter(parse_civil_date(raw_to))?
+        where = sql"$where AND cost_date<=$to_date"
+    }
+    if !from_date.is_empty() && !to_date.is_empty() && from_date > to_date {
+        fail Invalid { reason: "from_date must be on or before to_date." }
+    }
+    let import_id = integer(v, "import_id", 0)
+    if v.get_view("import_id").is_some() && import_id < 1 {
+        fail Invalid { reason: "import_id must be a positive integer." }
+    }
+    if import_id > 0 {
+        where = sql"$where AND id IN (SELECT line_id FROM cost_line_revisions WHERE project=$project AND import_id=$import_id)"
+    }
+    let before = integer(v, "before", 0)
+    if before < 0 { fail Invalid { reason: "before must be a non-negative integer." } }
+    if before > 0 {
+        where = sql"$where AND id<$before"
+    }
+
+    let rows = sql"""
+        SELECT * FROM cost_lines WHERE $where ORDER BY id DESC LIMIT ${limit + 1}
+        """.query_as<CostLineRow>()?
+    let next_before: i64 = 0
+    if rows.len() > limit.to_u64() {
+        rows.truncate(limit.to_u64())
+        next_before = rows[rows.len() - 1].id
+    }
+    let out: Vec<CostLineView> = []
+    for r in rows {
+        out.push(CostLineView {
+            id: r.id,
+            project: r.project.clone(),
+            date: r.cost_date.clone(),
+            provider: r.provider.clone(),
+            external_id: r.external_id.clone(),
+            currency: r.currency.clone(),
+            kind: r.kind.clone(),
+            amount_micros: r.amount_micros,
+            amount: format_micros(r.amount_micros),
+            service: r.service.clone(),
+            version: r.version.clone(),
+            note: r.note.clone(),
+            revision: r.revision,
+            first_import_id: r.first_import_id,
+            last_import_id: r.last_import_id,
+            created_at: stamp(r.created_ms),
+            updated_at: stamp(r.updated_ms),
+        })
+    }
+    CostListResult {
+        project: project.clone(),
+        count: out.len(),
+        next_before,
+        items: out,
+    }
+}
+
+priv fn list_cost_imports(project: str, v: std.json.Value, raw_limit: i64) -> CostImportsResult needs { sql.Db } fails { sql.Error, Invalid } {
+    let limit = std.num.clamp<i64>(raw_limit, 1, 100)
+    let before = integer(v, "before", 0)
+    if before < 0 { fail Invalid { reason: "before must be a non-negative integer." } }
+    let where = sql"project=$project"
+    if before > 0 {
+        where = sql"$where AND id<$before"
+    }
+    let rows = sql"""
+        SELECT * FROM cost_imports WHERE $where ORDER BY id DESC LIMIT ${limit + 1}
+        """.query_as<CostImportRow>()?
+    let next_before: i64 = 0
+    if rows.len() > limit.to_u64() {
+        rows.truncate(limit.to_u64())
+        next_before = rows[rows.len() - 1].id
+    }
+    let out: Vec<CostImportProvenance> = []
+    for r in rows {
+        let totals = std.json.decode<Vec<CostCurrencySummary>>(r.summary_json) ?? []
+        out.push(CostImportProvenance {
+            id: r.id,
+            project: r.project.clone(),
+            format: r.format.clone(),
+            statement_label: r.statement_label.clone(),
+            statement_digest: r.statement_digest.clone(),
+            imported_ms: r.imported_ms,
+            imported_at: stamp(r.imported_ms),
+            row_count: r.row_count,
+            added_count: r.added_count,
+            updated_count: r.updated_count,
+            unchanged_count: r.unchanged_count,
+            currency_totals: totals,
+        })
+    }
+    CostImportsResult {
+        project: project.clone(),
+        count: out.len(),
+        next_before,
+        items: out,
+    }
+}
