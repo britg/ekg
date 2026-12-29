@@ -1,0 +1,1007 @@
+namespace ekg
+
+// Owner-only, bounded, quota-aware, resumable YouTube channel comment
+// discovery via official YouTube Data API v3:
+// - channels.list (mine=true) verifies exact channel ownership before reading
+// - commentThreads.list (allThreadsRelatedToChannelId, order=time,
+//   moderationStatus=published or heldForReview; likelySpam is deprecated and
+//   folded into heldForReview)
+// - comments.list (parentId) expands additional replies beyond inline thread replies
+//
+// Invariants:
+// - Per-comment moderation_state is preserved ('published', 'held_for_review',
+//   'rejected'); on heldForReview queries, omitted moderationStatus fails closed
+//   to 'held_for_review'.
+// - Held/pending comments never trigger suggested reply drafts, conversation
+//   signals or inbox alerts, and stay hidden from readers and public replies.
+// - Comments deduplicate against tracked-post imports via (project, account, remote_id).
+// - Quota exhaustion and interruptions preserve exact page/reply checkpoints.
+
+priv struct YtVerifiedChannel {
+    channel_id: str,
+    handle: str,
+}
+
+priv struct YtDecodedPage {
+    rows: Vec<Comment> = [],
+    top_ids: Vec<str> = [],
+    head_id: str = "",
+    head_created_ms: i64 = 0,
+    next_token: str = "",
+    expand_threads: Vec<(str, str, i64)> = [],
+    valid: bool = true,
+}
+
+priv fn yt_channel_verify_owner_reply(a: Account, data: std.json.Value, pinned_id: str) -> YtVerifiedChannel fails { Invalid } {
+    if !data.is_object() || data.get_view("error").is_some() {
+        fail Invalid { reason: "YouTube returned an unreadable channel verification response." }
+    }
+    let channels = items(field(data, "items"))
+    if channels.len() != 1 {
+        fail Invalid { reason: "Select a single owned YouTube channel with this OAuth grant." }
+    }
+    let ch = channels[0]
+    let id = get(ch, "id").trim()
+    let handle = get(field(ch, "snippet"), "customUrl").trim()
+    if !yt_channel_valid_uc_id(id) {
+        fail Invalid { reason: "YouTube did not return a valid UC channel ID for the authenticated owner." }
+    }
+    if !pinned_id.is_empty() && id != pinned_id {
+        fail Invalid { reason: "Verified YouTube channel changed ($id != pinned $pinned_id). Channel sync is blocked; erase local channel data with youtube_channel_purge before switching channels." }
+    }
+    if !a.subject_id.is_empty() && id != a.subject_id {
+        fail Invalid { reason: "The OAuth token belongs to a different YouTube channel ($id != ${a.subject_id})." }
+    }
+    let actor = a.actor.trim()
+    if actor.starts_with("@") {
+        if handle.is_empty() || lower(handle) != lower(actor) {
+            fail Invalid { reason: "The OAuth token belongs to a different YouTube channel handle." }
+        }
+    } else if !actor.is_empty() && id != actor {
+        fail Invalid { reason: "The OAuth token belongs to a different YouTube channel ($id != $actor)." }
+    }
+    YtVerifiedChannel { channel_id: id, handle }
+}
+
+priv fn yt_channel_classify_error(res: Reply, had_cursor: bool, for_held: bool) -> (str, bool, bool, bool, i64) {
+    // Returns (message, quota_exhausted, rate_limited, stale_cursor, wait_ms)
+    let reason = youtube_error_reason(res)
+    if res.status == 401 {
+        return ("YouTube rejected the OAuth token (HTTP 401). Reconnect the channel owner.", false, false, false, 0)
+    }
+    if res.status == 403 && (reason == "quotaExceeded" || reason == "dailyLimitExceeded") {
+        let wait = if res.retry_after > 0 { res.retry_after * 1000 } else { YT_CHANNEL_QUOTA_COOLDOWN_MS }
+        return ("YouTube Data API daily quota exceeded ($reason). Saved checkpoints are preserved and will resume once quota resets.", true, false, false, wait)
+    }
+    if res.status == 429 || (res.status == 403 && (reason == "rateLimitExceeded" || reason == "userRateLimitExceeded")) {
+        let wait = if res.retry_after > 0 { res.retry_after * 1000 } else { 5 * MINUTE }
+        return ("YouTube Data API rate limited this sync. Saved checkpoints are preserved; wait for cooldown and resume.", false, true, false, wait)
+    }
+    if res.status == 403 {
+        let scope_hint = if for_held {
+            "Reading heldForReview comments requires channel owner OAuth access with https://www.googleapis.com/auth/youtube.force-ssl."
+        } else {
+            "Confirm channel ownership, enable YouTube Data API v3, and check OAuth scopes (youtube.force-ssl for held comments)."
+        }
+        return ("YouTube denied channel comment access (HTTP 403). $scope_hint", false, false, false, 0)
+    }
+    if had_cursor && (res.status == 400 || res.status == 404 || res.status == 410) {
+        return ("Saved YouTube pagination token was rejected or expired; run sync again to restart from the latest page.", false, false, true, 0)
+    }
+    if res.status == 0 {
+        return ("Network error (${res.error}) while contacting YouTube. Saved checkpoints are preserved.", false, false, false, 0)
+    }
+    ("YouTube Data API returned HTTP ${res.status}. Saved checkpoints are preserved; try again later.", false, false, false, 0)
+}
+
+priv fn yt_channel_decode_threads(data: std.json.Value, default_mod: str) -> YtDecodedPage {
+    if !data.is_object() || data.get_view("error").is_some() || !field(data, "items").is_array() {
+        return YtDecodedPage { valid: false }
+    }
+    let out = YtDecodedPage { next_token: get(data, "nextPageToken").trim() }
+    let list = items(field(data, "items"))
+    let page = CommentPage {}
+    for thread in list {
+        if page.rows.len() >= 500 { break }
+        let snippet = field(thread, "snippet")
+        let video_id = get(snippet, "videoId").trim()
+        let top_val = field(snippet, "topLevelComment")
+        let top_row = youtube_comment(top_val, video_id, default_mod)
+        let thread_id = top_row.remote_id.clone()
+        let top_video = first(top_row.root_id, video_id)
+        add_comment(mut page, top_row, true)
+        let replies = items(field(field(thread, "replies"), "comments"))
+        for reply in replies {
+            let r_row = youtube_comment(reply, top_video, default_mod)
+            if r_row.parent_id.is_empty() && !thread_id.is_empty() {
+                r_row.parent_id = thread_id.clone()
+                r_row.kind = "reply"
+            }
+            add_comment(mut page, r_row, false)
+        }
+        let total_replies = integer(snippet, "totalReplyCount", 0)
+        if default_mod == "published" && total_replies > replies.len().to_i64() && youtube_valid_top_comment_id(thread_id) {
+            out.expand_threads.push((thread_id, top_video, total_replies))
+        }
+    }
+    out.rows = page.rows
+    out.top_ids = page.top_ids
+    out.head_id = page.head_id
+    out.head_created_ms = page.head_created_ms
+    out
+}
+
+priv fn yt_channel_decode_replies(data: std.json.Value, thread_id: str, video_id: str) -> YtDecodedPage {
+    if !data.is_object() || data.get_view("error").is_some() || !field(data, "items").is_array() {
+        return YtDecodedPage { valid: false }
+    }
+    let out = YtDecodedPage { next_token: get(data, "nextPageToken").trim() }
+    let page = CommentPage {}
+    for item in items(field(data, "items")) {
+        if page.rows.len() >= 500 { break }
+        let row = youtube_comment(item, video_id, "published")
+        if row.parent_id.is_empty() { row.parent_id = thread_id.clone() }
+        row.kind = "reply"
+        add_comment(mut page, row, false)
+    }
+    out.rows = page.rows
+    out
+}
+
+priv fn yt_channel_enqueue_reply_expansions(
+    tx: sql.Tx,
+    project: str,
+    account_id: str,
+    mut queue: Vec<YtReplyExpandEntry>,
+    expanded: Vec<YtReplyExpandedEntry>,
+    pairs: Vec<(str, str, i64)>,
+) needs { sql.Db } fails { sql.Error } {
+    for pair in pairs {
+        let (tid, vid, total_replies) = pair
+        if tid.is_empty() || queue.len() >= YT_CHANNEL_MAX_REPLY_QUEUE { break }
+        if yt_channel_reply_already_expanded(expanded, tid, total_replies) { continue }
+        let found = for i in 0..queue.len() {
+            if queue[i].thread_id == tid {
+                if total_replies > queue[i].total_replies {
+                    queue[i].total_replies = total_replies
+                }
+                break true
+            }
+        } else { false }
+        if found { continue }
+        let stored = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM inbox_items
+            WHERE project=$project AND account=$account_id AND parent_id=$tid AND state<>'expired'
+            """)?
+        if stored >= total_replies { continue }
+        queue.push(YtReplyExpandEntry { thread_id: tid.clone(), video_id: vid.clone(), total_replies })
+    }
+}
+
+priv fn yt_channel_upsert_comments(
+    mut tx: sql.Tx,
+    project: str,
+    a: Account,
+    rows: Vec<Comment>,
+    t: i64,
+    cutoff: i64,
+    backfill: bool,
+    live_since_ms: i64,
+) -> (i64, i64, i64, i64, i64) needs { sql.Db } fails { sql.Error } {
+    // Returns (pub_received, pub_added, held_received, held_added, duplicates_merged)
+    if rows.is_empty() { return (0, 0, 0, 0, 0) }
+    let platform = post_platform(a)
+    let keys = ensure_inbox_salt(tx, project, a, t, false)?
+    let pub_received: i64 = 0
+    let pub_added: i64 = 0
+    let held_received: i64 = 0
+    let held_added: i64 = 0
+    let duplicates_merged: i64 = 0
+    let signals: Vec<Signal> = []
+    let new_comments: Vec<InboxRuleNewComment> = []
+    let fresh: i64 = 0
+    let latest: i64 = 0
+    let latest_time: i64 = 0
+
+    for row in rows {
+        let mod_state = first(row.moderation_state, "published")
+        let is_pub = mod_state == "published"
+        if is_pub { pub_received += 1 } else { held_received += 1 }
+
+        // Link to an active tracked post when the video is tracked in ekg;
+        // otherwise keep track_id=0 and carry the video ID in root_id.
+        let track_id: i64 = 0
+        let campaign = ""
+        if !row.root_id.is_empty() {
+            let matched = tx.query_opt<Tracked>(sql"""
+                SELECT * FROM tracked_posts
+                WHERE project=$project AND account=${a.id} AND active=1 AND remote_id=${row.root_id}
+                ORDER BY id DESC LIMIT 1
+                """)?
+            if matched is .Some(tp) {
+                track_id = tp.id
+                campaign = tp.campaign.clone()
+            }
+        }
+        let state = if !is_pub { "read" }
+                    else if backfill && row.created_ms > 0 && row.created_ms < t - DAY { "read" }
+                    else { "unread" }
+        let inserted = tx.returning_opt<Id>(sql"""
+            INSERT INTO inbox_items(
+                project, account, network, platform, track_id, remote_id, root_id, parent_id,
+                kind, author, body, url, campaign, created_ms, imported_ms, state, moderation_state
+            ) VALUES(
+                $project, ${a.id}, ${a.network}, $platform, $track_id, ${row.remote_id}, ${row.root_id}, ${row.parent_id},
+                ${row.kind}, ${row.author}, ${row.body}, ${row.url}, $campaign, ${row.created_ms}, $t, $state, $mod_state
+            )
+            ON CONFLICT(project, account, remote_id) DO NOTHING RETURNING id
+            """)?
+        if inserted is .Some(item) {
+            if is_pub { pub_added += 1 } else { held_added += 1 }
+            save_inbox_author(tx, project, a, row.root_id, item.id, row, keys)?
+            if is_pub {
+                if !backfill {
+                    new_comments.push(InboxRuleNewComment {
+                        item: InboxItem {
+                            id: item.id, project: project.clone(), account: a.id.clone(),
+                            network: a.network.clone(), platform: platform.clone(), track_id,
+                            remote_id: row.remote_id.clone(), root_id: row.root_id.clone(), parent_id: row.parent_id.clone(),
+                            kind: row.kind.clone(), author: row.author.clone(), body: row.body.clone(), url: row.url.clone(),
+                            campaign: campaign.clone(), state: state.clone(), moderation_state: mod_state.clone(),
+                            created_ms: row.created_ms, imported_ms: t,
+                        },
+                        comment: row.clone(),
+                    })
+                }
+                if state == "unread" && (row.created_ms > 0 && row.created_ms >= t - DAY || !backfill && row.created_ms == 0) {
+                    fresh += 1
+                    if row.created_ms >= latest_time { latest_time = row.created_ms; latest = item.id }
+                }
+                if row.created_ms > 0 && row.created_ms >= cutoff && row.created_ms <= t {
+                    let attrs = "{\"inbox_id\":${item.id},\"track_id\":$track_id,\"platform\":${j(platform)}}"
+                    signals.push(Signal {
+                        project: project.clone(), kind: "conversation", source: a.id.clone(),
+                        name: row.kind.clone(), campaign: campaign.clone(), at_ms: row.created_ms, value: 1.0, attrs,
+                    })
+                }
+            }
+        } else {
+            duplicates_merged += 1
+            let updated = tx.returning_opt<InboxItem>(sql"""
+                UPDATE inbox_items SET
+                    author=${row.author},
+                    body=${row.body},
+                    url=CASE WHEN ${row.url}<>'' THEN ${row.url} ELSE url END,
+                    root_id=CASE WHEN root_id='' THEN ${row.root_id} ELSE root_id END,
+                    parent_id=CASE WHEN parent_id='' THEN ${row.parent_id} ELSE parent_id END,
+                    track_id=CASE WHEN track_id=0 AND $track_id>0 THEN $track_id ELSE track_id END,
+                    campaign=CASE WHEN track_id=0 AND $track_id>0 THEN $campaign ELSE campaign END,
+                    moderation_state=$mod_state
+                WHERE project=$project AND account=${a.id} AND remote_id=${row.remote_id} AND state<>'expired'
+                RETURNING *
+                """)?
+            if updated is .Some(saved) {
+                let replay = row.clone()
+                replay.root_id = saved.root_id.clone()
+                replay.parent_id = saved.parent_id.clone()
+                save_inbox_author(tx, project, a, saved.root_id, saved.id, replay, keys)?
+            }
+        }
+    }
+
+    if !backfill && !new_comments.is_empty() {
+        let source = FeedSource { profile: a.clone(), track_id: 0, remote: "", campaign: "", oauth_subject: a.subject_id.clone() }
+        let _ = live_since_ms
+        inbox_rule_stage_for_new_comments(mut tx, project, source, mut new_comments, keys, t)?
+    }
+    if fresh > 0 {
+        queue_social(tx, SocialNotice {
+            project: project.clone(), topic: "inbox", subject: a.id.clone(), key: "inbox-$latest",
+            transition: "inbox_received", inbox_id: latest, total: fresh,
+        }, t)?
+    }
+    if !signals.is_empty() { insert_batch(mut tx, signals)? }
+    (pub_received, pub_added, held_received, held_added, duplicates_merged)
+}
+
+priv fn yt_channel_verify_claim(tx: sql.Tx, project: str, account_id: str, lease: str, t: i64) -> bool
+    needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"""
+        SELECT count(*) FROM youtube_channel_sync
+        WHERE project=$project AND account=$account_id AND claim_token=$lease AND claim_until_ms>$t
+        """)? == 1
+}
+
+priv struct YtChannelLease {
+    project: str,
+    account: str,
+    token: str,
+}
+
+priv fn yt_channel_release_claim(claim: YtChannelLease, err: str, t: i64)
+    needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx =>
+        let _ = tx.exec(sql"""
+            UPDATE youtube_channel_sync SET
+                claim_token='', claim_until_ms=0,
+                last_error=CASE WHEN $err<>'' THEN $err ELSE last_error END,
+                updated_ms=$t
+            WHERE project=${claim.project} AND account=${claim.account} AND claim_token=${claim.token}
+            """)?
+    })?
+}
+
+priv fn yt_channel_sync(
+    cfg: Settings,
+    project: str,
+    v: std.json.Value,
+    t: i64,
+    scope: ToolScope,
+) -> YtChannelSyncResult needs { sql.Db, std.sys.Fs, Transport, std.sys.Clock } fails { sql.Error, Invalid } {
+    yt_channel_require_owner(scope, "Syncing YouTube channel and held comments")?
+    if cfg.demo { fail Invalid { reason: "YouTube channel comment sync is disabled in the demo." } }
+    let account_id = get(v, "account").trim()
+    if !slug(account_id) { fail Invalid { reason: "Choose a connected YouTube account slug in this project." } }
+    let max_pages = integer(v, "pages", YT_CHANNEL_DEFAULT_PAGES)
+    if max_pages < 1 || max_pages > YT_CHANNEL_MAX_PAGES {
+        fail Invalid { reason: "Choose 1 to $YT_CHANNEL_MAX_PAGES pages per sync." }
+    }
+    let quota_budget = integer(v, "quota_budget", YT_CHANNEL_DEFAULT_QUOTA_BUDGET)
+    if quota_budget < 2 || quota_budget > YT_CHANNEL_MAX_QUOTA_BUDGET {
+        fail Invalid { reason: "Choose a quota_budget between 2 and $YT_CHANNEL_MAX_QUOTA_BUDGET units (1 unit verifies the channel; remaining units fetch comment pages)." }
+    }
+    let mode = first(lower(get(v, "mode").trim()), "all")
+    if !names("all published held_for_review").contains(mode) {
+        fail Invalid { reason: "Choose mode all, published or held_for_review." }
+    }
+
+    let ready = connected(cfg, project)?
+    let a = account(ready, project, account_id) ?? fail Invalid { reason: "YouTube account '$account_id' is disconnected." }
+    if a.network != "youtube" { fail Invalid { reason: "YouTube channel comment sync requires a youtube account." } }
+    if a.channel == "api-key" { fail Invalid { reason: "YouTube channel and held-comment sync requires OAuth 2.0 (not an API key)." } }
+    if a.expired { fail Invalid { reason: reconnect_hint(a) } }
+    if a.secret.is_empty() { fail Invalid { reason: "Authorize this YouTube account with OAuth 2.0 before syncing." } }
+
+    let cred = yt_channel_cred_digest(a)
+    let (state, lease) = sql.tx_write({ mut tx =>
+        require_google_connection(tx, project, a, t)?
+        let cooldown = tx.scalar_opt<i64>(sql"SELECT until_ms FROM post_sync_limits WHERE project=$project AND account=$account_id")? ?? 0
+        if cooldown > t {
+            fail Invalid { reason: "This YouTube account is rate limited until ${stamp(cooldown)}." }
+        }
+        let found = tx.query_opt<YtChannelSyncRow>(sql"""
+            SELECT * FROM youtube_channel_sync WHERE project=$project AND account=$account_id
+            """)?
+        let row = found ?? fail Invalid { reason: "YouTube channel comment discovery is not enabled for '$account_id'. Opt in explicitly with youtube_channel_access (action=enable, confirm=true)." }
+        if row.opted_in == 0 {
+            fail Invalid { reason: "YouTube channel comment discovery is disabled for '$account_id'. Opt in explicitly with youtube_channel_access (action=enable, confirm=true)." }
+        }
+        if row.identity_mismatch != 0 || yt_channel_pinned_conflict(a, row) {
+            fail Invalid { reason: "Account identity changed or conflicts with pinned YouTube channel (${row.verified_channel_id}). Erase local channel data with youtube_channel_purge before switching channels." }
+        }
+        if yt_channel_binding_changed(project, a, row) {
+            fail Invalid { reason: "YouTube account configuration or binding changed since opt-in. Re-confirm opt-in with youtube_channel_access or erase local state with youtube_channel_purge." }
+        }
+        if mode == "held_for_review" && row.include_held == 0 {
+            fail Invalid { reason: "Held-for-review discovery is not enabled for '$account_id'. Opt in with include_held=true and https://www.googleapis.com/auth/youtube.force-ssl." }
+        }
+        if row.include_held != 0 && a.read_only {
+            fail Invalid { reason: "Held-for-review discovery requires an owner OAuth grant with https://www.googleapis.com/auth/youtube.force-ssl." }
+        }
+        if row.quota_exhausted_until_ms > t {
+            fail Invalid { reason: "YouTube Data API quota was exhausted; saved checkpoints wait until ${stamp(row.quota_exhausted_until_ms)} UTC before resuming." }
+        }
+        if !row.claim_token.is_empty() && row.claim_until_ms > t {
+            fail Invalid { reason: "A YouTube channel comment sync is already in progress for '$account_id'." }
+        }
+        let token_lease = tx.scalar<str>(sql"SELECT 'ytc_' || lower(hex(randomblob(24)))")?
+        if !row.cred_digest.is_empty() && !std.crypto.ct_eq(row.cred_digest, cred) {
+            // Static credential changed; discard stale cursors before verifying the channel again.
+            row.pub_cursor = ""
+            row.pub_seen_cursors = "[]"
+            row.pub_pending_head_id = ""
+            row.pub_pending_head_created_ms = 0
+            row.held_cursor = ""
+            row.held_seen_cursors = "[]"
+            row.held_pending_head_id = ""
+            row.held_pending_head_created_ms = 0
+            row.reply_queue = "[]"
+            row.sync_phase = ""
+            row.held_pending = 0
+            row.reply_expanded = "[]"
+            row.cred_digest = cred.clone()
+        }
+        row.claim_token = token_lease.clone()
+        row.claim_until_ms = t + YT_CHANNEL_CLAIM_TTL
+        row.checked_ms = t
+        row.updated_ms = t
+        yt_channel_save_row(tx, row)?
+        (row, token_lease)
+    })?
+
+    let outcome = yt_channel_run_sync(cfg, project, a, mut state, lease, mode, max_pages, quota_budget, t) catch {
+        Invalid { reason } => {
+            yt_channel_release_claim(YtChannelLease { project: project.clone(), account: account_id.clone(), token: lease.clone() }, reason, std.num.max<i64>(t, now()))?
+            fail Invalid { reason }
+        }
+        err => {
+            yt_channel_release_claim(YtChannelLease { project: project.clone(), account: account_id.clone(), token: lease.clone() }, "", std.num.max<i64>(t, now()))?
+            fail err
+        }
+    }
+    outcome
+}
+
+priv fn yt_channel_run_sync(
+    cfg: Settings,
+    project: str,
+    base_acct: Account,
+    mut state: YtChannelSyncRow,
+    lease: str,
+    mode: str,
+    max_pages: i64,
+    quota_budget: i64,
+    t: i64,
+) -> YtChannelSyncResult needs { sql.Db, std.sys.Fs, Transport, std.sys.Clock } fails { sql.Error, Invalid } {
+    let account_id = base_acct.id.clone()
+    let root = youtube_data_root(base_acct)
+    let auth_acct = base_acct.clone()
+    let quota_used: i64 = 0
+    let pages_fetched: i64 = 0
+    let published_pages: i64 = 0
+    let held_pages: i64 = 0
+    let reply_pages: i64 = 0
+    let pub_received: i64 = 0
+    let pub_added: i64 = 0
+    let held_received: i64 = 0
+    let held_added: i64 = 0
+    let duplicates_merged: i64 = 0
+    let replies_expanded: i64 = 0
+    let quota_exhausted = false
+    let sync_error = ""
+    let sync_warning = ""
+    let last_http: i64 = 200
+
+    // Step 1: Verify channel ownership live against channels.list?part=id,snippet&mine=true.
+    let verify_t = std.num.max<i64>(t, now())
+    let verify_res = read_authorized(cfg, project, base_acct, verify_t) { authorized =>
+        auth_acct = authorized.clone()
+        Transport.send(Outgoing {
+            address: "$root/channels?part=id,snippet&mine=true&maxResults=2",
+            headers: bearer(authorized.secret),
+            timeout_ms: 12000,
+        })
+    }?
+    quota_used += 1
+    last_http = verify_res.status
+    if !accepted(verify_res) {
+        let (msg, q_ex, rate_lim, _, wait_ms) = yt_channel_classify_error(verify_res, false, false)
+        let fail_t = std.num.max<i64>(verify_t, now())
+        sql.tx_write({ mut tx =>
+            if !yt_channel_verify_claim(tx, project, account_id, lease, fail_t)? { return }
+            state.quota_used_total += quota_used
+            if q_ex { state.quota_exhausted_until_ms = fail_t + wait_ms }
+            state.last_status = verify_res.status
+            state.last_error = msg.clone()
+            state.claim_token = ""
+            state.claim_until_ms = 0
+            state.updated_ms = fail_t
+            yt_channel_save_row(tx, state)?
+            if rate_lim {
+                let _ = tx.exec(sql"""
+                    INSERT INTO post_sync_limits(project,account,until_ms) VALUES($project,$account_id,${fail_t+wait_ms})
+                    ON CONFLICT(project,account) DO UPDATE SET until_ms=max(until_ms,excluded.until_ms)
+                    """)?
+            }
+        })?
+        let (pm, hm, rp) = yt_channel_row_resumable(state)
+        return YtChannelSyncResult {
+            project: project.clone(), account: account_id,
+            verified_channel_id: state.verified_channel_id.clone(), verified_handle: state.verified_handle.clone(),
+            identity_verified: false, mode: mode.clone(),
+            pages_fetched: 0, published_pages: 0, held_pages: 0, reply_pages: 0,
+            quota_units_used: quota_used, quota_budget, quota_exhausted: q_ex,
+            published_received: 0, published_added: 0, held_received: 0, held_added: 0,
+            duplicates_merged: 0, replies_expanded: 0,
+            resumable: pm || hm || rp > 0 || q_ex, published_resumable: pm, held_resumable: hm, replies_pending: rp,
+            continuation: if q_ex { "quota_exhausted" } else if pm || hm || rp > 0 { "paused" } else { "error" },
+            warning: state.last_warning.clone(), error: msg, checked_ms: state.checked_ms, success_ms: state.success_ms,
+        }
+    }
+
+    let verified = yt_channel_verify_owner_reply(auth_acct, response_data(verify_res), state.verified_channel_id) catch {
+        Invalid { reason } => {
+            let err_t = std.num.max<i64>(verify_t, now())
+            sql.tx_write({ mut tx =>
+                if !yt_channel_verify_claim(tx, project, account_id, lease, err_t)? { return }
+                state.identity_mismatch = 1
+                state.pub_cursor = ""
+                state.pub_seen_cursors = "[]"
+                state.pub_pending_head_id = ""
+                state.pub_pending_head_created_ms = 0
+                state.held_cursor = ""
+                state.held_seen_cursors = "[]"
+                state.held_pending_head_id = ""
+                state.held_pending_head_created_ms = 0
+                state.reply_queue = "[]"
+                state.sync_phase = ""
+                state.held_pending = 0
+                state.reply_expanded = "[]"
+                state.quota_used_total += quota_used
+                state.last_status = verify_res.status
+                state.last_error = reason.clone()
+                state.claim_token = ""
+                state.claim_until_ms = 0
+                state.updated_ms = err_t
+                yt_channel_save_row(tx, state)?
+            })?
+            fail Invalid { reason }
+        }
+    }
+
+    let want_pub = mode == "all" || mode == "published"
+    let want_held = (mode == "all" || mode == "held_for_review") && state.include_held != 0 && !auth_acct.read_only
+    let pub_seen = decode_seen_cursors(state.pub_seen_cursors)
+    let held_seen = decode_seen_cursors(state.held_seen_cursors)
+    let reply_queue = yt_channel_decode_reply_queue(state.reply_queue)
+    let reply_expanded = yt_channel_decode_reply_expanded(state.reply_expanded)
+
+    let pub_done = !want_pub
+    let held_done = !want_held
+    if mode == "all" {
+        let has_saved_work = !state.sync_phase.is_empty()
+            || !state.pub_cursor.is_empty()
+            || !reply_queue.is_empty()
+            || !state.held_cursor.is_empty()
+            || state.held_pending != 0
+        if !has_saved_work {
+            state.held_pending = if want_held { 1 } else { 0 }
+            state.sync_phase = if want_pub { "published" } else if want_held { "held" } else { "" }
+        } else if state.sync_phase == "published" || !state.pub_cursor.is_empty() {
+            state.sync_phase = "published"
+            pub_done = false
+            if want_held { state.held_pending = 1; held_done = false } else { state.held_pending = 0; held_done = true }
+        } else if state.sync_phase == "replies" || !reply_queue.is_empty() {
+            state.sync_phase = "replies"
+            pub_done = true
+            if want_held { state.held_pending = 1; held_done = false } else { state.held_pending = 0; held_done = true }
+        } else {
+            pub_done = true
+            if want_held {
+                state.sync_phase = "held"
+                state.held_pending = 1
+                held_done = false
+            } else {
+                state.sync_phase = ""
+                state.held_pending = 0
+                held_done = true
+            }
+        }
+    } else if mode == "published" {
+        if !reply_queue.is_empty() && state.pub_cursor.is_empty() && state.sync_phase == "replies" {
+            pub_done = true
+        } else {
+            pub_done = false
+            state.sync_phase = "published"
+        }
+        held_done = true
+    } else {
+        pub_done = true
+        held_done = !want_held
+        if want_held {
+            state.held_pending = 1
+            if state.pub_cursor.is_empty() && reply_queue.is_empty() {
+                state.sync_phase = "held"
+            }
+        }
+    }
+
+    let pin_t = std.num.max<i64>(verify_t, now())
+    auth_acct.subject_id = verified.channel_id.clone()
+    sql.tx_write({ mut tx =>
+        if !yt_channel_verify_claim(tx, project, account_id, lease, pin_t)? {
+            fail Invalid { reason: "YouTube channel sync lease expired during verification." }
+        }
+        state.verified_channel_id = verified.channel_id.clone()
+        if !verified.handle.is_empty() { state.verified_handle = verified.handle.clone() }
+        state.identity_mismatch = 0
+        state.claim_until_ms = pin_t + YT_CHANNEL_CLAIM_TTL
+        state.updated_ms = pin_t
+        yt_channel_save_row(tx, state)?
+    })?
+
+    while pages_fetched < max_pages && quota_used < quota_budget && sync_error.is_empty() {
+        let step_t = std.num.max<i64>(t, now())
+        let cutoff = yt_channel_retention_cutoff(step_t, cfg.retention)
+
+        // Follow persisted phase order cleanly:
+        // 1) published pages, 2) reply expansion queue, 3) heldForReview pages.
+        let pick: i64 = if !pub_done { 1 }
+                   else if want_pub && !reply_queue.is_empty() { 2 }
+                   else if !held_done { 3 }
+                   else { 0 }
+        if pick == 1 {
+            let had_cursor = !state.pub_cursor.is_empty()
+            let extra = if had_cursor {
+                if !opaque_cursor_ok(state.pub_cursor) {
+                    sync_error = "Saved YouTube published pagination token is invalid."
+                    state.pub_cursor = ""
+                    break
+                }
+                "&pageToken=${url(state.pub_cursor)}"
+            } else { "" }
+            let address = "$root/commentThreads?part=snippet,replies&allThreadsRelatedToChannelId=${url(verified.channel_id)}&moderationStatus=published&textFormat=plainText&order=time&maxResults=50$extra"
+            let req_acct = auth_acct.clone()
+            let res = read_authorized(cfg, project, req_acct, step_t) { authorized =>
+                auth_acct = authorized.clone()
+                auth_acct.subject_id = verified.channel_id.clone()
+                Transport.send(Outgoing { address: address.clone(), headers: bearer(authorized.secret), timeout_ms: 12000 })
+            }?
+            quota_used += 1
+            last_http = res.status
+            let after_t = std.num.max<i64>(step_t, now())
+            let data = if accepted(res) { response_data(res) } else { std.json.Value.Null }
+            let decoded = if accepted(res) { yt_channel_decode_threads(data, "published") } else { YtDecodedPage { valid: false } }
+            if !accepted(res) || !decoded.valid {
+                let no_wait: i64 = 0
+                let (msg, q_ex, rate_lim, stale, wait_ms) = if accepted(res) {
+                    ("YouTube returned an unrecognized commentThreads payload.", false, false, false, no_wait)
+                } else {
+                    yt_channel_classify_error(res, had_cursor, false)
+                }
+                sync_error = msg.clone()
+                quota_exhausted = q_ex
+                if stale || res.status == 401 {
+                    state.pub_cursor = ""
+                    state.pub_seen_cursors = "[]"
+                    state.pub_pending_head_id = ""
+                    state.pub_pending_head_created_ms = 0
+                }
+                if q_ex { state.quota_exhausted_until_ms = after_t + wait_ms }
+                if rate_lim {
+                    sql.tx_write({ mut tx =>
+                        let _ = tx.exec(sql"""
+                            INSERT INTO post_sync_limits(project,account,until_ms) VALUES($project,$account_id,${after_t+wait_ms})
+                            ON CONFLICT(project,account) DO UPDATE SET until_ms=max(until_ms,excluded.until_ms)
+                            """)?
+                    })?
+                }
+                break
+            }
+
+            let reached_head = !state.pub_head_id.is_empty() && decoded.top_ids.contains(state.pub_head_id)
+            let next_tok = decoded.next_token.clone()
+            let stop_pub = false
+            if reached_head || next_tok.is_empty() {
+                stop_pub = true
+            } else if !opaque_cursor_ok(next_tok) || next_tok == state.pub_cursor || pub_seen.contains(next_tok) {
+                sync_warning = "YouTube returned an invalid or repeated pagination token for published comments; stopped safely."
+                stop_pub = true
+            } else if pub_seen.len() >= YT_CHANNEL_MAX_WALK_PAGES {
+                sync_warning = "Reached the ${YT_CHANNEL_MAX_WALK_PAGES}-page safety limit for published YouTube comments."
+                stop_pub = true
+            }
+
+            sql.tx_write({ mut tx =>
+                if !yt_channel_verify_claim(tx, project, account_id, lease, after_t)? {
+                    fail Invalid { reason: "YouTube channel sync lease expired during sync." }
+                }
+                require_google_connection(tx, project, auth_acct, after_t)?
+                let (pr, pa, hr, ha, dm) = yt_channel_upsert_comments(
+                    mut tx, project, auth_acct, decoded.rows, after_t, cutoff, state.pub_walk_backfill != 0, state.pub_live_since_ms,
+                )?
+                pub_received += pr
+                pub_added += pa
+                held_received += hr
+                held_added += ha
+                duplicates_merged += dm
+                yt_channel_enqueue_reply_expansions(tx, project, account_id, mut reply_queue, reply_expanded, decoded.expand_threads)?
+                if state.pub_pending_head_id.is_empty() && !decoded.head_id.is_empty() {
+                    state.pub_pending_head_id = decoded.head_id.clone()
+                    state.pub_pending_head_created_ms = decoded.head_created_ms
+                }
+                if stop_pub {
+                    if !state.pub_pending_head_id.is_empty() && sync_warning.is_empty() {
+                        state.pub_head_id = state.pub_pending_head_id.clone()
+                        state.pub_head_created_ms = state.pub_pending_head_created_ms
+                    }
+                    state.pub_cursor = ""
+                    state.pub_seen_cursors = "[]"
+                    state.pub_pending_head_id = ""
+                    state.pub_pending_head_created_ms = 0
+                    state.pub_walk_backfill = 0
+                    if state.pub_live_since_ms == 0 { state.pub_live_since_ms = after_t }
+                    state.sync_phase = if !reply_queue.is_empty() { "replies" }
+                        else if state.held_pending != 0 && state.include_held != 0 && !auth_acct.read_only { "held" }
+                        else { "" }
+                } else {
+                    pub_seen.push(next_tok.clone())
+                    state.pub_cursor = next_tok.clone()
+                    state.pub_seen_cursors = encode_seen_cursors(pub_seen)
+                    state.sync_phase = "published"
+                }
+                state.reply_queue = yt_channel_encode_reply_queue(reply_queue)
+                state.reply_expanded = yt_channel_encode_reply_expanded(reply_expanded)
+                state.success_ms = after_t
+                state.claim_until_ms = after_t + YT_CHANNEL_CLAIM_TTL
+                state.updated_ms = after_t
+                yt_channel_save_row(tx, state)?
+            })?
+            pages_fetched += 1
+            published_pages += 1
+            if stop_pub { pub_done = true }
+            continue
+        }
+
+        if pick == 2 {
+            let last_idx = reply_queue.len() - 1
+            let entry = reply_queue[last_idx].clone()
+            let had_cursor = !entry.page_token.is_empty()
+            let extra = if had_cursor {
+                if !opaque_cursor_ok(entry.page_token) {
+                    reply_queue = reply_queue.slice(0, last_idx)
+                    continue
+                }
+                "&pageToken=${url(entry.page_token)}"
+            } else { "" }
+            let address = "$root/comments?part=snippet&parentId=${url(entry.thread_id)}&textFormat=plainText&maxResults=50$extra"
+            let req_acct = auth_acct.clone()
+            let res = read_authorized(cfg, project, req_acct, step_t) { authorized =>
+                auth_acct = authorized.clone()
+                auth_acct.subject_id = verified.channel_id.clone()
+                Transport.send(Outgoing { address: address.clone(), headers: bearer(authorized.secret), timeout_ms: 12000 })
+            }?
+            quota_used += 1
+            last_http = res.status
+            let after_t = std.num.max<i64>(step_t, now())
+            let data = if accepted(res) { response_data(res) } else { std.json.Value.Null }
+            let decoded = if accepted(res) { yt_channel_decode_replies(data, entry.thread_id, entry.video_id) } else { YtDecodedPage { valid: false } }
+            if !accepted(res) || !decoded.valid {
+                let no_wait: i64 = 0
+                let (msg, q_ex, rate_lim, stale, wait_ms) = if accepted(res) {
+                    ("YouTube returned an unrecognized comments.list reply payload.", false, false, false, no_wait)
+                } else {
+                    yt_channel_classify_error(res, had_cursor, false)
+                }
+                sync_error = msg.clone()
+                quota_exhausted = q_ex
+                if stale {
+                    reply_queue = reply_queue.slice(0, last_idx)
+                    if reply_queue.is_empty() && state.sync_phase == "replies" {
+                        state.sync_phase = if !state.pub_cursor.is_empty() { "published" }
+                            else if state.held_pending != 0 && state.include_held != 0 && !auth_acct.read_only { "held" }
+                            else { "" }
+                    }
+                }
+                if q_ex { state.quota_exhausted_until_ms = after_t + wait_ms }
+                if rate_lim {
+                    sql.tx_write({ mut tx =>
+                        let _ = tx.exec(sql"""
+                            INSERT INTO post_sync_limits(project,account,until_ms) VALUES($project,$account_id,${after_t+wait_ms})
+                            ON CONFLICT(project,account) DO UPDATE SET until_ms=max(until_ms,excluded.until_ms)
+                            """)?
+                    })?
+                }
+                break
+            }
+
+            let next_tok = decoded.next_token.clone()
+            let done_thread = next_tok.is_empty() || !opaque_cursor_ok(next_tok) ||
+                next_tok == entry.page_token || entry.seen_cursors.contains(next_tok) ||
+                entry.seen_cursors.len() >= 20
+            if done_thread {
+                reply_queue = reply_queue.slice(0, last_idx)
+                reply_expanded = yt_channel_record_reply_expanded(reply_expanded, entry.thread_id, entry.total_replies)
+            } else {
+                entry.seen_cursors.push(next_tok.clone())
+                entry.page_token = next_tok
+                reply_queue[last_idx] = entry
+            }
+
+            sql.tx_write({ mut tx =>
+                if !yt_channel_verify_claim(tx, project, account_id, lease, after_t)? {
+                    fail Invalid { reason: "YouTube channel sync lease expired during reply expansion." }
+                }
+                require_google_connection(tx, project, auth_acct, after_t)?
+                let (pr, pa, hr, ha, dm) = yt_channel_upsert_comments(
+                    mut tx, project, auth_acct, decoded.rows, after_t, cutoff, true, state.pub_live_since_ms,
+                )?
+                pub_received += pr
+                pub_added += pa
+                held_received += hr
+                held_added += ha
+                duplicates_merged += dm
+                replies_expanded += pr + hr
+                state.reply_queue = yt_channel_encode_reply_queue(reply_queue)
+                state.reply_expanded = yt_channel_encode_reply_expanded(reply_expanded)
+                state.sync_phase = if !reply_queue.is_empty() { "replies" }
+                    else if !state.pub_cursor.is_empty() { "published" }
+                    else if state.held_pending != 0 && state.include_held != 0 && !auth_acct.read_only { "held" }
+                    else { "" }
+                state.success_ms = after_t
+                state.claim_until_ms = after_t + YT_CHANNEL_CLAIM_TTL
+                state.updated_ms = after_t
+                yt_channel_save_row(tx, state)?
+            })?
+            pages_fetched += 1
+            reply_pages += 1
+            continue
+        }
+
+        if pick == 3 {
+            let had_cursor = !state.held_cursor.is_empty()
+            let extra = if had_cursor {
+                if !opaque_cursor_ok(state.held_cursor) {
+                    sync_error = "Saved YouTube heldForReview pagination token is invalid."
+                    state.held_cursor = ""
+                    break
+                }
+                "&pageToken=${url(state.held_cursor)}"
+            } else { "" }
+            // Official YouTube Data API v3: moderationStatus=heldForReview includes
+            // suspected spam (likelySpam is deprecated and never requested).
+            let address = "$root/commentThreads?part=snippet,replies&allThreadsRelatedToChannelId=${url(verified.channel_id)}&moderationStatus=heldForReview&textFormat=plainText&order=time&maxResults=50$extra"
+            let req_acct = auth_acct.clone()
+            let res = read_authorized(cfg, project, req_acct, step_t) { authorized =>
+                auth_acct = authorized.clone()
+                auth_acct.subject_id = verified.channel_id.clone()
+                Transport.send(Outgoing { address: address.clone(), headers: bearer(authorized.secret), timeout_ms: 12000 })
+            }?
+            quota_used += 1
+            last_http = res.status
+            let after_t = std.num.max<i64>(step_t, now())
+            let data = if accepted(res) { response_data(res) } else { std.json.Value.Null }
+            let decoded = if accepted(res) { yt_channel_decode_threads(data, "held_for_review") } else { YtDecodedPage { valid: false } }
+            if !accepted(res) || !decoded.valid {
+                let no_wait: i64 = 0
+                let (msg, q_ex, rate_lim, stale, wait_ms) = if accepted(res) {
+                    ("YouTube returned an unrecognized heldForReview commentThreads payload.", false, false, false, no_wait)
+                } else {
+                    yt_channel_classify_error(res, had_cursor, true)
+                }
+                sync_error = msg.clone()
+                quota_exhausted = q_ex
+                if stale || res.status == 401 {
+                    state.held_cursor = ""
+                    state.held_seen_cursors = "[]"
+                    state.held_pending_head_id = ""
+                    state.held_pending_head_created_ms = 0
+                }
+                if q_ex { state.quota_exhausted_until_ms = after_t + wait_ms }
+                if rate_lim {
+                    sql.tx_write({ mut tx =>
+                        let _ = tx.exec(sql"""
+                            INSERT INTO post_sync_limits(project,account,until_ms) VALUES($project,$account_id,${after_t+wait_ms})
+                            ON CONFLICT(project,account) DO UPDATE SET until_ms=max(until_ms,excluded.until_ms)
+                            """)?
+                    })?
+                }
+                break
+            }
+
+            let reached_head = !state.held_head_id.is_empty() && decoded.top_ids.contains(state.held_head_id)
+            let next_tok = decoded.next_token.clone()
+            let stop_held = false
+            if reached_head || next_tok.is_empty() {
+                stop_held = true
+            } else if !opaque_cursor_ok(next_tok) || next_tok == state.held_cursor || held_seen.contains(next_tok) {
+                sync_warning = "YouTube returned an invalid or repeated pagination token for held comments; stopped safely."
+                stop_held = true
+            } else if held_seen.len() >= YT_CHANNEL_MAX_WALK_PAGES {
+                sync_warning = "Reached the ${YT_CHANNEL_MAX_WALK_PAGES}-page safety limit for held YouTube comments."
+                stop_held = true
+            }
+
+            sql.tx_write({ mut tx =>
+                if !yt_channel_verify_claim(tx, project, account_id, lease, after_t)? {
+                    fail Invalid { reason: "YouTube channel sync lease expired during held-comment sync." }
+                }
+                require_google_connection(tx, project, auth_acct, after_t)?
+                let (pr, pa, hr, ha, dm) = yt_channel_upsert_comments(
+                    mut tx, project, auth_acct, decoded.rows, after_t, cutoff, true, state.pub_live_since_ms,
+                )?
+                pub_received += pr
+                pub_added += pa
+                held_received += hr
+                held_added += ha
+                duplicates_merged += dm
+                if state.held_pending_head_id.is_empty() && !decoded.head_id.is_empty() {
+                    state.held_pending_head_id = decoded.head_id.clone()
+                    state.held_pending_head_created_ms = decoded.head_created_ms
+                }
+                if stop_held {
+                    if !state.held_pending_head_id.is_empty() && sync_warning.is_empty() {
+                        state.held_head_id = state.held_pending_head_id.clone()
+                        state.held_head_created_ms = state.held_pending_head_created_ms
+                    }
+                    state.held_cursor = ""
+                    state.held_seen_cursors = "[]"
+                    state.held_pending_head_id = ""
+                    state.held_pending_head_created_ms = 0
+                    state.held_pending = 0
+                    state.sync_phase = if !state.pub_cursor.is_empty() { "published" }
+                        else if !reply_queue.is_empty() { "replies" }
+                        else { "" }
+                } else {
+                    held_seen.push(next_tok.clone())
+                    state.held_cursor = next_tok.clone()
+                    state.held_seen_cursors = encode_seen_cursors(held_seen)
+                    state.held_pending = 1
+                    if state.pub_cursor.is_empty() && reply_queue.is_empty() {
+                        state.sync_phase = "held"
+                    }
+                }
+                state.success_ms = after_t
+                state.claim_until_ms = after_t + YT_CHANNEL_CLAIM_TTL
+                state.updated_ms = after_t
+                yt_channel_save_row(tx, state)?
+            })?
+            pages_fetched += 1
+            held_pages += 1
+            if stop_held { held_done = true }
+            continue
+        }
+        break
+    }
+
+    let end_t = std.num.max<i64>(t, now())
+    state.reply_queue = yt_channel_encode_reply_queue(reply_queue)
+    state.reply_expanded = yt_channel_encode_reply_expanded(reply_expanded)
+    let (pub_more, held_more_raw, pending_replies) = yt_channel_row_resumable(state)
+    let held_more = held_more_raw && !auth_acct.read_only
+    let resumable = pub_more || held_more || pending_replies > 0 || quota_exhausted
+    let continuation = if quota_exhausted { "quota_exhausted" }
+                       else if !sync_error.is_empty() { if resumable { "paused" } else { "error" } }
+                       else if resumable { "paused" }
+                       else { "complete" }
+    if sync_warning.is_empty() && sync_error.is_empty() && resumable {
+        if quota_used >= quota_budget {
+            sync_warning = "Paused after using $quota_used/$quota_budget YouTube API quota units; run sync again to resume from saved checkpoints."
+        } else {
+            sync_warning = "Paused after ${counted(pages_fetched, "page")}; run sync again to resume from saved checkpoints."
+        }
+    }
+
+    sql.tx_write({ mut tx =>
+        if !yt_channel_verify_claim(tx, project, account_id, lease, end_t)? { return }
+        state.quota_used_total += quota_used
+        state.last_status = last_http
+        state.last_error = sync_error.clone()
+        state.last_warning = sync_warning.clone()
+        state.claim_token = ""
+        state.claim_until_ms = 0
+        state.updated_ms = end_t
+        yt_channel_save_row(tx, state)?
+    })?
+
+    YtChannelSyncResult {
+        project: project.clone(),
+        account: account_id,
+        verified_channel_id: state.verified_channel_id.clone(),
+        verified_handle: state.verified_handle.clone(),
+        identity_verified: true,
+        mode: mode.clone(),
+        pages_fetched,
+        published_pages,
+        held_pages,
+        reply_pages,
+        quota_units_used: quota_used,
+        quota_budget,
+        quota_exhausted,
+        published_received: pub_received,
+        published_added: pub_added,
+        held_received,
+        held_added,
+        duplicates_merged,
+        replies_expanded,
+        resumable,
+        published_resumable: pub_more,
+        held_resumable: held_more,
+        replies_pending: pending_replies,
+        continuation,
+        warning: sync_warning,
+        error: sync_error,
+        checked_ms: state.checked_ms,
+        success_ms: state.success_ms,
+    }
+}
