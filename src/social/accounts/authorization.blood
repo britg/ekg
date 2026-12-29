@@ -3,6 +3,7 @@ namespace ekg
 priv fn reset_credential(id:str, t:i64) needs { sql.Db } fails { sql.Error } {
     sql.tx_write({ mut tx =>
         let _=tx.exec(sql"DELETE FROM youtube_reviews WHERE account=$id")?
+        let _=tx.exec(sql"DELETE FROM inbox_private_reply_reviews WHERE account=$id")?
         let _=tx.exec(sql"DELETE FROM post_import_runs WHERE account=$id")?
         clear_youtube_reports(tx,id)?
         clear_audience_activity(tx,id)?
@@ -21,6 +22,7 @@ priv fn mark_expired(project:str,a:Account,t:i64) needs { sql.Db } fails { sql.E
     let binding = sync_binding(a)
     sql.tx_write({ mut tx =>
         let _=tx.exec(sql"DELETE FROM youtube_reviews WHERE account=$id AND project=$project")?
+        let _=tx.exec(sql"DELETE FROM inbox_private_reply_reviews WHERE account=$id AND project=$project")?
         let _=tx.exec(sql"DELETE FROM post_import_runs WHERE account=$id AND project=$project")?
         clear_youtube_reports(tx,id,project)?
         clear_audience_activity(tx,id,project)?
@@ -80,16 +82,65 @@ priv fn authorization_failure(p:Post,a:Account,access:Access) -> Delivery {
     failed(hint)
 }
 
+priv fn delivery_stop(note:str,in_progress:bool,remote_id:str) -> Delivery {
+    if in_progress { uncertain(note,remote_id) } else { failed(note) }
+}
+
+priv fn check_delivery_binding(cfg:Settings,p:Post,a:Account,in_progress:bool) -> Option<Delivery>
+    needs { sql.Db,std.sys.Fs } fails { sql.Error } {
+    let m = std.json.decode<Attachments>(p.media) ?? return .Some(delivery_stop("Invalid attachments",in_progress,p.remote_id))
+    let (problem, bkey) = sql.tx({ mut tx =>
+        let key = binding_secret_in_tx(tx)?
+        if verify_inbox_reply_target(tx,p.project,p.id,p.target,a,m,true)? is .Some(reason) {
+            return (Option<str>.Some(reason), key)
+        }
+        if !managed_connection_matches(tx,p.project,a)? {
+            return (Option<str>.Some(post_binding_error(p.target,.Mismatch,in_progress)), key)
+        }
+        let state = post_binding_match(tx,p.id,a)?
+        if state != .Verified {
+            return (Option<str>.Some(post_binding_error(p.target,state,in_progress)), key)
+        }
+        if verify_parent_origin_binding(tx,p.project,p.id,a,m)? is .Some(reason) {
+            return (Option<str>.Some(reason), key)
+        }
+        (Option<str>.None, key)
+    })?
+    if problem is .Some(reason) { return .Some(delivery_stop(reason,in_progress,p.remote_id)) }
+    if !managed_credential_matches_disk(cfg,a,bkey) {
+        return .Some(delivery_stop(post_binding_error(p.target,.Mismatch,in_progress),in_progress,p.remote_id))
+    }
+    .None
+}
+
 priv fn publish(cfg:Settings,p:Post,t:i64) -> Delivery needs { sql.Db,std.sys.Fs,std.sys.Random,Transport } fails { sql.Error } {
     let guard=sql"SELECT until_ms FROM post_retry_limits WHERE post_id=${p.id}".scalar_opt<i64>()? ?? 0
-    if guard>0 && guard<=t { return uncertain("The provider’s duplicate protection may have expired. Verify delivery first.") }
-    if !p.remote_id.is_empty() && account(cfg,p.project,p.target).is_none() {return uncertain("Reconnect the original account to verify delivery.",p.remote_id)}
-    let a=account(cfg,p.project,p.target) ?? return failed("Account no longer connected")
-    if guard>0 && a.network!="mastodon" { return uncertain("The original provider changed during retry.") }
+    let in_progress=!p.remote_id.is_empty() || guard>0
+    if guard>0 && guard<=t { return uncertain("The provider’s duplicate protection may have expired. Verify delivery first.",p.remote_id) }
+    let .Some(a)=account(cfg,p.project,p.target) else {
+        let msg=if in_progress { "Reconnect the original account to verify delivery." } else { "Account no longer connected" }
+        return delivery_stop(msg,in_progress,p.remote_id)
+    }
+    if guard>0 && a.network!="mastodon" { return uncertain("The original provider changed during retry.",p.remote_id) }
+    if check_delivery_binding(cfg,p,a,in_progress)? is .Some(stop) { return stop }
+    let bkey = sql.tx({ mut tx => binding_secret_in_tx(tx)? })?
+    let expected_binding=post_binding_value_with_key(bkey,a)
     let access=refresh_access(cfg,a,t,false)
+    if access.problem==0 {
+        if post_binding_value_with_key(bkey,access.profile)!=expected_binding {
+            return delivery_stop(post_binding_error(p.target,.Mismatch,in_progress),in_progress,p.remote_id)
+        }
+        if check_delivery_binding(cfg,p,access.profile,in_progress)? is .Some(stop) { return stop }
+    }
     let outcome=if access.problem==0 { publish_as(cfg,access.profile,p,t) } else { authorization_failure(p,a,access) }
     if outcome.unauthorized && a.renewable && !access.renewed && access.problem==0 {
         access=refresh_access(cfg,a,t,true)
+        if access.problem==0 {
+            if post_binding_value_with_key(bkey,access.profile)!=expected_binding {
+                return delivery_stop(post_binding_error(p.target,.Mismatch,in_progress),in_progress,p.remote_id)
+            }
+            if check_delivery_binding(cfg,p,access.profile,in_progress)? is .Some(stop) { return stop }
+        }
         outcome=if access.problem==0 { publish_as(cfg,access.profile,p,t) } else { authorization_failure(p,a,access) }
     }
     if outcome.unauthorized || access.problem==401 {

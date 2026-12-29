@@ -48,6 +48,8 @@ Use `ekg_diagnose` and `ekg_pulse` with an explicit project and range. Separate 
 
 For a launch, use the `pulse`, `observe` or `social` profile with reader access. Pass the exact browser event as `goal` to `ekg_diagnose`. If `launch` is present, use the `ekg_link_outcomes` arguments in `next` unchanged. They pin a project, post, launch, goal and time window. Otherwise check `ekg_launches_list`, `ekg_post_receipts` and `ekg_links_list` for a confirmed delivery.
 
+Compare posts delivered in the window with `ekg_post_outcomes`. Use `rank_by=affected_sessions` to find visits with errors. Keep missing tracking separate from zero conversions.
+
 Report tagged sessions, sessions with the goal, and sessions with errors and no observed goal. Direct links have no measured click count. Check site and goal coverage before interpreting an empty result. Follow `error_trace.trace_id` with `ekg_trace` when present. Use `ekg_compare` with the same `post_id` or `launch_id` and goal to distinguish site-wide changes from tagged visits. Keep private evidence out of public updates.
 
 For a slowdown, call `ekg_diagnose_service` with the service name in `source` and an explicit range. Check request volume and missing data before attributing a change to a dependency. Follow the returned trace for an example.
