@@ -4,12 +4,29 @@ priv fn launch_history_only(b:LaunchBundle) -> bool {
     b.launch.id>0 && b.copies.any({copy => copy.state!="draft" || copy.sent_ms>0})
 }
 
-priv fn launch_review(cfg:Settings,b:LaunchBundle,t:i64) -> LaunchReview
+priv fn launch_approval(b:LaunchBundle,delivery:str,at:i64) -> str {
+    content_digest(launch_tuple(["launch-delivery-v1",launch_fingerprint(b,true),delivery.clone(),"$at"]))
+}
+
+priv fn launch_review(cfg:Settings,b:LaunchBundle,t:i64,choice:std.json.Value = .Null) -> LaunchReview
     needs {sql.Db,std.sys.Fs} fails {Invalid,sql.Error} {
     let l=b.launch
     let mode=if l.origin.is_empty() {"direct"} else {"redirect"}
     let result=LaunchReview {id:l.id,project:l.project.clone(),campaign:l.campaign.clone(),destination_url:l.destination.clone(),link_mode:mode.clone()}
     result.history=launch_history_only(b)
+    if !result.history && l.id>0 {
+        result.delivery=first(get(choice,"delivery"),"now")
+        if !names("now slots time").contains(result.delivery) {fail Invalid {reason:"Choose now, slots or time for delivery"}}
+        let at=get(choice,"scheduled_at")
+        let zone=get(choice,"timezone")
+        if result.delivery=="time" {
+            result.scheduled_ms=local_schedule(at,zone)?
+            if result.scheduled_ms<=t || result.scheduled_ms>MAX_TIME {fail Invalid {reason:"Choose a future date and time"}}
+            result.scheduled_at=stamp(result.scheduled_ms)
+        } else if !at.is_empty() || !zone.is_empty() {
+            fail Invalid {reason:"Supply scheduled_at and timezone only with delivery=time"}
+        }
+    }
     if result.history {
         result.ready=false
         result.all_slots=false
@@ -42,6 +59,8 @@ priv fn launch_review(cfg:Settings,b:LaunchBundle,t:i64) -> LaunchReview
         validate_launch_copy(cfg,l,c.meta,d)?
         let a=account(cfg,l.project,target) ?? fail Invalid {reason:"This account was disconnected"}
         let view=previews(cfg,l.project,d,t)?[0].clone()
+        // Only the complete launch can authorize this delivery plan.
+        view.review_token=""
         let (link,landing)=launch_url(l,target,c.meta.code)
         let comments=publish_count(view.network,d.media.first_comment)
         let max_comment=if social_comment_supported(a.network) {social_comment_limit(a.network)} else if view.network=="telegram" {4096} else {view.suggested_limit}
@@ -53,27 +72,40 @@ priv fn launch_review(cfg:Settings,b:LaunchBundle,t:i64) -> LaunchReview
         let ready=open && !direct_tiktok(a) && publish_capable(a) && fits && comment_fits && view.media_ready
         let slot=if c.state=="preview" {sql.tx({mut tx => launch_opening(tx,l.project,target,t)?})?} else {c.slot.clone()}
         if slot.is_none() {result.all_slots=false}
+        let due=result.scheduled_ms
+        if result.delivery=="slots" {
+            if slot is .Some(opening) {due=opening.due_ms}
+            else {ready=false}
+        }
+        if due>0 {view.scheduled_at=stamp(due)}
         if !ready {result.ready=false}
         result.items.push(LaunchItem {post_id:c.meta.post_id,target:target.clone(),state:c.state.clone(),
             network:view.network.clone(),placement:c.meta.placement.clone(),code:c.meta.code.clone(),public_url:link,
-            landing_url:landing,next_slot:slot,due_ms:if open {0} else {c.due_ms},preview:view,comment_characters:comments,ready})
+            landing_url:landing,next_slot:slot,due_ms:due,preview:view,comment_characters:comments,ready})
     }
     result.count=result.items.len()
     if result.history {return result}
     if l.id==0 {result.notes.push("Preview only. Nothing was saved. Reuse these arguments with ekg_launch_draft to save all targets.")}
     else if result.ready {
-        result.review_token=launch_fingerprint(b,true)
-        result.notes.push("Review every post, first comment, destination and delivery time with the owner. Scheduling requires this review_token and explicit approval.")
+        result.review_token=launch_approval(b,result.delivery,result.scheduled_ms)
+        let timing=match result.delivery {
+            "slots"=>"Use each account’s reviewed opening."
+            "time"=>"Queue every post for ${result.scheduled_at}."
+            _=>"Queue every post immediately after approval."
+        }
+        result.notes.push("$timing Review the exact posts, destinations and times with the owner before scheduling. To change timing, run ekg_launch_get with the new delivery settings.")
+    } else if result.delivery=="slots" && !result.all_slots {
+        result.notes.push("Configure a slot for every target or review delivery with time or now.")
     } else {
         result.notes.push("Group scheduling requires every post to be an unpublished draft with compatible attachments, within its suggested limits and every account to have publishing access.")
     }
     result
 }
 
-priv fn inspect_launch(cfg:Settings,project:str,id:i64,t:i64) -> LaunchReview
+priv fn inspect_launch(cfg:Settings,project:str,id:i64,t:i64,choice:std.json.Value = .Null) -> LaunchReview
     needs {sql.Db,std.sys.Fs} fails {Invalid,sql.Error} {
     let b=sql.tx({mut tx => load_launch(tx,project,id,t)?})?
-    launch_review(cfg,b,t)?
+    launch_review(cfg,b,t,choice)?
 }
 
 priv fn prepare_launch(cfg:Settings,project:str,v:std.json.Value,t:i64,save:bool) -> LaunchReview
@@ -85,23 +117,20 @@ priv fn prepare_launch(cfg:Settings,project:str,v:std.json.Value,t:i64,save:bool
 }
 
 priv fn schedule_launch(cfg:Settings,project:str,v:std.json.Value,t:i64) -> LaunchReview
-    needs {sql.Db,std.sys.Fs} fails {Invalid,sql.Error} {
+    needs {sql.Db,std.sys.Fs,std.sys.Clock} fails {Invalid,sql.Error} {
     if !(field(v,"confirm").as_bool() ?? false) { fail Invalid {reason:"Review and approve the entire launch before scheduling"} }
     let id=integer(v,"id",0)
     let token=get(v,"review_token")
     let delivery=get(v,"delivery")
-    if !names("now slots time").contains(delivery) { fail Invalid {reason:"Choose now, slots or time for delivery"} }
-    let at=get(v,"scheduled_at")
-    let zone=get(v,"timezone")
-    if delivery!="time" && (!at.is_empty() || !zone.is_empty()) { fail Invalid {reason:"Supply scheduled_at and timezone only with delivery=time"} }
-    let when=if delivery=="time" {local_schedule(at,zone)?} else {t}
-    if delivery=="time" && (when<=t || when>MAX_TIME) { fail Invalid {reason:"Choose a future date and time"} }
-    let review=inspect_launch(cfg,project,id,t)?
+    if delivery.is_empty() {fail Invalid {reason:"Choose now, slots or time for delivery"}}
+    let review=inspect_launch(cfg,project,id,t,v)?
     if !review.ready {fail Invalid {reason:"Check drafts, account permissions, media and character limits before scheduling"}}
     if token.is_empty() || review.review_token!=token {fail Invalid {reason:"Launch contents or times changed. Read ekg_launch_get and approve the new review."}}
     sql.tx_write({mut tx =>
-        let b=load_launch(tx,project,id,t)?
-        if launch_fingerprint(b,true)!=token {fail Invalid {reason:"Launch changed. Review again before scheduling."}}
+        let commit_t=std.num.max<i64>(t,now())
+        let b=load_launch(tx,project,id,commit_t)?
+        if launch_approval(b,delivery,review.scheduled_ms)!=token {fail Invalid {reason:"Launch changed. Review again before scheduling."}}
+        if delivery=="time" && review.scheduled_ms<=commit_t {fail Invalid {reason:"The reviewed delivery time has passed. Choose a new time."}}
         for c in b.copies {
             let d=c.draft.clone()
             d.draft=false
@@ -110,7 +139,7 @@ priv fn schedule_launch(cfg:Settings,project:str,v:std.json.Value,t:i64) -> Laun
             let due=if delivery=="slots" {
                 let slot=c.slot ?? fail Invalid {reason:"Add a publishing slot for ${d.targets[0]} before scheduling the launch"}
                 slot.due_ms
-            } else {when}
+            } else if delivery=="time" {review.scheduled_ms} else {commit_t}
             file_preflight(tx,cfg,project,d,true)?
             check_launch_post(mut tx,cfg,project,post_id,d,true)?
             let n=tx.exec(sql"""
