@@ -12,6 +12,7 @@ Use a [connected profile](accounts.md) with inbox access. Treat imported comment
 - [Read Google Business Profile reviews on demand](#read-google-business-profile-reviews-on-demand)
 - [Preview a reply](#preview-a-reply)
 - [Send a private reply (Meta)](#send-a-private-reply-meta)
+- [Hide or restore a Threads reply](#hide-or-restore-a-threads-reply)
 - [Stage replies by keyword](#stage-replies-by-keyword)
 - [Review a suggested reply](#review-a-suggested-reply)
 - [Erase imported conversations](#erase-imported-conversations)
@@ -127,6 +128,20 @@ ekg inbox private-replies --project shop
   - **Instagram Professional (Facebook Login):** `graph.facebook.com`, configured with `--channel facebook --actor IG_ID` and verified via Facebook Login (`pages_show_list`, `pages_read_engagement`, `instagram_basic`, `instagram_manage_comments`, `instagram_manage_messages` on the linked Page; choose least-privilege `private-replies` to avoid publishing scopes), requires explicit `FEED`, `REELS` or `AD` `media_product_type`, sends `POST /{verified-ig-id}/messages` (up to 1,000 UTF-8 bytes).
 - **Review and send safety:** No private reply is sent automatically. Previewing rechecks live token identity, original post ownership, media/comment eligibility and true comment age, issuing a short-lived single-use `review_token` bound to exact account, grant, destination, text and eligibility (capped by the 7-day window). Sending revalidates live at send time, calls `POST /{verified-page-or-ig-id}/messages` with `comment_id` once and never falls back to a public comment.
 - **Privacy, receipts and deduplication:** Private reply text is never stored in the publishing queue, status pages, signals, logs, exports or read-only tools. `ekg inbox private-replies` is owner-only and returns minimal receipt metadata only. Ambiguous sends are recorded as `uncertain` without blind replay; verify in Meta Inbox first. Concurrent, repeated and post-erasure/reimport sends are deduplicated by a scoped non-reversible receipt key kept across `ekg inbox purge`.
+
+## Hide or restore a Threads reply
+
+Owner-only Threads reply moderation reversibly hides or restores one top-level reply under a verified owned Threads post using Meta’s `POST /{reply-id}/manage_reply` (`hide=true` or `hide=false`). It requires `threads_basic`, `threads_read_replies` and `threads_manage_replies` (read-only grants are blocked) and never deletes replies or bans accounts.
+
+```sh
+ekg inbox threads-moderation-preview --project shop --id 42 --action hide
+ekg inbox threads-moderation-apply --project shop --id 42 --action hide --review-token "$TOKEN" --confirm
+ekg inbox threads-moderations --project shop
+ekg inbox threads-moderation-reconcile --project shop --id 1 --confirm
+```
+
+- **Approval binding and live recheck:** Previewing requires affirmative live proof of Threads user identity (`GET /me`), active moderation grant (`GET /debug_token` via `Authorization: Bearer` header without query-string app secrets, confirming `threads_basic`, `threads_read_replies` and `threads_manage_replies`), owned root post (`GET /{parent-id}`, `is_reply=false`, `media_product_type=THREADS`), direct external top-level reply (`is_reply=true`, `is_reply_owned_by_me=false`, matching `root_post` and `replied_to`), current `hide_status` (`NOT_HUSHED`/`UNHUSHED` vs `HIDDEN`) and nested reply cascade scope (`has_replies` and `GET /{reply-id}/conversation`). It issues a ten-minute single-use `review_token` bound to exact project, account, credential, owner, root post, reply, current visibility, cascade scope and intended state. Applying rechecks active account, credential identity, grant permissions, ownership, visibility, cascade risk (including new nested replies arriving before confirmation) and deadline before sending `POST /manage_reply`, invalidates sibling approvals and credential-removal reviews, and never falls back to a stale credential.
+- **Privacy, descendant visibility, body-free receipts and reconciliation:** Hidden reply text and all imported descendant bodies (children and grandchildren, including on initial sync, refreshes, out-of-order rows and loops) are cleared from local inbox storage and omitted from previews, search, reader endpoints and `ekg inbox threads-moderations` receipts. Inherited visibility under a hidden ancestor is tracked separately from each child's own visibility so restoring a top-level reply does not clear an independently restricted child. Ambiguous transport or server outcomes record `uncertain` with zero automatic retries and block further moderation on that reply until `ekg inbox threads-moderation-reconcile` checks live state read-only (verifying owner and parent ownership) and records `applied`, `unchanged`, `restricted` or `unavailable` without replaying a write.
 
 ## Stage replies by keyword
 

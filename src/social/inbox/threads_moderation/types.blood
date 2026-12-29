@@ -1,0 +1,323 @@
+namespace ekg
+
+// Owner-only, explicitly reviewed reversible hiding and restoring of an
+// individual top-level reply on a verified owned Threads conversation (#198).
+//
+// Meta Threads API contract:
+// - Host: https://graph.threads.com/v1.0 (or host-configured loopback HTTP)
+// - Live verification (GET):
+//   - GET /me?fields=id,username
+//   - GET /debug_token?input_token=... (Authorization: Bearer TH|app|secret or user token; never query-string app secrets)
+//   - GET /{parent-id}?fields=id,owner,is_reply,media_product_type,permalink,timestamp,root_post,replied_to
+//   - GET /{reply-id}?fields=id,text,owner,username,is_reply,is_reply_owned_by_me,root_post,replied_to,hide_status,has_replies,timestamp,permalink
+//   - GET /{reply-id}/conversation?fields=id,replied_to,root_post,hide_status&reverse=true&limit=50 (bounded cascade binding)
+// - Reversible mutation (POST):
+//   - POST /{reply-id}/manage_reply with form field hide=true|false and Bearer token
+//   - Requires verified threads_basic, threads_read_replies and threads_manage_replies
+//   - Targets top-level external replies directly under a verified owned root post only
+//   - Never deletes replies or bans users
+//
+// Privacy & safety invariants:
+// - Strictly owner-only across CLI, HTTP, MCP and dashboard; disabled in demo.
+// - Never stores or returns hidden reply text in reviews, receipts, logs,
+//   signals, digests, status pages or reader endpoints.
+// - Separates each reply's own visibility from inherited visibility under a
+//   hidden ancestor, clearing inbox_items.body for both own-hidden replies and
+//   all imported descendants (children, grandchildren, out-of-order rows, loops).
+// - Every apply requires an unexpired single-use review_token bound to exact
+//   project, account, credential, verified owner, owned root post, single direct
+//   external reply, live hide_status/visibility, cascade risk (has_replies and
+//   descendant reply fingerprint) and intended state, with full live recheck and
+//   a pre-POST active-account/credential/permission/deadline check after reservation.
+// - Ambiguous writes record state='uncertain' with zero automatic retries and
+//   block further mutations on that reply until read-only live reconciliation
+//   records applied, unchanged, restricted or unavailable without replaying a write.
+
+priv const THREADS_MODERATION_PREVIEW_TTL_MS: i64 = 10 * MINUTE
+priv const THREADS_MOD_MAX_CASCADE_PAGES: i64 = 5
+priv const THREADS_MOD_MAX_CASCADE_REPLIES: u64 = 250
+
+@derive(sql.Row)
+priv struct ThreadsReplyStateRow {
+    project: str,
+    account: str,
+    reply_remote_id: str,
+    parent_remote_id: str,
+    replied_to_remote_id: str,
+    verified_parent_remote_id: str,
+    verified_replied_to_remote_id: str,
+    hide_status: str,
+    visibility: str,
+    updated_ms: i64,
+}
+
+priv struct ThreadsReplyVisibility {
+    own_hide_status: str = "",
+    own_visibility: str = "unknown",
+    inherited_hidden: bool = false,
+    inherited_from_remote_id: str = "",
+    ancestry_verified: bool = false,
+    effective_visibility: str = "unknown",
+}
+
+priv struct ThreadsModCascadeNode {
+    remote_id: str,
+    replied_to_remote_id: str = "",
+    hide_status: str = "",
+}
+
+@derive(sql.Row)
+priv struct ThreadsModerationReviewRow {
+    token_hash: str,
+    project: str,
+    account: str,
+    inbox_id: i64,
+    dedupe_key: str,
+    action: str,
+    current_hide_status: str,
+    intended_hide_status: str,
+    binding_hash: str,
+    created_ms: i64,
+    expires_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct ThreadsModerationRow {
+    id: i64,
+    project: str,
+    account: str,
+    inbox_id: i64,
+    track_id: i64,
+    dedupe_key: str,
+    token_hash: str,
+    parent_remote_id: str,
+    reply_remote_id: str,
+    verified_owner_id: str,
+    action: str,
+    before_hide_status: str,
+    target_hide_status: str,
+    observed_hide_status: str,
+    state: str,
+    http_status: i64,
+    note: str,
+    reconciled: i64,
+    erased: i64,
+    created_ms: i64,
+    updated_ms: i64,
+}
+
+@derive(std.Json)
+priv struct ThreadsModerationReceipt {
+    id: i64,
+    project: str,
+    account: str,
+    network: str,
+    inbox_id: i64,
+    track_id: i64,
+    parent_remote_id: str,
+    reply_remote_id: str,
+    verified_owner_id: str,
+    action: str,
+    hide_param: bool,
+    reversible: bool,
+    deletes_or_bans: bool,
+    body_omitted: bool,
+    before_hide_status: str,
+    before_visibility: str,
+    target_hide_status: str,
+    target_visibility: str,
+    observed_hide_status: str,
+    observed_visibility: str,
+    state: str,
+    http_status: i64,
+    note: str,
+    reconciled: bool,
+    erased: bool,
+    created_ms: i64,
+    created_at: str,
+    updated_ms: i64,
+    updated_at: str,
+}
+
+@derive(std.Json)
+priv struct ThreadsModerationPreview {
+    preview_only: bool,
+    reversible: bool,
+    deletes_or_bans: bool,
+    body_redacted: bool,
+    project: str,
+    inbox_id: i64,
+    track_id: i64,
+    account: str,
+    network: str,
+    api_host: str,
+    endpoint_path: str,
+    action: str,
+    hide_param: bool,
+    required_permissions: Vec<str>,
+    verified_owner_id: str,
+    verified_username: str,
+    parent_remote_id: str,
+    reply_remote_id: str,
+    current_hide_status: str,
+    current_visibility: str,
+    intended_hide_status: str,
+    intended_visibility: str,
+    has_replies: bool,
+    cascade_reply_count: i64,
+    can_apply: bool,
+    blockers: Vec<str>,
+    warnings: Vec<str>,
+    review_token: str,
+    expires_ms: i64,
+    expires_at: str,
+    existing_receipt: Option<ThreadsModerationReceipt> = .None,
+    note: str,
+}
+
+@derive(std.Json)
+priv struct ThreadsModerationApplyResult {
+    applied: bool,
+    uncertain: bool,
+    rejected: bool,
+    reversible: bool,
+    deletes_or_bans: bool,
+    body_omitted: bool,
+    receipt: ThreadsModerationReceipt,
+    note: str,
+}
+
+@derive(std.Json)
+priv struct ThreadsModerationReconcileResult {
+    reconciled: bool,
+    state: str,
+    observed_hide_status: str,
+    observed_visibility: str,
+    body_omitted: bool,
+    receipt: ThreadsModerationReceipt,
+    note: str,
+}
+
+@derive(std.Json)
+priv struct ThreadsModerationList {
+    project: str,
+    count: u64,
+    body_omitted: bool,
+    items: Vec<ThreadsModerationReceipt>,
+}
+
+priv struct ThreadsModerationEvaluation {
+    account: Account,
+    item: InboxItem,
+    track_id: i64,
+    api_host: str,
+    action: str,
+    hide_param: bool,
+    verified_owner_id: str,
+    verified_username: str,
+    parent_verified: bool = false,
+    reply_verified: bool = false,
+    observed_root_remote_id: str = "",
+    observed_replied_to_remote_id: str = "",
+    parent_remote_id: str,
+    reply_remote_id: str,
+    current_hide_status: str,
+    current_visibility: str,
+    intended_hide_status: str,
+    intended_visibility: str,
+    has_replies: bool,
+    cascade_reply_count: i64,
+    cascade_fingerprint: str,
+    cascade_descendants: Vec<ThreadsModCascadeNode>,
+    live_reply_text: str,
+    dedupe_key: str,
+    binding_hash: str,
+    blockers: Vec<str>,
+    warnings: Vec<str>,
+    existing_receipt: Option<ThreadsModerationReceipt>,
+}
+
+priv fn threads_hide_status_normalize(raw: str) -> str {
+    match lower(raw.trim()) {
+        "not_hushed" => "NOT_HUSHED"
+        "unhushed" => "UNHUSHED"
+        "hidden" | "hushed" => "HIDDEN"
+        "covered" => "COVERED"
+        "blocked" => "BLOCKED"
+        "restricted" => "RESTRICTED"
+        _ => ""
+    }
+}
+
+priv fn threads_visibility_of(hide_status: str) -> str {
+    match threads_hide_status_normalize(hide_status) {
+        "NOT_HUSHED" | "UNHUSHED" => "visible"
+        "HIDDEN" => "hidden"
+        "COVERED" | "BLOCKED" | "RESTRICTED" => "restricted"
+        _ => "unknown"
+    }
+}
+
+priv fn threads_is_hidden_status(raw: str) -> bool {
+    let vis = threads_visibility_of(raw)
+    vis == "hidden" || vis == "restricted"
+}
+
+priv fn threads_visibility_is_private(vis: ThreadsReplyVisibility) -> bool {
+    vis.own_visibility == "hidden"
+        || vis.own_visibility == "restricted"
+        || vis.own_visibility == "unavailable"
+        || vis.own_visibility == "uncertain"
+        || vis.inherited_hidden
+        || !vis.ancestry_verified
+        || vis.effective_visibility != "visible"
+}
+
+priv fn threads_moderation_state_of(vis: ThreadsReplyVisibility) -> str {
+    if !threads_visibility_is_private(vis) { return "published" }
+    match vis.effective_visibility {
+        "unavailable" => "unavailable"
+        "restricted" => "restricted"
+        "hidden" => "hidden"
+        _ => "uncertain"
+    }
+}
+
+priv fn threads_moderation_to_receipt(row: ThreadsModerationRow) -> ThreadsModerationReceipt {
+    let observed_vis = if row.state == "unavailable" && row.observed_hide_status.is_empty() {
+        "unavailable"
+    } else {
+        threads_visibility_of(row.observed_hide_status)
+    }
+    ThreadsModerationReceipt {
+        id: row.id,
+        project: row.project.clone(),
+        account: row.account.clone(),
+        network: "threads",
+        inbox_id: row.inbox_id,
+        track_id: row.track_id,
+        parent_remote_id: row.parent_remote_id.clone(),
+        reply_remote_id: row.reply_remote_id.clone(),
+        verified_owner_id: row.verified_owner_id.clone(),
+        action: row.action.clone(),
+        hide_param: row.action == "hide",
+        reversible: true,
+        deletes_or_bans: false,
+        body_omitted: true,
+        before_hide_status: row.before_hide_status.clone(),
+        before_visibility: threads_visibility_of(row.before_hide_status),
+        target_hide_status: row.target_hide_status.clone(),
+        target_visibility: threads_visibility_of(row.target_hide_status),
+        observed_hide_status: row.observed_hide_status.clone(),
+        observed_visibility: observed_vis,
+        state: row.state.clone(),
+        http_status: row.http_status,
+        note: row.note.clone(),
+        reconciled: row.reconciled != 0,
+        erased: row.erased != 0,
+        created_ms: row.created_ms,
+        created_at: if row.created_ms > 0 { stamp(row.created_ms) } else { "" },
+        updated_ms: row.updated_ms,
+        updated_at: if row.updated_ms > 0 { stamp(row.updated_ms) } else { "" },
+    }
+}
