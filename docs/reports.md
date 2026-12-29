@@ -28,7 +28,7 @@ ekg compares up to 25 recent launch deliveries. It highlights the post with the 
 
 ## Read or schedule a project digest
 
-Open **Project digests**, ask your agent to “summarize this week in ekg”, or run `ekg digest --project orbit` (or with `--read-only`). This local preview works without a destination for both reader and owner credentials. Read the change in sessions, page views, goal completions, service errors, p95, uptime, AI costs, posts, tagged visits, conversations and audience counts. The last lines flag today's open incidents, delivery problems and setup warnings.
+Open **Project digests** (requires owner access in the dashboard), ask your agent to “summarize this week in ekg”, or run `ekg digest --project orbit` (or with `--read-only`). This local preview works without a destination for both reader and owner credentials. Read the change in sessions, page views, goal completions, service errors, p95, uptime, AI costs, posts, tagged visits, conversations and audience counts. The last lines flag today's open incidents, delivery problems and setup warnings.
 
 A daily report covers the preceding 24 hours and a weekly report covers seven days. ekg compares the preceding equal period only when retention covers both and each has signals. Audience deltas require paired accounts and units. The digest lists changes since the first reading separately. It accepts the native count unit or the metric name as the unit, and counts a profile once for each of followers, subscribers and stars. A campaign gain counts distinct tagged sessions. Treat missing data as unknown. The default goal is the exact event `signup`.
 
