@@ -60,6 +60,26 @@ We repeated the larger workload on the same host with [the earlier build](https:
 All six runs retained 100,228 signals, including 98,304 requests and 4,916 failures. Each run verified 640 sessions and the expected p50, p95 and p99 before and after overload. In the updated build, all 110 concurrent Pulse reads reconciled request and failure counts with their environments and 48 chart buckets. Every span in this workload is a request and every error is a failed request.
 
 All mixed requests succeeded. Eight of 32 simultaneous diagnoses returned HTTP 503 in each overload test. Bound report concurrency and allow room for peak disk usage. The extra read connection can increase memory use, and longer snapshots can delay WAL checkpoints. The change adds no persistent index or rollup.
+
+## When several reports overlap
+
+The collector gives a waiting report the next free read-only connection. This helps when you open a quiet project while two large reports are running. In this test the earlier collector put the third report behind the second even when the first connection became free.
+
+We repeated the 100,228-signal workload below six times per build, alternating [the previous collector](https://github.com/britg/ekg/commit/f38b117dfcb0681ea4881fe517478a64930da0d8) (A) and [the changed collector](https://github.com/britg/ekg/commit/a44d52c095acf058502dc220b94fab2f5fd501f5) (B) in order ABBAAB, then BAABBA. After ingestion and before overload, start two HTTP `ekg_pulse` calls for `honey` 180 ms apart. After another 40 ms, request Pulse for an empty project. Let all three finish. Repeat seven times per store.
+
+| Measurement | Previous | Next free reader |
+| --- | ---: | ---: |
+| Empty project, median of 42 calls | 295 ms | 111 ms |
+| Empty project, p95 | 304 ms | 170 ms |
+| Finished at least 10 ms ahead of the second report | 0 of 42 | 42 of 42 |
+| Pulse p95 during ingestion | 572 ms | 514 ms |
+| MCP diagnosis p95 during ingestion | 570 ms | 592 ms |
+| OTLP batch p95 during ingestion | 122 ms | 110 ms |
+| Peak resident memory during ingestion | 391 MiB | 378 MiB |
+| Peak resident memory including overload | 443 MiB | 470 MiB |
+
+The last five rows show medians across six runs. The shared host varied in load. Both builds retained all requests and failures, rejected eight of 32 simultaneous diagnoses during overload and returned matching totals afterward. Short queries waited less in this scenario. Allow for extra peak memory and variation in long-query latency.
+
 ## Reproduce the workload
 
 For each run, use a clean environment with a new temporary `EKG_HOME`, `EKG_PROJECT=honey` and an unused loopback port. Run `ekg init` before configuring the fixture. Start `ekg start` after seeding it. Sample `ps -o rss= -p PID` and the file sizes roughly every 100 ms. Sampling can miss short spikes. Create a tab-scoped browser site `honey-site` for `https://honey.example` with `per_minute=10000`. Seed four `ekg record --kind social --source repo --name stars --value N` readings with N from 1 to 4. Use the reader key for reports and the ingest key only for OTLP.
