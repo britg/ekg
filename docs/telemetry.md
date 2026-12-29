@@ -65,6 +65,8 @@ OpenTelemetry [CI/CD span semantic conventions](https://opentelemetry.io/docs/sp
 
 Spans carrying a non-empty string `cicd.pipeline.result` or `cicd.pipeline.task.run.result` are excluded from pulse, diagnosis, service summaries, error groups and regressions, comparisons, digests, release checks, latency percentiles and request or latency SLOs—both for new OTLP data and retained traces after upgrade. Raw CI spans remain searchable (`ekg search --kind span --attr-key cicd.pipeline.result`) and inspectable in **Trace detail** and `ekg inspect span`.
 
+When a build calls an application, the service diagnosis summarizes the application spans. Open the full trace to see the build and its tasks alongside them. A period containing only builds provides no application baseline for a digest.
+
 An ordinary application request that carries deployment or build provenance (such as `cicd.pipeline.run.id`, `cicd.pipeline.name` or `vcs.ref.head.revision`) without `cicd.pipeline.result` or `cicd.pipeline.task.run.result` continues to count as application traffic.
 
 ## Check what the exporter delivered
