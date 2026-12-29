@@ -180,9 +180,20 @@ priv fn is_logout_signal(row:SessionSignal) -> bool {
     false
 }
 
-priv fn add_session_count(mut counts:std.Map<str,i64>,sid:str) {
-    let prev=counts.get(sid) ?? 0
-    counts.insert(sid.clone(),prev+1)
+priv struct SessionUserCache {
+    index:std.Map<str,u64> = std.Map.new<str,u64>(),
+    states:Vec<SessionState> = [],
+    eligible_sessions:std.Set<str> = std.Set.new<str>(),
+    unmatched_set:std.Set<str> = std.Set.new<str>(),
+}
+
+priv fn add_session_count_bounded(mut counts:std.Map<str,i64>,sid:str,mut budget:JourneyBudget) fails { Invalid } {
+    if (try counts.get(sid)) is .Ok(prev) {
+        counts.insert(sid.clone(),prev+1)
+    } else {
+        budget_charge_bytes(mut budget,sid.len()+32)?
+        counts.insert(sid.clone(),1)
+    }
 }
 
 // Drive indexed equality seeks on signals_session_project(session_id, project) WHERE session_id<>''
@@ -235,8 +246,8 @@ priv fn apply_session_signal(mut state:SessionState,row:SessionSignal,w:Window) 
     }
 }
 
-priv fn inspect_session(tx:sql.Tx,project:str,w:Window,sid:str,mut state:SessionState)
-    needs { sql.Db } fails { sql.Error } {
+priv fn inspect_session(tx:sql.Tx,project:str,w:Window,sid:str,mut state:SessionState,budget:JourneyBudget)
+    needs { sql.Db,std.sys.Clock } fails { sql.Error,Invalid } {
     if has_foreign_project_session(tx,project,sid)? {
         state.cross_project=true
         return
@@ -245,8 +256,9 @@ priv fn inspect_session(tx:sql.Tx,project:str,w:Window,sid:str,mut state:Session
     let last_id:i64=0
     let paged=false
     while true {
+        budget_check_time(budget)?
         let cursor=if !paged { sql"1" } else {
-            sql"(at_ms>$last_ms OR (at_ms=$last_ms AND id>$last_id))"
+            sql"at_ms>=$last_ms AND (at_ms>$last_ms OR id>$last_id)"
         }
         let signals=tx.query_as<SessionSignal>(sql"""
             SELECT id,at_ms,session_id,kind,name,
@@ -306,109 +318,94 @@ priv fn inspect_session(tx:sql.Tx,project:str,w:Window,sid:str,mut state:Session
     }
 }
 
-priv fn resolve_session_user_attribution(tx:sql.Tx,project:str,w:Window,mut rows:Vec<ProductMark>,mut attribution:FunnelAttribution,mut tracking:AttributionSessions)
-    needs { sql.Db } fails { sql.Error } {
-    let index=std.Map.new<str,u64>()
-    let sessions:Vec<str> = []
-    let states:Vec<SessionState> = []
-    for r in rows {
-        if identified(r.subject) || r.masked_user!=0 || !identified(r.session_id) || !matched_at(r,0) { continue }
-        if (try index.get(r.session_id)).is_err() {
-            index.insert(r.session_id.clone(),sessions.len())
-            sessions.push(r.session_id.clone())
-            states.push(SessionState {})
-        }
-    }
-    for i in 0..sessions.len() {
-        inspect_session(tx,project,w,sessions[i],mut states[i])?
-    }
-    let unmatched_set=std.Set.new<str>()
-    let eligible_sessions=std.Set.new<str>()
-    let changed=false
-    for r in mut rows {
-        if identified(r.subject) || !matched_at(r,0) { continue }
+priv fn resolve_session_user_row(tx:sql.Tx,project:str,w:Window,mut r:ProductMark,mut cache:SessionUserCache,
+    mut attribution:FunnelAttribution,mut tracking:AttributionSessions,mut budget:JourneyBudget)
+    needs { sql.Db,std.sys.Clock } fails { sql.Error,Invalid } {
+    if identified(r.subject) { return }
+    if matched_at(r,0) {
         if r.masked_user!=0 {
             attribution.excluded_conflict+=1
             attribution.excluded_entries+=1
-            if identified(r.session_id) { add_session_count(mut tracking.excluded_by_session,r.session_id) }
-            continue
+            if identified(r.session_id) { add_session_count_bounded(mut tracking.excluded_by_session,r.session_id,mut budget)? }
+            return
         }
         if !identified(r.session_id) {
             attribution.unmatched_entries+=1
-            continue
+            return
         }
-        let pos=index.get(r.session_id) ?? continue
-        let st=states[pos]
+        let pos=match try cache.index.get(r.session_id) {
+            .Ok(i) => i
+            .Err(_) => {
+                budget_check_time(budget)?
+                budget_add_session_lookup(mut budget,r.session_id.len())?
+                let st=SessionState {}
+                inspect_session(tx,project,w,r.session_id,mut st,budget)?
+                let idx=cache.states.len()
+                cache.index.insert(r.session_id.clone(),idx)
+                cache.states.push(st)
+                idx
+            }
+        }
+        let st=cache.states[pos]
         if st.cross_project {
             attribution.excluded_cross_project+=1
             attribution.excluded_entries+=1
-            add_session_count(mut tracking.excluded_by_session,r.session_id)
-            continue
+            add_session_count_bounded(mut tracking.excluded_by_session,r.session_id,mut budget)?
+            return
         }
         if st.has_logout {
             attribution.excluded_logout+=1
             attribution.excluded_entries+=1
-            add_session_count(mut tracking.excluded_by_session,r.session_id)
-            continue
+            add_session_count_bounded(mut tracking.excluded_by_session,r.session_id,mut budget)?
+            return
         }
         if st.shared_session {
             attribution.excluded_shared_session+=1
             attribution.excluded_entries+=1
-            add_session_count(mut tracking.excluded_by_session,r.session_id)
-            continue
+            add_session_count_bounded(mut tracking.excluded_by_session,r.session_id,mut budget)?
+            return
         }
         if st.conflict {
             attribution.excluded_conflict+=1
             attribution.excluded_entries+=1
-            add_session_count(mut tracking.excluded_by_session,r.session_id)
-            continue
+            add_session_count_bounded(mut tracking.excluded_by_session,r.session_id,mut budget)?
+            return
         }
         if st.user_id.is_empty() {
             attribution.unmatched_entries+=1
-            if !unmatched_set.contains(r.session_id) {
-                unmatched_set.insert(r.session_id.clone())
+            if !cache.unmatched_set.contains(r.session_id) {
+                budget_charge_bytes(mut budget,r.session_id.len()+32)?
+                cache.unmatched_set.insert(r.session_id.clone())
                 tracking.unmatched_sessions.push(r.session_id.clone())
             }
-            continue
+            return
         }
         let before_first=r.at_ms<st.first_user_ms || (r.at_ms==st.first_user_ms && r.id<st.first_user_id)
         if !before_first {
             attribution.excluded_after_identity+=1
             attribution.excluded_entries+=1
-            add_session_count(mut tracking.excluded_by_session,r.session_id)
-            continue
+            add_session_count_bounded(mut tracking.excluded_by_session,r.session_id,mut budget)?
+            return
         }
         if !st.confirmed_in_range {
             attribution.unmatched_entries+=1
-            if !unmatched_set.contains(r.session_id) {
-                unmatched_set.insert(r.session_id.clone())
+            if !cache.unmatched_set.contains(r.session_id) {
+                budget_charge_bytes(mut budget,r.session_id.len()+32)?
+                cache.unmatched_set.insert(r.session_id.clone())
                 tracking.unmatched_sessions.push(r.session_id.clone())
             }
-            continue
+            return
         }
         r.subject=st.user_id.clone()
         r.inferred=1
-        eligible_sessions.insert(r.session_id.clone())
-        changed=true
+        cache.eligible_sessions.insert(r.session_id.clone())
+        return
     }
-    if !eligible_sessions.is_empty() {
-        for r in mut rows {
-            if identified(r.subject) || matched_at(r,0) || r.masked_user!=0 || !identified(r.session_id) { continue }
-            if !eligible_sessions.contains(r.session_id) { continue }
-            let pos=index.get(r.session_id) ?? continue
-            let st=states[pos]
-            let before_first=r.at_ms<st.first_user_ms || (r.at_ms==st.first_user_ms && r.id<st.first_user_id)
-            if !before_first { continue }
-            r.subject=st.user_id.clone()
-            r.inferred=1
-            changed=true
-        }
-    }
-    if changed {
-        rows.sort_by { a,b =>
-            if a.subject!=b.subject { a.subject.cmp(b.subject) }
-            else if a.at_ms!=b.at_ms { a.at_ms.cmp(b.at_ms) }
-            else { a.id.cmp(b.id) }
-        }
-    }
+    if r.masked_user!=0 || !identified(r.session_id) || !cache.eligible_sessions.contains(r.session_id) { return }
+    let pos=cache.index.get(r.session_id) ?? return
+    let st=cache.states[pos]
+    let before_first=r.at_ms<st.first_user_ms || (r.at_ms==st.first_user_ms && r.id<st.first_user_id)
+    if !before_first { return }
+    r.subject=st.user_id.clone()
+    r.inferred=1
 }

@@ -98,6 +98,55 @@ priv fn conversion_seconds(v:std.json.Value) -> i64 fails { Invalid } {
     n
 }
 
+priv const JOURNEY_PAGE_SIZE: i64 = 4096
+priv const JOURNEY_MAX_IDENTITIES: u64 = 250_000
+priv const JOURNEY_MAX_STATE_BYTES: u64 = 48_000_000
+priv const JOURNEY_MAX_GROUPS: u64 = 10_000
+priv const JOURNEY_MAX_PATHS: u64 = 50_000
+priv const JOURNEY_MAX_SESSION_LOOKUPS: u64 = 25_000
+priv const JOURNEY_TIME_BUDGET_MS: u64 = 15_000
+
+@derive(Copy)
+priv struct JourneyBudget {
+    timer: std.time.Timer,
+    identities: u64 = 0,
+    state_bytes: u64 = 0,
+    session_lookups: u64 = 0,
+}
+
+priv fn journey_budget_start() -> JourneyBudget needs { std.sys.Clock } {
+    JourneyBudget { timer: std.time.Timer.start() }
+}
+
+priv fn budget_check_time(b: JourneyBudget) needs { std.sys.Clock } fails { Invalid } {
+    if b.timer.elapsed_ns() >= JOURNEY_TIME_BUDGET_MS * 1_000_000 {
+        fail Invalid { reason: "Journey analysis exceeded the 15s query time budget. Narrow the time range or filter by source or campaign." }
+    }
+}
+
+priv fn budget_charge_bytes(mut b: JourneyBudget, bytes: u64) fails { Invalid } {
+    if bytes > JOURNEY_MAX_STATE_BYTES || b.state_bytes > JOURNEY_MAX_STATE_BYTES - bytes {
+        fail Invalid { reason: "Journey analysis exceeded the 48 MB bounded state limit. Narrow the time range or filter by source or campaign." }
+    }
+    b.state_bytes += bytes
+}
+
+priv fn budget_add_identity(mut b: JourneyBudget, key_len: u64, overhead: u64) fails { Invalid } {
+    if b.identities >= JOURNEY_MAX_IDENTITIES {
+        fail Invalid { reason: "Over 250,000 tracked identities in range. Narrow the time range or filter by source or campaign." }
+    }
+    b.identities += 1
+    budget_charge_bytes(mut b, key_len + overhead)?
+}
+
+priv fn budget_add_session_lookup(mut b: JourneyBudget, sid_len: u64) fails { Invalid } {
+    if b.session_lookups >= JOURNEY_MAX_SESSION_LOOKUPS {
+        fail Invalid { reason: "Over 25,000 anonymous candidate sessions for session_user attribution. Narrow the time range, filter by source or campaign, or use identity_mode=exact." }
+    }
+    b.session_lookups += 1
+    budget_charge_bytes(mut b, sid_len + 128)?
+}
+
 priv struct JourneyQuery {
     key_by:str,steps:Vec<ProductStep>,dimension:str="",campaign:str="",entry_source:str="",
     include_errors:bool=false,include_actions:bool=false,
@@ -109,22 +158,53 @@ priv struct ProductMark {
     masked_user:i64,inferred:i64,label:str,action:str,trace_id:str,
 }
 
+priv struct ProductMarkPlan {
+    identity:sql.Query,
+    code:sql.Query,
+    relevant:sql.Query,
+    problem:sql.Query,
+    label:sql.Query,
+    action:sql.Query,
+    masked:sql.Query,
+    may_have_error_spans:bool,
+}
+
+@derive(Copy, sql.Row)
+priv struct JourneyHitRow {
+    hit:i64,
+}
+
 // Test step predicates in SQLite so raw attributes and large log bodies stay off the analysis heap.
 // A signal can match several conditions but can advance a person by at most one step.
-priv fn product_marks_query(project:str,w:Window,q:JourneyQuery) -> sql.Query fails { Invalid } {
+priv fn product_marks_plan(q:JourneyQuery) -> ProductMarkPlan fails { Invalid } {
     let identity=identity_sql(q.key_by)?
     let dimension=dimension_sql(q.dimension)?
     let code=sql"0"
+    let relevant=sql""
+    let has_relevant=false
+    let may_have_error_spans=q.include_errors
     let bit:i64=1
     for step in q.steps {
+        if step.kind=="error" { may_have_error_spans=true }
         let clause=step_matches(step)
         if bit==1 {
             if !q.campaign.is_empty() { clause=sql"$clause AND campaign=${q.campaign}" }
             if !q.entry_source.is_empty() { clause=sql"$clause AND source=${q.entry_source}" }
         }
         code=sql"$code + CASE WHEN $clause THEN $bit ELSE 0 END"
+        relevant=if !has_relevant { sql"($clause)" } else { sql"$relevant OR ($clause)" }
+        has_relevant=true
         bit*=2
     }
+    if q.include_errors {
+        relevant=if !has_relevant { sql"level IN ('error','fatal')" } else { sql"$relevant OR level IN ('error','fatal')" }
+        has_relevant=true
+    }
+    if q.include_actions {
+        relevant=if !has_relevant { sql"kind IN ('event','pageview','click')" } else { sql"$relevant OR kind IN ('event','pageview','click')" }
+        has_relevant=true
+    }
+    if !has_relevant { relevant=sql"0" }
     let label=if q.dimension.is_empty() || q.dimension=="none" { sql"''" }
               else { sql"coalesce(nullif(substr(($dimension),1,160),''),'(unattributed)')" }
     let action=if !q.include_actions { sql"''" } else {
@@ -133,7 +213,6 @@ priv fn product_marks_query(project:str,w:Window,q:JourneyQuery) -> sql.Query fa
             WHEN kind IN ('click','event') THEN kind || ' ' || substr(name,1,160) ELSE 'error' END
             """
     }
-    let actions=if q.include_actions { sql"kind IN ('event','pageview','click')" } else { sql"0" }
     let problem=if q.include_errors { sql"level IN ('error','fatal')" } else { sql"0" }
     let masked=if q.key_by=="user" {
         sql"""
@@ -144,59 +223,62 @@ priv fn product_marks_query(project:str,w:Window,q:JourneyQuery) -> sql.Query fa
                  THEN 1 ELSE 0 END
             """
     } else { sql"0" }
-    sql"""
-        WITH marks AS (
-            SELECT id,at_ms,kind,session_id,CAST(($identity) AS TEXT) AS subject,($code) AS matched,
-                CASE WHEN $problem THEN 1 ELSE 0 END AS problem,($label) AS label,($action) AS action,
-                CASE WHEN kind='span' AND parent_id<>'' AND level IN ('error','fatal') THEN 1 ELSE 0 END AS candidate,
-                ($masked) AS masked_user,
-                0 AS inferred,
-                CASE WHEN $problem THEN trace_id ELSE '' END AS trace_id
-            FROM signals s
-            WHERE project=$project AND at_ms>=${w.start} AND at_ms<${w.end}
-                AND (kind IN ('event','pageview','click') OR level IN ('error','fatal'))
-        )
-        SELECT id,subject,session_id,at_ms,matched,problem,candidate,masked_user,inferred,label,action,trace_id FROM marks
-        WHERE matched<>0 OR problem=1 OR $actions
-        ORDER BY subject,at_ms,id LIMIT 100001
-        """
+    ProductMarkPlan {identity,code,relevant,problem,label,action,masked,may_have_error_spans}
 }
 
-priv fn product_marks_in_tx(tx:sql.Tx,project:str,w:Window,q:JourneyQuery,candidates:sql.Query) -> Vec<ProductMark>
+priv fn journey_browser_edges(tx:sql.Tx,project:str,w:Window,q:JourneyQuery,plan:ProductMarkPlan,mut budget:JourneyBudget)
+    -> BrowserEdges needs { sql.Db } fails { sql.Error,Invalid } {
+    if q.key_by!="session" || !plan.may_have_error_spans { return BrowserEdges {} }
+    let has_unlinked=tx.query_opt<JourneyHitRow>(sql"""
+        SELECT 1 AS hit FROM signals
+        WHERE project=$project AND at_ms>=${w.start} AND at_ms<${w.end}
+            AND level IN ('error','fatal') AND session_id='' AND kind='span' AND parent_id<>'' AND trace_id<>''
+        LIMIT 1
+        """)?.is_some()
+    if !has_unlinked { return BrowserEdges {} }
+    let edges=filtered_edges(tx,project,w,sql"""
+        s.project=$project AND s.at_ms>=${w.start} AND s.at_ms<${w.end}
+        AND s.level IN ('error','fatal') AND s.session_id=''
+        """)?
+    budget_charge_bytes(mut budget,edges.by_span.len()*24+edges.parents.len()*128)?
+    edges
+}
+
+priv fn product_marks_page(tx:sql.Tx,project:str,w:Window,plan:ProductMarkPlan,edges:BrowserEdges,
+    reverse:bool,paged:bool,cursor_ms:i64,cursor_id:i64) -> Vec<ProductMark>
     needs { sql.Db } fails { sql.Error } {
-    let rows=tx.query_as<ProductMark>(candidates)?
-    let edges=if q.key_by=="session" && rows.len()<=100000 && rows.any({r => r.subject.is_empty() && r.candidate==1}) {
-        filtered_edges(tx,project,w,sql"""
-            s.project=$project AND s.at_ms>=${w.start} AND s.at_ms<${w.end}
-            AND s.level IN ('error','fatal') AND s.session_id=''
-            """)?
-    } else {BrowserEdges {}}
+    let time_bound=if !paged {
+        sql"at_ms>=${w.start} AND at_ms<${w.end}"
+    } else if !reverse {
+        sql"at_ms>=$cursor_ms AND at_ms<${w.end} AND (at_ms>$cursor_ms OR id>$cursor_id)"
+    } else {
+        sql"at_ms>=${w.start} AND at_ms<=$cursor_ms AND (at_ms<$cursor_ms OR id<$cursor_id)"
+    }
+    let order=if !reverse { sql"at_ms ASC,id ASC" } else { sql"at_ms DESC,id DESC" }
+    let rows=tx.query_as<ProductMark>(sql"""
+        SELECT id,CAST((${plan.identity}) AS TEXT) AS subject,session_id,at_ms,(${plan.code}) AS matched,
+            CASE WHEN ${plan.problem} THEN 1 ELSE 0 END AS problem,
+            CASE WHEN kind='span' AND parent_id<>'' AND level IN ('error','fatal') THEN 1 ELSE 0 END AS candidate,
+            (${plan.masked}) AS masked_user,
+            0 AS inferred,
+            (${plan.label}) AS label,
+            (${plan.action}) AS action,
+            CASE WHEN ${plan.problem} THEN trace_id ELSE '' END AS trace_id
+        FROM signals INDEXED BY signals_journey_time
+        WHERE project=$project
+            AND (kind IN ('event','pageview','click') OR level IN ('error','fatal'))
+            AND $time_bound
+            AND (${plan.relevant})
+        ORDER BY $order LIMIT $JOURNEY_PAGE_SIZE
+        """)?
     if !edges.by_span.is_empty() {
-        let changed=false
         for r in mut rows {
-            if !r.subject.is_empty() {continue}
+            if !r.subject.is_empty() || r.candidate!=1 { continue }
             if (try edges.by_span.get(r.id)) is .Ok(i) {
                 r.subject=edges.parents[i].session_id.clone()
-                changed=true
-            }
-        }
-        if changed {
-            rows.sort_by {a,b =>
-                if a.subject!=b.subject {a.subject.cmp(b.subject)}
-                else if a.at_ms!=b.at_ms {a.at_ms.cmp(b.at_ms)}
-                else {a.id.cmp(b.id)}
             }
         }
     }
-    rows
-}
-
-priv fn product_marks(project:str,w:Window,q:JourneyQuery) -> Vec<ProductMark> needs { sql.Db } fails { sql.Error,Invalid } {
-    let candidates=product_marks_query(project,w,q)?
-    let rows=sql.tx_with(.ReadOnly,{mut tx =>
-        product_marks_in_tx(tx,project,w,q,candidates)?
-    })?
-    if rows.len()>100000 { fail Invalid {reason:"Over 100,000 relevant events. Narrow the time range to keep journeys complete."} }
     rows
 }
 
