@@ -70,6 +70,8 @@ priv fn private_reply_binding_hash(a: Account, input: PrivateReplyBindingInput) 
         graph_root(a),
         launch_binding(a),
         a.subject_id.clone(),
+        a.grant_identity.clone(),
+        std.text.join(a.private_reply_scopes, ","),
         content_digest(a.secret),
         "${input.item_id}",
         input.post_remote_id.clone(),
@@ -86,7 +88,8 @@ priv fn private_reply_blocker_label(code: str) -> str {
         "account_read_only" => "account login is read-only"
         "account_expired" => "account credential expired or was revoked"
         "missing_credential" => "account credential is missing on the collector host"
-        "missing_oauth_consent" => "managed sign-in did not include private reply messaging consent"
+        "unverified_credential" => "manual or unverified credential lacks OAuth private reply proof"
+        "missing_oauth_consent" => "OAuth grant did not affirmatively include required private reply permissions"
         "invalid_account_actor" => "account is missing a valid numeric Meta account ID"
         "credential_identity_mismatch" => "credential identity does not match the configured Meta profile"
         "credential_unauthorized" => "Meta rejected the access token"
@@ -137,6 +140,146 @@ priv fn private_reply_find_blocking_receipt(
     .None
 }
 
+priv struct PrivateReplyLocalState {
+    post_remote_id: str = "",
+    blockers: Vec<str> = [],
+    warnings: Vec<str> = [],
+    existing_receipt: Option<PrivateReplyReceipt> = .None,
+}
+
+priv fn private_reply_local_state(
+    project: str,
+    a: Account,
+    item: InboxItem,
+    provider_path: str,
+    t: i64,
+) -> PrivateReplyLocalState needs { sql.Db } fails { sql.Error } {
+    let required_permissions = meta_private_reply_required_permissions(provider_path)
+    let blockers: Vec<str> = []
+    let warnings: Vec<str> = []
+    let post_remote_id = ""
+    let local_self = false
+    let existing_receipt: Option<PrivateReplyReceipt> = .None
+
+    let pre_dedupe_key = private_reply_dedupe_key(PrivateReplyDedupeInput {
+        project: project.clone(),
+        network: a.network.clone(),
+        verified_owner_id: first(a.subject_id, a.actor),
+        comment_remote_id: item.remote_id.clone(),
+    })
+
+    sql.tx_with(.ReadOnly, { mut tx =>
+        if item.track_id > 0 {
+            let track = tx.query_opt<Tracked>(sql"""
+                SELECT * FROM tracked_posts
+                WHERE project=$project AND id=${item.track_id} AND account=${a.id}
+                """)?
+            if track is .Some(tp) {
+                if tp.active != 1 || tp.network != a.network || tp.platform != post_platform(a) {
+                    private_reply_push_unique(mut blockers, "post_missing")
+                    private_reply_push_unique(mut warnings, "The tracked post for this comment is inactive or changed account.")
+                } else if !item.root_id.is_empty() && item.root_id != tp.remote_id {
+                    private_reply_push_unique(mut blockers, "comment_post_mismatch")
+                    private_reply_push_unique(mut warnings, "The comment's root post ID does not match the tracked post.")
+                } else {
+                    post_remote_id = tp.remote_id.clone()
+                }
+            } else {
+                private_reply_push_unique(mut blockers, "post_missing")
+                private_reply_push_unique(mut warnings, "The original tracked post for this comment is missing.")
+            }
+        } else {
+            post_remote_id = item.root_id.clone()
+        }
+        let author_meta = tx.query_opt<InboxAuthorMeta>(sql"""
+            SELECT a.inbox_id, a.author_key, a.identity_kind, a.is_nested, s.self_key, s.binding
+            FROM inbox_item_authors a
+            JOIN inbox_author_salts s ON s.project=a.project AND s.account=a.account
+            WHERE a.inbox_id=${item.id} AND a.project=$project AND a.account=${a.id}
+            """)?
+        if author_meta is .Some(m) && !m.author_key.is_empty() && !m.self_key.is_empty() && m.author_key == m.self_key {
+            local_self = true
+        }
+        existing_receipt = private_reply_find_blocking_receipt(tx, project, pre_dedupe_key)?
+        if existing_receipt.is_none() {
+            let by_item = tx.query_opt<PrivateReplyRow>(sql"""
+                SELECT * FROM inbox_private_replies
+                WHERE project=$project AND inbox_id=${item.id}
+                  AND state IN ('sending', 'sent', 'uncertain')
+                ORDER BY id DESC LIMIT 1
+                """)?
+            if by_item is .Some(r) {
+                existing_receipt = .Some(private_reply_to_receipt(r))
+            }
+        }
+    })?
+
+    if local_self {
+        private_reply_push_unique(mut blockers, "self_comment")
+        private_reply_push_unique(mut warnings, "Cannot send a private reply to this account's own comment.")
+    }
+    if post_remote_id.is_empty() || (try post_identifier(a, post_remote_id)).is_err() {
+        private_reply_push_unique(mut blockers, "post_missing")
+        private_reply_push_unique(mut warnings, "Missing a valid original post ID for this comment.")
+    }
+    if (provider_path == "facebook_page" && !meta_fb_comment_id_ok(item.remote_id)) ||
+       (provider_path != "facebook_page" && !meta_ig_comment_id_ok(item.remote_id)) {
+        private_reply_push_unique(mut blockers, "invalid_comment_id")
+        private_reply_push_unique(mut warnings, "Comment does not have a valid Meta comment identifier.")
+    }
+    if item.created_ms <= 0 || item.created_ms > t + PRIVATE_REPLY_MAX_CLOCK_SKEW_MS {
+        private_reply_push_unique(mut blockers, "missing_or_unreliable_timestamp")
+        private_reply_push_unique(mut warnings, "Imported comment is missing a reliable creation timestamp.")
+    } else if t >= item.created_ms + PRIVATE_REPLY_WINDOW_MS {
+        private_reply_push_unique(mut blockers, "comment_expired_window")
+        private_reply_push_unique(mut warnings, "Comment is outside Meta's 7-day private reply window.")
+    }
+    if !social_comment_pos_digits(a.actor, 64) {
+        private_reply_push_unique(mut blockers, "invalid_account_actor")
+        private_reply_push_unique(mut warnings, "This Meta profile requires a numeric account or Page ID in actor.")
+    }
+    if a.expired {
+        private_reply_push_unique(mut blockers, "account_expired")
+        private_reply_push_unique(mut warnings, reconnect_hint(a))
+    }
+    if a.secret.is_empty() {
+        private_reply_push_unique(mut blockers, "missing_credential")
+        private_reply_push_unique(mut warnings, "Store a verified Meta OAuth credential on the collector host before previewing private replies.")
+    } else if !a.managed || a.grant_identity.is_empty() || a.subject_id.is_empty() {
+        private_reply_push_unique(mut blockers, "unverified_credential")
+        private_reply_push_unique(mut warnings, "Private replies require a verified Meta OAuth sign-in grant with ${std.text.join(required_permissions, ", ")}. Unverified manual credentials are ineligible.")
+    } else {
+        if a.subject_id != a.actor {
+            private_reply_push_unique(mut blockers, "credential_identity_mismatch")
+            private_reply_push_unique(mut warnings, "Stored OAuth identity does not match the configured Meta account ID.")
+        }
+        if !a.private_replies || !meta_private_reply_grant_scopes_valid(provider_path, a.private_reply_scopes) {
+            if a.read_only {
+                private_reply_push_unique(mut blockers, "account_read_only")
+            }
+            private_reply_push_unique(mut blockers, "missing_oauth_consent")
+            private_reply_push_unique(mut warnings, "Reconnect this account under Accounts and opt in to private replies (${std.text.join(required_permissions, ", ")}).")
+        }
+        if a.network == "facebook" && !a.page_comments {
+            private_reply_push_unique(mut blockers, "missing_oauth_consent")
+            private_reply_push_unique(mut warnings, "Reconnect this Facebook Page with comment and private reply access.")
+        }
+    }
+    if existing_receipt is .Some(rec) {
+        if rec.state == "sent" {
+            private_reply_push_unique(mut blockers, "already_sent")
+            private_reply_push_unique(mut warnings, "A private reply was already sent to this comment (receipt #${rec.id}). Meta allows only one private reply per comment.")
+        } else if rec.state == "uncertain" {
+            private_reply_push_unique(mut blockers, "uncertain_delivery_exists")
+            private_reply_push_unique(mut warnings, "An earlier private reply attempt to this comment has an uncertain delivery outcome (receipt #${rec.id}). Check Meta Inbox first; ekg will not replay blindly or fall back to a public reply.")
+        } else {
+            private_reply_push_unique(mut blockers, "send_in_progress")
+            private_reply_push_unique(mut warnings, "Another private reply send to this comment is already in progress (receipt #${rec.id}).")
+        }
+    }
+    PrivateReplyLocalState { post_remote_id, blockers, warnings, existing_receipt }
+}
+
 priv fn private_reply_evaluate(
     cfg: Settings,
     project: str,
@@ -171,94 +314,17 @@ priv fn private_reply_evaluate(
     let text_digest = content_digest(normalized_text)
     let api_host = meta_private_reply_host(a)
     let required_permissions = meta_private_reply_required_permissions(provider_path)
-    let blockers: Vec<str> = []
-    let warnings: Vec<str> = []
-
-    let post_remote_id = ""
-    let local_self = false
-    sql.tx_with(.ReadOnly, { mut tx =>
-        if item.track_id > 0 {
-            let track = tx.query_opt<Tracked>(sql"""
-                SELECT * FROM tracked_posts
-                WHERE project=$project AND id=${item.track_id} AND account=${a.id}
-                """)?
-            if track is .Some(tp) {
-                if tp.active != 1 || tp.network != a.network || tp.platform != post_platform(a) {
-                    private_reply_push_unique(mut blockers, "post_missing")
-                    private_reply_push_unique(mut warnings, "The tracked post for this comment is inactive or changed account.")
-                } else if !item.root_id.is_empty() && item.root_id != tp.remote_id {
-                    private_reply_push_unique(mut blockers, "comment_post_mismatch")
-                    private_reply_push_unique(mut warnings, "The comment's root post ID does not match the tracked post.")
-                } else {
-                    post_remote_id = tp.remote_id.clone()
-                }
-            } else {
-                private_reply_push_unique(mut blockers, "post_missing")
-                private_reply_push_unique(mut warnings, "The original tracked post for this comment is missing.")
-            }
-        } else {
-            post_remote_id = item.root_id.clone()
-        }
-        let author_meta = tx.query_opt<InboxAuthorMeta>(sql"""
-            SELECT a.inbox_id, a.author_key, a.identity_kind, a.is_nested, s.self_key, s.binding
-            FROM inbox_item_authors a
-            JOIN inbox_author_salts s ON s.project=a.project AND s.account=a.account
-            WHERE a.inbox_id=${item.id} AND a.project=$project AND a.account=${a.id}
-            """)?
-        if author_meta is .Some(m) && !m.author_key.is_empty() && !m.self_key.is_empty() && m.author_key == m.self_key {
-            local_self = true
-        }
-    })?
-
-    if local_self {
-        private_reply_push_unique(mut blockers, "self_comment")
-        private_reply_push_unique(mut warnings, "Cannot send a private reply to this account's own comment.")
-    }
-    if post_remote_id.is_empty() || (try post_identifier(a, post_remote_id)).is_err() {
-        private_reply_push_unique(mut blockers, "post_missing")
-        private_reply_push_unique(mut warnings, "Missing a valid original post ID for this comment.")
-    }
-    if !social_comment_pos_digits(a.actor, 64) {
-        private_reply_push_unique(mut blockers, "invalid_account_actor")
-        private_reply_push_unique(mut warnings, "This Meta profile requires a numeric account or Page ID in actor.")
-    }
-    if !a.subject_id.is_empty() && a.subject_id != a.actor {
-        private_reply_push_unique(mut blockers, "credential_identity_mismatch")
-        private_reply_push_unique(mut warnings, "Stored OAuth identity does not match the configured Meta account ID.")
-    }
-    if a.read_only {
-        private_reply_push_unique(mut blockers, "account_read_only")
-        private_reply_push_unique(mut warnings, "This connection is read-only. Reconnect with private reply messaging permissions.")
-    }
-    if a.expired {
-        private_reply_push_unique(mut blockers, "account_expired")
-        private_reply_push_unique(mut warnings, reconnect_hint(a))
-    }
-    if a.secret.is_empty() {
-        private_reply_push_unique(mut blockers, "missing_credential")
-        private_reply_push_unique(mut warnings, "Store the account credential on the collector host before previewing private replies.")
-    }
-    if a.managed && !a.subject_id.is_empty() {
-        if !a.private_replies {
-            private_reply_push_unique(mut blockers, "missing_oauth_consent")
-            private_reply_push_unique(mut warnings, "Reconnect this account under Accounts and opt in to private replies (${std.text.join(required_permissions, ", ")}).")
-        }
-        if a.network == "facebook" && !a.page_comments {
-            private_reply_push_unique(mut blockers, "missing_oauth_consent")
-            private_reply_push_unique(mut warnings, "Reconnect this Facebook Page with comment and private reply access.")
-        }
-    }
-
-    // Check existing receipt using the configured actor first (works even when offline or expired).
+    let local = private_reply_local_state(project, a, item, provider_path, t)?
+    let post_remote_id = local.post_remote_id
+    let blockers = local.blockers
+    let warnings = local.warnings
+    let existing_receipt = local.existing_receipt
     let pre_dedupe_key = private_reply_dedupe_key(PrivateReplyDedupeInput {
         project: project.clone(),
         network: a.network.clone(),
-        verified_owner_id: a.actor.clone(),
+        verified_owner_id: first(a.subject_id, a.actor),
         comment_remote_id: item.remote_id.clone(),
     })
-    let existing_receipt: Option<PrivateReplyReceipt> = sql.tx_with(.ReadOnly, { mut tx =>
-        private_reply_find_blocking_receipt(tx, project, pre_dedupe_key)?
-    })?
 
     let verified_owner_id = ""
     let verified_target_id = ""
@@ -293,7 +359,7 @@ priv fn private_reply_evaluate(
     }
 
     // Re-check deduplication against the verified owner ID (survives erasure & reimport).
-    let dedupe_owner = first(verified_owner_id, a.actor)
+    let dedupe_owner = first(verified_owner_id, first(a.subject_id, a.actor))
     let dedupe_key = private_reply_dedupe_key(PrivateReplyDedupeInput {
         project: project.clone(),
         network: a.network.clone(),
@@ -304,17 +370,17 @@ priv fn private_reply_evaluate(
         existing_receipt = sql.tx_with(.ReadOnly, { mut tx =>
             private_reply_find_blocking_receipt(tx, project, dedupe_key)?
         })?
-    }
-    if existing_receipt is .Some(rec) {
-        if rec.state == "sent" {
-            private_reply_push_unique(mut blockers, "already_sent")
-            private_reply_push_unique(mut warnings, "A private reply was already sent to this comment (receipt #${rec.id}). Meta allows only one private reply per comment.")
-        } else if rec.state == "uncertain" {
-            private_reply_push_unique(mut blockers, "uncertain_delivery_exists")
-            private_reply_push_unique(mut warnings, "An earlier private reply attempt to this comment has an uncertain delivery outcome (receipt #${rec.id}). Check Meta Inbox first; ekg will not replay blindly or fall back to a public reply.")
-        } else {
-            private_reply_push_unique(mut blockers, "send_in_progress")
-            private_reply_push_unique(mut warnings, "Another private reply send to this comment is already in progress (receipt #${rec.id}).")
+        if existing_receipt is .Some(rec) {
+            if rec.state == "sent" {
+                private_reply_push_unique(mut blockers, "already_sent")
+                private_reply_push_unique(mut warnings, "A private reply was already sent to this comment (receipt #${rec.id}). Meta allows only one private reply per comment.")
+            } else if rec.state == "uncertain" {
+                private_reply_push_unique(mut blockers, "uncertain_delivery_exists")
+                private_reply_push_unique(mut warnings, "An earlier private reply attempt to this comment has an uncertain delivery outcome (receipt #${rec.id}). Check Meta Inbox first; ekg will not replay blindly or fall back to a public reply.")
+            } else {
+                private_reply_push_unique(mut blockers, "send_in_progress")
+                private_reply_push_unique(mut warnings, "Another private reply send to this comment is already in progress (receipt #${rec.id}).")
+            }
         }
     }
 
