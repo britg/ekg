@@ -24,6 +24,20 @@ The comparison uses the preceding window of the same length. You can supply `--f
 
 Check the sample counts. ekg flags p95 increases of at least 25% and 20 ms, and failure rate increases of at least one percentage point with two or more failed requests. Both comparisons require five requests in each window. The traffic flag indicates a drop of at least 30% from five or more previous requests. Error events include failing child spans and logs. An external dependency comes from client spans without an observed local server or cross-service child. Missing instrumentation can make an internal call look external. Read `notes` for missing evidence and truncated results.
 
+### Estimated throughput and sampling coverage
+
+When OTLP spans carry derived probability sampling evidence (`SampleRate` or `tracestate` `ot=th`), `ekg services`, `ekg diagnose service`, reader MCP (`ekg_services`, `ekg_diagnose_service`), and the **Services** dashboard report estimated service-entry request and error throughput alongside observed counts.
+
+```sh
+ekg services --project shop --range 1h --read-only
+ekg diagnose service --project shop --source api --range 1h --buckets 12 --read-only
+```
+
+- **Scope:** Estimates cover deduplicated service-entry requests (`service_entry_requests`: eligible roots and incoming server spans without a same-service parent). Internal spans, client children, nested same-service server spans, self-parented spans, and duplicate OTLP export retries are excluded.
+- **Observed vs. estimated:** Observed counts, rates, and failure percentages stay separate from weighted Horvitz-Thompson estimates. `ekg diagnose service` returns exact contiguous half-open `[from_ms, to_ms)` buckets (`--buckets 1..120`, default 12) with each bucket's `width_ms`, observed counts, coverage, estimated totals, and standard error (`requests_se`).
+- **Coverage, ambiguity, and capping:** `coverage` separates `sampled`, `explicit_unsampled` (100%, weight 1), `unknown`, `invalid`, `unsupported`, conflicting-span (`SampleRate` vs `tracestate`), and conflicting-retry spans. Unknown, invalid, unsupported, and conflicting-retry spans receive no weight and are excluded from weighted totals rather than treated as 100% sampled. Partial coverage marks the estimate as `covered_requests_only` and `is_lower_bound: true`. Effective weights are capped at `1000` (0.1%) and flagged when triggered, with Bernoulli standard error and Kish effective sample size (`effective_sample_size`) reported alongside uncertainty notes.
+- **Observed-only boundaries:** Sampling weights never inflate latency percentiles (`p50`/`p95`/`p99`), distinct sessions, error groups/issues, raw trace or span totals, alert rules, SLOs, release checks, or launch readiness gates.
+
 ## Inspect one slow or failing span
 
 Open **Inspect** in the trace waterfall or **Span** in a log row. To find the most expensive span first, use the observe MCP profile or the CLI.
