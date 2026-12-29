@@ -138,6 +138,7 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         post = ["--targets", "news", "--text", "The shop is open", "--due-ms", due]
         review = json.loads(run("post", "preview", *post))["items"][0]
         assert not json.loads(run("posts"))["items"]
+        assert not json.loads(run("post", "preview", *post, "--read-only"))["items"][0].get("review_token")
         send = ["post", "enqueue", *post, "--review-token", review["review_token"],
                 "--idempotency-key", "shop-opening", "--confirm"]
         first = json.loads(run(*send))["items"][0]
@@ -162,6 +163,7 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         activity, = json.loads(run("posts", "--read-only"))["items"]
         assert activity["id"] == receipt["id"] and activity["state"] == "sent"
         assert {"body", "media", "note", "url"}.isdisjoint(activity)
+        assert code not in run("call", "ekg_links_list", '{"project":"shop"}', "--read-only")
         planned = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
         later = json.loads(run("launch", "get", "--id", str(launch["id"]), "--delivery", "time", "--scheduled-at", planned))
         assert later["items"][0]["preview"]["scheduled_at"] == planned
@@ -238,7 +240,7 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
                            {"Content-Type": "application/json"})[0] == 401
         listed = {t["name"] for t in mcp_call("tools/list")["result"]["tools"]}
         assert {"ekg_link_outcomes", "ekg_inspect_span", "ekg_trace"} <= listed
-        assert not ({"ekg_post_enqueue", "ekg_launch_schedule", "ekg_record_signal"} & listed)
+        assert not ({"ekg_post_enqueue", "ekg_launch_schedule", "ekg_post_drafts_schedule_preview", "ekg_record_signal"} & listed)
         denied = mcp_call("tools/call", {"name": "ekg_post_enqueue",
                                          "arguments": {"project": "shop", "targets": ["news"], "text": "nope"}})
         assert "error" in denied and "result" not in denied
