@@ -10,7 +10,9 @@ import subprocess
 def origin(name):
     value = os.environ.get(name, "")
     label = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
-    if len(value) > 261 or not re.fullmatch(rf"https://(?:{label}\.)+[a-zA-Z]{{2,63}}", value):
+    if len(value) > len("https://") + 253 or not re.fullmatch(
+        rf"https://(?:{label}\.)+[a-zA-Z]{{2,63}}", value
+    ):
         raise SystemExit(f"{name} must be https:// followed by a DNS hostname only")
     return value.lower()
 

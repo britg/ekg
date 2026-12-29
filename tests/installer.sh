@@ -65,7 +65,7 @@ if [ -f .site-origin ]; then origin=$(cat .site-origin); fi
         providers="$repo/blob/main/docs/accounts.md"
         mcp="$repo/blob/main/docs/setup.md#connect-an-agent"
         test ! -e dist/sitemap.xml
-        ! grep -qF 'Sitemap:' dist/robots.txt
+        if grep -qF 'Sitemap:' dist/robots.txt; then exit 1; fi
     fi
     printf '%s\n' "$first_prompt" | grep -qF "data-bw-copy=\"Set up ekg for my project using $skill"
     grep -qF "use the setup guide at $skill" dist/demo/trace.html

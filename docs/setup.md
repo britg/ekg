@@ -51,7 +51,7 @@ ekg up --json
 ekg doctor --json
 ```
 
-`make test` builds the binary and runs end-to-end journeys with temporary homes and a loopback delivery destination. The journeys use curl, sha256sum or shasum, tar and Python 3.9+ (standard library only). They require no social accounts or API keys. To build without running them, use `make build`. Source builds use the repository guides and the GitHub release installer. Run `make site` to generate the [static site and read-only tour](../site/README.md) locally.
+`make test` builds the binary and runs end-to-end journeys with temporary homes and a loopback delivery destination. The journeys use curl, sha256sum or shasum, tar and Python 3.9+ (standard library only). They require no social accounts or API keys. To build without running them, use `make build`. Source builds use the repository guides and the GitHub release installer. Run `make site` to generate the [static site and read-only tour](https://github.com/britg/ekg/blob/main/site/README.md) locally.
 
 ## Open the dashboard
 
