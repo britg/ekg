@@ -147,6 +147,7 @@ priv struct ServiceDiagnosis {
     current: ServiceWindowStats,
     previous: ServiceWindowStats,
     comparison: ServiceComparison,
+    throughput: ServiceThroughput,
     slow_endpoints: Vec<ServiceEndpoint>,
     error_endpoints: Vec<ServiceEndpoint>,
     recent_errors: Vec<ServiceErrorGroup>,
@@ -308,10 +309,10 @@ priv fn service_diag_is_client_span_sql(alias: str = "s") -> sql.Query {
         """
 }
 
-// CTE yielding deduplicated entry requests per service in [start, end).
-// Reuses request_root and is_server_span_sql from request_entry.blood, excluding
-// nested same-service server spans, self-parented spans, and duplicate OTLP retries.
-priv fn service_diag_entry_cte_sql(project: str, source: str, start: i64, end: i64, all_services: bool = false) -> sql.Query {
+// Keep eligibility and parent resolution identical for diagnosis and sampling.
+priv fn service_entry_rows_sql(
+    project: str, source: str, start: i64, end: i64, all_services: bool, extra: sql.Query,
+) -> sql.Query {
     let selected = if all_services { sql"1=1" } else { sql"s.source=$source" }
     sql"""
         candidates AS (
@@ -328,15 +329,34 @@ priv fn service_diag_entry_cte_sql(project: str, source: str, start: i64, end: i
              AND p.trace_id<>'' AND p.span_id<>''
              AND ${not_ci_span_attrs_sql("p")}
             GROUP BY c.id
-        ), entry_dedup AS (
-            SELECT s.id,s.at_ms,s.name,s.value,s.level,s.trace_id,s.span_id,s.parent_id,
-                CASE WHEN p.child_id IS NULL THEN 0 ELSE 1 END AS has_local_upstream,
-                row_number() OVER (PARTITION BY s.source,s.trace_id,s.span_id,
-                    CASE WHEN s.trace_id='' OR s.span_id='' THEN s.id ELSE 0 END ORDER BY s.at_ms,s.id) AS dedup_rn
+        ), entry_raw AS (
+            SELECT s.id,s.source,s.at_ms,s.level,s.trace_id,s.span_id,
+                CASE WHEN s.trace_id='' OR s.span_id='' THEN s.id ELSE 0 END AS unique_key,
+                $extra
             FROM signals s LEFT JOIN parents p ON p.child_id=s.id
             WHERE s.project=$project AND $selected AND s.kind='span'
               AND s.at_ms>=$start AND s.at_ms<$end
               AND (${request_root("s")} OR (s.parent_id<>'' AND s.parent_id<>s.span_id AND ${is_server_span_sql("s")} AND coalesce(p.internal,0)=0))
+        )
+        """
+}
+
+priv fn service_diag_entry_cte_sql(
+    project: str, source: str, start: i64, end: i64, all_services: bool = false, split_at: i64 = 0,
+) -> sql.Query {
+    let extra = sql"""
+        s.name,s.value,s.parent_id,
+        CASE WHEN p.child_id IS NULL THEN 0 ELSE 1 END AS has_local_upstream
+        """
+    // Each comparison window must agree with a standalone query of the same interval.
+    sql"""
+        ${service_entry_rows_sql(project, source, start, end, all_services, extra)},
+        entry_dedup AS (
+            SELECT *,row_number() OVER (
+                PARTITION BY source,trace_id,span_id,unique_key,at_ms>=$split_at
+                ORDER BY at_ms,id
+            ) AS dedup_rn
+            FROM entry_raw
         ), service_entries AS (
             SELECT id,at_ms,name,value,level,trace_id,span_id,parent_id,has_local_upstream
             FROM entry_dedup WHERE dedup_rn=1
@@ -563,7 +583,7 @@ priv fn service_diag_query_endpoints(
     let limit = SERVICE_DIAG_MAX_ENDPOINTS
     let seconds = (w.end - w.start).to_f64() / 1000.0
     let rows = tx.query_as<ServiceEndpointRow>(sql"""
-        WITH ${service_diag_entry_cte_sql(project, source, prev_start, w.end)},
+        WITH ${service_diag_entry_cte_sql(project, source, prev_start, w.end, false, w.start)},
         scoped AS (
             SELECT id,name,value AS ms,trace_id,
                 CASE WHEN level IN ('error','fatal') THEN 1 ELSE 0 END AS failed,
@@ -1201,7 +1221,7 @@ priv fn service_diag_summary(
     out
 }
 
-priv fn diagnose_service(project: str, w: Window, source: str, activity_only: bool = false) -> ServiceDiagnosis needs { sql.Db } fails { sql.Error, Invalid } {
+priv fn diagnose_service(project: str, w: Window, source: str, activity_only: bool = false, buckets: i64 = THROUGHPUT_DEFAULT_BUCKETS) -> ServiceDiagnosis needs { sql.Db } fails { sql.Error, Invalid } {
     if !slug(project) {
         fail Invalid { reason: "Invalid project name" }
     }
@@ -1211,6 +1231,9 @@ priv fn diagnose_service(project: str, w: Window, source: str, activity_only: bo
     }
     if w.start < 0 || w.end <= w.start || w.end > MAX_TIME {
         fail Invalid { reason: "Supply a valid half-open [start,end) window" }
+    }
+    if buckets < 1 || buckets > THROUGHPUT_MAX_BUCKETS {
+        fail Invalid { reason: "Choose 1 to $THROUGHPUT_MAX_BUCKETS buckets" }
     }
     let width = w.end - w.start
     let prev_window = Window { start: w.start - width, end: w.start }
@@ -1235,7 +1258,7 @@ priv fn diagnose_service(project: str, w: Window, source: str, activity_only: bo
             """)?
 
         let entry_rows = tx.query_as<ServiceEntryOverviewRow>(sql"""
-            WITH ${service_diag_entry_cte_sql(project, svc, prev_start, w.end)},
+            WITH ${service_diag_entry_cte_sql(project, svc, prev_start, w.end, false, w.start)},
             classified AS (
                 SELECT e.id,e.value,e.level,e.parent_id,e.trace_id,
                     CASE WHEN e.at_ms>=${w.start} THEN 1 ELSE 0 END AS recent,
@@ -1316,6 +1339,7 @@ priv fn diagnose_service(project: str, w: Window, source: str, activity_only: bo
         }
         evidence.has_previous_baseline = previous.requests > 0
 
+        let throughput = service_throughput_for_service(tx, project, svc, w, buckets)?
         let (slow_endpoints, error_endpoints, slow_trunc, err_ep_trunc) = service_diag_query_endpoints(tx, project, svc, w, prev_start)?
         let (recent_errors, errors_trunc) = service_diag_query_errors(tx, project, svc, w, prev_start, activity_only)?
         let (downstream, unattr_calls, down_trunc, ext_sampled) = service_diag_query_downstream(tx, project, svc, w)?
@@ -1381,6 +1405,7 @@ priv fn diagnose_service(project: str, w: Window, source: str, activity_only: bo
             current,
             previous,
             comparison,
+            throughput,
             slow_endpoints,
             error_endpoints,
             recent_errors,

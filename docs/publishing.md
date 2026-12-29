@@ -200,6 +200,28 @@ ekg upload-post migrate --project shop --export-file schedule.json --history-fil
 - `ekg_upload_post_migrate_drafts` (CLI `ekg upload-post migrate`) creates only private, unarmed drafts on explicit confirmation with the preview’s `review_token`. Replaying the same export preserves stable draft identities without duplicating jobs, downloading remote assets or leaking credentials.
 - Cancel each transferred Upload-Post job (`DELETE /api/uploadposts/schedule/<job_id>`) and re-check Upload-Post history before scheduling the matching ekg draft so nothing sends twice.
 
+### Bring recurring time slots across
+
+Export your profile’s [queue settings response](https://docs.upload-post.com/api/queue-system/) (`GET /api/uploadposts/queue/settings`) as JSON, then preview, verify local queue state and apply offline for one explicit destination:
+
+```sh
+# 1. Preview mapped weekdays (0=Mon..6=Sun), timezone, DST shifts, collisions and warnings
+ekg upload-post slots-preview --project shop --account studio --export-file queue-settings.json
+
+# 2. Verify existing windows and queue pause state before approving
+ekg slots list --project shop
+ekg queue list --project shop
+
+# 3. Apply the approved recurring slots with the preview's review_token
+ekg upload-post slots-import --project shop --account studio --export-file queue-settings.json \
+  --review-token TOKEN --confirm
+ekg slots next --project shop --account studio
+```
+
+- Upload-Post queue settings apply across a whole profile and the ordinary response omits a profile identity, so confirm the chosen `account` before applying (a mismatched `profile_username` on an Upload-Post bridge or malformed/ambiguous identity fields are blocked).
+- Unconfigured defaults (`configured: false`), automatic slots (`slots_mode: "auto"` or active/malformed `auto_*` metadata), multi-post capacity (`max_posts_per_slot > 1`), manual `full_slots` exceptions, DST-skipped or ambiguous active hours, overlapping existing windows, duplicate JSON keys and unrecognized rules are rejected before writing.
+- Owner-only MCP uses inline `export` JSON (`ekg_upload_post_slots_preview` in `drafts`, `social` or `all`; `ekg_upload_post_slots_import` in `social` or `all`) without reading server files. Confirming adds only approved non-overlapping slots, preserves existing windows, reservations, drafts and pause state, and replays idempotently only for the same destination identity.
+
 ## Schedule reviewed drafts together
 
 After importing private drafts from Upload-Post or a CSV/JSON content calendar (or saving standalone future drafts), review and queue a bounded selection of 1–100 draft IDs together without retyping each post:
