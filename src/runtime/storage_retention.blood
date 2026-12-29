@@ -230,15 +230,20 @@ priv fn error_notice_retention_pair(
 
 priv fn config_preserved_pair(tx:sql.Tx,cfg:Settings,project:str) -> (ConfigPreservedRow,ConfigPreservedRow) needs { sql.Db } fails { sql.Error } {
     let managed_rows=tx.query_as<ScopedConnectionIdRow>(sql"SELECT id,project FROM connections WHERE enabled=1")?
-    let inst_ids:Vec<str> = []
+    // Deduplicate active accounts by (project, account ID), matching connected(cfg, project)
+    // shadowing semantics so static accounts in different projects are counted separately.
+    let inst_keys:Vec<str> = []
     let proj_ids:Vec<str> = []
-    for r in managed_rows {
-        if !inst_ids.contains(r.id) { inst_ids.push(r.id.clone()) }
-        if r.project==project && !proj_ids.contains(r.id) { proj_ids.push(r.id.clone()) }
-    }
     for a in cfg.accounts {
-        if !inst_ids.contains(a.id) { inst_ids.push(a.id.clone()) }
+        let key="${a.project}\n${a.id}"
+        if !inst_keys.contains(key) { inst_keys.push(key) }
         if (a.project.is_empty() || a.project==project) && !proj_ids.contains(a.id) { proj_ids.push(a.id.clone()) }
+    }
+    for r in managed_rows {
+        if account(cfg,r.project,r.id).is_some() { continue }
+        let key="${r.project}\n${r.id}"
+        if !inst_keys.contains(key) { inst_keys.push(key) }
+        if r.project==project && !proj_ids.contains(r.id) { proj_ids.push(r.id.clone()) }
     }
     let (p_mon,i_mon)=fold_scoped_counts(tx.query_as<ScopedCountRow>(sql"""
         SELECT CASE WHEN project=$project THEN 1 ELSE 0 END AS in_project, count(*) AS total
@@ -258,7 +263,7 @@ priv fn config_preserved_pair(tx:sql.Tx,cfg:Settings,project:str) -> (ConfigPres
         """)?)
     (
         ConfigPreservedRow { accounts:proj_ids.len().to_i64(), monitors:p_mon, rules:p_rul, objectives:p_obj, dashboards:p_dsh },
-        ConfigPreservedRow { accounts:inst_ids.len().to_i64(), monitors:i_mon, rules:i_rul, objectives:i_obj, dashboards:i_dsh },
+        ConfigPreservedRow { accounts:inst_keys.len().to_i64(), monitors:i_mon, rules:i_rul, objectives:i_obj, dashboards:i_dsh },
     )
 }
 
@@ -286,13 +291,13 @@ priv fn storage_retention_preview(
     tx:sql.Tx,
     cfg:Settings,
     sig:SignalSnapshot,
+    db:DatabaseUsage,
     project:str,
     preview_days:i64,
     eval_ms:i64,
     media:MediaUsage,
     queue:QueueUsage,
     overhead:f64,
-    uncertainty_pct:i64,
 ) -> RetentionPreview needs { sql.Db } fails { sql.Error } {
     let cutoff=std.num.max<i64>(0,eval_ms-DAY*preview_days)
     let yt_cutoff=std.num.max<i64>(0,eval_ms-30*DAY)
@@ -376,36 +381,74 @@ priv fn storage_retention_preview(
     let warnings:Vec<str> = []
     if slos_exceeding>0 {
         let slo_msg=match direction {
-            "shorten" => "${counted(slos_exceeding,"active SLO objective")} uses a window longer than $preview_days days and will have incomplete history if retention is shortened to $preview_days days."
-            "extend" => "${counted(slos_exceeding,"active SLO objective")} uses a window longer than the previewed $preview_days-day retention and will still have incomplete history until retention covers at least the longest SLO window."
-            _ => "${counted(slos_exceeding,"active SLO objective")} uses a window longer than the current $preview_days-day retention and has incomplete history until retention is extended."
+            "shorten" => "Instance-wide: ${counted(slos_exceeding,"active SLO objective")} (${proj_slos_exceeding} in this project) uses a window longer than $preview_days days and will have incomplete history if retention is shortened to $preview_days days."
+            "extend" => "Instance-wide: ${counted(slos_exceeding,"active SLO objective")} (${proj_slos_exceeding} in this project) uses a window longer than the previewed $preview_days-day retention and will still have incomplete history until retention covers at least the longest SLO window."
+            _ => "Instance-wide: ${counted(slos_exceeding,"active SLO objective")} (${proj_slos_exceeding} in this project) uses a window longer than the current $preview_days-day retention and has incomplete history until retention is extended."
         }
         warnings.push(slo_msg)
     }
     if inst_exp_uncertain>0 {
-        warnings.push("${counted(inst_exp_uncertain,"expired uncertain error notice")} older than $preview_days days will be pruned by error-notice maintenance and is excluded from preserved pending notices.")
+        warnings.push("Instance-wide: ${counted(inst_exp_uncertain,"expired uncertain error notice")} (${proj_exp_uncertain} in this project) older than $preview_days days will be pruned by error-notice maintenance and is excluded from preserved pending notices.")
     }
     if preview_days>30 {
-        warnings.push("YouTube imported comments, post metrics and social signals remain capped at 30 days regardless of EKG_RETENTION_DAYS.")
+        warnings.push("Instance-wide: YouTube imported comments, post metrics and social signals remain capped at 30 days regardless of EKG_RETENTION_DAYS.")
     }
     if queue.jobs_setting_mismatch && !queue.jobs_status_note.is_empty() {
         warnings.push(queue.jobs_status_note.clone())
     } else if !queue.collector_running && !queue.jobs_status_note.is_empty() {
         warnings.push(queue.jobs_status_note.clone())
     }
-    if queue.jobs_paused {
-        warnings.push("Background jobs are paused on the collector (EKG_PAUSE_JOBS=1 or restore hold). Retention cleanup will not execute until jobs resume.")
+    if queue.restore_hold {
+        warnings.push("Instance-wide: A restore hold keeps background jobs paused until explicit cutover ('ekg backup cutover --confirm'). Retention cleanup will not execute until cutover and restart with EKG_PAUSE_JOBS=0.")
+    } else if queue.jobs_paused {
+        warnings.push("Instance-wide: Background jobs are paused on the collector (EKG_PAUSE_JOBS=1). Retention cleanup will not execute until jobs resume.")
     }
     if sig.inst_prune_rows>0 {
-        warnings.push("Deleting old signals frees SQLite pages for reuse (freelist) rather than shrinking the database file on disk automatically.")
+        warnings.push("Instance-wide: Deleting old signals (${sig.proj_prune_rows} in this project, ${sig.inst_prune_rows} total) frees SQLite pages for reuse (freelist) rather than shrinking the database file on disk automatically.")
     }
     if media.instance.unreferenced_files>0 && media.instance.unreferenced_bytes>0 {
-        warnings.push("${counted(media.instance.unreferenced_files,"completed unreferenced media file")} stays on disk across retention changes; remove unused assets explicitly with ekg media remove.")
+        warnings.push("Instance-wide: ${counted(media.instance.unreferenced_files,"completed unreferenced media file")} (${media.project.unreferenced_files} in this project) stays on disk across retention changes; remove unused assets explicitly with ekg media remove.")
     }
 
-    let est_reusable=byte_estimate(clamp_bytes_f64(sig.inst_prune_bytes.to_f64()*overhead),uncertainty_pct)
+    let calibrated=db.instance_signals>=500 && db.instance_signal_payload_bytes>=65536 && db.non_schema_active_bytes>0
+    let reclaim_uncertainty:i64=if calibrated { 35 } else { 50 }
+    let max_reclaimable=if db.active_bytes>0 { db.non_schema_active_bytes } else { 0 }
+    let other_pruning_rows:i64=0
+    for cat in categories {
+        if cat.category!="signals" && cat.category!="incomplete_media" && cat.category!="retired_media" {
+            other_pruning_rows+=cat.instance.to_prune
+        }
+    }
+    let raw_reusable=if sig.inst_prune_rows<=0 || sig.inst_prune_bytes<=0 {
+        0
+    } else {
+        let pruned_struct=clamp_bytes_f64((sig.inst_prune_bytes+sig.inst_prune_index_bytes).to_f64()*1.12)
+        let scaled=clamp_bytes_f64(sig.inst_prune_bytes.to_f64()*overhead)
+        std.num.min<i64>(pruned_struct,scaled)
+    }
+    let share_cap=if max_reclaimable>0 && sig.inst_payload_bytes>0 && other_pruning_rows==0 {
+        clamp_bytes_f64(max_reclaimable.to_f64()*(sig.inst_prune_bytes.to_f64()/sig.inst_payload_bytes.to_f64()))
+    } else { max_reclaimable }
+    let expected_reusable=std.num.min<i64>(raw_reusable,share_cap)
+    let est_reusable=if expected_reusable<=0 || max_reclaimable<=0 {
+        zero_estimate()
+    } else {
+        cap_estimate(byte_estimate(expected_reusable,reclaim_uncertainty),max_reclaimable)
+    }
     let cleanup_passes=if sig.inst_prune_rows<=0 { 0 } else { (sig.inst_prune_rows+4999)/5000 }
-    let apply_hint=if direction=="current" {
+    let apply_hint=if queue.restore_hold {
+        if direction=="current" {
+            "Read-only preview of current EKG_RETENTION_DAYS=${cfg.retention}. This database has an active restore hold: review queued posts and receipts with EKG_PAUSE_JOBS=1, confirm the original collector is stopped, and run 'ekg backup cutover --confirm' before starting with EKG_PAUSE_JOBS=0. Pass retention_days (1–3650) to preview a different window."
+        } else {
+            "Read-only preview. No data or settings were changed. This database has an active restore hold: review queued posts and receipts with EKG_PAUSE_JOBS=1, confirm the original collector is stopped, run 'ekg backup cutover --confirm', then restart the collector with EKG_RETENTION_DAYS=$preview_days and EKG_PAUSE_JOBS=0."
+        }
+    } else if queue.jobs_paused {
+        if direction=="current" {
+            "Read-only preview of current EKG_RETENTION_DAYS=${cfg.retention}. Background jobs are paused (EKG_PAUSE_JOBS=1), so retention cleanup will not execute until jobs resume. Pass retention_days (1–3650) to preview a different window."
+        } else {
+            "Read-only preview. No data or settings were changed. Background jobs are currently paused (EKG_PAUSE_JOBS=1); to apply and run cleanup, restart the collector with EKG_RETENTION_DAYS=$preview_days and EKG_PAUSE_JOBS=0 when ready to resume jobs."
+        }
+    } else if direction=="current" {
         "Read-only preview of current EKG_RETENTION_DAYS=${cfg.retention}. Pass retention_days (1–3650) to preview a different window."
     } else {
         "Read-only preview. No data or settings were changed. To apply, restart the collector with EKG_RETENTION_DAYS=$preview_days and EKG_PAUSE_JOBS=0."

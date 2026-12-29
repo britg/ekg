@@ -20,6 +20,8 @@ priv struct DatabaseUsage {
     freelist_pages:i64,
     reusable_bytes:i64,
     active_bytes:i64,
+    schema_bytes:i64,
+    non_schema_active_bytes:i64,
     journal_mode:str,
     instance_signals:i64,
     instance_signal_payload_bytes:i64,
@@ -133,6 +135,7 @@ priv struct SignalBucketScanRow {
     bucket:i64,
     inst_rows:i64,
     inst_bytes:i64,
+    inst_index_bytes:i64,
     inst_oldest_ms:Option<i64>,
     inst_newest_ms:Option<i64>,
     proj_rows:i64,
@@ -141,6 +144,7 @@ priv struct SignalBucketScanRow {
     inst_prune_rows:i64,
     inst_keep_rows:i64,
     inst_prune_bytes:i64,
+    inst_prune_index_bytes:i64,
     proj_prune_rows:i64,
     proj_keep_rows:i64,
     proj_prune_bytes:i64,
@@ -151,6 +155,7 @@ priv struct SignalBucketScanRow {
 priv struct SignalSnapshot {
     inst_rows:i64,
     inst_payload_bytes:i64,
+    inst_index_bytes:i64,
     inst_oldest_ms:Option<i64>,
     proj_rows:i64,
     proj_payload_bytes:i64,
@@ -164,12 +169,13 @@ priv struct SignalSnapshot {
     inst_prune_rows:i64,
     inst_keep_rows:i64,
     inst_prune_bytes:i64,
+    inst_prune_index_bytes:i64,
     proj_prune_rows:i64,
     proj_keep_rows:i64,
     proj_prune_bytes:i64,
     proj_oldest_kept_ms:Option<i64>,
     inst_surviving_30d_bytes:i64,
-    req_buckets:i64,
+    fine_step_ms:i64,
     win_buckets:Vec<GrowthBucket>,
 }
 
@@ -273,6 +279,8 @@ priv fn resolve_job_status(cfg:Settings) -> ResolvedJobStatus
             }
         } else if cfg.restore_hold && !st.jobs_paused {
             "Database has a restore hold while the running collector reports active jobs; restart the collector to reconcile."
+        } else if cfg.restore_hold && st.jobs_paused {
+            "Running collector is held in paused mode after restore until explicit cutover."
         } else if st.jobs_paused {
             "Running collector has background jobs paused."
         } else { "" }
@@ -296,6 +304,8 @@ priv fn resolve_job_status(cfg:Settings) -> ResolvedJobStatus
                 } else {
                     "A collector for this database is running on another port with background jobs active, while this CLI caller sets EKG_PAUSE_JOBS=1. Forecast and retention status reflect the running collector."
                 }
+            } else if cfg.restore_hold && run_paused {
+                "A collector for this database is running on another port and is held in paused mode after restore until explicit cutover."
             } else if run_paused {
                 "A collector for this database is running on another port with background jobs paused."
             } else {
@@ -332,15 +342,26 @@ priv fn resolve_job_status(cfg:Settings) -> ResolvedJobStatus
     }
 }
 
-// Single-pass conditional aggregate over signals for database totals, requested window
-// buckets, retention impact and 30-day surviving telemetry.
+priv fn fine_bucket_step_ms(span_ms:i64) -> i64 {
+    if span_ms<=2*DAY {
+        15*MINUTE
+    } else if span_ms<=31*DAY {
+        HOUR
+    } else {
+        std.num.max<i64>(HOUR,(span_ms+719)/720)
+    }
+}
+
+// Single-pass conditional aggregate over signals for database totals, fine-grained
+// window buckets (re-binned in memory even for short history), retention impact and
+// 30-day surviving telemetry.
 priv fn scan_signals_snapshot(tx:sql.Tx,project:str,w:Window,preview_days:i64,eval_ms:i64) -> SignalSnapshot
     needs { sql.Db } fails { sql.Error } {
     let cutoff=std.num.max<i64>(0,eval_ms-DAY*preview_days)
     let yt_cutoff=std.num.max<i64>(0,eval_ms-30*DAY)
     let cutoff_30d=std.num.max<i64>(0,eval_ms+30*DAY-DAY*preview_days)
     let req_span=std.num.max<i64>(MINUTE,w.end-w.start)
-    let req_buckets=bucket_count_for_span(req_span)
+    let fine_step_ms=fine_bucket_step_ms(req_span)
     let rows=tx.query_as<SignalBucketScanRow>(sql"""
         WITH scoped AS (
             SELECT project, at_ms,
@@ -348,6 +369,13 @@ priv fn scan_signals_snapshot(tx:sql.Tx,project:str,w:Window,preview_days:i64,ev
                  length(CAST(kind AS BLOB)) + length(CAST(level AS BLOB)) + length(CAST(unit AS BLOB)) +
                  length(CAST(trace_id AS BLOB)) + length(CAST(span_id AS BLOB)) + length(CAST(parent_id AS BLOB)) +
                  length(CAST(session_id AS BLOB)) + length(CAST(campaign AS BLOB)) + 64) AS payload_bytes,
+                (length(CAST(project AS BLOB))*5 + length(CAST(kind AS BLOB)) + length(CAST(trace_id AS BLOB)) +
+                 length(CAST(session_id AS BLOB)) + length(CAST(campaign AS BLOB)) + 102 +
+                 CASE WHEN kind='span' AND trace_id<>'' AND span_id<>'' THEN length(CAST(project AS BLOB))+length(CAST(trace_id AS BLOB))+length(CAST(span_id AS BLOB))+length(CAST(kind AS BLOB))+24 ELSE 0 END +
+                 CASE WHEN kind='metric' THEN length(CAST(project AS BLOB))+length(CAST(name AS BLOB))+24 ELSE 0 END +
+                 CASE WHEN kind='request' THEN length(CAST(project AS BLOB))+length(CAST(source AS BLOB))+24 ELSE 0 END +
+                 CASE WHEN kind IN ('span','check') THEN length(CAST(project AS BLOB))+length(CAST(source AS BLOB))+length(CAST(kind AS BLOB))+24 ELSE 0 END +
+                 CASE WHEN level IN ('error','fatal') THEN length(CAST(project AS BLOB))*3+length(CAST(source AS BLOB))+length(CAST(name AS BLOB))+72 ELSE 0 END) AS index_bytes,
                 CASE WHEN $preview_days>30 AND kind IN ('social','conversation')
                     AND json_valid(attrs) AND (
                         json_extract(attrs,'$$.network')='youtube' OR
@@ -357,10 +385,11 @@ priv fn scan_signals_snapshot(tx:sql.Tx,project:str,w:Window,preview_days:i64,ev
         )
         SELECT
             CASE WHEN at_ms>=${w.start} AND at_ms<${w.end}
-                THEN CAST(((at_ms-${w.start})*$req_buckets)/$req_span AS INTEGER)
+                THEN CAST((at_ms-${w.start})/$fine_step_ms AS INTEGER)
                 ELSE -1 END AS bucket,
             count(*) AS inst_rows,
             coalesce(sum(payload_bytes),0) AS inst_bytes,
+            coalesce(sum(index_bytes),0) AS inst_index_bytes,
             min(at_ms) AS inst_oldest_ms,
             max(at_ms) AS inst_newest_ms,
             count(*) FILTER (WHERE project=$project) AS proj_rows,
@@ -369,6 +398,7 @@ priv fn scan_signals_snapshot(tx:sql.Tx,project:str,w:Window,preview_days:i64,ev
             count(*) FILTER (WHERE at_ms<$cutoff OR (yt_capped=1 AND at_ms<$yt_cutoff)) AS inst_prune_rows,
             count(*) FILTER (WHERE NOT (at_ms<$cutoff OR (yt_capped=1 AND at_ms<$yt_cutoff))) AS inst_keep_rows,
             coalesce(sum(payload_bytes) FILTER (WHERE at_ms<$cutoff OR (yt_capped=1 AND at_ms<$yt_cutoff)),0) AS inst_prune_bytes,
+            coalesce(sum(index_bytes) FILTER (WHERE at_ms<$cutoff OR (yt_capped=1 AND at_ms<$yt_cutoff)),0) AS inst_prune_index_bytes,
             count(*) FILTER (WHERE project=$project AND (at_ms<$cutoff OR (yt_capped=1 AND at_ms<$yt_cutoff))) AS proj_prune_rows,
             count(*) FILTER (WHERE project=$project AND NOT (at_ms<$cutoff OR (yt_capped=1 AND at_ms<$yt_cutoff))) AS proj_keep_rows,
             coalesce(sum(payload_bytes) FILTER (WHERE project=$project AND (at_ms<$cutoff OR (yt_capped=1 AND at_ms<$yt_cutoff))),0) AS proj_prune_bytes,
@@ -379,18 +409,19 @@ priv fn scan_signals_snapshot(tx:sql.Tx,project:str,w:Window,preview_days:i64,ev
         ORDER BY 1
         """)?
     let snap=SignalSnapshot {
-        inst_rows:0, inst_payload_bytes:0, inst_oldest_ms:.None,
+        inst_rows:0, inst_payload_bytes:0, inst_index_bytes:0, inst_oldest_ms:.None,
         proj_rows:0, proj_payload_bytes:0, proj_oldest_ms:.None,
         inst_win_rows:0, inst_win_bytes:0, inst_win_first_ms:.None, inst_win_last_ms:.None,
         proj_win_rows:0, proj_win_bytes:0,
-        inst_prune_rows:0, inst_keep_rows:0, inst_prune_bytes:0,
+        inst_prune_rows:0, inst_keep_rows:0, inst_prune_bytes:0, inst_prune_index_bytes:0,
         proj_prune_rows:0, proj_keep_rows:0, proj_prune_bytes:0,
         proj_oldest_kept_ms:.None, inst_surviving_30d_bytes:0,
-        req_buckets, win_buckets:[],
+        fine_step_ms, win_buckets:[],
     }
     for r in rows {
         snap.inst_rows+=r.inst_rows
         snap.inst_payload_bytes+=r.inst_bytes
+        snap.inst_index_bytes+=r.inst_index_bytes
         snap.inst_oldest_ms=opt_min_i64(snap.inst_oldest_ms,r.inst_oldest_ms)
         snap.proj_rows+=r.proj_rows
         snap.proj_payload_bytes+=r.proj_bytes
@@ -398,6 +429,7 @@ priv fn scan_signals_snapshot(tx:sql.Tx,project:str,w:Window,preview_days:i64,ev
         snap.inst_prune_rows+=r.inst_prune_rows
         snap.inst_keep_rows+=r.inst_keep_rows
         snap.inst_prune_bytes+=r.inst_prune_bytes
+        snap.inst_prune_index_bytes+=r.inst_prune_index_bytes
         snap.proj_prune_rows+=r.proj_prune_rows
         snap.proj_keep_rows+=r.proj_keep_rows
         snap.proj_prune_bytes+=r.proj_prune_bytes
@@ -410,7 +442,9 @@ priv fn scan_signals_snapshot(tx:sql.Tx,project:str,w:Window,preview_days:i64,ev
             snap.inst_win_last_ms=opt_max_i64(snap.inst_win_last_ms,r.inst_newest_ms)
             snap.proj_win_rows+=r.proj_rows
             snap.proj_win_bytes+=r.proj_bytes
-            snap.win_buckets.push(GrowthBucket { bucket:r.bucket, rows:r.inst_rows, bytes:r.inst_bytes })
+            let first_ms=r.inst_oldest_ms ?? (w.start+r.bucket*fine_step_ms)
+            let last_ms=r.inst_newest_ms ?? first_ms
+            snap.win_buckets.push(GrowthBucket { bucket:r.bucket, rows:r.inst_rows, bytes:r.inst_bytes, first_ms, last_ms })
         }
     }
     snap
@@ -432,9 +466,18 @@ priv fn database_usage(tx:sql.Tx,cfg:Settings,sig:SignalSnapshot) -> DatabaseUsa
     let active_pages=std.num.max<i64>(0,page_count-freelist_pages)
     let reusable_bytes=freelist_pages*page_size
     let active_bytes=active_pages*page_size
+    let schema_roots=tx.scalar<i64>(sql"SELECT count(*) FROM sqlite_master WHERE rootpage>0") ?? 0
+    let schema_sql_bytes=tx.scalar<i64>(sql"SELECT coalesce(sum(length(CAST(sql AS BLOB))+64),0) FROM sqlite_master") ?? 0
+    let usable_page=std.num.max<i64>(1,page_size-100)
+    let schema_pages=if page_size>0 && page_count>0 {
+        schema_roots+1+(schema_sql_bytes/usable_page)
+    } else { 0 }
+    let schema_bytes=std.num.min<i64>(active_bytes,schema_pages*page_size)
+    let non_schema_active_bytes=std.num.max<i64>(0,active_bytes-schema_bytes)
     DatabaseUsage {
         ephemeral, main_bytes, journal_bytes, wal_bytes, shm_bytes, rollback_journal_bytes,
         total_bytes, page_size, page_count, freelist_pages, reusable_bytes, active_bytes,
+        schema_bytes, non_schema_active_bytes,
         journal_mode, instance_signals:sig.inst_rows, instance_signal_payload_bytes:sig.inst_payload_bytes,
         project_signal_payload_bytes:sig.proj_payload_bytes,
     }
@@ -643,7 +686,7 @@ priv fn storage_stats(cfg:Settings,project:str,w:Window,limit:i64,preview_days:i
                 """)?
         }
         let forecast=storage_forecast(tx,sig,database,media,queue,w,target_days)?
-        let retention_preview=storage_retention_preview(tx,cfg,sig,project,target_days,eval_ms,media,queue,forecast.observed_window.db_overhead_multiplier,forecast.uncertainty_pct)?
+        let retention_preview=storage_retention_preview(tx,cfg,sig,database,project,target_days,eval_ms,media,queue,forecast.observed_window.db_overhead_multiplier)?
         let max=limit.to_u64()
         StorageStats {
             project:project.clone(), window:w, retention_days:cfg.retention,

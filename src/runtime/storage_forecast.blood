@@ -12,6 +12,10 @@ priv struct ObservedGrowthWindow {
     effective_hours:f64,
     first_signal_ms:Option<i64>,
     last_signal_ms:Option<i64>,
+    media_effective_start_ms:i64,
+    media_effective_hours:f64,
+    first_media_ms:Option<i64>,
+    last_media_ms:Option<i64>,
     instance_signals_in_window:i64,
     project_signals_in_window:i64,
     instance_signal_payload_bytes:i64,
@@ -27,6 +31,8 @@ priv struct ObservedGrowthWindow {
 priv struct StorageForecast {
     observed_window:ObservedGrowthWindow,
     confidence:str,
+    telemetry_confidence:str,
+    media_confidence:str,
     uncertainty_pct:i64,
     cleanup_paused:bool,
     current_total_bytes:Option<i64>,
@@ -44,10 +50,20 @@ priv struct StorageForecast {
 }
 
 @derive(sql.Row,Copy)
-priv struct MediaAddedRow { files:i64, bytes:i64 }
+priv struct MediaWindowSummary {
+    oldest_ms:Option<i64>,
+    win_files:i64,
+    win_bytes:i64,
+    win_first_ms:Option<i64>,
+    win_last_ms:Option<i64>,
+}
 
-@derive(sql.Row,Copy)
-priv struct GrowthBucket { bucket:i64, rows:i64, bytes:i64 }
+@derive(Copy)
+priv struct GrowthBucket { bucket:i64, rows:i64, bytes:i64, first_ms:i64, last_ms:i64 }
+
+priv fn zero_estimate() -> ByteEstimate {
+    ByteEstimate { low:0, expected:0, high:0 }
+}
 
 priv fn clamp_bytes_f64(value:f64) -> i64 {
     if !std.f64.is_finite(value) || value<=0.0 { return 0 }
@@ -61,11 +77,20 @@ priv fn safe_scale_bytes(base:i64,factor:i64) -> i64 {
 }
 
 priv fn byte_estimate(expected:i64,uncertainty_pct:i64) -> ByteEstimate {
-    if expected<=0 { return ByteEstimate { low:0, expected:0, high:0 } }
+    if expected<=0 { return zero_estimate() }
     let pct=std.num.clamp<i64>(uncertainty_pct,10,100)
     let low=if pct>=100 { 0 } else { clamp_bytes_f64(expected.to_f64()*(100-pct).to_f64()/100.0) }
     let high=clamp_bytes_f64(expected.to_f64()*(100+pct).to_f64()/100.0)
     ByteEstimate { low, expected, high }
+}
+
+priv fn cap_estimate(e:ByteEstimate,max_bytes:i64) -> ByteEstimate {
+    let cap=std.num.max<i64>(0,max_bytes)
+    ByteEstimate {
+        low:std.num.min<i64>(e.low,cap),
+        expected:std.num.min<i64>(e.expected,cap),
+        high:std.num.min<i64>(e.high,cap),
+    }
 }
 
 priv fn scale_estimate(e:ByteEstimate,factor:i64) -> ByteEstimate {
@@ -119,6 +144,36 @@ priv fn lower_confidence(current:str,cap:str) -> str {
     if confidence_rank(cap)<confidence_rank(current) { cap.clone() } else { current.clone() }
 }
 
+priv fn rebin_buckets(fine:Vec<GrowthBucket>,effective_start:i64,effective_ms:i64,total_buckets:i64) -> Vec<GrowthBucket> {
+    if fine.is_empty() { return [] }
+    if total_buckets<=1 {
+        let rows:i64=0
+        let bytes:i64=0
+        for b in fine { rows+=b.rows; bytes+=b.bytes }
+        if rows<=0 { return [] }
+        return [GrowthBucket { bucket:0, rows, bytes, first_ms:effective_start, last_ms:effective_start }]
+    }
+    let out:Vec<GrowthBucket> = []
+    let i:i64=0
+    while i<total_buckets {
+        out.push(GrowthBucket { bucket:i, rows:0, bytes:0, first_ms:0, last_ms:0 })
+        i+=1
+    }
+    for b in fine {
+        if b.rows<=0 { continue }
+        let mid=b.first_ms+(b.last_ms-b.first_ms)/2
+        let offset=std.num.max<i64>(0,mid-effective_start)
+        let idx=std.num.clamp<i64>((offset*total_buckets)/effective_ms,0,total_buckets-1).to_u64()
+        out[idx].rows+=b.rows
+        out[idx].bytes+=b.bytes
+    }
+    let active:Vec<GrowthBucket> = []
+    for b in out {
+        if b.rows>0 { active.push(b) }
+    }
+    active
+}
+
 priv fn bucket_variability(buckets:Vec<GrowthBucket>,total_buckets:i64) -> (i64,f64) {
     if total_buckets<=1 || buckets.is_empty() { return (buckets.len().to_i64(),0.0) }
     let active:i64=0
@@ -140,6 +195,23 @@ priv fn bucket_variability(buckets:Vec<GrowthBucket>,total_buckets:i64) -> (i64,
     (active,std.f64.sqrt(variance)/mean)
 }
 
+// Compute SQLite overhead per signal payload byte from the scanned signal/index structure,
+// optionally bounded above by observed non-schema active pages so empty schema pages and
+// unrelated tables never inflate the multiplier.
+priv fn signal_overhead_multiplier(sig:SignalSnapshot,db:DatabaseUsage) -> (f64,bool) {
+    let structural=if sig.inst_payload_bytes>0 {
+        let est=(sig.inst_payload_bytes+sig.inst_index_bytes).to_f64()*1.12/sig.inst_payload_bytes.to_f64()
+        std.num.clamp<f64>(est,1.2,3.5)
+    } else { 1.8 }
+    let calibrated=db.instance_signals>=500 && db.instance_signal_payload_bytes>=65536 && db.non_schema_active_bytes>0
+    if calibrated {
+        let observed_cap=db.non_schema_active_bytes.to_f64()/db.instance_signal_payload_bytes.to_f64()
+        (std.num.clamp<f64>(std.f64.min(structural,observed_cap),1.2,3.5),true)
+    } else {
+        (structural,false)
+    }
+}
+
 priv fn storage_forecast(
     tx:sql.Tx,
     sig:SignalSnapshot,
@@ -149,101 +221,155 @@ priv fn storage_forecast(
     w:Window,
     preview_days:i64,
 ) -> StorageForecast needs { sql.Db } fails { sql.Error } {
-    let oldest_asset=tx.scalar_opt<i64>(sql"SELECT min(created_ms) FROM assets WHERE retired=0")?
-    let oldest_known=opt_min_i64(sig.inst_oldest_ms,oldest_asset)
-    let effective_start=if oldest_known is .Some(o) && o>w.start && o<w.end { o } else { w.start }
-    let effective_ms=std.num.max<i64>(MINUTE,w.end-effective_start)
-    let effective_hours=effective_ms.to_f64()/HOUR.to_f64()
-
-    let media_added=tx.query_one<MediaAddedRow>(sql"""
-        SELECT count(*) AS files,coalesce(sum(stored_bytes),0) AS bytes
-        FROM assets WHERE retired=0 AND created_ms>=$effective_start AND created_ms<${w.end}
+    let media_win=tx.query_one<MediaWindowSummary>(sql"""
+        SELECT
+            min(created_ms) AS oldest_ms,
+            count(*) FILTER (WHERE created_ms>=${w.start} AND created_ms<${w.end}) AS win_files,
+            coalesce(sum(stored_bytes) FILTER (WHERE created_ms>=${w.start} AND created_ms<${w.end}),0) AS win_bytes,
+            min(created_ms) FILTER (WHERE created_ms>=${w.start} AND created_ms<${w.end}) AS win_first_ms,
+            max(created_ms) FILTER (WHERE created_ms>=${w.start} AND created_ms<${w.end}) AS win_last_ms
+        FROM assets WHERE retired=0
         """)?
 
-    let total_buckets=bucket_count_for_span(effective_ms)
-    let buckets:Vec<GrowthBucket> = if effective_start==w.start || sig.inst_win_rows==0 {
-        sig.win_buckets.clone()
-    } else if total_buckets<=1 {
-        [GrowthBucket { bucket:0, rows:sig.inst_win_rows, bytes:sig.inst_win_bytes }]
+    // Track telemetry history and media history independently so a long telemetry history
+    // never hides a startup media burst (or vice versa).
+    let sig_short_history=if sig.inst_oldest_ms is .Some(o) { o>w.start && o<w.end } else { false }
+    let signal_effective_start=if sig.inst_oldest_ms is .Some(o) && o>w.start && o<w.end { o } else { w.start }
+    let signal_effective_ms=std.num.max<i64>(MINUTE,w.end-signal_effective_start)
+    let signal_effective_hours=signal_effective_ms.to_f64()/HOUR.to_f64()
+
+    let media_effective_start=if media_win.oldest_ms is .Some(o) && o>w.start && o<w.end { o } else { w.start }
+    let media_effective_ms=std.num.max<i64>(MINUTE,w.end-media_effective_start)
+    let media_effective_hours=media_effective_ms.to_f64()/HOUR.to_f64()
+
+    // Reuse the single grouped signal scan in memory even when history is shorter than requested.
+    let raw_total_buckets=bucket_count_for_span(signal_effective_ms)
+    let max_fine_buckets=std.num.max<i64>(1,(signal_effective_ms+sig.fine_step_ms-1)/sig.fine_step_ms)
+    let total_buckets=std.num.min<i64>(raw_total_buckets,max_fine_buckets)
+    let buckets=if sig.inst_win_rows==0 {
+        []
     } else {
-        tx.query_as<GrowthBucket>(sql"""
-            SELECT CAST(((at_ms-$effective_start)*$total_buckets)/$effective_ms AS INTEGER) AS bucket,
-                count(*) AS rows,
-                coalesce(sum(
-                    length(CAST(name AS BLOB)) + length(CAST(source AS BLOB)) + length(CAST(attrs AS BLOB)) +
-                    length(CAST(kind AS BLOB)) + length(CAST(level AS BLOB)) + length(CAST(unit AS BLOB)) +
-                    length(CAST(trace_id AS BLOB)) + length(CAST(span_id AS BLOB)) + length(CAST(parent_id AS BLOB)) +
-                    length(CAST(session_id AS BLOB)) + length(CAST(campaign AS BLOB)) + 64
-                ),0) AS bytes
-            FROM signals
-            WHERE at_ms>=$effective_start AND at_ms<${w.end}
-            GROUP BY 1
-            """)?
+        rebin_buckets(sig.win_buckets,signal_effective_start,signal_effective_ms,total_buckets)
     }
     let (active_buckets,cv)=bucket_variability(buckets,total_buckets)
 
-    let calibrated=db.instance_signals>=500 && db.instance_signal_payload_bytes>=65536 && db.active_bytes>0
-    let overhead=if calibrated {
-        std.num.clamp<f64>(db.active_bytes.to_f64()/db.instance_signal_payload_bytes.to_f64(),1.2,6.0)
-    } else { 2.2 }
+    let (overhead,calibrated)=signal_overhead_multiplier(sig,db)
 
-    let scale=DAY.to_f64()/effective_ms.to_f64()
-    let telem_daily=clamp_bytes_f64(sig.inst_win_bytes.to_f64()*overhead*scale)
-    let media_daily=clamp_bytes_f64(media_added.bytes.to_f64()*scale)
-    let signals_per_day=sig.inst_win_rows.to_f64()*scale
-
-    let confidence="high"
-    let uncertainty_pct:i64=25
     let reasons:Vec<str> = []
 
-    if sig.inst_win_rows==0 && media_added.files==0 {
-        confidence="insufficient"
-        uncertainty_pct=100
-        reasons.push("No signals or media were recorded in the observed window; growth rate cannot be measured yet.")
+    // Evaluate telemetry history sufficiency and rate.
+    let signal_observed_span_ms=match (sig.inst_win_first_ms,sig.inst_win_last_ms) {
+        (.Some(first),.Some(last)) => std.num.max<i64>(0,last-first)
+        _ => 0
+    }
+    let telemetry_confidence="high"
+    let telem_uncertainty:i64=25
+    let telem_daily:i64=0
+    if sig.inst_win_rows==0 {
+        telemetry_confidence="insufficient"
+        telem_uncertainty=100
+        reasons.push("No signals were recorded in the observed window; telemetry growth rate cannot be measured yet.")
+    } else if signal_effective_ms<HOUR || (signal_effective_ms<DAY && sig.inst_win_rows<10) || (sig_short_history && signal_effective_ms<DAY && signal_observed_span_ms<5*MINUTE) {
+        telemetry_confidence="insufficient"
+        telem_uncertainty=100
+        reasons.push("Signal history is insufficient to forecast (${counted(sig.inst_win_rows,"signal")} over ${fmt(signal_effective_hours,1)}h); startup bursts are not extrapolated.")
     } else {
-        if effective_ms<DAY {
-            confidence=lower_confidence(confidence,"low")
-            uncertainty_pct=std.num.max<i64>(uncertainty_pct,75)
-            reasons.push("Observed growth window is ${fmt(effective_hours,1)}h (<24h); short windows miss daily and weekly traffic cycles.")
-        } else if effective_ms<7*DAY {
-            confidence=lower_confidence(confidence,"medium")
-            uncertainty_pct=std.num.max<i64>(uncertainty_pct,45)
-            reasons.push("Observed growth window is ${fmt(effective_hours/24.0,1)} days (<7d); weekly traffic patterns may differ.")
+        let sig_scale=DAY.to_f64()/signal_effective_ms.to_f64()
+        telem_daily=clamp_bytes_f64(sig.inst_win_bytes.to_f64()*overhead*sig_scale)
+        let signals_per_day=sig.inst_win_rows.to_f64()*sig_scale
+        if signal_effective_ms<DAY {
+            telemetry_confidence=lower_confidence(telemetry_confidence,"low")
+            telem_uncertainty=std.num.max<i64>(telem_uncertainty,75)
+            reasons.push("Observed signal window is ${fmt(signal_effective_hours,1)}h (<24h); short windows miss daily and weekly traffic cycles.")
+        } else if signal_effective_ms<7*DAY {
+            telemetry_confidence=lower_confidence(telemetry_confidence,"medium")
+            telem_uncertainty=std.num.max<i64>(telem_uncertainty,45)
+            reasons.push("Observed signal window is ${fmt(signal_effective_hours/24.0,1)} days (<7d); weekly traffic patterns may differ.")
         }
-        if sig.inst_win_rows>0 && sig.inst_win_rows<100 {
-            confidence=lower_confidence(confidence,"low")
-            uncertainty_pct=std.num.max<i64>(uncertainty_pct,70)
+        if sig.inst_win_rows<100 {
+            telemetry_confidence=lower_confidence(telemetry_confidence,"low")
+            telem_uncertainty=std.num.max<i64>(telem_uncertainty,70)
             reasons.push("Only ${sig.inst_win_rows} signals were observed in this window; small samples widen rate variance.")
         }
         if !calibrated {
-            confidence=lower_confidence(confidence,"medium")
-            uncertainty_pct=std.num.max<i64>(uncertainty_pct,50)
-            reasons.push("Using default ${fmt(overhead,1)}x SQLite index/page overhead until at least 500 signals and 64 KiB of payload are retained.")
+            telemetry_confidence=lower_confidence(telemetry_confidence,"medium")
+            telem_uncertainty=std.num.max<i64>(telem_uncertainty,50)
+            reasons.push("Using structural ${fmt(overhead,1)}x SQLite row/index factor until at least 500 signals, 64 KiB of payload and measurable non-schema pages are retained.")
         }
         if total_buckets>=4 && (active_buckets*2<total_buckets || cv>1.0) {
-            confidence=lower_confidence(confidence,"low")
-            uncertainty_pct=std.num.max<i64>(uncertainty_pct,80)
+            telemetry_confidence=lower_confidence(telemetry_confidence,"low")
+            telem_uncertainty=std.num.max<i64>(telem_uncertainty,80)
             reasons.push("Telemetry arrived unevenly (${active_buckets} of ${total_buckets} intervals active); bursty ingestion widens forecast bounds.")
         }
-        if media_added.files>0 && media_added.files<5 {
-            confidence=lower_confidence(confidence,"medium")
-            uncertainty_pct=std.num.max<i64>(uncertainty_pct,60)
-            reasons.push("Media uploads are lumpy (${counted(media_added.files,"file")} in window) and completed media is never auto-pruned by retention.")
-        }
         if !queue.jobs_paused && signals_per_day>7_200_000.0 {
-            confidence=lower_confidence(confidence,"low")
-            uncertainty_pct=std.num.max<i64>(uncertainty_pct,75)
+            telemetry_confidence=lower_confidence(telemetry_confidence,"low")
+            telem_uncertainty=std.num.max<i64>(telem_uncertainty,75)
             reasons.push("Observed signal rate exceeds the ~5,000 signals/min maintenance cleanup cap; expired telemetry can accumulate faster than background deletion.")
         }
     }
+
+    // Evaluate media history sufficiency and rate independently of telemetry history.
+    let media_confidence="none"
+    let media_uncertainty:i64=25
+    let media_daily:i64=0
+    if media_win.win_files==0 {
+        if media.instance.files==0 {
+            media_confidence="none"
+        } else if media_effective_ms<DAY {
+            media_confidence="insufficient"
+            media_uncertainty=100
+            reasons.push("Media history window is ${fmt(media_effective_hours,1)}h (<24h) with no uploads in window; media growth rate is not extrapolated.")
+        } else {
+            media_confidence=if media_effective_ms<7*DAY { "medium" } else { "high" }
+            media_uncertainty=if media_effective_ms<7*DAY { 45 } else { 25 }
+        }
+    } else if media_effective_ms<DAY || media_win.win_files<2 {
+        media_confidence="insufficient"
+        media_uncertainty=100
+        reasons.push("Media history is insufficient to forecast upload growth (${counted(media_win.win_files,"file")} over ${fmt(media_effective_hours,1)}h; requires at least 24h and 2+ uploads). Current media is counted on disk, but future media growth is not extrapolated from startup uploads.")
+    } else {
+        let media_scale=DAY.to_f64()/media_effective_ms.to_f64()
+        media_daily=clamp_bytes_f64(media_win.win_bytes.to_f64()*media_scale)
+        media_confidence="high"
+        if media_effective_ms<7*DAY {
+            media_confidence=lower_confidence(media_confidence,"medium")
+            media_uncertainty=std.num.max<i64>(media_uncertainty,45)
+            reasons.push("Observed media window is ${fmt(media_effective_hours/24.0,1)} days (<7d); weekly upload patterns may differ.")
+        }
+        if media_win.win_files<5 {
+            media_confidence=lower_confidence(media_confidence,"medium")
+            media_uncertainty=std.num.max<i64>(media_uncertainty,75)
+            reasons.push("Media uploads are lumpy (${counted(media_win.win_files,"file")} in window) and completed media is never auto-pruned by retention.")
+        }
+    }
+
+    let telemetry_forecastable=telemetry_confidence!="insufficient"
+    let media_forecastable=media_win.win_files>0 && media_confidence!="insufficient"
+
+    let confidence="insufficient"
+    let uncertainty_pct:i64=100
+    if telemetry_forecastable {
+        confidence=telemetry_confidence.clone()
+        uncertainty_pct=telem_uncertainty
+        if media_confidence=="insufficient" && media_win.win_files>0 {
+            confidence=lower_confidence(confidence,"medium")
+        } else if media_forecastable {
+            confidence=lower_confidence(confidence,media_confidence)
+            uncertainty_pct=std.num.max<i64>(uncertainty_pct,media_uncertainty)
+        }
+    } else if media_forecastable {
+        confidence=lower_confidence(media_confidence,"medium")
+        uncertainty_pct=media_uncertainty
+    }
+
     if db.ephemeral {
         confidence=lower_confidence(confidence,"low")
-        uncertainty_pct=std.num.max<i64>(uncertainty_pct,75)
+        if confidence!="insufficient" { uncertainty_pct=std.num.max<i64>(uncertainty_pct,75) }
         reasons.push("In-memory ephemeral database has no persistent SQLite file or local media directory; estimates reflect payload volume only.")
     }
     let cleanup_paused=queue.jobs_paused
     if cleanup_paused {
-        confidence=lower_confidence(confidence,"medium")
+        if confidence!="insufficient" { confidence=lower_confidence(confidence,"medium") }
         reasons.push("Background maintenance is paused; expired telemetry is not pruned while paused, so 30-day telemetry disk growth only subtracts existing reusable SQLite freelist pages.")
     }
     if queue.jobs_setting_mismatch && !queue.jobs_status_note.is_empty() {
@@ -259,19 +385,19 @@ priv fn storage_forecast(
     reasons.push("WAL and journal sidecars fluctuate between checkpoints and can temporarily spike during heavy writes or retention cleanup.")
     reasons.push("Host filesystem free space is not queried; compare projected totals against available disk capacity.")
 
-    let telemetry_per_day=byte_estimate(telem_daily,uncertainty_pct)
-    let media_uncertainty=if media_added.files>0 && media_added.files<5 { std.num.max<i64>(uncertainty_pct,75) } else { uncertainty_pct }
-    let media_per_day=byte_estimate(media_daily,media_uncertainty)
+    let telemetry_per_day=if telemetry_forecastable { byte_estimate(telem_daily,telem_uncertainty) } else { zero_estimate() }
+    let media_per_day=if media_forecastable { byte_estimate(media_daily,media_uncertainty) } else { zero_estimate() }
     let total_per_day=add_estimates(telemetry_per_day,media_per_day)
 
     let steady_days=std.num.clamp<i64>(preview_days,1,3650)
     let steady_state=scale_estimate(telemetry_per_day,steady_days)
     let gross_30d_telem=scale_estimate(telemetry_per_day,30)
 
-    // Estimate SQLite bytes currently occupied by retained signals, bounded by active DB pages,
+    // Estimate SQLite bytes currently occupied by retained signals, bounded by non-schema active DB pages,
     // and how much of that space expires within 30 days to become reusable for incoming writes.
     let raw_current_telem=clamp_bytes_f64(db.instance_signal_payload_bytes.to_f64()*overhead)
-    let current_telem_bytes=if db.active_bytes>0 { std.num.min<i64>(raw_current_telem,db.active_bytes) } else { raw_current_telem }
+    let max_reclaimable=if db.active_bytes>0 { db.non_schema_active_bytes } else { 0 }
+    let current_telem_bytes=if db.active_bytes>0 { std.num.min<i64>(raw_current_telem,max_reclaimable) } else { raw_current_telem }
     let surviving_30d_bytes=if db.instance_signal_payload_bytes>0 {
         clamp_bytes_f64(current_telem_bytes.to_f64()*(sig.inst_surviving_30d_bytes.to_f64()/db.instance_signal_payload_bytes.to_f64()))
     } else { 0 }
@@ -280,7 +406,7 @@ priv fn storage_forecast(
 
     let incoming_retained_days=if cleanup_paused { 30 } else { std.num.min<i64>(30,steady_days) }
     let incoming_retained_30d=scale_estimate(telemetry_per_day,incoming_retained_days)
-    let telem_30d_net=net_estimate(incoming_retained_30d,reusable_offset)
+    let telem_30d_net=if telemetry_forecastable { net_estimate(incoming_retained_30d,reusable_offset) } else { zero_estimate() }
     let media_30d=scale_estimate(media_per_day,30)
     let growth_30d=add_estimates(telem_30d_net,media_30d)
 
@@ -288,21 +414,35 @@ priv fn storage_forecast(
         let m_tot=media.instance_disk_bytes ?? (media.instance.bytes+media.instance.retired_bytes)
         .Some(db_tot+m_tot)
     } else { .None }
-    let projected_30d_total:Option<ByteEstimate> = if current_total is .Some(cur) {
+    let projected_30d_total:Option<ByteEstimate> = if confidence=="insufficient" {
+        .None
+    } else if current_total is .Some(cur) {
         .Some(offset_estimate(cur,growth_30d))
     } else { .None }
+
+    let display_effective_start=if sig.inst_win_rows>0 {
+        signal_effective_start
+    } else if media_win.win_files>0 {
+        media_effective_start
+    } else { w.start }
+    let display_effective_hours=std.num.max<i64>(MINUTE,w.end-display_effective_start).to_f64()/HOUR.to_f64()
 
     StorageForecast {
         observed_window:ObservedGrowthWindow {
             requested_start_ms:w.start, requested_end_ms:w.end,
-            effective_start_ms:effective_start, effective_end_ms:w.end,
-            effective_hours, first_signal_ms:sig.inst_win_first_ms, last_signal_ms:sig.inst_win_last_ms,
+            effective_start_ms:display_effective_start, effective_end_ms:w.end,
+            effective_hours:display_effective_hours,
+            first_signal_ms:sig.inst_win_first_ms, last_signal_ms:sig.inst_win_last_ms,
+            media_effective_start_ms:media_effective_start,
+            media_effective_hours:media_effective_hours,
+            first_media_ms:media_win.win_first_ms, last_media_ms:media_win.win_last_ms,
             instance_signals_in_window:sig.inst_win_rows, project_signals_in_window:sig.proj_win_rows,
             instance_signal_payload_bytes:sig.inst_win_bytes, project_signal_payload_bytes:sig.proj_win_bytes,
-            media_files_added:media_added.files, media_bytes_added:media_added.bytes,
+            media_files_added:media_win.win_files, media_bytes_added:media_win.win_bytes,
             active_buckets, total_buckets, db_overhead_multiplier:overhead,
         },
-        confidence, uncertainty_pct, cleanup_paused, current_total_bytes:current_total,
+        confidence, telemetry_confidence, media_confidence, uncertainty_pct, cleanup_paused,
+        current_total_bytes:current_total,
         telemetry_bytes_per_day:telemetry_per_day, media_bytes_per_day:media_per_day,
         total_bytes_per_day:total_per_day, steady_state_telemetry_bytes:steady_state,
         gross_30d_telemetry_bytes:gross_30d_telem,
