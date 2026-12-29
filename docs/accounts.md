@@ -47,7 +47,21 @@ export EKG_CONNECT_MODES='youtube:read instagram:read instagram:publish'
 - Use space-separated, lowercase `network:mode` pairs. Networks are `youtube`, `instagram`, `tiktok` and `x`. Each `read` or `publish` choice needs its own entry. A lone `publish` entry offers **Read and publish** only.
 - Set `none` to turn off new managed sign-ins. An empty value or any invalid entry, including `none` mixed with other entries, disables the entire list.
 
-The setting applies when starting a managed sign-in or reconnecting. Pending requests, stored grants, renewals and your own app continue to work as before.
+By default, the list applies only when starting a managed sign-in or reconnecting. Pending requests and stored grants keep working.
+
+To enforce the list on existing grants as well, set both variables for the collector, CLI and MCP processes. Restart them with the same settings, including on a new host **before using a restored backup**. The backup contains credentials, but the process environment determines the policy.
+
+```sh
+export EKG_CONNECT_MODES='youtube:read instagram:publish'
+export EKG_ENFORCE_CONNECT_MODES=1
+```
+
+- Each managed grant needs its exact mode. In this example a YouTube **Read and publish** grant pauses even for reads. Sign in again with read-only access to use that profile. A build without a sign-in service has no managed modes to allow.
+- Disallowed requests cannot be claimed or saved. Cancel them or start again with an allowed mode. Accounts reports `token_state: "paused"` and `freshness.pause_reason: "connect_modes"`. Reads, sync, renewal and publishing stop for that grant. Stored credentials, local history and queued posts remain in place.
+- Review queued posts before allowing the mode again, replacing the credential or setting `EKG_ENFORCE_CONNECT_MODES=0`. Overdue posts can run immediately. Use a separate queue pause to keep them on hold.
+- You can disconnect and remove the local credential while paused. For Google, use the reviewed `ekg secret revoke ACCOUNT --local-only` flow and revoke access separately in your Google account. The collector will not send the paused token to Google.
+
+Direct tokens, host-configured accounts and OAuth grants from your own app remain independent of this policy.
 
 ## Watch an audience
 
