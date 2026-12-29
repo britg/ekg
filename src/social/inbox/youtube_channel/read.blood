@@ -1,0 +1,245 @@
+namespace ekg
+
+// Owner-only read queries for YouTube channel and held-for-review comments.
+// Enforces YouTube's 30-day retention cap on reads even before background
+// cleanup, separates published and held_for_review states, and never exposes
+// held comments to readers.
+
+priv fn yt_channel_account_statuses(
+    cfg: Settings,
+    project: str,
+    filter_account: str,
+    t: i64,
+) -> Vec<YtChannelAccountStatus> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let ready = connected(cfg, project)?
+    let retention = yt_channel_retention_days(cfg.retention)
+    let cutoff = yt_channel_retention_cutoff(t, cfg.retention)
+    let out: Vec<YtChannelAccountStatus> = []
+    let seen_ids: Vec<str> = []
+
+    for a in ready.accounts {
+        if a.network != "youtube" { continue }
+        if !a.project.is_empty() && a.project != project { continue }
+        if !filter_account.is_empty() && a.id != filter_account { continue }
+        seen_ids.push(a.id.clone())
+        let row_opt = sql"""
+            SELECT * FROM youtube_channel_sync WHERE project=$project AND account=${a.id}
+            """.query_opt<YtChannelSyncRow>()?
+        let has_row = row_opt.is_some()
+        let row = row_opt ?? YtChannelSyncRow {}
+        let pub_count = sql"""
+            SELECT count(*) FROM inbox_items
+            WHERE project=$project AND account=${a.id} AND network='youtube'
+              AND state<>'expired' AND imported_ms>=$cutoff AND moderation_state='published'
+            """.scalar<i64>()?
+        let held_count = sql"""
+            SELECT count(*) FROM inbox_items
+            WHERE project=$project AND account=${a.id} AND network='youtube'
+              AND state<>'expired' AND imported_ms>=$cutoff AND moderation_state<>'published'
+            """.scalar<i64>()?
+        let bind_changed = has_row && (yt_channel_binding_changed(project, a, row) || yt_channel_pinned_conflict(a, row))
+        let mismatch = row.identity_mismatch != 0 || (row.opted_in != 0 && bind_changed)
+        let effective_opted_in = row.opted_in != 0 && !bind_changed && !mismatch
+        let (pub_more, held_more_raw, replies_pending) = yt_channel_row_resumable(row)
+        let held_more = held_more_raw && !a.read_only
+        let is_api_key = a.channel == "api-key"
+        let error = if is_api_key {
+            "API keys cannot verify channel ownership or read held comments. Connect with OAuth 2.0 (youtube.force-ssl)."
+        } else if a.expired {
+            reconnect_hint(a)
+        } else if row.opted_in != 0 && bind_changed {
+            "YouTube account configuration or identity changed since opt-in. Re-confirm opt-in or erase local channel state."
+        } else {
+            row.last_error.clone()
+        }
+        out.push(YtChannelAccountStatus {
+            account: a.id.clone(),
+            actor: a.actor.clone(),
+            connected: true,
+            read_only: a.read_only,
+            api_key: is_api_key,
+            opted_in: effective_opted_in,
+            include_held: row.include_held != 0 && !a.read_only,
+            has_state: has_row || pub_count > 0 || held_count > 0,
+            verified: !row.verified_channel_id.is_empty() && !mismatch,
+            verified_channel_id: row.verified_channel_id.clone(),
+            verified_handle: row.verified_handle.clone(),
+            identity_mismatch: mismatch,
+            expired: a.expired,
+            published_count: pub_count,
+            held_count,
+            resumable: effective_opted_in && (pub_more || held_more || replies_pending > 0 || row.quota_exhausted_until_ms > t),
+            published_resumable: effective_opted_in && pub_more,
+            held_resumable: effective_opted_in && held_more,
+            replies_pending: if effective_opted_in { replies_pending } else { 0 },
+            quota_used_total: row.quota_used_total,
+            quota_exhausted_until_ms: row.quota_exhausted_until_ms,
+            last_sync_ms: row.success_ms,
+            last_sync_at: if row.success_ms > 0 { stamp(row.success_ms) } else { "" },
+            error,
+            warning: row.last_warning.clone(),
+            required_scopes: yt_channel_required_scopes(row.include_held != 0 || !a.read_only),
+            retention_days: retention,
+        })
+    }
+
+    let stored = sql"""
+        SELECT * FROM youtube_channel_sync WHERE project=$project AND ($filter_account='' OR account=$filter_account)
+        ORDER BY account ASC
+        """.query_as<YtChannelSyncRow>()?
+    for row in stored {
+        if seen_ids.contains(row.account) { continue }
+        let pub_count = sql"""
+            SELECT count(*) FROM inbox_items
+            WHERE project=$project AND account=${row.account} AND network='youtube'
+              AND state<>'expired' AND imported_ms>=$cutoff AND moderation_state='published'
+            """.scalar<i64>()?
+        let held_count = sql"""
+            SELECT count(*) FROM inbox_items
+            WHERE project=$project AND account=${row.account} AND network='youtube'
+              AND state<>'expired' AND imported_ms>=$cutoff AND moderation_state<>'published'
+            """.scalar<i64>()?
+        out.push(YtChannelAccountStatus {
+            account: row.account.clone(),
+            actor: first(row.verified_handle, row.verified_channel_id),
+            connected: false,
+            opted_in: false,
+            include_held: false,
+            has_state: true,
+            verified: !row.verified_channel_id.is_empty() && row.identity_mismatch == 0,
+            verified_channel_id: row.verified_channel_id.clone(),
+            verified_handle: row.verified_handle.clone(),
+            identity_mismatch: row.identity_mismatch != 0,
+            expired: false,
+            published_count: pub_count,
+            held_count,
+            resumable: false,
+            published_resumable: false,
+            held_resumable: false,
+            replies_pending: 0,
+            quota_used_total: row.quota_used_total,
+            quota_exhausted_until_ms: row.quota_exhausted_until_ms,
+            last_sync_ms: row.success_ms,
+            last_sync_at: if row.success_ms > 0 { stamp(row.success_ms) } else { "" },
+            error: row.last_error.clone(),
+            warning: row.last_warning.clone(),
+            required_scopes: yt_channel_required_scopes(row.include_held != 0),
+            retention_days: retention,
+        })
+    }
+    out
+}
+
+priv fn yt_channel_comments(
+    cfg: Settings,
+    project: str,
+    v: std.json.Value,
+    limit: i64,
+    t: i64,
+    scope: ToolScope,
+) -> YtChannelCommentsResponse needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    yt_channel_require_owner(scope, "Reading YouTube channel and held comments")?
+    if cfg.demo { fail Invalid { reason: "YouTube channel comment discovery is disabled in the demo." } }
+    let account_id = get(v, "account").trim()
+    if !account_id.is_empty() && !slug(account_id) {
+        fail Invalid { reason: "Invalid account slug." }
+    }
+    let mod_filter = first(lower(get(v, "moderation_state").trim()), "all")
+    if !names("all published held_for_review").contains(mod_filter) {
+        fail Invalid { reason: "Choose moderation_state all, published or held_for_review." }
+    }
+    let video_id = get(v, "video_id").trim()
+    if !video_id.is_empty() && !youtube_valid_video_id(video_id) {
+        fail Invalid { reason: "Invalid YouTube video_id filter." }
+    }
+    let thread_id = get(v, "thread_id").trim()
+    if !thread_id.is_empty() && !youtube_valid_top_comment_id(thread_id) {
+        fail Invalid { reason: "Invalid YouTube thread_id filter." }
+    }
+    let q = get(v, "q").trim()
+    let before = integer(v, "before", 0)
+    if before < 0 { fail Invalid { reason: "before must be a non-negative integer." } }
+
+    let page_limit = std.num.clamp<i64>(limit, 1, 100)
+    let retention = yt_channel_retention_days(cfg.retention)
+    let cutoff = yt_channel_retention_cutoff(t, cfg.retention)
+    let ready = connected(cfg, project)?
+
+    let rows = sql"""
+        SELECT * FROM inbox_items
+        WHERE project=$project AND network='youtube' AND state<>'expired' AND imported_ms>=$cutoff
+          AND ($account_id='' OR account=$account_id)
+          AND ($video_id='' OR root_id=$video_id)
+          AND ($thread_id='' OR remote_id=$thread_id OR parent_id=$thread_id)
+          AND (
+              $mod_filter='all'
+              OR ($mod_filter='published' AND moderation_state='published')
+              OR ($mod_filter='held_for_review' AND moderation_state<>'published')
+          )
+          AND ($q='' OR instr(lower(body),lower($q))>0 OR instr(lower(author),lower($q))>0)
+          AND ($before=0 OR id<$before)
+        ORDER BY id DESC
+        LIMIT ${page_limit + 1}
+        """.query_as<InboxItem>()?
+
+    let items: Vec<YtChannelCommentItem> = []
+    let used: u64 = 0
+    let last_id: i64 = 0
+    for row in rows {
+        if items.len() >= page_limit.to_u64() || used >= 200000 { break }
+        let safe = inbox_public(row)
+        let elig = inbox_item_eligibility(row, .Some(ready.accounts.clone()))?
+        let is_reply = !safe.parent_id.is_empty()
+        let tid = first(safe.parent_id, safe.remote_id)
+        let is_held = row.moderation_state != "published"
+        used += row.body.len() + safe.author.len() + safe.url.len() + 512
+        last_id = row.id
+        items.push(YtChannelCommentItem {
+            id: row.id,
+            account: row.account.clone(),
+            track_id: row.track_id,
+            video_id: safe.root_id.clone(),
+            thread_id: tid,
+            comment_id: safe.remote_id.clone(),
+            parent_id: safe.parent_id.clone(),
+            is_reply,
+            kind: row.kind.clone(),
+            moderation_state: row.moderation_state.clone(),
+            is_held,
+            author: safe.author.clone(),
+            body: row.body.clone(),
+            url: safe.url.clone(),
+            campaign: row.campaign.clone(),
+            state: row.state.clone(),
+            created_ms: row.created_ms,
+            created_at: if row.created_ms > 0 { stamp(row.created_ms) } else { "" },
+            imported_ms: row.imported_ms,
+            suggested_reply: elig,
+        })
+    }
+    let next_before = if rows.len() > items.len() { last_id } else { 0 }
+    let published_total = sql"""
+        SELECT count(*) FROM inbox_items
+        WHERE project=$project AND network='youtube' AND state<>'expired' AND imported_ms>=$cutoff
+          AND ($account_id='' OR account=$account_id) AND moderation_state='published'
+        """.scalar<i64>()?
+    let held_total = sql"""
+        SELECT count(*) FROM inbox_items
+        WHERE project=$project AND network='youtube' AND state<>'expired' AND imported_ms>=$cutoff
+          AND ($account_id='' OR account=$account_id) AND moderation_state<>'published'
+        """.scalar<i64>()?
+    let accounts = yt_channel_account_statuses(cfg, project, account_id, t)?
+
+    YtChannelCommentsResponse {
+        project: project.clone(),
+        moderation_filter: mod_filter,
+        count: items.len(),
+        published_total,
+        held_total,
+        next_before,
+        retention_days: retention,
+        required_scopes: yt_channel_required_scopes(true),
+        accounts,
+        items,
+    }
+}
