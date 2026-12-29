@@ -5,6 +5,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 export EKG_SITE_ORIGIN=https://docs.invalid EKG_CONNECT_ORIGIN=https://pair.invalid
+unset EKG_BROWSER_ORIGIN EKG_BROWSER_CODE
 reject() {
     if python3 deploy/configure.py "$1" 2>/dev/null; then
         echo 'Unexpectedly accepted an unsafe build configuration' >&2
@@ -18,6 +19,12 @@ for bad in '' http://docs.invalid https://user@docs.invalid https://docs.invalid
     https://docs..invalid 'https://docs.invalid"$'; do
     (EKG_SITE_ORIGIN="$bad" reject "$tmp/source")
     (EKG_CONNECT_ORIGIN="$bad" reject "$tmp/source")
+    (EKG_BROWSER_ORIGIN="$bad" EKG_BROWSER_CODE=docs reject "$tmp/source")
+done
+(EKG_BROWSER_CODE=docs reject "$tmp/source")
+(EKG_BROWSER_ORIGIN=https://metrics.invalid reject "$tmp/source")
+for bad in '' . .. 'a/b' 'a?b' 'a"b' 'a b' 123456789012345678901234; do
+    (EKG_BROWSER_ORIGIN=https://metrics.invalid EKG_BROWSER_CODE="$bad" reject "$tmp/source")
 done
 python3 deploy/configure.py "$tmp/source"
 git diff --quiet HEAD
