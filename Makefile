@@ -43,3 +43,4 @@ site-assets:
 		curl -fsSL --retry 3 https://raw.githubusercontent.com/anomalyco/blood-web/$(BLOOD_WEB_COMMIT)/js/blood-dom.min.js -o dist/blood-dom.min.js; \
 	fi
 	echo "$(BLOOD_WEB_SHA)  dist/blood-dom.min.js" | shasum -a 256 -c -
+	cp -R site/gallery dist/
