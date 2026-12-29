@@ -39,6 +39,27 @@ The table covers the concurrent client loops. It excludes the writer’s separat
 
 No mixed-phase requests failed. The 48 and 96 intentional invalid spans were reported in `partialSuccess.rejectedSpans`, with no locally filtered records. The larger run reported 4,916 failed requests, matching the supplied error spans. After writes stopped, the median of five additional diagnosis calls was 123 ms and 527 ms respectively.
 
+## Pulse and diagnosis under mixed load
+
+An agent asking for a diagnosis needs the totals and evidence. The full Pulse also returns a chart. Both now compute request counts, environment coverage and latency percentiles from the same request sample. The sort keeps only the projected fields. Each report reads its totals, environment counts and chart from one snapshot. Diagnosis skips the chart. The collector can run two read-only snapshots alongside ingestion.
+
+We repeated the larger workload on the same host with [the earlier build](https://github.com/britg/ekg/commit/71fc22f8b311bca4deceedb32128fd702b00bbf8) and [the updated query](https://github.com/britg/ekg/commit/99814ef31bce595cd7fc64ad9e96eeef25e0d614). To exercise distinct percentile ranks, set duration in nanoseconds to `10000000 + 507 × span_number`. Run each version three times on fresh stores, in order A, B, B, A, A, B. Each cell is the median of the three runs with the observed range in parentheses. Timings include local client overhead. Other work on the shared machine varied during the comparison.
+
+| Measurement | Earlier | Updated |
+| --- | ---: | ---: |
+| Pulse after ingestion, median of five calls | 544 ms (499–597) | 351 ms (342–363) |
+| MCP diagnosis after ingestion, median of five calls | 598 ms (532–727) | 307 ms (295–323) |
+| Pulse p95 during ingestion | 744 ms (674–837) | 566 ms (552–609) |
+| MCP diagnosis p95 during ingestion | 788 ms (741–976) | 628 ms (605–632) |
+| OTLP batch p95 during ingestion | 268 ms (219–282) | 121 ms (118–129) |
+| Spans per second through the last acknowledgement | 6,019 (5,996–7,930) | 10,956 (10,445–11,281) |
+| Peak resident memory during mixed load | 362 MiB (354–390) | 371 MiB (359–376) |
+| Peak resident memory including overload | 407 MiB (385–413) | 409 MiB (406–418) |
+| Peak database and sidecars | 89 MiB (83–90) | 85 MiB (69–114) |
+
+All six runs retained 100,228 signals, including 98,304 requests and 4,916 failures. Each run verified 640 sessions and the expected p50, p95 and p99 before and after overload. In the updated build, all 110 concurrent Pulse reads reconciled request and failure counts with their environments and 48 chart buckets. Every span in this workload is a request and every error is a failed request.
+
+All mixed requests succeeded. Eight of 32 simultaneous diagnoses returned HTTP 503 in each overload test. Bound report concurrency and allow room for peak disk usage. The extra read connection can increase memory use, and longer snapshots can delay WAL checkpoints. The change adds no persistent index or rollup.
 ## Reproduce the workload
 
 For each run, use a clean environment with a new temporary `EKG_HOME`, `EKG_PROJECT=honey` and an unused loopback port. Run `ekg init` before configuring the fixture. Start `ekg start` after seeding it. Sample `ps -o rss= -p PID` and the file sizes roughly every 100 ms. Sampling can miss short spikes. Create a tab-scoped browser site `honey-site` for `https://honey.example` with `per_minute=10000`. Seed four `ekg record --kind social --source repo --name stars --value N` readings with N from 1 to 4. Use the reader key for reports and the ingest key only for OTLP.
