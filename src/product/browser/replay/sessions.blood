@@ -119,18 +119,30 @@ priv fn browser_replay_frames(cfg: Settings, project: str, v: std.json.Value, t:
     let global_retention_ms = replay_global_retention_ms(cfg)
     let global_cutoff = t - global_retention_ms
 
-    let (meta, live_stats, rows) = sql.tx_with(.ReadOnly, { tx =>
+    let (meta, live_stats, anchor, rows) = sql.tx_with(.ReadOnly, { tx =>
         let meta = tx.query_opt<ReplaySessionMetaRow>(sql"""
             SELECT id,min_ingested_seq,max_ingested_seq,policy_revision
             FROM browser_replay_sessions
             WHERE project=${site.project} AND site_code=${site.code} AND session_id=$sid
             """)?
         let stats = tx.query_one<ReplayLiveStatsRow>(sql"""
-            SELECT count(*) AS total_live_frames, min(seq) AS first_seq, max(seq) AS last_seq
+            SELECT count(*) AS total_live_frames, min(seq) AS first_seq, max(seq) AS last_seq,
+                   count(*) FILTER (WHERE kind='gap') AS gap_frame_count
             FROM browser_replay_frames
             WHERE project=${site.project} AND site_code=${site.code} AND session_id=$sid
               AND expires_ms>$t AND at_ms>$global_cutoff AND received_ms>$global_cutoff
             """)?
+        let anchor: Option<ReplayAnchorRow> = if after >= 0 {
+            tx.query_opt<ReplayAnchorRow>(sql"""
+                SELECT seq, at_ms
+                FROM browser_replay_frames
+                WHERE project=${site.project} AND site_code=${site.code} AND session_id=$sid
+                  AND expires_ms>$t AND at_ms>$global_cutoff AND received_ms>$global_cutoff
+                  AND seq<=$after
+                ORDER BY seq DESC
+                LIMIT 1
+                """)?
+        } else { .None }
         let rows = tx.query_as<ReplayFrameRow>(sql"""
             SELECT seq,at_ms,received_ms,
                    min(expires_ms, at_ms + $global_retention_ms, received_ms + $global_retention_ms) AS expires_ms,
@@ -143,8 +155,10 @@ priv fn browser_replay_frames(cfg: Settings, project: str, v: std.json.Value, t:
             ORDER BY seq ASC
             LIMIT ${applied_limit + 1}
             """)?
-        (meta, stats, rows)
+        (meta, stats, anchor, rows)
     })?
+
+    let anchor_at_ms: Option<i64> = if anchor is .Some(a) { .Some(a.at_ms) } else { .None }
 
     let session_found = live_stats.total_live_frames > 0
     let min_ingested_seq: Option<i64> = if session_found && meta is .Some(m) { .Some(m.min_ingested_seq) } else { .None }
@@ -210,6 +224,7 @@ priv fn browser_replay_frames(cfg: Settings, project: str, v: std.json.Value, t:
                     from_seq: c_lo,
                     to_seq: gap_hi,
                     missing_frames: gap_hi - c_lo + 1,
+                    after_at_ms: if c_lo == gap_lo { anchor_at_ms } else { .None },
                     before_at_ms: .Some(row.at_ms),
                 })
             }
@@ -265,15 +280,18 @@ priv fn browser_replay_frames(cfg: Settings, project: str, v: std.json.Value, t:
                     to_seq: max_seq,
                     missing_frames: max_seq - tail_from + 1,
                     reason: "retention",
-                    after_at_ms: if prev_seq >= 0 { .Some(prev_at_ms) } else { .None },
+                    after_at_ms: if prev_seq >= 0 { .Some(prev_at_ms) } else { anchor_at_ms },
                 })
             }
         }
     }
 
     let next_after: Option<i64> = if truncated && prev_seq >= 0 { .Some(prev_seq) } else { .None }
+    let last_known = std.num.max<i64>(live_stats.last_seq ?? -1, max_ingested_seq ?? -1)
     ReplayFramesResult {
         project: site.project.clone(),
+        missing_seq_count: std.num.max<i64>(0, last_known + 1 - live_stats.total_live_frames),
+        gap_frame_count: live_stats.gap_frame_count,
         code: site.code.clone(),
         session_id: sid,
         session_found,
