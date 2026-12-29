@@ -53,6 +53,6 @@ Start with `ekg diagnose --project shop --range 24h` or ask your agent “Does m
 | <a name="read-the-evidence"></a><a name="follow-a-launch-from-your-project-report"></a><a name="read-or-schedule-a-project-digest"></a>[Read the project’s pulse](docs/reports.md) | Separate setup traffic from audience activity, compare launches and schedule a digest. |
 | <a name="check-the-collector"></a><a name="operate-privately"></a>[Run a private collector](docs/operations.md) | Check freshness, plan storage and protect the database, keys and backups. |
 
-The default branch may be ahead of the latest release. Run `ekg tools` or `ekg skill` to see what your installation supports. This is early software. Keep [backups](deploy/README.md), filter sensitive fields before export and review the destination and copy before sending a post.
+The default branch may be ahead of the latest release. Run `ekg tools`, `ekg skill` or `ekg skill --list` to see what your installation supports. This is early software. Keep [backups](deploy/README.md), filter sensitive fields before export and review the destination and copy before sending a post.
 
 [Website](https://ekg-blood.vercel.app) · [Source guide](https://github.com/britg/ekg/blob/main/src/README.md) · [Contributing](https://github.com/britg/ekg/blob/main/CONTRIBUTING.md) · [Project board](https://github.com/users/britg/projects/1) · [Builds](https://github.com/britg/ekg/actions/workflows/build.yml) · [MIT](LICENSE) · [Third-party notices](licenses/)

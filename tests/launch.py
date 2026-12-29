@@ -249,6 +249,12 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
                            {"Authorization": f"Bearer {reader_key}", "Content-Type": "application/json"})[0] == 401
 
         assert {"ekg_inbox", "ekg_inbox_suggestions", "ekg_inbox_suggestion_preview"}.isdisjoint(listed)
+        resources = {r["uri"]: r for r in mcp_call("resources/list")["result"]["resources"]}
+        assert {"ekg://setup", "ekg://guides", "ekg://guides/incidents", "ekg://guides/publishing"} <= set(resources)
+        for uri in ("ekg://setup", "ekg://guides/incidents", "ekg://guides/publishing", "ekg://guides/inbox"):
+            doc = mcp_call("resources/read", {"uri": uri})["result"]["contents"][0]["text"]
+            res_tools = set(re.findall(r"\bekg_\w+", doc))
+            assert res_tools and res_tools <= listed
         prompts = {p["name"]: p for p in mcp_call("prompts/list")["result"]["prompts"]}
         for name in ("status", "announce", "digest"):
             prompt = mcp_call("prompts/get", {"name": name, "arguments": {"project": "shop"}})["result"]

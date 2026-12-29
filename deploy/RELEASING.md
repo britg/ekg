@@ -35,6 +35,9 @@ blood --frozen lint
 blood --frozen build -o ./ekg
 ./ekg version
 ./ekg skill | diff -u skills/ekg/SKILL.md -
+for t in $(./ekg skill --list --json | python3 -c 'import json,sys; [print(x["topic"]) for x in json.load(sys.stdin)["topics"]]'); do
+    ./ekg skill "$t" | diff -u "skills/ekg/references/$t.md" -
+done
 make test-built
 file ./ekg
 otool -l ./ekg | grep -A 3 LC_BUILD_VERSION

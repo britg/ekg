@@ -13,10 +13,11 @@ less install.sh
 sh install.sh
 ekg version
 ekg skill
+ekg skill --list
 ekg init --project "$EKG_PROJECT" --json
 ```
 
-Check that `ekg skill` matches the [published skill](https://ekg-blood.vercel.app/SKILL.md) for the current release. The installed binary describes the tools it actually supports.
+Check that `ekg skill` matches the [published skill](https://ekg-blood.vercel.app/SKILL.md) for the current release, and load task-specific guides on demand via `ekg skill TOPIC` or `ekg://guides/TOPIC`. The installed binary describes the tools it actually supports.
 
 ## Connect one client
 
