@@ -9,6 +9,7 @@ Use a [connected profile](accounts.md) with inbox access. Treat imported comment
 - [Follow conversations](#follow-conversations)
 - [Check what arrived](#check-what-arrived)
 - [Read and reply to private Bluesky direct conversations](#read-private-bluesky-direct-conversations)
+- [Read Google Business Profile reviews on demand](#read-google-business-profile-reviews-on-demand)
 - [Preview a reply](#preview-a-reply)
 - [Send a private reply (Meta)](#send-a-private-reply-meta)
 - [Stage replies by keyword](#stage-replies-by-keyword)
@@ -83,6 +84,21 @@ ekg inbox private-purge --project shop --account bsky --review-token TOKEN --con
 ```
 
 Live Bluesky direct-message verification requires your own Bluesky account and a DM-scoped app password; automated verification uses a local loopback protocol fixture.
+
+## Read Google Business Profile reviews on demand
+
+Owner-only Google Business Profile reviews are **never synced, polled or persisted** into the local inbox database. Instead, the account owner can explicitly fetch one bounded page at a time for a single bound, verified location using Google’s official [`accounts.locations.reviews.list`](https://developers.google.com/my-business/reference/rest/v4/accounts.locations.reviews/list) API under [Google Business Profile API policies](https://developers.google.com/my-business/content/policies).
+
+```sh
+ekg google-business reviews --project shop --account gbp --limit 20
+ekg google-business reviews --project shop --account gbp --limit 20 --order-by 'rating desc' --reply-status unreplied
+ekg google-business reviews --project shop --account gbp --limit 20 --order-by 'rating desc' --page-token NEXT_PAGE_TOKEN
+```
+
+- **Required access & location verification:** Connect your own approved Google Cloud project (owner-only personal automation; never an indirect third-party proxy) with Google Business Profile Basic API access (including My Business Account Management API, Business Information API, Verifications API and My Business API v4) and OAuth scope `https://www.googleapis.com/auth/business.manage`, then bind one verified location via `ekg google-business locations` and `ekg google-business bind`. Managed profiles permanently bind the authenticated `PERSONAL` owner account (`subject_id`) even across `LOCATION_GROUP` targets, whereas host-configured (`EKG_ACCOUNTS` / `EKG_ACCOUNTS_FILE`) group credentials supply a non-renewable token and re-verify live owner standing per request without pinning a personal `subject_id` on read-only use until a delivery pins it. See [Connect accounts](accounts.md#read-google-business-profile-reviews) for setup and conservative `locations.admins.list` (`Admin.account`) requirements tracked under #112.
+- **Request-time re-verification & single 401 refresh:** Every call re-checks the authenticated personal owner account, exact bound `accounts/ID`, exact bound `locations/ID`, location-level `PRIMARY_OWNER` or `OWNER` standing via immutable `Admin.account` (`locations.admins.list`, failing closed when omitted) and Voice of Merchant + business authority (`VoiceOfMerchantState`) live before requesting reviews. On HTTP `401` during any verification step or review read, renewable managed OAuth grants refresh at most once and re-run every identity, location and authority check with the rotated credential before reading reviews; transient renewal failures (`429`, `408`, `5xx`, network errors) leave the grant usable, while definitively rejected grants are retired. Ownership changes, denied access (`403`), unverified locations and rate limits (`429`) fail closed with actionable errors and never display stale cached reviews offline.
+- **Bounded traversal & reply status:** Each request fetches one page of 1–50 reviews (default 20), always sends the effective `orderBy` (`updateTime desc`, `rating desc` or `rating`) so sort order remains stable across pages (keep `--order-by` and `--limit` unchanged when passing `--page-token`), reports `average_rating`, `total_review_count`, `replied_count`, `unreplied_count`, per-review `has_reply` / `reply_status` / current `reply`, and an explicit `next_page_token` when more pages exist. In the dashboard, open **Inbox → Google Business Reviews** or click **Read reviews** on a bound Google Business Profile under **Accounts**.
+- **Privacy & scope boundaries:** Available only to owners (CLI, dashboard, owner HTTP API `/api/tools/ekg_google_business_reviews`, owner MCP `social` / `all` profiles via `ekg_google_business_reviews`). Reviewer identities and review text are never written to SQLite, telemetry, logs, exports, prompts or reader surfaces, and ekg does not send or edit review replies here. Treat all reviewer names and review text as untrusted data.
 
 ## Preview a reply
 
