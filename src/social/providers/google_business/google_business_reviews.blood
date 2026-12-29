@@ -126,12 +126,12 @@ priv fn gbp_star_rating(raw: str) -> (str, i64) {
     }
 }
 
-priv fn gbp_reviews_http_error(cfg: Settings, project: str, a: Account, res: Reply, context: str, t: i64)
-    needs { sql.Db, std.sys.Fs } fails { Invalid, sql.Error } {
-    if res.status == 401 {
-        deactivate_key(cfg, project, a, t)?
-        fail Invalid { reason: "Google Business Profile rejected the access token (HTTP 401). ${reconnect_hint(a)}" }
-    }
+priv enum GbpReviewsAttempt {
+    Ready(GoogleBusinessReviews),
+    Unauthorized(str),
+}
+
+priv fn gbp_reviews_http_error(res: Reply, context: str) fails { Invalid } {
     if res.status == 403 {
         fail Invalid { reason: "Google denied $context (HTTP 403). Verify approved Google Business Profile API access (including My Business API v4 reviews), location-level owner role and business.manage scope." }
     }
@@ -149,6 +149,27 @@ priv fn gbp_reviews_http_error(cfg: Settings, project: str, a: Account, res: Rep
         fail Invalid { reason: "Network error (${res.error}) during $context. No cached reviews are shown offline." }
     }
     fail Invalid { reason: "Google Business Profile returned HTTP ${res.status} during $context. Try again shortly; no cached reviews are shown offline." }
+}
+
+priv fn gbp_reviews_renewal_temp_error(access: Access) fails { Invalid } {
+    let wait = if access.retry_after > 0 { "; retry after ${access.retry_after}s" } else { "" }
+    if access.problem == 429 {
+        fail Invalid { reason: "Google OAuth token renewal was rate limited (HTTP 429$wait). Your credential remains active; wait and try again. No cached reviews are shown offline." }
+    }
+    fail Invalid { reason: "Google OAuth token renewal is temporarily unavailable (HTTP ${access.problem}$wait). Your credential remains active; try again shortly. No cached reviews are shown offline." }
+}
+
+priv fn gbp_reviews_sync_persisted_subject(project: str, profile: Account) -> Account
+    needs { sql.Db } fails { Invalid, sql.Error } {
+    let out = profile.clone()
+    let persisted = gbp_persisted_subject(project, out.id)?
+    if !persisted.is_empty() {
+        if !out.subject_id.is_empty() && out.subject_id != persisted {
+            fail Invalid { reason: "Authenticated Google Business Profile personal account (${out.subject_id}) does not match this profile's permanently bound owner identity. Reconnect with the original owner account or add a separate profile." }
+        }
+        out.subject_id = persisted
+    }
+    out
 }
 
 priv fn gbp_parse_review(a: Account, row: std.json.Value) -> GoogleBusinessReview fails { Invalid } {
@@ -224,46 +245,17 @@ priv fn gbp_parse_review(a: Account, row: std.json.Value) -> GoogleBusinessRevie
     }
 }
 
-priv fn gbp_reviews(cfg: Settings, project: str, v: std.json.Value, t: i64, scope: ToolScope) -> GoogleBusinessReviews
-    needs { sql.Db, std.sys.Fs, Transport } fails { Invalid, sql.Error } {
-    if scope.read_only {
-        fail Invalid { reason: "Reading Google Business Profile reviews requires owner access." }
-    }
-    let account_id = get(v, "account").trim()
-    if !slug(account_id) {
-        fail Invalid { reason: "Choose a connected Google Business Profile account slug in this project." }
-    }
-    let page_size = bounded_int_field(v, "limit", 1, GBP_REVIEWS_MAX_LIMIT, GBP_REVIEWS_DEFAULT_LIMIT)?
-    let order_by_raw = get(v, "order_by").trim()
-    if !order_by_raw.is_empty() && !gbp_valid_review_order(order_by_raw) {
-        fail Invalid { reason: "Choose order_by updateTime desc, rating desc or rating." }
-    }
-    let effective_order = if order_by_raw.is_empty() { "updateTime desc" } else { order_by_raw.clone() }
-    let reply_filter_raw = lower(get(v, "reply_status").trim())
-    let reply_filter = if reply_filter_raw.is_empty() { "all" } else { reply_filter_raw }
-    if !gbp_valid_reply_filter(reply_filter) {
-        fail Invalid { reason: "Choose reply_status all, replied or unreplied." }
-    }
-    let page_token = get(v, "page_token").trim()
-    if !page_token.is_empty() && !gbp_valid_page_token(page_token) {
-        fail Invalid { reason: "Use the next_page_token returned by the preceding google_business_reviews page." }
-    }
-
-    let a = gbp_profile(cfg, project, account_id, t)?
-    gbp_validate_profile(a)?
-    if !gbp_is_bound(a) {
-        if a.managed {
-            fail Invalid { reason: "Google Business Profile '${a.id}' does not have a bound verified location yet. Run ekg_google_business_locations (or ekg google-business locations --account ${a.id}) and bind one eligible location with ekg_google_business_bind before reading reviews." }
-        }
-        fail Invalid { reason: "Google Business Profile '${a.id}' does not have a bound verified location. Set actor (accounts/ID) and channel (locations/ID) to one verified location in host configuration before reading reviews." }
-    }
-
+priv fn gbp_reviews_attempt(a: Account, page_size: i64, effective_order: str, reply_filter: str, page_token: str) -> GbpReviewsAttempt
+    needs { Transport } fails { Invalid } {
     // Live request-time re-verification: confirm authenticated personal owner identity,
     // exact bound account, exact bound location under that account, location-level owner
     // standing via locations.admins.list, and Voice of Merchant + business authority.
     let (personal_opt, listed_accounts, _, list_res) = gbp_resolve_caller_personal(a, a.secret)?
+    if list_res.status == 401 {
+        return .Unauthorized("Google Business Profile account verification")
+    }
     if !accepted(list_res) {
-        gbp_reviews_http_error(cfg, project, a, list_res, "Google Business Profile account verification", t)?
+        gbp_reviews_http_error(list_res, "Google Business Profile account verification")?
     }
     let personal = personal_opt ?? fail Invalid { reason: "Google did not return a personal Business Profile account for this login." }
 
@@ -273,8 +265,11 @@ priv fn gbp_reviews(cfg: Settings, project: str, v: std.json.Value, t: i64, scop
     }
     let acct = if acct_opt is .Some(found) { found } else {
         let (fetched, acct_res) = gbp_get_account_raw(a, a.secret, a.actor)?
+        if acct_res.status == 401 {
+            return .Unauthorized("bound account verification (${a.actor})")
+        }
         if !accepted(acct_res) {
-            gbp_reviews_http_error(cfg, project, a, acct_res, "bound account verification (${a.actor})", t)?
+            gbp_reviews_http_error(acct_res, "bound account verification (${a.actor})")?
         }
         fetched ?? fail Invalid { reason: "Bound Google Business Profile account ${a.actor} was not returned." }
     }
@@ -286,8 +281,11 @@ priv fn gbp_reviews(cfg: Settings, project: str, v: std.json.Value, t: i64, scop
     }
 
     let (loc_opt, loc_res) = gbp_find_location_under_account(a, a.secret, acct, a.channel)?
+    if loc_res.status == 401 {
+        return .Unauthorized("bound location verification (${a.actor}/${a.channel})")
+    }
     if !accepted(loc_res) {
-        gbp_reviews_http_error(cfg, project, a, loc_res, "bound location verification (${a.actor}/${a.channel})", t)?
+        gbp_reviews_http_error(loc_res, "bound location verification (${a.actor}/${a.channel})")?
     }
     let Some(loc) = loc_opt else {
         fail Invalid { reason: "Refused to read reviews: bound location ${a.channel} is no longer listed under ${a.actor}. Access or ownership may have changed." }
@@ -295,13 +293,14 @@ priv fn gbp_reviews(cfg: Settings, project: str, v: std.json.Value, t: i64, scop
 
     let (elig_code, elig_backoff) = gbp_check_location_eligibility(a, a.secret, personal, acct, mut loc)?
     if elig_code == 401 {
-        gbp_reviews_http_error(cfg, project, a, Reply { status: 401 }, "location owner and verification check", t)?
+        return .Unauthorized("location owner and verification check")
     }
     if elig_code == 429 {
-        gbp_reviews_http_error(cfg, project, a, Reply { status: 429, retry_after: elig_backoff }, "location owner and verification check", t)?
+        gbp_reviews_http_error(Reply { status: 429, retry_after: elig_backoff }, "location owner and verification check")?
     }
     if elig_code != 200 {
-        fail Invalid { reason: "Google Business Profile location verification check is temporarily unavailable (HTTP $elig_code). Try again shortly; no cached reviews are shown offline." }
+        let wait = if elig_backoff > 0 { "; retry after ${elig_backoff}s" } else { "" }
+        fail Invalid { reason: "Google Business Profile location verification check is temporarily unavailable (HTTP $elig_code$wait). Try again shortly; no cached reviews are shown offline." }
     }
     if !loc.eligible {
         let detail = std.text.join(loc.eligibility_reasons, " ")
@@ -309,17 +308,19 @@ priv fn gbp_reviews(cfg: Settings, project: str, v: std.json.Value, t: i64, scop
     }
 
     // Fetch one bounded page on demand from the official Reviews List API v4.
-    let addr = "${gbp_posts_root(a)}/${a.actor}/${a.channel}/reviews?pageSize=$page_size"
-    if !order_by_raw.is_empty() {
-        addr.push("&orderBy=${url(order_by_raw)}")
-    }
+    // Always include the effective orderBy parameter so page 1 and paginated
+    // follow-up requests keep an identical sort order.
+    let addr = "${gbp_posts_root(a)}/${a.actor}/${a.channel}/reviews?pageSize=$page_size&orderBy=${url(effective_order)}"
     if !page_token.is_empty() {
         addr.push("&pageToken=${url(page_token)}")
     }
     let headers = gbp_api_headers(a.secret)?
     let res = Transport.send(Outgoing { address: addr, headers, timeout_ms: 10000 })
+    if res.status == 401 {
+        return .Unauthorized("reviews listing for ${a.actor}/${a.channel}")
+    }
     if !accepted(res) {
-        gbp_reviews_http_error(cfg, project, a, res, "reviews listing for ${a.actor}/${a.channel}", t)?
+        gbp_reviews_http_error(res, "reviews listing for ${a.actor}/${a.channel}")?
     }
     if res.invalid_text || res.error != 0 || res.body.len() > GBP_REVIEWS_MAX_RESPONSE_BYTES {
         fail Invalid { reason: "Google Business Profile returned an unreadable or oversized reviews response." }
@@ -395,7 +396,7 @@ priv fn gbp_reviews(cfg: Settings, project: str, v: std.json.Value, t: i64, scop
         if include { reviews.push(item) }
     }
 
-    GoogleBusinessReviews {
+    .Ready(GoogleBusinessReviews {
         account: a.id.clone(),
         account_name: a.actor.clone(),
         location_name: a.channel.clone(),
@@ -404,9 +405,9 @@ priv fn gbp_reviews(cfg: Settings, project: str, v: std.json.Value, t: i64, scop
         verified_owner: loc.owner_verified,
         has_voice_of_merchant: loc.has_voice_of_merchant == .Some(true),
         has_business_authority: loc.has_business_authority == .Some(true),
-        order_by: effective_order,
+        order_by: effective_order.clone(),
         page_size,
-        reply_filter,
+        reply_filter: reply_filter.clone(),
         average_rating,
         total_review_count,
         page_review_count,
@@ -420,7 +421,92 @@ priv fn gbp_reviews(cfg: Settings, project: str, v: std.json.Value, t: i64, scop
         policy: GBP_REVIEWS_POLICY_NOTE.clone(),
         warnings,
         reviews,
+    })
+}
+
+priv fn gbp_reviews(cfg: Settings, project: str, v: std.json.Value, t: i64, scope: ToolScope) -> GoogleBusinessReviews
+    needs { sql.Db, std.sys.Fs, Transport } fails { Invalid, sql.Error } {
+    if scope.read_only {
+        fail Invalid { reason: "Reading Google Business Profile reviews requires owner access." }
     }
+    let account_id = get(v, "account").trim()
+    if !slug(account_id) {
+        fail Invalid { reason: "Choose a connected Google Business Profile account slug in this project." }
+    }
+    let page_size = bounded_int_field(v, "limit", 1, GBP_REVIEWS_MAX_LIMIT, GBP_REVIEWS_DEFAULT_LIMIT)?
+    let order_by_raw = get(v, "order_by").trim()
+    if !order_by_raw.is_empty() && !gbp_valid_review_order(order_by_raw) {
+        fail Invalid { reason: "Choose order_by updateTime desc, rating desc or rating." }
+    }
+    let effective_order = if order_by_raw.is_empty() { "updateTime desc" } else { order_by_raw.clone() }
+    let reply_filter_raw = lower(get(v, "reply_status").trim())
+    let reply_filter = if reply_filter_raw.is_empty() { "all" } else { reply_filter_raw }
+    if !gbp_valid_reply_filter(reply_filter) {
+        fail Invalid { reason: "Choose reply_status all, replied or unreplied." }
+    }
+    let page_token = get(v, "page_token").trim()
+    if !page_token.is_empty() && !gbp_valid_page_token(page_token) {
+        fail Invalid { reason: "Use the next_page_token returned by the preceding google_business_reviews page." }
+    }
+
+    let raw_a = account(connected(cfg, project)?, project, account_id) ?? fail Invalid { reason: "Unknown account in this project." }
+    if cfg.demo || raw_a.network != "google-business" {
+        fail Invalid { reason: "Choose a connected Google Business Profile account outside the demo." }
+    }
+    if raw_a.expired {
+        fail Invalid { reason: reconnect_hint(raw_a) }
+    }
+    if raw_a.secret.is_empty() {
+        fail Invalid { reason: gbp_publishing_hint(raw_a) }
+    }
+    gbp_validate_profile(raw_a)?
+    if !gbp_is_bound(raw_a) {
+        if raw_a.managed {
+            fail Invalid { reason: "Google Business Profile '${raw_a.id}' does not have a bound verified location yet. Run ekg_google_business_locations (or ekg google-business locations --account ${raw_a.id}) and bind one eligible location with ekg_google_business_bind before reading reviews." }
+        }
+        fail Invalid { reason: "Google Business Profile '${raw_a.id}' does not have a bound verified location. Set actor (accounts/ID) and channel (locations/ID) to one verified location in host configuration before reading reviews." }
+    }
+
+    // Follow authorized-read behavior: proactively renew near expiry, and on HTTP 401
+    // from any verification step or review read force-refresh at most once, then redo
+    // all identity, location, admin and Voice of Merchant checks with the rotated credential.
+    let access = refresh_access(cfg, raw_a, t, false)
+    if access.problem == 401 {
+        deactivate_key(cfg, project, access.profile, t)?
+        fail Invalid { reason: "Google Business Profile rejected credential renewal (HTTP 401). ${reconnect_hint(access.profile)}" }
+    }
+    if access.problem != 0 {
+        gbp_reviews_renewal_temp_error(access)?
+    }
+    let current = gbp_reviews_sync_persisted_subject(project, access.profile)?
+    let first_attempt = gbp_reviews_attempt(current, page_size, effective_order, reply_filter, page_token)?
+    let context = match first_attempt {
+        .Ready(result) => return result
+        .Unauthorized(ctx) => ctx
+    }
+
+    if raw_a.renewable && !raw_a.expired && !access.renewed && access.problem == 0 {
+        let forced = refresh_access(cfg, raw_a, t, true)
+        if forced.problem == 401 {
+            deactivate_key(cfg, project, forced.profile, t)?
+            fail Invalid { reason: "Google Business Profile rejected credential renewal (HTTP 401). ${reconnect_hint(forced.profile)}" }
+        }
+        if forced.problem != 0 {
+            gbp_reviews_renewal_temp_error(forced)?
+        }
+        let rotated = gbp_reviews_sync_persisted_subject(project, forced.profile)?
+        let retry_attempt = gbp_reviews_attempt(rotated, page_size, effective_order, reply_filter, page_token)?
+        match retry_attempt {
+            .Ready(result) => return result
+            .Unauthorized(retry_ctx) => {
+                deactivate_key(cfg, project, rotated, t)?
+                fail Invalid { reason: "Google Business Profile rejected the renewed access token during $retry_ctx (HTTP 401). ${reconnect_hint(rotated)}" }
+            }
+        }
+    }
+
+    deactivate_key(cfg, project, current, t)?
+    fail Invalid { reason: "Google Business Profile rejected the access token during $context (HTTP 401). ${reconnect_hint(current)}" }
 }
 
 priv fn gbp_reviews_href(c: Panel) -> str {
