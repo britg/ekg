@@ -4,8 +4,13 @@ set -eu
 umask 077
 tmp=$(mktemp -d)
 binary=${EKG_TEST_BINARY:-./ekg}
-unset EKG_DB EKG_TOKEN EKG_READ_TOKEN EKG_INGEST_TOKEN EKG_ACCOUNTS EKG_ACCOUNTS_FILE EKG_ALERT_WEBHOOK EKG_ORIGIN
-export EKG_HOME="$tmp/first collector" EKG_LISTEN=127.0.0.1 EKG_PAUSE_JOBS=1 EKG_PORT="${EKG_TEST_PORT:-19671}" EKG_PROJECT=fixture
+unset EKG_DB EKG_TOKEN EKG_READ_TOKEN EKG_INGEST_TOKEN EKG_ACCOUNTS EKG_ACCOUNTS_FILE EKG_ALERT_WEBHOOK EKG_ORIGIN EKG_GRPC_PORT EKG_GRPC_ORIGIN
+free_port() {
+    python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'
+}
+mkdir -p "$tmp/user"
+export HOME="$tmp/user"
+export EKG_HOME="$tmp/first collector" EKG_LISTEN=127.0.0.1 EKG_PAUSE_JOBS=1 EKG_PORT="${EKG_TEST_PORT:-$(free_port)}" EKG_PROJECT=fixture
 fg=
 cleanup() {
     if test -n "$fg"; then
@@ -38,7 +43,7 @@ EKG_PAUSE_JOBS=0 "$binary" status | grep -q '"jobs_paused":true'
 EKG_ORIGIN=https://example.com "$binary" doctor --json | grep -q "\"collector\":\"http://127.0.0.1:$EKG_PORT\""
 "$binary" record --kind event --name first-run > /dev/null
 EKG_HOME="$tmp/other" "$binary" status | grep -q '"listener_state":"port_occupied"'
-other_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+other_port=$(free_port)
 EKG_PORT=$other_port "$binary" status | grep -q '"listener_state":"different_port"'
 if EKG_HOME="$tmp/other" "$binary" up --json >"$tmp/other-status"; then exit 1; fi
 if EKG_PORT=$other_port "$binary" up --json >"$tmp/other-port"; then exit 1; fi
