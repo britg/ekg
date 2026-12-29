@@ -1,0 +1,792 @@
+namespace ekg
+
+// Owner-only reviewed private replies to existing Bluesky direct conversations
+// (`chat.bsky.convo.getConvo` + `chat.bsky.convo.sendMessage` via
+// `atproto-proxy: did:web:api.bsky.chat#bsky_chat`).
+//
+// Security and privacy invariants:
+// - Strictly owner-only and disabled in demo mode.
+// - Reuses existing explicit per-account opt-in (`bsky_chat_accounts.opted_in=1`)
+//   plus actor/PDS binding and pinned DID verification before any chat call.
+// - Refuses new unsolicited conversations (never calls `getConvoForMembers`;
+//   requires an existing synced direct conversation verified live via `getConvo`).
+// - Refuses group conversations, unverified user/handle changes, membership
+//   changes, disabled chat or blocked peers.
+// - Binds exact account, credential, opt-in epoch, PDS origin, verified DID/handle,
+//   conversation ID, recipient DID/handle and text digest to a short-lived
+//   single-use `review_token`; invalidates sibling tokens on send to prevent
+//   duplicate approvals.
+// - Records minimal delivery receipts WITHOUT storing or exposing message body.
+// - Never retries ambiguous deliveries automatically and never falls back to a
+//   public post.
+
+priv fn bsky_chat_push_unique(mut list: Vec<str>, item: str) {
+    if !item.is_empty() && !list.contains(item) { list.push(item.clone()) }
+}
+
+priv fn bsky_chat_normalize_send_text(raw: str) -> (str, u64, u64) fails { Invalid } {
+    if raw.contains("\u{0}") {
+        fail Invalid { reason: "Private direct message text must not include NUL bytes." }
+    }
+    let text = raw.replace("\r\n", "\n").replace("\r", "\n").trim()
+    if text.is_empty() {
+        fail Invalid { reason: "Write plain-text private direct message copy before previewing." }
+    }
+    let chars = std.text.grapheme_count(text)
+    let bytes = text.len()
+    if chars > BSKY_CHAT_SEND_MAX_GRAPHEMES || bytes > BSKY_CHAT_SEND_MAX_BYTES {
+        fail Invalid {
+            reason: "Bluesky direct messages must be UTF-8 plain text up to $BSKY_CHAT_SEND_MAX_GRAPHEMES graphemes and $BSKY_CHAT_SEND_MAX_BYTES bytes.",
+        }
+    }
+    (text, chars, bytes)
+}
+
+priv fn bsky_chat_send_blocker_label(code: str) -> str {
+    match code {
+        "credential_unauthorized" => "Bluesky rejected the session token"
+        "missing_chat_scope" => "app password lacks Bluesky direct-message access"
+        "chat_unsupported" => "Bluesky PDS does not support proxied chat requests"
+        "conversation_unavailable" => "existing conversation is no longer available at Bluesky"
+        "conversation_empty" => "conversation has no existing message history"
+        "group_conversation_unsupported" => "group conversations are not supported"
+        "membership_unverified" => "synced conversation membership could not be verified as a 1:1 direct conversation"
+        "membership_changed" => "conversation membership changed from the synced 1:1 participant"
+        "user_identity_changed" => "account or recipient identity changed since last private sync"
+        "recipient_mismatch" => "supplied recipient_did does not match the conversation's verified participant"
+        "self_chat_disabled" => "this Bluesky account has chat disabled"
+        "recipient_chat_disabled" => "recipient has Bluesky direct messages disabled"
+        "recipient_blocked" => "conversation recipient is blocked"
+        "send_in_progress" => "another private reply send to this conversation is in progress"
+        "uncertain_delivery_exists" => "an earlier private reply attempt to this conversation is uncertain and stops further sends"
+        "provider_rate_limited" => "Bluesky rate limited conversation verification"
+        "provider_unavailable" => "Bluesky conversation verification is temporarily unavailable"
+        _ => code.replace("_", " ")
+    }
+}
+
+priv fn bsky_chat_send_blocker_summary(blockers: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for code in blockers { parts.push(bsky_chat_send_blocker_label(code)) }
+    std.text.join(parts, ", ")
+}
+
+priv struct BskyChatSendBindingInput {
+    project: str,
+    pds_origin: str,
+    opted_in_ms: i64,
+    verified_did: str,
+    verified_handle: str,
+    convo_id: str,
+    convo_status: str,
+    recipient_did: str,
+    recipient_handle: str,
+    text_digest: str,
+}
+
+priv fn bsky_chat_send_binding_hash(a: Account, input: BskyChatSendBindingInput) -> str {
+    content_digest(launch_tuple([
+        "bsky-chat-send-binding-v1",
+        input.project.clone(),
+        a.id.clone(),
+        a.network.clone(),
+        input.pds_origin.clone(),
+        bsky_chat_account_binding(input.project, a),
+        bsky_chat_cred_digest(a),
+        "${input.opted_in_ms}",
+        input.verified_did.clone(),
+        lower(input.verified_handle),
+        input.convo_id.clone(),
+        input.convo_status.clone(),
+        input.recipient_did.clone(),
+        lower(input.recipient_handle),
+        input.text_digest.clone(),
+    ]))
+}
+
+priv fn bsky_chat_blocking_delivery_in_tx(
+    tx: sql.Tx,
+    project: str,
+    account_id: str,
+    convo_id: str,
+) -> Option<BskyChatDeliveryReceipt> needs { sql.Db } fails { sql.Error } {
+    let row = tx.query_opt<BskyChatDeliveryRow>(sql"""
+        SELECT * FROM bsky_chat_deliveries
+        WHERE project=$project AND account=$account_id AND convo_id=$convo_id
+          AND state IN ('sending', 'uncertain') AND erased=0
+        ORDER BY id DESC LIMIT 1
+        """)?
+    if row is .Some(r) { return .Some(bsky_chat_to_delivery_receipt(r)) }
+    .None
+}
+
+priv fn bsky_chat_blocking_delivery_for_convo(
+    project: str,
+    account_id: str,
+    convo_id: str,
+) -> Option<BskyChatDeliveryReceipt> needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, { mut tx =>
+        bsky_chat_blocking_delivery_in_tx(tx, project, account_id, convo_id)?
+    })?
+}
+
+priv struct BskyChatSendEvaluation {
+    account: Account,
+    chat_row: BskyChatAccountRow,
+    pds_origin: str,
+    session: Option<BskyChatSession> = .None,
+    verified_did: str,
+    verified_handle: str,
+    convo_id: str,
+    convo_status: str,
+    convo_muted: bool,
+    recipient_did: str,
+    recipient_handle: str,
+    recipient_display_name: str,
+    recent_context: BskyChatSendContext,
+    normalized_text: str,
+    text_digest: str,
+    characters: u64,
+    bytes: u64,
+    binding_hash: str,
+    blockers: Vec<str>,
+    warnings: Vec<str>,
+    existing_delivery: Option<BskyChatDeliveryReceipt>,
+}
+
+priv struct BskyChatSendRequest {
+    project: str,
+    account_id: str,
+    convo_id: str,
+    requested_recipient_did: str = "",
+    raw_text: str,
+}
+
+priv fn bsky_chat_send_evaluate(
+    cfg: Settings,
+    req: BskyChatSendRequest,
+    t: i64,
+) -> BskyChatSendEvaluation needs { sql.Db, std.sys.Fs, Transport } fails { sql.Error, Invalid } {
+    let project = req.project.clone()
+    let account_id = req.account_id.clone()
+    let convo_id = req.convo_id.clone()
+    let requested_recipient_did = req.requested_recipient_did.clone()
+    let raw_text = req.raw_text.clone()
+    if cfg.demo {
+        fail Invalid { reason: "Private Bluesky direct conversations are disabled in the demo." }
+    }
+    if !slug(account_id) {
+        fail Invalid { reason: "Choose a connected Bluesky account slug in this project." }
+    }
+    if !bsky_chat_valid_convo_id(convo_id) {
+        fail Invalid { reason: "Supply a valid existing convo_id from inbox_private_convos." }
+    }
+    if !requested_recipient_did.is_empty() && !bsky_valid_did(requested_recipient_did) {
+        fail Invalid { reason: "Supply a valid Bluesky recipient DID (did:...)." }
+    }
+    let (normalized_text, characters, bytes) = bsky_chat_normalize_send_text(raw_text)?
+    let text_digest = content_digest(normalized_text)
+
+    let ready = connected(cfg, project)?
+    let a = account(ready, project, account_id) ?? fail Invalid {
+        reason: "Account '$account_id' is disconnected. Reconnect it before replying.",
+    }
+    if a.network != "bluesky" {
+        fail Invalid { reason: "Private Bluesky direct replies require a bluesky account." }
+    }
+    let pds_origin = bsky_chat_pds_root(a)?
+    if a.expired {
+        fail Invalid { reason: reconnect_hint(a) }
+    }
+    if a.secret.is_empty() {
+        fail Invalid { reason: "Store a Bluesky app password with direct-message access using ekg secret set ${a.id} --stdin." }
+    }
+
+    let chat_row = sql"""
+        SELECT * FROM bsky_chat_accounts WHERE project=$project AND account=$account_id
+        """.query_opt<BskyChatAccountRow>()? ?? fail Invalid {
+            reason: "Private Bluesky direct conversations are not enabled for '$account_id'. Opt in explicitly with inbox_private_access (action=enable, confirm=true).",
+        }
+    if chat_row.opted_in == 0 {
+        fail Invalid {
+            reason: "Private Bluesky direct conversations are disabled for '$account_id'. Opt in explicitly with inbox_private_access (action=enable, confirm=true).",
+        }
+    }
+    if bsky_chat_binding_changed(project, a, chat_row) || bsky_chat_did_actor_mismatch(a, chat_row) {
+        let reason = "Account actor, PDS host, or configuration binding changed for '$account_id' since private Bluesky opt-in. Private access was revoked before authentication; review the account, erase cached private data if switching accounts, and opt in explicitly again."
+        sql.tx_write({ mut tx =>
+            bsky_chat_revoke_mismatch_in_tx(tx, BskyChatMismatch {
+                project: project.clone(), account_id: account_id.clone(), error: reason.clone(), at_ms: t,
+            })?
+        })?
+        fail Invalid { reason }
+    }
+    if chat_row.identity_mismatch != 0 {
+        fail Invalid {
+            reason: "Private Bluesky identity mismatch is recorded for '$account_id'. Erase local private state with inbox_private_purge before re-enabling.",
+        }
+    }
+    if chat_row.verified_did.is_empty() {
+        fail Invalid {
+            reason: "Sync private Bluesky conversations with inbox_private_sync first to verify the account DID and import existing conversations.",
+        }
+    }
+
+    let convo = sql"""
+        SELECT * FROM bsky_chat_convos
+        WHERE project=$project AND account=$account_id AND convo_id=$convo_id
+        """.query_opt<BskyChatConvoRow>()? ?? fail Invalid {
+            reason: "Conversation '$convo_id' is not an existing synced conversation for '$account_id'. Sync existing direct conversations with inbox_private_sync first; ekg refuses new unsolicited conversations.",
+        }
+
+    let cached_members = bsky_chat_load_participants(project, account_id, convo_id)?
+    let cutoff = bsky_chat_retention_cutoff(t, cfg.retention)
+    let preview = bsky_chat_derive_convo_preview(
+        project, account_id, convo_id, cached_members, chat_row.verified_did, cutoff,
+    )?
+    let recent_context = BskyChatSendContext {
+        message_id: preview.message_id,
+        sender: preview.sender_label,
+        from_self: preview.from_self,
+        text: preview.text,
+        deleted: preview.deleted,
+        sent_at_ms: preview.at_ms,
+        sent_at: if preview.at_ms > 0 { stamp(preview.at_ms) } else { "" },
+    }
+    let synced_msg_count = sql"""
+        SELECT count(*) FROM bsky_chat_messages
+        WHERE project=$project AND account=$account_id AND convo_id=$convo_id
+        """.scalar<i64>()?
+
+    let blockers: Vec<str> = []
+    let warnings: Vec<str> = []
+    let existing_delivery = bsky_chat_blocking_delivery_for_convo(project, account_id, convo_id)?
+    if existing_delivery is .Some(rec) {
+        if rec.state == "uncertain" {
+            bsky_chat_push_unique(mut blockers, "uncertain_delivery_exists")
+            bsky_chat_push_unique(
+                mut warnings,
+                "An earlier private reply attempt to this conversation has an uncertain delivery outcome (receipt #${rec.id}). Check Bluesky before taking further action; ekg will not retry automatically or fall back to a public post.",
+            )
+        } else {
+            bsky_chat_push_unique(mut blockers, "send_in_progress")
+            bsky_chat_push_unique(
+                mut warnings,
+                "Another private reply send to this conversation is already in progress (receipt #${rec.id}).",
+            )
+        }
+    }
+
+    let cached_self: Option<BskyChatParticipant> = .None
+    let cached_peer: Option<BskyChatParticipant> = .None
+    if cached_members.len() != 2 {
+        bsky_chat_push_unique(mut blockers, "membership_unverified")
+        bsky_chat_push_unique(mut warnings, "Synced conversation must have exactly two verified participants (1:1 direct conversation). Re-sync private conversations to verify.")
+    } else {
+        for m in cached_members {
+            if m.did == chat_row.verified_did {
+                cached_self = .Some(m.clone())
+            } else {
+                cached_peer = .Some(m.clone())
+            }
+        }
+        if cached_self.is_none() || cached_peer.is_none() {
+            bsky_chat_push_unique(mut blockers, "membership_unverified")
+            bsky_chat_push_unique(mut warnings, "Synced conversation participants do not include both this verified account and one direct peer.")
+        }
+    }
+
+    let verified_did = chat_row.verified_did.clone()
+    let verified_handle = chat_row.verified_handle.clone()
+    let convo_status = convo.status.clone()
+    let convo_muted = convo.muted != 0
+    let recipient_did = if cached_peer is .Some(p) { p.did.clone() } else { "" }
+    let recipient_handle = if cached_peer is .Some(p) { p.handle.clone() } else { "" }
+    let recipient_display_name = if cached_peer is .Some(p) { p.display_name.clone() } else { "" }
+
+    if !requested_recipient_did.is_empty() && !recipient_did.is_empty() && requested_recipient_did != recipient_did {
+        bsky_chat_push_unique(mut blockers, "recipient_mismatch")
+        bsky_chat_push_unique(
+            mut warnings,
+            "Supplied recipient_did ($requested_recipient_did) does not match the synced conversation participant ($recipient_did).",
+        )
+    }
+
+    let session_opt: Option<BskyChatSession> = .None
+
+    // Perform live Bluesky session verification and `chat.bsky.convo.getConvo`
+    // membership check when local preconditions are satisfied.
+    if blockers.is_empty() {
+        let session = bsky_chat_authenticate(cfg, project, a, t)?
+        if !bsky_chat_actor_matches(a, session) || session.did != chat_row.verified_did {
+            let mismatch_err = "Authenticated Bluesky account or DID no longer matches the opted-in pinned identity for '${a.id}'. Private access was revoked before contacting chat."
+            sql.tx_write({ mut tx =>
+                bsky_chat_revoke_mismatch_in_tx(tx, BskyChatMismatch {
+                    project: project.clone(), account_id: a.id.clone(), error: mismatch_err.clone(), at_ms: t,
+                })?
+            })?
+            fail Invalid { reason: mismatch_err }
+        }
+        verified_did = session.did.clone()
+        verified_handle = session.handle.clone()
+        if !chat_row.verified_handle.is_empty() && lower(session.handle) != lower(chat_row.verified_handle) {
+            bsky_chat_push_unique(mut blockers, "user_identity_changed")
+            bsky_chat_push_unique(
+                mut warnings,
+                "Authenticated Bluesky handle changed from @${chat_row.verified_handle} to @${session.handle} since last private sync. Re-sync private conversations to verify before replying.",
+            )
+        }
+        if bsky_chat_jwt_lacks_scope(session.jwt) {
+            bsky_chat_push_unique(mut blockers, "missing_chat_scope")
+            bsky_chat_push_unique(mut warnings, bsky_chat_scope_message())
+        }
+        if blockers.is_empty() {
+            let res = bsky_chat_get_convo_req(session, convo_id)?
+            if res.status == 401 {
+                deactivate_key(cfg, project, a, t)?
+                bsky_chat_push_unique(mut blockers, "credential_unauthorized")
+                bsky_chat_push_unique(mut warnings, reconnect_hint(a))
+            } else if bsky_chat_scope_error_reply(res) {
+                bsky_chat_push_unique(mut blockers, "missing_chat_scope")
+                bsky_chat_push_unique(mut warnings, bsky_chat_scope_message())
+            } else if res.status == 429 {
+                bsky_chat_push_unique(mut blockers, "provider_rate_limited")
+                bsky_chat_push_unique(mut warnings, "Bluesky rate limited conversation verification (HTTP 429). Wait and try again.")
+            } else if res.status == 400 {
+                let code = bsky_chat_error_code(res)
+                if code == "invalidconvo" {
+                    bsky_chat_push_unique(mut blockers, "conversation_unavailable")
+                    bsky_chat_push_unique(mut warnings, "Bluesky reported that conversation '$convo_id' does not exist or is unavailable (InvalidConvo).")
+                } else if code == "xrpcnotsupported" {
+                    bsky_chat_push_unique(mut blockers, "chat_unsupported")
+                    bsky_chat_push_unique(mut warnings, "This Bluesky PDS does not support chat.bsky.convo.getConvo (XRPCNotSupported).")
+                } else {
+                    bsky_chat_push_unique(mut blockers, "provider_unavailable")
+                    bsky_chat_push_unique(mut warnings, "Bluesky rejected conversation verification (HTTP 400).")
+                }
+            } else if !accepted(res) || res.invalid_text {
+                bsky_chat_push_unique(mut blockers, "provider_unavailable")
+                bsky_chat_push_unique(mut warnings, "Could not verify the existing conversation with Bluesky (HTTP ${res.status}).")
+            } else {
+                let live = bsky_chat_decode_get_convo(response_data(res))
+                if !live.valid || live.convo_id != convo_id || live.invalid_status {
+                    bsky_chat_push_unique(mut blockers, "conversation_unavailable")
+                    bsky_chat_push_unique(mut warnings, "Bluesky returned an unrecognized or mismatched conversation payload for '$convo_id'.")
+                } else if live.is_group {
+                    bsky_chat_push_unique(mut blockers, "group_conversation_unsupported")
+                    bsky_chat_push_unique(mut warnings, "Group conversations are not supported for private replies; only existing 1:1 direct conversations are eligible.")
+                } else {
+                    convo_status = live.status.clone()
+                    convo_muted = live.muted
+                    if live.status == "request" {
+                        bsky_chat_push_unique(
+                            mut warnings,
+                            "This conversation is currently a message request (status=request). Confirm you want to reply to this existing conversation.",
+                        )
+                    }
+                    let has_group_member = for m in live.members { if m.is_group_member { break true } } else { false }
+                    if has_group_member {
+                        bsky_chat_push_unique(mut blockers, "group_conversation_unsupported")
+                        bsky_chat_push_unique(mut warnings, "Conversation members indicate a group conversation, which is not eligible for private replies.")
+                    } else if live.raw_member_count != 2 || live.invalid_member_count != 0 || live.members.len() != 2 {
+                        bsky_chat_push_unique(mut blockers, "membership_changed")
+                        bsky_chat_push_unique(mut warnings, "Live conversation membership is not a verified 2-member direct conversation (found ${live.raw_member_count} member(s)).")
+                    } else {
+                        let live_self: Option<BskyChatLiveMember> = .None
+                        let live_peer: Option<BskyChatLiveMember> = .None
+                        for m in live.members {
+                            if m.did == session.did {
+                                live_self = .Some(m.clone())
+                            } else {
+                                live_peer = .Some(m.clone())
+                            }
+                        }
+                        if live_self is .Some(sm) && live_peer is .Some(pm) {
+                            if sm.chat_disabled {
+                                bsky_chat_push_unique(mut blockers, "self_chat_disabled")
+                                bsky_chat_push_unique(mut warnings, "This Bluesky account has direct messaging disabled.")
+                            }
+                            if pm.chat_disabled {
+                                bsky_chat_push_unique(mut blockers, "recipient_chat_disabled")
+                                bsky_chat_push_unique(mut warnings, "Recipient @${pm.handle} has Bluesky direct messages disabled.")
+                            }
+                            if pm.blocked {
+                                bsky_chat_push_unique(mut blockers, "recipient_blocked")
+                                bsky_chat_push_unique(mut warnings, "Recipient @${pm.handle} is blocked and cannot receive direct messages.")
+                            }
+                            if synced_msg_count == 0 && live.last_message.is_none() {
+                                bsky_chat_push_unique(mut blockers, "conversation_empty")
+                                bsky_chat_push_unique(mut warnings, "Conversation '$convo_id' has no existing messages. ekg only replies to existing conversations.")
+                            }
+                            if cached_peer is .Some(cp) {
+                                if pm.did != cp.did {
+                                    bsky_chat_push_unique(mut blockers, "membership_changed")
+                                    bsky_chat_push_unique(
+                                        mut warnings,
+                                        "Live conversation participant DID (${pm.did}) differs from the synced participant (${cp.did}). Re-sync private conversations to verify.",
+                                    )
+                                } else if !cp.handle.is_empty() && lower(pm.handle) != lower(cp.handle) {
+                                    bsky_chat_push_unique(mut blockers, "user_identity_changed")
+                                    bsky_chat_push_unique(
+                                        mut warnings,
+                                        "Recipient handle changed from @${cp.handle} to @${pm.handle} since last private sync. Re-sync private conversations to verify before replying.",
+                                    )
+                                }
+                            }
+                            if !requested_recipient_did.is_empty() && requested_recipient_did != pm.did {
+                                bsky_chat_push_unique(mut blockers, "recipient_mismatch")
+                                bsky_chat_push_unique(
+                                    mut warnings,
+                                    "Supplied recipient_did ($requested_recipient_did) does not match live conversation recipient (${pm.did}).",
+                                )
+                            }
+                            recipient_did = pm.did.clone()
+                            recipient_handle = pm.handle.clone()
+                            recipient_display_name = pm.display_name.clone()
+                        } else {
+                            bsky_chat_push_unique(mut blockers, "membership_changed")
+                            bsky_chat_push_unique(mut warnings, "Live conversation no longer includes both this verified Bluesky account and one direct peer.")
+                        }
+                    }
+                }
+            }
+        }
+        session_opt = .Some(session)
+    }
+
+    let binding_hash = if blockers.is_empty() {
+        bsky_chat_send_binding_hash(a, BskyChatSendBindingInput {
+            project: project.clone(),
+            pds_origin: pds_origin.clone(),
+            opted_in_ms: chat_row.opted_in_ms,
+            verified_did: verified_did.clone(),
+            verified_handle: verified_handle.clone(),
+            convo_id: convo_id.clone(),
+            convo_status: convo_status.clone(),
+            recipient_did: recipient_did.clone(),
+            recipient_handle: recipient_handle.clone(),
+            text_digest: text_digest.clone(),
+        })
+    } else { "" }
+
+    BskyChatSendEvaluation {
+        account: a,
+        chat_row,
+        pds_origin,
+        session: session_opt,
+        verified_did,
+        verified_handle,
+        convo_id: convo_id.clone(),
+        convo_status,
+        convo_muted,
+        recipient_did,
+        recipient_handle,
+        recipient_display_name,
+        recent_context,
+        normalized_text,
+        text_digest,
+        characters,
+        bytes,
+        binding_hash,
+        blockers,
+        warnings,
+        existing_delivery,
+    }
+}
+
+priv fn bsky_chat_send_preview(
+    cfg: Settings,
+    project: str,
+    v: std.json.Value,
+    t: i64,
+    scope: ToolScope,
+) -> BskyChatSendPreview needs { sql.Db, std.sys.Fs, Transport, std.sys.Random } fails { sql.Error, Invalid } {
+    bsky_chat_require_owner(scope, "Previewing a private Bluesky reply")?
+    let account_id = get(v, "account").trim()
+    let convo_id = get(v, "convo_id").trim()
+    let requested_recipient_did = get(v, "recipient_did").trim()
+    let eval = bsky_chat_send_evaluate(
+        cfg,
+        BskyChatSendRequest {
+            project: project.clone(),
+            account_id,
+            convo_id,
+            requested_recipient_did,
+            raw_text: get(v, "text"),
+        },
+        t,
+    )?
+    let can_send = eval.blockers.is_empty()
+    let review_token = ""
+    let expires_ms: i64 = 0
+    if can_send {
+        let raw_token = token() ?? fail Invalid { reason: "Could not issue a private Bluesky reply review token." }
+        let token_hash = content_digest(raw_token)
+        let deadline = t + BSKY_CHAT_SEND_PREVIEW_TTL_MS
+        sql.tx_write({ mut tx =>
+            let _ = tx.exec(sql"DELETE FROM bsky_chat_send_reviews WHERE expires_ms<=$t")?
+            let _ = tx.exec(sql"""
+                INSERT INTO bsky_chat_send_reviews(
+                    token_hash, project, account, convo_id, recipient_did,
+                    binding_hash, text_digest, created_ms, expires_ms
+                ) VALUES(
+                    $token_hash, $project, ${eval.account.id}, ${eval.convo_id}, ${eval.recipient_did},
+                    ${eval.binding_hash}, ${eval.text_digest}, $t, $deadline
+                )
+                """)?
+        })?
+        review_token = raw_token
+        expires_ms = deadline
+    }
+    let note = if can_send {
+        "Private Bluesky direct message preview only. Nothing was sent or queued publicly. Pass this exact account, convo_id, recipient_did, text, review_token and confirm=true to inbox_private_send within ten minutes. Never creates new conversations, never retries ambiguous sends automatically, and never falls back to a public post."
+    } else {
+        "Private Bluesky direct message preview only. Delivery is blocked: ${bsky_chat_send_blocker_summary(eval.blockers)}. No message was sent and no public fallback was attempted."
+    }
+    BskyChatSendPreview {
+        project: project.clone(),
+        account: eval.account.id.clone(),
+        pds_origin: eval.pds_origin,
+        verified_did: eval.verified_did,
+        verified_handle: eval.verified_handle,
+        convo_id: eval.convo_id,
+        convo_status: eval.convo_status,
+        convo_muted: eval.convo_muted,
+        recipient_did: eval.recipient_did,
+        recipient_handle: eval.recipient_handle,
+        recipient_display_name: eval.recipient_display_name,
+        recent_context: eval.recent_context,
+        reply_text: eval.normalized_text,
+        characters: eval.characters,
+        bytes: eval.bytes,
+        can_send,
+        blockers: eval.blockers,
+        warnings: eval.warnings,
+        review_token,
+        expires_ms,
+        expires_at: if expires_ms > 0 { stamp(expires_ms) } else { "" },
+        existing_delivery: eval.existing_delivery,
+        note,
+    }
+}
+
+priv fn bsky_chat_send_execute(
+    cfg: Settings,
+    project: str,
+    v: std.json.Value,
+    t: i64,
+    scope: ToolScope,
+) -> BskyChatSendResult needs { sql.Db, std.sys.Fs, Transport, std.sys.Clock } fails { sql.Error, Invalid } {
+    bsky_chat_require_owner(scope, "Sending a private Bluesky reply")?
+    if cfg.demo {
+        fail Invalid { reason: "Private Bluesky direct conversations are disabled in the demo." }
+    }
+    if !(field(v, "confirm").as_bool() is .Some(true)) {
+        fail Invalid { reason: "Preview with inbox_private_send_preview and set confirm=true only after explicit owner approval." }
+    }
+    let account_id = get(v, "account").trim()
+    let convo_id = get(v, "convo_id").trim()
+    let recipient_did = get(v, "recipient_did").trim()
+    if !slug(account_id) {
+        fail Invalid { reason: "Choose a connected Bluesky account slug in this project." }
+    }
+    if !bsky_chat_valid_convo_id(convo_id) {
+        fail Invalid { reason: "Supply a valid existing convo_id from inbox_private_convos." }
+    }
+    if !bsky_valid_did(recipient_did) {
+        fail Invalid { reason: "Supply the exact verified recipient_did from inbox_private_send_preview." }
+    }
+    let raw_token = get(v, "review_token").trim()
+    if raw_token.len() != 64 || !slug(raw_token) {
+        fail Invalid { reason: "Invalid or missing review_token. Run inbox_private_send_preview first." }
+    }
+    let token_hash = content_digest(raw_token)
+
+    // Fast-fail if the review token does not exist, belongs to another scope,
+    // expired, or does not match the exact recipient and text.
+    let saved_review = sql"""
+        SELECT * FROM bsky_chat_send_reviews
+        WHERE token_hash=$token_hash AND project=$project AND account=$account_id AND convo_id=$convo_id
+        """.query_opt<BskyChatSendReviewRow>()?
+    let review = saved_review ?? fail Invalid {
+        reason: "Review token is unknown, already used, superseded, or belongs to a different project, account or conversation. Run inbox_private_send_preview again.",
+    }
+    if review.expires_ms <= t {
+        let _ = sql"DELETE FROM bsky_chat_send_reviews WHERE token_hash=$token_hash".exec()?
+        fail Invalid { reason: "Private Bluesky reply preview expired. Run inbox_private_send_preview again before sending." }
+    }
+    if review.recipient_did != recipient_did {
+        fail Invalid { reason: "Recipient changed after preview. Run inbox_private_send_preview again for the exact conversation and recipient." }
+    }
+    let (norm_text, _, _) = bsky_chat_normalize_send_text(get(v, "text"))?
+    let supplied_digest = content_digest(norm_text)
+    if !std.crypto.ct_eq(review.text_digest, supplied_digest) {
+        fail Invalid { reason: "Private reply text changed after preview. Run inbox_private_send_preview again for the exact text." }
+    }
+
+    // Revalidate account, opt-in, binding, session DID/handle, live getConvo
+    // membership and recipient live at send time.
+    let eval = bsky_chat_send_evaluate(
+        cfg,
+        BskyChatSendRequest {
+            project: project.clone(),
+            account_id: account_id.clone(),
+            convo_id: convo_id.clone(),
+            requested_recipient_did: recipient_did.clone(),
+            raw_text: get(v, "text"),
+        },
+        t,
+    )?
+    if !eval.blockers.is_empty() {
+        fail Invalid { reason: "Cannot send private Bluesky reply: ${bsky_chat_send_blocker_summary(eval.blockers)}" }
+    }
+    if !std.crypto.ct_eq(review.text_digest, eval.text_digest) {
+        fail Invalid { reason: "Private reply text changed after preview. Run inbox_private_send_preview again for the exact text." }
+    }
+    if !std.crypto.ct_eq(review.binding_hash, eval.binding_hash) ||
+       review.recipient_did != eval.recipient_did ||
+       review.account != eval.account.id ||
+       review.convo_id != eval.convo_id {
+        fail Invalid { reason: "Account, credential, conversation, recipient or membership changed after preview. Run inbox_private_send_preview again." }
+    }
+    let .Some(session) = eval.session else {
+        fail Invalid { reason: "Bluesky session verification did not complete. Run inbox_private_send_preview again." }
+    }
+
+    // Atomically consume the single-use review token, invalidate sibling tokens
+    // for this conversation (blocking duplicate approvals), and reserve the
+    // delivery row BEFORE any POST to chat.bsky.convo.sendMessage.
+    let send_t = std.num.max<i64>(t, now())
+    let expected_binding = bsky_chat_account_binding(project, eval.account)
+    let expected_cred = bsky_chat_cred_digest(eval.account)
+    let reserved = sql.tx_write({ mut tx =>
+        let acct_row = tx.query_opt<BskyChatAccountRow>(sql"""
+            SELECT * FROM bsky_chat_accounts WHERE project=$project AND account=$account_id
+            """)? ?? fail Invalid { reason: "Private Bluesky opt-in was removed before send. No message was sent." }
+        if acct_row.opted_in == 0 || acct_row.identity_mismatch != 0 ||
+           acct_row.opted_in_ms != eval.chat_row.opted_in_ms ||
+           acct_row.verified_did != session.did ||
+           !std.crypto.ct_eq(acct_row.account_binding, expected_binding) ||
+           (!acct_row.cred_digest.is_empty() && !std.crypto.ct_eq(acct_row.cred_digest, expected_cred)) {
+            fail Invalid { reason: "Private Bluesky consent, account binding or credentials changed before send. No message was sent." }
+        }
+        let convo_exists = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM bsky_chat_convos
+            WHERE project=$project AND account=$account_id AND convo_id=$convo_id
+            """)?
+        if convo_exists != 1 {
+            fail Invalid { reason: "Conversation '$convo_id' is no longer present locally. No message was sent." }
+        }
+        if eval.account.managed {
+            let conn_ok = tx.scalar<i64>(sql"""
+                SELECT count(*) FROM connections
+                WHERE project=$project AND id=$account_id AND enabled=1
+                  AND network='bluesky' AND actor=${eval.account.actor} AND base=${eval.account.base}
+                """)?
+            if conn_ok != 1 {
+                fail Invalid { reason: "Account changed or was disconnected before send. No message was sent." }
+            }
+        }
+        let exp_count = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM expired_credentials
+            WHERE project=$project AND account=$account_id
+            """)?
+        if exp_count > 0 {
+            fail Invalid { reason: "Account credential was marked expired before send. No message was sent." }
+        }
+        let consumed = tx.exec(sql"""
+            DELETE FROM bsky_chat_send_reviews
+            WHERE token_hash=$token_hash AND project=$project AND account=$account_id
+              AND convo_id=$convo_id AND recipient_did=${eval.recipient_did}
+              AND binding_hash=${eval.binding_hash} AND text_digest=${eval.text_digest}
+              AND expires_ms>$send_t
+            """)?
+        if consumed != 1 {
+            fail Invalid { reason: "Private Bluesky reply preview expired, was already used, or no longer matches. Run inbox_private_send_preview again." }
+        }
+        // Invalidate any other pending approvals for this conversation to prevent duplicate approvals.
+        let _ = tx.exec(sql"""
+            DELETE FROM bsky_chat_send_reviews
+            WHERE project=$project AND account=$account_id AND convo_id=$convo_id
+            """)?
+        tx.returning_opt<BskyChatDeliveryRow>(sql"""
+            INSERT OR IGNORE INTO bsky_chat_deliveries(
+                project, account, convo_id, token_hash, verified_did,
+                recipient_did, recipient_handle, text_digest, char_count, byte_count,
+                state, message_id, rev, http_status, note, erased, created_ms, updated_ms
+            ) VALUES(
+                $project, $account_id, $convo_id, $token_hash, ${session.did},
+                ${eval.recipient_did}, ${eval.recipient_handle}, ${eval.text_digest},
+                ${eval.characters.to_i64()}, ${eval.bytes.to_i64()},
+                'sending', '', '', 0, 'Sending private Bluesky direct message.', 0, $send_t, $send_t
+            )
+            RETURNING *
+            """)? ?? fail Invalid {
+                reason: "Another private Bluesky reply for this conversation is already in progress, already processed for this approval, or has an uncertain delivery outcome. Inspect inbox_private_deliveries; ekg will not retry automatically or fall back to a public post.",
+            }
+    })?
+
+    // Execute the SINGLE direct POST /xrpc/chat.bsky.convo.sendMessage call.
+    // Never retries automatically and never falls back to a public post.
+    let res = bsky_chat_send_message_req(session, convo_id, eval.normalized_text)?
+    let outcome = bsky_chat_classify_send_reply(res, session.did)
+    let done_t = std.num.max<i64>(send_t, now())
+    if outcome.unauthorized {
+        deactivate_key(cfg, project, eval.account, done_t)?
+    }
+    let finalized = sql.tx_write({ mut tx =>
+        tx.returning_one<BskyChatDeliveryRow>(sql"""
+            UPDATE bsky_chat_deliveries
+            SET state=${outcome.state}, message_id=${outcome.message_id}, rev=${outcome.rev},
+                http_status=${outcome.http_status}, note=${outcome.note}, updated_ms=$done_t
+            WHERE id=${reserved.id} AND project=$project AND state='sending'
+            RETURNING *
+            """)?
+    })?
+    let receipt = bsky_chat_to_delivery_receipt(finalized)
+    BskyChatSendResult {
+        sent: receipt.state == "sent",
+        uncertain: receipt.state == "uncertain",
+        rejected: receipt.state == "rejected",
+        note: receipt.note.clone(),
+        receipt,
+    }
+}
+
+priv fn bsky_chat_deliveries_list(
+    project: str,
+    v: std.json.Value,
+    limit: i64,
+    scope: ToolScope,
+) -> BskyChatDeliveryList needs { sql.Db } fails { sql.Error, Invalid } {
+    bsky_chat_require_owner(scope, "Inspecting private Bluesky reply receipts")?
+    let id = integer(v, "id", 0)
+    let account_id = get(v, "account").trim()
+    let convo_id = get(v, "convo_id").trim()
+    let state = first(lower(get(v, "state").trim()), "all")
+    if id < 0 {
+        fail Invalid { reason: "Receipt id must be a non-negative integer." }
+    }
+    if !account_id.is_empty() && !slug(account_id) {
+        fail Invalid { reason: "Invalid account slug." }
+    }
+    if !convo_id.is_empty() && !bsky_chat_valid_convo_id(convo_id) {
+        fail Invalid { reason: "Invalid Bluesky conversation identifier." }
+    }
+    if !names("all sent uncertain sending rejected").contains(state) {
+        fail Invalid { reason: "Choose state all, sent, uncertain, sending or rejected." }
+    }
+    let rows = sql"""
+        SELECT * FROM bsky_chat_deliveries
+        WHERE project=$project
+          AND ($id=0 OR id=$id)
+          AND ($account_id='' OR account=$account_id)
+          AND ($convo_id='' OR convo_id=$convo_id)
+          AND ($state='all' OR state=$state)
+        ORDER BY id DESC
+        LIMIT $limit
+        """.query_as<BskyChatDeliveryRow>()?
+    let out: Vec<BskyChatDeliveryReceipt> = []
+    for r in rows { out.push(bsky_chat_to_delivery_receipt(r)) }
+    BskyChatDeliveryList { project: project.clone(), count: out.len(), items: out }
+}
