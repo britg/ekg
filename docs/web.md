@@ -181,45 +181,45 @@ Use current Unix millisecond timestamps for both `at_ms` fields when sending thi
 - **Owner-only access**: `ekg_browser_replay_get`, `ekg_browser_replay_policy`, `ekg_browser_replay_sessions`, `ekg_browser_replay_frames` and `ekg_browser_replay_remove` require owner access (`setup`, `observe` or `all` profiles with an owner key, or local collector CLI without `--read-only`). Reader keys, `/mcp/pulse`, demo mode, public status pages, shared dashboards and analytics exports cannot read or discover replay frames.
 - **Retention and explicit gaps**: Frame expiry is capped by `min(at_ms, received_ms) + min(retention_minutes * 60000, EKG_RETENTION_DAYS * 86400000)`. Shortening site or global retention immediately applies on reads, tightens expiry on stored frames without resurrection and purges newly expired rows; background maintenance also purges expired frames and empty sessions. `ekg_browser_replay_sessions` and `ekg_browser_replay_frames` report missing leading frames, interior gaps, known leading/trailing expiry and client gap markers explicitly (`gaps`, `limits`, `truncated`, `truncated_by`, `next_after`).
 
-### Install, consent flow and browser lifecycle
+### Install replay after consent
 
-The recorder is generated inside the existing `/b/{code}/v1.js` script by the Blood binary (no extra JavaScript runtime or bundle). It stays **off** unless **all** gates pass:
-
-1. **Server policy**: The owner enabled `--mode masked_geometry` for this site via `ekg browser replay-policy`. When the server policy is off, no recorder logic is emitted and `window.ekg.replay` exposes safe no-op stubs.
-2. **Explicit page-level opt-in**: Add `data-ekg-replay="opt-in"` to the ekg `<script>` tag only on pages you want eligible for replay. Pages without `data-ekg-replay="opt-in"` (or with `data-ekg-replay-opt-out` on `<html>`) never capture frames even if the server policy is enabled.
-3. **Explicit visitor consent**: Even on an opted-in page, capture remains off until your consent flow calls `window.ekg?.replay?.start({ consent: true })`.
-4. **Privacy signals and sampling**: Global Privacy Control (`navigator.globalPrivacyControl === true`) and Do Not Track (`navigator.doNotTrack` / `window.doNotTrack`) disable capture client-side and server-side. Whole-session sampling checks the first 8 hex digits of the session ID (`prefix / 2^32 < sample_pct / 100`) to match the server; excluded sessions send zero `/replay` requests.
+A recording needs three separate permissions. Turn on `masked_geometry` for the site, mark each eligible page with `data-ekg-replay="opt-in"`, then wait for the visitor to grant replay consent on that page. The existing ekg snippet handles recording. Load it only after permission for ordinary analytics.
 
 ```html
-<!-- Opt this page in; replay still stays OFF until explicit visitor consent -->
 <script defer crossorigin="anonymous" referrerpolicy="no-referrer"
         data-ekg-replay="opt-in"
         src="https://collector.example/b/store/v1.js"></script>
-<script>
-  // Start only after explicit visitor consent:
-  window.ekg?.replay?.start({ consent: true })
-
-  // Stop immediately and drop unsent frames (e.g., consent withdrawn):
-  window.ekg?.replay?.stop()
-
-  // Persistent opt-out for the session (drops unsent frames; stays off across tab navigation):
-  window.ekg?.replay?.optOut()
-  // Clear opt-out only if the visitor explicitly re-opts in, then call start({ consent: true }):
-  window.ekg?.replay?.optOut(false)
-
-  // Inspect safe client state (enabled, opted_in, consented, opted_out, active, sampled, seq, page_seq, queued, reason):
-  window.ekg?.replay?.state()
-</script>
 ```
 
-- **What is excluded**: The recorder emits only allowlisted numeric layout boxes, viewport, scroll, coarse pointer markers and closed interaction types (`click`, `tap`, `scroll`, `focus`, `blur`, `submit`, `input_activity`, `resize`, `navigate`, `error_marker`). It never reads or sends page text, HTML, URLs, paths, CSS selectors, screenshots, form values or keyboard events (`keydown`/`keyup`/`keypress` are never attached). Password fields, hidden/file inputs, `contenteditable` regions, sensitive `autocomplete`/credential/card controls, `<iframe>`/`<frame>`/`<object>`/`<embed>` (and cross-origin framing), and subtrees marked with `data-ekg-ignore`, `data-ekg-private`, `data-ekg-no-replay`, `data-private` or `data-sensitive` are excluded completely from both geometry and interactions. Elements marked with `data-ekg-mask` or `data-mask` emit a single opaque `masked_block` rectangle without descending into their children or recording interactions inside them. Ordinary form inputs emit only `role: "input", masked: true` boxes and coarse `input_activity (masked: true)` on `change`.
-- **Analytics isolation**: Replay posts only to `/b/{code}/replay` with `credentials: 'omit'` and `referrerPolicy: 'no-referrer'`, never duplicates ordinary page views or events, and is excluded from browser network request tracing. All listeners are passive and guarded so recorder errors never block the page.
-- **Withdrawal, opt-out, logout, policy revision and lifecycle**:
-  - `window.ekg?.replay?.stop()` and `window.ekg?.replay?.optOut()` immediately unbind listeners, cancel timers, abort in-flight replay requests and drop all unsent queued frames.
-  - `window.ekg?.reset()` (logout or account switch) stops capture, drops the unsent replay queue without flushing, clears consent and removes any tab-mode replay cursor from `sessionStorage` so the next user starts clean with a fresh session.
-  - Policy revision changes (`409`), disabled/paused sites (`403`/`404`), privacy suppression (`204`) or quota limits (`429`) immediately halt capture and drop unsent queues until reload.
-  - Hidden tabs (`visibilitychange`), `pagehide`, `freeze` and session idle/expiry abandonment pause or stop capture and drop overflow/invalid queues; returning to a visible tab emits a `hidden` gap frame before a fresh snapshot.
-- **Sequence alignment**: Within a session, `seq` advances monotonically and `page_seq` increments on SPA route changes (`pushState`, `replaceState`, `popstate`, `ekg.page`) and across full-page navigations in `tab` mode (stored in `sessionStorage` alongside the session ID; no cookies or `localStorage`). Resuming after `stop()`, `optOut(false)` + `start({ consent: true })`, or visiting an un-opted page in the same session emits a `consent_paused` gap frame at the next aligned `seq` without duplicate collisions.
+In your consent UI, register these handlers after the deferred script loads. Keep the rest of the page usable if the script is blocked or the visitor declines.
+
+```js
+function allowRecording() {
+  const replay = window.ekg?.replay
+  replay?.optOut(false)
+  return replay?.start({ consent: true }) ?? false
+}
+
+function withdrawConsent() {
+  window.ekg?.replay?.optOut()
+}
+```
+
+Call `allowRecording()` only on a new affirmative choice. It can still return `false` when the policy is off, the browser signals Global Privacy Control or Do Not Track, or the session falls outside the sample. `window.ekg?.replay?.state()` explains the current state. Sampling uses the same first 32 random bits of the session ID in the browser and collector.
+
+**Protect sensitive areas**
+
+- Leave the opt-in attribute off private pages. Set `data-ekg-replay-opt-out` on `<html>` to exclude a whole page in a shared template.
+- Mark account, billing and other private sections with `data-ekg-private`. Put it on the outer host of a component with a closed shadow root, where the browser hides its internal event path. `data-ekg-ignore`, `data-ekg-no-replay`, `data-private` and `data-sensitive` also suppress the subtree.
+- Use `data-ekg-mask` or `data-mask` for one opaque rectangle with no children or interactions. Password, hidden, file, payment and credential controls, editable regions and embedded frames are excluded. Ordinary inputs appear as masked boxes.
+- Frames contain layout boxes, viewport size, scroll position and interaction markers such as pointer coordinates, clicks, focus and navigation. Markers can reveal how someone used the page. The recorder excludes page text, markup, URLs, selectors, screenshots, form values and keystrokes. It skips interactions with uninspectable or very deep paths.
+- Replay uploads use `/b/{code}/replay` without credentials or a referrer. The browser tracing integration excludes these requests. Replay does not create additional page views.
+
+**Pause or end a session**
+
+Use `window.ekg?.replay?.stop()` to pause until fresh consent. Both `stop()` and `optOut()` drop unsent frames and cancel pending uploads. Previously received frames remain until expiry or explicit removal. With `tab` storage, opt-out persists across page loads for the session. With in-memory storage, your consent UI must carry the choice across pages. Call `window.ekg?.reset()` on logout or account switch to clear consent and start a new session.
+
+`seq` orders frames. `page_seq` advances on navigation. Tab storage keeps the cursor in `sessionStorage` across reloads. Hidden tabs and paused capture can leave labeled gaps. A changed policy, a paused site or an exhausted quota can stop uploads. Reload after correcting the policy and obtain permission again.
 
 ### Verify the recording with an agent
 
