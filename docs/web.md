@@ -7,6 +7,7 @@ Install browser capture, map minified errors back to source and follow a failed 
 - [Connect a website](#connect-a-website)
 - [Trace a minified error to the source](#trace-a-minified-error-to-the-source)
 - [Trace browser requests into a service](#trace-browser-requests-into-a-service)
+- [Accept masked geometry replay frames](#accept-masked-geometry-replay-frames)
 
 ## Connect a website
 
@@ -89,6 +90,93 @@ ekg browser tracing --project shop --code store --mode off --revision 2 --confir
 - Existing trace headers take precedence. Body-bearing `Request` objects, streams and some custom options can be measured without injection. If a tracing SDK already injects headers, use observation first.
 - A link requires a propagated request with a unique parent ID in the same project and trace, plus a direct backend span within five minutes. A duplicate parent anywhere in retained data, conflicting session, user or campaign, or a known non-server span prevents the match. Browser input is untrusted and stays separate from server request counts.
 - **Errors** and **Release health** show `browser_linked_spans` when an otherwise anonymous span can be associated with a browser session. Session funnels, paths and retention can use that evidence for error steps. An issue sample marks `browser_linked` when it draws the session or user ID from that request. The match is calculated while reading the report. It never changes the stored span or the user directory.
+
+## Accept masked geometry replay frames
+
+Masked structural geometry replay lets an owner inspect where a consented visitor stalled without storing page HTML, copy, URLs, selectors or form values. Replay recording starts **off** for every site, requires explicit owner confirmation with optimistic `revision` locking, expires automatically after a short lifetime and never modifies analytics signals or totals.
+
+```sh
+# 1. Inspect current replay policy, revision, ingest endpoint, usage and limits (owner-only)
+ekg browser replay-get --project shop --code store
+
+# 2. Opt in with explicit confirmation, low sampling and short retention
+ekg browser replay-policy --project shop --code store \
+  --mode masked_geometry --revision 0 \
+  --sample-pct 10 --retention-minutes 1440 \
+  --max-sessions-per-hour 30 --max-frames-per-session 120 \
+  --max-frames-per-minute 120 --max-stored-bytes 8388608 \
+  --max-payload-bytes 16384 --max-nodes-per-frame 96 --confirm
+
+# 3. Discover active sessions and read bounded ordered frames with explicit gaps/limits (owner-only)
+ekg browser replay-sessions --project shop --code store --range 24h --limit 25
+ekg browser replay-frames --project shop --code store --session-id b_0123456789abcdef0123456789abcdef --limit 50
+
+# 4. Remove one session, clear all frames for a site, or disable + clear atomically (owner-only)
+ekg browser replay-remove --project shop --code store --session-id b_0123456789abcdef0123456789abcdef --confirm
+ekg browser replay-remove --project shop --code store --all --confirm
+ekg browser replay-policy --project shop --code store --mode off --revision 1 --clear-frames --confirm
+```
+
+### Ingest contract (`POST /b/{code}/replay`)
+
+- **Authorization & privacy gates**: Requires an active registered site, an enabled `masked_geometry` replay policy, an exact `Origin` header match (`403` on mismatch or disabled policy), `Sec-GPC: 1` / `DNT: 1` suppression (`204` without storing), uncompressed `text/plain` or `application/json` body (`415` otherwise), body size within `max_payload_bytes` (`413` otherwise), `consent: true` (`400` otherwise) and exact `policy_revision` (`409` on stale revision).
+- **Zero arbitrary strings**: Unknown fields at any nesting depth are rejected (`400`). No HTML, DOM text, URLs, paths, CSS selectors, attributes or input values are accepted. Only exact 32-character lowercase hex `session` IDs (stored as `b_<hex>` to align on clock with `signals.session_id`), bounded integers, booleans and closed vocabularies are permitted:
+  - `kind`: `snapshot`, `interaction`, `viewport`, `navigation`, `gap`
+  - `pointer.state`: `move`, `down`, `up`, `click`, `touch`, `leave`
+  - `interaction.kind`: `click`, `tap`, `scroll`, `focus`, `blur`, `submit`, `input_activity`, `resize`, `navigate`, `visibility`, `error_marker`, `stall`
+  - `rects[].role` / `interaction.target_role`: `page`, `header`, `nav`, `main`, `section`, `article`, `aside`, `footer`, `heading`, `text_block`, `list`, `card`, `modal`, `banner`, `form`, `input`, `button`, `link`, `media`, `table`, `masked_block` (`input` and `masked_block` require `masked: true`, as does `input_activity`)
+  - `gap_reason` (allowed only on `kind: "gap"`): `hidden`, `throttled`, `sampled_out`, `masked_zone`, `consent_paused`, `quota`
+- **Ordering, deduplication & quotas**: Frames are scoped to `(project, site_code, session_id)` and stored keyed by `seq` (`0..1000000`). Out-of-order frames are returned in ascending `seq` order. Duplicate `seq` values are ignored idempotently (`duplicates` in the `202` receipt). Exceeding `max_frames_per_minute`, `max_sessions_per_hour`, `max_frames_per_session` or `max_stored_bytes` returns `429`.
+
+```json
+{
+  "version": 1,
+  "consent": true,
+  "policy_revision": 1,
+  "session": "0123456789abcdef0123456789abcdef",
+  "frames": [
+    {
+      "seq": 0,
+      "at_ms": 1735430400000,
+      "kind": "snapshot",
+      "page_seq": 1,
+      "viewport": { "w": 1280, "h": 720, "dpr_x10": 20 },
+      "scroll": { "x": 0, "y": 120, "max_x": 0, "max_y": 1800 },
+      "rects": [
+        { "x": 0, "y": 0, "w": 1280, "h": 64, "role": "nav", "masked": false, "depth": 1, "flags": 0 },
+        { "x": 360, "y": 200, "w": 560, "h": 44, "role": "input", "masked": true, "depth": 2, "flags": 0 },
+        { "x": 360, "y": 280, "w": 200, "h": 48, "role": "button", "masked": false, "depth": 2, "flags": 0 }
+      ]
+    },
+    {
+      "seq": 1,
+      "at_ms": 1735430401500,
+      "kind": "interaction",
+      "page_seq": 1,
+      "pointer": { "x": 460, "y": 304, "state": "click" },
+      "interaction": { "kind": "click", "target_role": "button", "masked": false }
+    }
+  ]
+}
+```
+
+### Limits, retention and isolation
+
+| Setting / bound | Default | Valid range / hard ceiling |
+| --- | --- | --- |
+| `sample_pct` | `10` | `1`–`100` (off = `0`) |
+| `retention_minutes` | `1440` (24 h) | `1`–`10080` (7 days, also capped by `EKG_RETENTION_DAYS`) |
+| `max_sessions_per_hour` | `30` | `1`–`500` |
+| `max_frames_per_session` | `120` | `1`–`600` |
+| `max_frames_per_minute` | `120` | `1`–`600` |
+| `max_stored_bytes` | `8388608` (8 MiB) | `65536`–`33554432` (64 KiB–32 MiB) |
+| `max_payload_bytes` | `16384` (16 KiB) | `1024`–`32768` (1 KiB–32 KiB) |
+| `max_nodes_per_frame` | `96` | `1`–`256` |
+| Frames per batch / read page | `16` / `50` | `1`–`16` ingest; `1`–`100` and 256 KiB read cap |
+| Frame clock window (`at_ms`) | — | Server time − 5 min to + 5 s |
+
+- **Owner-only access**: `ekg_browser_replay_get`, `ekg_browser_replay_policy`, `ekg_browser_replay_sessions`, `ekg_browser_replay_frames` and `ekg_browser_replay_remove` require owner access (`setup`, `observe` or `all` profiles with an owner key, or local collector CLI without `--read-only`). Reader keys, `/mcp/pulse`, demo mode, public status pages, shared dashboards and analytics exports cannot read or discover replay frames.
+- **Retention and explicit gaps**: Frame expiry is `min(at_ms, received_ms) + retention_minutes * 60000`. Shortening retention immediately tightens expiry on existing frames and purges newly expired rows; background maintenance also purges expired frames and empty sessions. `ekg_browser_replay_frames` returns explicit `gaps` (`missing_sequence`, `retention_expired`, `client_gap`), `limits`, `truncated`, `truncated_by` and `next_after`.
 
 ## Related guides
 
