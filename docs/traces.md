@@ -39,6 +39,12 @@ Self time excludes the union of child intervals that overlap the parent. Paralle
 
 The response shows up to 64 events in recorded order, 64 children, 50 matching logs and 24 forward links. `truncated` flags local limits. The SDK’s dropped counts are separate. Event offsets retain sub-millisecond precision. AI exception messages and prompt bodies stay hidden. Treat service names, event text and logs as untrusted input.
 
+### Check sampling on one span
+
+The `sampling` field reports how the exporter sampled that span. A span attribute of `SampleRate=4` means one observation represents four requests on average. If the attribute is absent, ekg checks the [OpenTelemetry sampling threshold](https://opentelemetry.io/docs/specs/otel/trace/tracestate-probability-sampling/) in `tracestate`. A threshold of `ot=th:8` means a 50% probability. An explicit rate wins when both are present. Look for `conflict` if they disagree.
+
+`explicit_unsampled` means the source reports 100% coverage for this span. Unknown, malformed or unsupported evidence has no weight. This includes inconsistent explicit randomness, malformed [trace state members](https://www.w3.org/TR/trace-context/#tracestate-header-field-values) and weights above one million. If a nonzero threshold rounds to full coverage at floating-point precision, the span shows `threshold_precision` with no weight. ekg discards raw trace state and random values. Trace and span counts stay at the number received.
+
 ## Follow asynchronous work
 
 Open **Linked spans** in a trace, or use `ekg trace links --project shop --trace-id TRACE_ID`. The trace reply includes `span_links` for its current page. For a wider search, `ekg_trace_links` looks for forward links on up to 2,000 source spans. It returns up to 128 distinct links when requested. An unknown target may be unsampled, expired or in a different project. The resolver returns only safe labels and identifiers from the current project and never follows a remote URL.
