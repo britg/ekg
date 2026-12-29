@@ -1,0 +1,393 @@
+namespace ekg
+
+// Owner-only, previewable, confirmed, idempotent local erasure for YouTube
+// channel sync state, held-for-review comments, and channel-discovered
+// comments (plus all YouTube comments for that account when disconnected).
+// Never contacts YouTube or alters remote comments.
+
+priv struct YtChannelPurgeSnapshot {
+    project: str,
+    account: str,
+    connected: bool,
+    opted_in: bool,
+    known: bool,
+    already_clean: bool,
+    blocked: bool,
+    blockers: Vec<str>,
+    warnings: Vec<str>,
+    remove: YtChannelPurgeCounts,
+    tracked_published_kept: i64,
+    state_fingerprint: str,
+}
+
+priv fn yt_channel_purge_counts_clean(c: YtChannelPurgeCounts) -> bool {
+    c.sync_accounts == 0
+        && c.held_comments == 0
+        && c.channel_published_comments == 0
+        && c.tracked_published_comments == 0
+        && c.expired_tombstones == 0
+        && c.conversation_signals == 0
+}
+
+priv fn yt_channel_purge_snapshot_in_tx(
+    tx: sql.Tx,
+    cfg: Settings,
+    project: str,
+    account_id: str,
+    t: i64,
+) -> YtChannelPurgeSnapshot needs { sql.Db } fails { sql.Error } {
+    let host_acct = account(cfg, project, account_id)
+    let conn = tx.query_opt<Connection>(sql"""
+        SELECT * FROM connections WHERE id=$account_id AND project=$project
+        """)?
+    let current_acct: Option<Account> = if host_acct is .Some(a) && !a.managed {
+        .Some(a.clone())
+    } else if conn is .Some(c) && c.enabled == 1 {
+        .Some(Account {
+            id: c.id.clone(), project: c.project.clone(), network: c.network.clone(),
+            actor: c.actor.clone(), channel: c.channel.clone(), base: c.base.clone(),
+            version: c.version.clone(), managed: true, sync_minutes: c.sync_minutes,
+        })
+    } else { .None }
+    let connected = current_acct.is_some()
+    let sync_row = tx.query_opt<YtChannelSyncRow>(sql"""
+        SELECT * FROM youtube_channel_sync WHERE project=$project AND account=$account_id
+        """)?
+    let bind_changed = if current_acct is .Some(a) && sync_row is .Some(r) {
+        yt_channel_binding_changed(project, a, r) || yt_channel_pinned_conflict(a, r)
+    } else { false }
+    let opted_in = if sync_row is .Some(r) { r.opted_in != 0 && !bind_changed } else { false }
+    let active_sync = yt_channel_active_sync_in_tx(tx, project, account_id, t)?
+
+    let sync_accounts: i64 = if sync_row.is_some() { 1 } else { 0 }
+    let held_comments = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_items
+        WHERE project=$project AND account=$account_id AND network='youtube'
+          AND state<>'expired' AND moderation_state<>'published'
+        """)?
+    let channel_published_comments = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_items
+        WHERE project=$project AND account=$account_id AND network='youtube'
+          AND state<>'expired' AND moderation_state='published' AND track_id=0
+        """)?
+    let all_tracked_published = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM inbox_items
+        WHERE project=$project AND account=$account_id AND network='youtube'
+          AND state<>'expired' AND moderation_state='published' AND track_id>0
+        """)?
+    let tracked_published_comments: i64 = if connected { 0 } else { all_tracked_published }
+    let tracked_published_kept: i64 = if connected { all_tracked_published } else { 0 }
+    let expired_tombstones: i64 = if connected { 0 } else {
+        tx.scalar<i64>(sql"""
+            SELECT count(*) FROM inbox_items
+            WHERE project=$project AND account=$account_id AND network='youtube' AND state='expired'
+            """)?
+    }
+    let conversation_signals = if connected {
+        tx.scalar<i64>(sql"""
+            SELECT count(*) FROM signals
+            WHERE project=$project AND kind='conversation' AND source=$account_id
+              AND json_valid(attrs)
+              AND json_extract(attrs,'$$.inbox_id') IN (
+                  SELECT id FROM inbox_items
+                  WHERE project=$project AND account=$account_id AND network='youtube'
+                    AND (moderation_state<>'published' OR track_id=0)
+              )
+            """)?
+    } else {
+        tx.scalar<i64>(sql"""
+            SELECT count(*) FROM signals
+            WHERE project=$project AND kind='conversation' AND source=$account_id
+              AND json_valid(attrs)
+              AND (json_extract(attrs,'$$.platform')='youtube'
+                OR json_extract(attrs,'$$.inbox_id') IN (
+                    SELECT id FROM inbox_items WHERE project=$project AND account=$account_id AND network='youtube'
+                ))
+            """)?
+    }
+
+    let is_conn: i64 = if connected { 1 } else { 0 }
+    let active_replies = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM posts
+        WHERE project=$project AND target=$account_id
+          AND state IN ('queued','sending','retry','processing','waiting_parent','awaiting_creator')
+          AND json_valid(media)
+          AND json_extract(media,'$$.inbox_id') IN (
+              SELECT id FROM inbox_items
+              WHERE project=$project AND account=$account_id AND network='youtube'
+                AND ($is_conn=0 OR moderation_state<>'published' OR track_id=0)
+          )
+        """)?
+
+    let counts = YtChannelPurgeCounts {
+        sync_accounts,
+        held_comments,
+        channel_published_comments,
+        tracked_published_comments,
+        expired_tombstones,
+        conversation_signals,
+    }
+    let already_clean = yt_channel_purge_counts_clean(counts)
+    let prior_runs = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM youtube_channel_purge_runs WHERE project=$project AND account=$account_id
+        """)?
+    let known = !already_clean || prior_runs > 0 || host_acct.is_some() || conn.is_some() || tracked_published_kept > 0
+
+    let blockers: Vec<str> = []
+    if connected && opted_in {
+        blockers.push("YouTube channel comment discovery is still enabled for '$account_id'. Disable it with youtube_channel_access (action=disable, confirm=true) or disconnect the account first.")
+    }
+    if active_sync {
+        blockers.push("A YouTube channel comment sync is currently running for '$account_id'. Wait for it to finish before erasing.")
+    }
+    if active_replies > 0 {
+        blockers.push("Cancel $active_replies queued or in-flight reply delivery(ies) referencing these comments before erasing.")
+    }
+
+    let warnings: Vec<str> = []
+    if !already_clean {
+        warnings.push("Erasing YouTube channel comment state removes local opt-in, pinned channel ID, pagination checkpoints, held comments and channel-only comments for '$account_id'. Remote YouTube comments are never modified.")
+    }
+
+    let item_stats = tx.query_one<YtChannelIdStats>(sql"""
+        SELECT count(*) AS total, coalesce(max(id),0) AS max_id, coalesce(sum(id),0) AS sum_id
+        FROM inbox_items WHERE project=$project AND account=$account_id AND network='youtube'
+        """)?
+    let sync_fp = if sync_row is .Some(r) {
+        content_digest(launch_tuple(["${r.opted_in}", r.verified_channel_id, r.account_binding, "${r.updated_ms}"]))
+    } else { "none" }
+    let state_fingerprint = content_digest(launch_tuple([
+        "yt-channel-purge-fp-v1",
+        if connected { "1" } else { "0" },
+        if opted_in { "1" } else { "0" },
+        if active_sync { "1" } else { "0" },
+        "$active_replies",
+        sync_fp,
+        "${counts.sync_accounts}:${counts.held_comments}:${counts.channel_published_comments}:${counts.tracked_published_comments}:${counts.expired_tombstones}:${counts.conversation_signals}",
+        "${item_stats.total}:${item_stats.max_id}:${item_stats.sum_id}",
+    ]))
+
+    YtChannelPurgeSnapshot {
+        project: project.clone(),
+        account: account_id.clone(),
+        connected,
+        opted_in,
+        known,
+        already_clean,
+        blocked: !blockers.is_empty(),
+        blockers,
+        warnings,
+        remove: counts,
+        tracked_published_kept,
+        state_fingerprint,
+    }
+}
+
+priv fn yt_channel_purge_review_token(issued: i64, cfg: Settings, snap: YtChannelPurgeSnapshot) -> str {
+    if snap.blocked { return "" }
+    let digest = content_digest(launch_tuple([
+        "yt-channel-purge-v1",
+        cfg.owner_key.clone(),
+        "$issued",
+        snap.project.clone(),
+        snap.account.clone(),
+        snap.state_fingerprint.clone(),
+    ]))
+    "$issued.$digest"
+}
+
+priv fn yt_channel_purge_token_issued(token: str, t: i64) -> i64 fails { Invalid } {
+    if token.is_empty() || token.len() > 96 || !no_lines(token) {
+        fail Invalid { reason: "Invalid review_token. Run youtube_channel_purge_preview again before confirming." }
+    }
+    let parts = token.split(".")
+    if parts.len() != 2 || parts[0].is_empty() || !digits(parts[0]) || !scheduled_edit_hex64(parts[1]) {
+        fail Invalid { reason: "Invalid review_token. Run youtube_channel_purge_preview again before confirming." }
+    }
+    let issued = std.num.parse_i64(parts[0]) ?? 0
+    if issued < 1 || issued > t {
+        fail Invalid { reason: "Invalid review_token timestamp. Run youtube_channel_purge_preview again before confirming." }
+    }
+    if t - issued >= YT_CHANNEL_PURGE_TTL_MS {
+        fail Invalid { reason: "Preview expired after ten minutes. Run youtube_channel_purge_preview again before confirming." }
+    }
+    issued
+}
+
+priv fn yt_channel_purge_preview(
+    cfg: Settings,
+    project: str,
+    v: std.json.Value,
+    t: i64,
+    scope: ToolScope,
+) -> YtChannelPurgePreview needs { sql.Db } fails { sql.Error, Invalid } {
+    yt_channel_require_owner(scope, "Previewing YouTube channel comment erasure")?
+    if cfg.demo { fail Invalid { reason: "YouTube channel comment erasure is disabled in the demo." } }
+    let account_id = get(v, "account").trim()
+    if !slug(account_id) { fail Invalid { reason: "Choose an account slug in this project." } }
+    let snap = sql.tx_with(.ReadOnly, { mut tx =>
+        yt_channel_purge_snapshot_in_tx(tx, cfg, project, account_id, t)?
+    })?
+    if !snap.known {
+        fail Invalid { reason: "No YouTube channel sync state or comments found for '$account_id' in project '$project'." }
+    }
+    let review_token = if snap.blocked { "" } else { yt_channel_purge_review_token(t, cfg, snap) }
+    let expires_ms: i64 = if review_token.is_empty() { 0 } else { t + YT_CHANNEL_PURGE_TTL_MS }
+    let effect = if snap.blocked {
+        "Erasure is blocked until the listed condition(s) are resolved."
+    } else if snap.already_clean {
+        "No YouTube channel sync state, held comments or channel-only comments remain for '$account_id'. Confirming is a safe idempotent no-op."
+    } else if snap.connected {
+        "Erase YouTube channel opt-in, pinned channel ID, saved checkpoints, held-for-review comments, channel-only comments (videos outside ekg) and their conversation signals for '$account_id'."
+    } else {
+        "Erase YouTube channel opt-in, pinned channel ID, saved checkpoints, held-for-review comments, all YouTube comments and conversation signals for disconnected account '$account_id'."
+    }
+    let kept = if snap.connected {
+        "Active tracked-post published comments (${snap.tracked_published_kept}), authored posts, delivery receipts, other accounts and remote YouTube comments remain untouched."
+    } else {
+        "Authored posts, delivery receipts, other accounts and remote YouTube comments remain untouched."
+    }
+    YtChannelPurgePreview {
+        project: snap.project,
+        account: snap.account,
+        connected: snap.connected,
+        opted_in: snap.opted_in,
+        already_clean: snap.already_clean,
+        blocked: snap.blocked,
+        blockers: snap.blockers,
+        warnings: snap.warnings,
+        remove: snap.remove,
+        tracked_published_kept: snap.tracked_published_kept,
+        review_token,
+        review_expires_ms: expires_ms,
+        review_expires_at: if expires_ms > 0 { stamp(expires_ms) } else { "" },
+        effect,
+        kept,
+    }
+}
+
+priv fn yt_channel_purge_execute(
+    cfg: Settings,
+    project: str,
+    v: std.json.Value,
+    t: i64,
+    scope: ToolScope,
+) -> YtChannelPurgeResult needs { sql.Db } fails { sql.Error, Invalid } {
+    yt_channel_require_owner(scope, "Erasing YouTube channel comment data")?
+    if cfg.demo { fail Invalid { reason: "YouTube channel comment erasure is disabled in the demo." } }
+    if !(field(v, "confirm").as_bool() is .Some(true)) {
+        fail Invalid { reason: "Preview erasure with youtube_channel_purge_preview and set confirm=true after approval." }
+    }
+    let account_id = get(v, "account").trim()
+    if !slug(account_id) { fail Invalid { reason: "Choose an account slug in this project." } }
+    let supplied = get(v, "review_token").trim()
+    let issued = yt_channel_purge_token_issued(supplied, t)?
+
+    sql.tx_write({ mut tx =>
+        let token_hash = content_digest(supplied)
+        let snap = yt_channel_purge_snapshot_in_tx(tx, cfg, project, account_id, t)?
+        if !snap.known {
+            fail Invalid { reason: "No YouTube channel sync state or comments found for '$account_id' in project '$project'." }
+        }
+        let prior = tx.query_opt<YtChannelPurgeRunRow>(sql"""
+            SELECT completed_ms, summary_json FROM youtube_channel_purge_runs
+            WHERE project=$project AND account=$account_id AND token_hash=$token_hash
+            """)?
+        if prior is .Some(run) {
+            if !snap.blocked && snap.already_clean {
+                let rec = std.json.decode<YtChannelPurgeRunRecord>(run.summary_json) ?? YtChannelPurgeRunRecord {
+                    already_clean: true,
+                    removed: YtChannelPurgeCounts {},
+                    tracked_published_kept: snap.tracked_published_kept,
+                    warnings: snap.warnings.clone(),
+                }
+                return YtChannelPurgeResult {
+                    project: snap.project,
+                    account: snap.account,
+                    already_clean: true,
+                    idempotent_replay: true,
+                    completed_ms: run.completed_ms,
+                    completed_at: if run.completed_ms > 0 { stamp(run.completed_ms) } else { "" },
+                    removed: rec.removed,
+                    tracked_published_kept: rec.tracked_published_kept,
+                    warnings: snap.warnings,
+                    note: "YouTube channel comment erasure for this confirmation was already completed. No further changes were made.",
+                }
+            }
+            fail Invalid { reason: "YouTube channel state changed after this review_token was applied. Run youtube_channel_purge_preview again." }
+        }
+        if snap.blocked {
+            fail Invalid { reason: "Cannot erase YouTube channel state: ${std.text.join(snap.blockers, " ")}" }
+        }
+        let expected = yt_channel_purge_review_token(issued, cfg, snap)
+        if expected.is_empty() || !std.crypto.ct_eq(supplied, expected) {
+            fail Invalid { reason: "Preview is stale or YouTube channel state changed. Run youtube_channel_purge_preview again before confirming." }
+        }
+
+        let removed = snap.remove
+        if !snap.already_clean {
+            if snap.connected {
+                let _ = tx.exec(sql"""
+                    DELETE FROM signals
+                    WHERE project=$project AND kind='conversation' AND source=$account_id
+                      AND json_valid(attrs)
+                      AND json_extract(attrs,'$$.inbox_id') IN (
+                          SELECT id FROM inbox_items
+                          WHERE project=$project AND account=$account_id AND network='youtube'
+                            AND (moderation_state<>'published' OR track_id=0)
+                      )
+                    """)?
+                let _ = tx.exec(sql"""
+                    DELETE FROM inbox_items
+                    WHERE project=$project AND account=$account_id AND network='youtube'
+                      AND (moderation_state<>'published' OR track_id=0)
+                    """)?
+            } else {
+                let _ = tx.exec(sql"""
+                    DELETE FROM signals
+                    WHERE project=$project AND kind='conversation' AND source=$account_id
+                      AND json_valid(attrs)
+                      AND (json_extract(attrs,'$$.platform')='youtube'
+                        OR json_extract(attrs,'$$.inbox_id') IN (
+                            SELECT id FROM inbox_items WHERE project=$project AND account=$account_id AND network='youtube'
+                        ))
+                    """)?
+                let _ = tx.exec(sql"""
+                    DELETE FROM inbox_items
+                    WHERE project=$project AND account=$account_id AND network='youtube'
+                    """)?
+                forget_inbox_authors(tx, account_id, project, t)?
+            }
+            let _ = tx.exec(sql"DELETE FROM youtube_channel_sync WHERE project=$project AND account=$account_id")?
+        }
+
+        let rec = YtChannelPurgeRunRecord {
+            already_clean: snap.already_clean,
+            removed,
+            tracked_published_kept: snap.tracked_published_kept,
+            warnings: snap.warnings.clone(),
+        }
+        let summary_json = std.json.encode(rec)
+        let _ = tx.exec(sql"""
+            INSERT OR REPLACE INTO youtube_channel_purge_runs(project, account, token_hash, completed_ms, summary_json)
+            VALUES($project, $account_id, $token_hash, $t, $summary_json)
+            """)?
+        let note = if snap.already_clean {
+            "No YouTube channel sync state, held comments or channel-only comments remained."
+        } else {
+            "Erased local YouTube channel sync state, checkpoints, held comments and channel-only comments. Remote YouTube comments were not modified."
+        }
+        YtChannelPurgeResult {
+            project: snap.project,
+            account: snap.account,
+            already_clean: snap.already_clean,
+            idempotent_replay: false,
+            completed_ms: t,
+            completed_at: stamp(t),
+            removed,
+            tracked_published_kept: snap.tracked_published_kept,
+            warnings: snap.warnings,
+            note,
+        }
+    })?
+}
