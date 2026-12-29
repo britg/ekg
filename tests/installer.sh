@@ -42,4 +42,20 @@ cmp ./ekg "$EKG_INSTALL_DIR/ekg"
 echo 'no checksum' > "$FIXTURE_DIR/SHA256SUMS"
 if sh site/install.sh; then echo 'Installed without a checksum' >&2; exit 1; fi
 cmp ./ekg "$EKG_INSTALL_DIR/ekg"
-echo 'Installer verified'
+# Generate the landing page from the freshly installed binary, away from any existing dist.
+(
+    cd "$tmp"
+    HOME="$tmp" "$EKG_INSTALL_DIR/ekg" site
+    HOME="$tmp" "$EKG_INSTALL_DIR/ekg" skill > installed-skill.md
+    cmp installed-skill.md dist/SKILL.md
+    first_prompt=$(grep -m 1 'data-bw-copy=' dist/index.html)
+    printf '%s\n' "$first_prompt" | grep -qF 'data-bw-copy="Set up ekg for my project using https://ekg-blood.vercel.app/SKILL.md'
+    grep -qF 'mcp --profile setup' dist/mcp.html
+    grep -qF 'ekg_setup_status' dist/mcp.html
+    grep -qF 'href="/install.sh"' dist/docs.html
+    grep -qF 'https://github.com/britg/ekg/releases/latest' dist/docs.html
+    grep -qF 'href="/demo/trace"' dist/demo.html
+    grep -qF 'POST /api/install' dist/demo/trace.html
+)
+cmp skills/ekg/SKILL.md "$tmp/dist/SKILL.md"
+echo 'Installer and published setup verified'
