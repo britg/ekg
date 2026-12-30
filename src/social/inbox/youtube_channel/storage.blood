@@ -133,6 +133,149 @@ priv fn yt_channel_sync_account_count_in_tx(tx: sql.Tx, project: str, account_id
         """)?
 }
 
+priv fn yt_mod_to_receipt(r: YtModReceiptRow) -> YtCommentModerationReceipt {
+    YtCommentModerationReceipt {
+        id: r.id,
+        project: r.project.clone(),
+        account: r.account.clone(),
+        verified_channel_id: r.verified_channel_id.clone(),
+        video_id: r.video_id.clone(),
+        thread_id: r.thread_id.clone(),
+        comment_id: r.comment_id.clone(),
+        parent_id: r.parent_id.clone(),
+        observed_status: r.observed_status.clone(),
+        requested_status: r.requested_status.clone(),
+        reconciled_status: r.reconciled_status.clone(),
+        state: r.state.clone(),
+        http_status: r.http_status,
+        quota_units_used: r.quota_units_used,
+        erased: r.erased != 0,
+        note: r.note.clone(),
+        created_ms: r.created_ms,
+        created_at: if r.created_ms > 0 { stamp(r.created_ms) } else { "" },
+        updated_ms: r.updated_ms,
+        updated_at: if r.updated_ms > 0 { stamp(r.updated_ms) } else { "" },
+        checked_ms: r.checked_ms,
+        checked_at: if r.checked_ms > 0 { stamp(r.checked_ms) } else { "" },
+    }
+}
+
+priv fn yt_mod_sending_count_in_tx(tx: sql.Tx, project: str, account_id: str) -> i64
+    needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"""
+        SELECT count(*) FROM youtube_comment_mod_receipts
+        WHERE project=$project AND account=$account_id AND state='sending'
+        """)?
+}
+
+priv fn yt_mod_purge_counts_in_tx(tx: sql.Tx, project: str, account_id: str) -> (i64, i64)
+    needs { sql.Db } fails { sql.Error } {
+    let reviews = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM youtube_comment_mod_reviews
+        WHERE project=$project AND account=$account_id
+        """)?
+    let receipts = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM youtube_comment_mod_receipts
+        WHERE project=$project AND account=$account_id
+          AND (state='rejected' OR (state<>'sending' AND (
+              erased=0 OR verified_channel_id<>'' OR video_id<>'' OR thread_id<>'' OR comment_id<>'' OR parent_id<>''
+          )))
+        """)?
+    (reviews, receipts)
+}
+
+priv fn yt_mod_hide_held_side_effects_in_tx(
+    tx: sql.Tx,
+    project: str,
+    account_id: str,
+    inbox_id: i64,
+) needs { sql.Db } fails { sql.Error } {
+    if inbox_id <= 0 { return }
+    let _ = tx.exec(sql"""
+        DELETE FROM signals
+        WHERE project=$project AND kind='conversation' AND source=$account_id
+          AND json_valid(attrs)
+          AND json_extract(attrs,'$$.inbox_id')=$inbox_id
+        """)?
+    let _ = tx.exec(sql"""
+        UPDATE social_notices SET state='cancelled'
+        WHERE project=$project AND topic='inbox' AND subject=$account_id
+          AND inbox_id=$inbox_id AND state='pending'
+        """)?
+}
+
+priv struct YtModLocalSync {
+    project: str,
+    account_id: str,
+    comment_id: str,
+    new_mod_state: str,
+}
+
+priv fn yt_mod_sync_local_item_in_tx(
+    tx: sql.Tx,
+    sync: YtModLocalSync,
+) needs { sql.Db } fails { sql.Error } {
+    if sync.comment_id.is_empty() || sync.new_mod_state.is_empty() { return }
+    let updated = tx.returning_opt<Id>(sql"""
+        UPDATE inbox_items SET
+            moderation_state=${sync.new_mod_state},
+            state=CASE WHEN ${sync.new_mod_state}<>'published' AND state='unread' THEN 'read' ELSE state END
+        WHERE project=${sync.project} AND account=${sync.account_id} AND network='youtube'
+          AND remote_id=${sync.comment_id} AND state<>'expired'
+        RETURNING id
+        """)?
+    if updated is .Some(item) && sync.new_mod_state != "published" {
+        yt_mod_hide_held_side_effects_in_tx(tx, sync.project, sync.account_id, item.id)?
+    }
+}
+
+priv fn yt_mod_record_quota_in_tx(
+    tx: sql.Tx,
+    project: str,
+    account_id: str,
+    units: i64,
+    exhausted_until_ms: i64,
+    t: i64,
+) needs { sql.Db } fails { sql.Error } {
+    if units > 0 || exhausted_until_ms > 0 {
+        let _ = tx.exec(sql"""
+            UPDATE youtube_channel_sync SET
+                quota_used_total=quota_used_total+$units,
+                quota_exhausted_until_ms=CASE
+                    WHEN $exhausted_until_ms>quota_exhausted_until_ms THEN $exhausted_until_ms
+                    ELSE quota_exhausted_until_ms
+                END,
+                updated_ms=$t
+            WHERE project=$project AND account=$account_id
+            """)?
+    }
+    if exhausted_until_ms > 0 {
+        let _ = tx.exec(sql"""
+            INSERT INTO post_sync_limits(project,account,until_ms) VALUES($project,$account_id,$exhausted_until_ms)
+            ON CONFLICT(project,account) DO UPDATE SET until_ms=max(until_ms,excluded.until_ms)
+            """)?
+    }
+}
+
+priv fn erase_yt_channel_moderation_in_tx(tx: sql.Tx, project: str, account_id: str, t: i64)
+    needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM youtube_comment_mod_reviews WHERE project=$project AND account=$account_id")?
+    let _ = tx.exec(sql"DELETE FROM youtube_comment_mod_receipts WHERE project=$project AND account=$account_id AND state='rejected'")?
+    let _ = tx.exec(sql"""
+        UPDATE youtube_comment_mod_receipts
+        SET verified_channel_id='', video_id='', thread_id='', comment_id='', parent_id='',
+            erased=1,
+            note=CASE
+                WHEN state='uncertain' THEN 'YouTube channel state erased. Uncertain body-free moderation audit receipt retained without comment identifiers.'
+                ELSE 'YouTube channel state erased. Minimal body-free moderation audit receipt retained without comment identifiers.'
+            END,
+            updated_ms=$t
+        WHERE project=$project AND account=$account_id
+          AND state<>'sending'
+          AND (erased=0 OR verified_channel_id<>'' OR video_id<>'' OR thread_id<>'' OR comment_id<>'' OR parent_id<>'')
+        """)?
+}
+
 priv fn clear_yt_channel_cursors(tx: sql.Tx, account_id: str, project: str, t: i64)
     needs { sql.Db } fails { sql.Error } {
     let scope = sql"account=$account_id AND ($project='' OR project=$project)"
@@ -145,6 +288,7 @@ priv fn clear_yt_channel_cursors(tx: sql.Tx, account_id: str, project: str, t: i
             claim_token='', claim_until_ms=0, updated_ms=$t
         WHERE $scope
         """)?
+    let _ = tx.exec(sql"DELETE FROM youtube_comment_mod_reviews WHERE $scope")?
 }
 
 priv fn disable_yt_channel_for_account(tx: sql.Tx, project: str, account_id: str, t: i64)
@@ -159,10 +303,12 @@ priv fn disable_yt_channel_for_account(tx: sql.Tx, project: str, account_id: str
             claim_token='', claim_until_ms=0, updated_ms=$t
         WHERE $scope
         """)?
+    let _ = tx.exec(sql"DELETE FROM youtube_comment_mod_reviews WHERE $scope")?
 }
 
-priv fn erase_yt_channel_sync_in_tx(tx: sql.Tx, project: str, account_id: str)
+priv fn erase_yt_channel_sync_in_tx(tx: sql.Tx, project: str, account_id: str, t: i64)
     needs { sql.Db } fails { sql.Error } {
+    erase_yt_channel_moderation_in_tx(tx, project, account_id, t)?
     let _ = tx.exec(sql"DELETE FROM youtube_channel_sync WHERE project=$project AND account=$account_id")?
     let _ = tx.exec(sql"DELETE FROM youtube_channel_purge_runs WHERE project=$project AND account=$account_id")?
 }
@@ -178,6 +324,34 @@ priv fn recover_yt_channel_syncs() needs { sql.Db } fails { sql.Error } {
                     ELSE last_warning
                 END
             WHERE claim_token<>''
+            """)?
+        let _ = tx.exec(sql"""
+            UPDATE youtube_comment_mod_receipts SET
+                state='uncertain',
+                note='Interrupted during YouTube moderation request. Reconcile with youtube_comment_moderate_check before attempting again.'
+            WHERE state='sending'
+            """)?
+    })?
+}
+
+priv fn expire_yt_channel_moderation(t: i64, retention_days: i64) needs { sql.Db } fails { sql.Error } {
+    let cutoff = yt_channel_retention_cutoff(t, retention_days)
+    sql.tx_write({ mut tx =>
+        let _ = tx.exec(sql"DELETE FROM youtube_comment_mod_reviews WHERE expires_ms<=$t")?
+        let _ = tx.exec(sql"""
+            UPDATE youtube_comment_mod_receipts SET
+                state='uncertain',
+                note='Interrupted during YouTube moderation request. Reconcile with youtube_comment_moderate_check before attempting again.',
+                updated_ms=$t
+            WHERE state='sending' AND created_ms<${t - 5 * MINUTE}
+            """)?
+        // Keep sending and uncertain receipts until reconciled; expire older finalized receipts.
+        let _ = tx.exec(sql"""
+            DELETE FROM youtube_comment_mod_receipts WHERE id IN (
+                SELECT id FROM youtube_comment_mod_receipts
+                WHERE state NOT IN ('sending','uncertain') AND updated_ms<$cutoff
+                LIMIT 5000
+            )
             """)?
     })?
 }
