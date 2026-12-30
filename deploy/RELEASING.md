@@ -28,7 +28,7 @@ Check that a fresh visit and **Decline** on the Privacy page make no requests to
 
 ## Package a release
 
-Start at the reviewed, merged commit on an Apple Silicon Mac with Xcode Command Line Tools, Python 3.9+ and a local Docker engine supporting Linux arm64 and amd64. OrbStack works. Verify the version bump in `package.blood`, `src/runtime/common.blood` and `site/install.sh` first.
+Start at the reviewed, merged commit on an Apple Silicon Mac with Xcode Command Line Tools, Python 3.9+ and a local Docker engine supporting Linux arm64 and amd64. OrbStack works. Verify the version bump in `package.blood`, `src/runtime/common.blood` and `site/install.sh` and [refresh the packaged skill](../site/README.md) before review.
 
 ```sh
 git fetch origin main
@@ -69,6 +69,7 @@ python3 deploy/configure.py "$build/source"
   make build site-assets
   ./ekg site
   diff -u skills/ekg/SKILL.md dist/SKILL.md
+  diff -ru skills/ekg/references dist/references
   cd dist
   vercel link --yes --scope "$VERCEL_SCOPE" --project "$VERCEL_PROJECT"
   vercel deploy --prod --yes --scope "$VERCEL_SCOPE"

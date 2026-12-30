@@ -26,8 +26,10 @@ case "$(uname -s)/$(uname -m)" in
 esac
 name="ekg-$platform.tar.gz"
 if [ -n "${EKG_TEST_ARCHIVE:-}" ]; then cp "$EKG_TEST_ARCHIVE" "$FIXTURE_DIR/$name"
-else tar czf "$FIXTURE_DIR/$name" ekg
+else tar czf "$FIXTURE_DIR/$name" ekg skills/ekg
 fi
+tar xzf "$FIXTURE_DIR/$name" -C "$tmp" skills/ekg
+diff -ru skills/ekg "$tmp/skills/ekg"
 (
     cd "$FIXTURE_DIR"
     if command -v sha256sum >/dev/null; then sha256sum "$name"
@@ -50,6 +52,26 @@ if [ -f .site-origin ]; then origin=$(cat .site-origin); fi
     HOME="$tmp" "$EKG_INSTALL_DIR/ekg" site
     HOME="$tmp" "$EKG_INSTALL_DIR/ekg" skill > installed-skill.md
     cmp installed-skill.md dist/SKILL.md
+    HOME="$tmp" "$EKG_INSTALL_DIR/ekg" skill --list --json > guides-list.json
+    cmp guides-list.json dist/guides.json
+    HOME="$tmp" python3 - "$EKG_INSTALL_DIR/ekg" "$origin" <<'PYTHON'
+import json, subprocess, sys
+from pathlib import Path
+
+binary, origin = sys.argv[1:]
+index = json.loads(Path("guides-list.json").read_text())
+assert index["default_guide"] == origin + "/SKILL.md"
+assert "ekg " + index["version"] == subprocess.check_output([binary, "version"], text=True).strip()
+skill = Path("installed-skill.md").read_text()
+manual = Path("dist/mcp.html").read_text()
+topics = [entry["topic"] for entry in index["topics"]]
+assert topics and sorted(topics) == sorted(p.stem for p in Path("skills/ekg/references").glob("*.md"))
+for entry in index["topics"]:
+    path = entry["packaged_path"]
+    assert entry["url"] == f"{origin}/{path}"
+    assert f"]({path})" in skill and f'href="/{path}"' in manual and entry["mcp_uri"] in manual
+    assert subprocess.check_output([binary, "skill", entry["topic"]]) == Path("dist", path).read_bytes()
+PYTHON
     first_prompt=$(grep -m 1 'data-bw-copy=' dist/index.html)
     repo=https://github.com/britg/ekg
     if [ -n "$origin" ]; then
@@ -81,6 +103,7 @@ if [ -f .site-origin ]; then origin=$(cat .site-origin); fi
     grep -qF "[OpenAPI 3.1]($origin/openapi.json)" dist/llms.txt
     grep -qF 'mcp --profile setup' dist/mcp.html
     grep -qF 'ekg_setup_status' dist/mcp.html
+    grep -qF "[Workflow guides]($origin/guides.json)" dist/llms.txt
     grep -qF 'href="/install.sh"' dist/docs.html
     grep -qF 'https://github.com/britg/ekg/releases/latest' dist/docs.html
     grep -qF 'href="/demo/trace"' dist/demo.html
@@ -98,5 +121,6 @@ if [ -f .site-origin ]; then origin=$(cat .site-origin); fi
     grep -qF 'id="market-trace"' dist/demo/trace.html
     grep -qF 'items:byId' dist/demo/trace.html
 )
-cmp skills/ekg/SKILL.md "$tmp/dist/SKILL.md"
+cmp "$tmp/skills/ekg/SKILL.md" "$tmp/dist/SKILL.md"
+diff -ru "$tmp/skills/ekg/references" "$tmp/dist/references"
 echo 'Installer and published setup verified'
