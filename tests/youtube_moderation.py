@@ -6,12 +6,13 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 channel = "UC" + "x" * 22
 video = "example1234"
-parent, reply, child, later = "parent", "parent.public", "parent.held", "later"
+parent, reply, child, later, fresh = "parent", "parent.public", "parent.held", "later", "fresh"
 held = {child}
 incomplete = False
 writes, unexpected = [], []
@@ -21,6 +22,8 @@ published_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60)
 
 def comment(key, stale=False):
     snippet = dict(channelId=channel, videoId=video, textDisplay="Body of " + key, publishedAt=published_at)
+    if key in (later, fresh):
+        snippet.update(authorChannelId=dict(value="UC" + key[0] * 22), publishedAt=recent)
     if "." in key:
         snippet["parentId"] = parent
     if key in held and not stale:
@@ -54,9 +57,10 @@ class YouTube(BaseHTTPRequestHandler):
             items = [dict(id="thread", snippet=dict(channelId=channel, videoId=video,
                           topLevelComment=comment(parent, stale), totalReplyCount=len(replies)),
                           replies=dict(comments=replies))]
-            if later in held:
-                items.append(dict(id="second", snippet=dict(channelId=channel, videoId=video,
-                                  topLevelComment=comment(later, stale), totalReplyCount=0)))
+            if stale and later in held:
+                for key in (later, fresh):
+                    items.append(dict(id=key, snippet=dict(channelId=channel, videoId=video,
+                                      topLevelComment=comment(key, stale), totalReplyCount=0)))
         else:
             unexpected.append(self.path)
             return self.send_error(404)
@@ -205,9 +209,18 @@ with tempfile.TemporaryDirectory() as home, ThreadingHTTPServer(("127.0.0.1", 0)
     assert checked["receipt"]["state"] == "reconciled_unchanged"
     visible(parent, reply)
     assert {p["body"] for p in run("posts", "--state", "draft")["items"]} == {"Reply to " + k for k in [parent, reply]}
+    # A hold can precede the first import. Only the unrelated new comment can stage a suggestion.
+    rule = ["--track-id", str(track["id"]), "--keywords", "body", "--text", "Private suggestion"]
+    token = run("inbox", "rule-preview", *rule)["review_token"]
+    run("inbox", "rule-add", *rule, "--review-token", token, "--confirm")
+    recent = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
     assert apply(preview(later))["applied"]
     youtube("channel-sync", "--mode", "published")
-    visible(parent, reply)
+    ids = {row["comment_id"]: row["id"] for row in youtube("channel-comments")["items"]}
+    visible(parent, reply, fresh)
+    suggestion, = run("inbox", "suggestions")["items"]
+    assert suggestion["comment"]["id"] == ids[fresh]
+    assert run("inbox", "suggestion-preview", "--id", str(suggestion["id"]))["can_approve"]
     private = youtube("channel-comments", "--moderation-state", "held_for_review")["items"]
     assert {c["comment_id"] for c in private} == {child, later}
     assert writes == [(reply, "heldForReview"), (reply, "published"),
