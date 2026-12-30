@@ -4,7 +4,7 @@
 
 ## Give this to your agent
 
-> Set up ekg for my project using https://raw.githubusercontent.com/britg/ekg/main/skills/ekg/SKILL.md. Inspect the repo, connect OpenTelemetry and verify a real trace. Help me connect social accounts using secure credential input. Keep sample posts as drafts. Show me whether my project has a pulse.
+> Set up ekg for my project using https://raw.githubusercontent.com/britg/ekg/main/skills/ekg/SKILL.md. Inspect the repo, reuse my collector if present and verify a real OpenTelemetry trace. Connect an audience source only with my consent. Keep sample posts as drafts. Show me whether my project has a pulse.
 
 [Read the skill](skills/ekg/SKILL.md) · [Connect MCP](docs/setup.md#connect-an-agent) · [Verify setup](deploy/agent-setup.md) · [Provider capabilities](docs/accounts.md)
 
@@ -32,6 +32,8 @@ Check that `running` and `listener.same_database` are true. Use the MCP registra
 ## Find a workflow
 
 Start with `ekg diagnose --project shop --range 24h` or ask your agent “Does my project have a pulse?” Check what ekg actually observed before interpreting a quiet chart. A missing browser snippet, a disconnected social account and a day with no visits need different responses.
+
+For one task, run `ekg skill --list` and open a guide such as `ekg skill incidents --profile observe --read-only`. In MCP, choose a resource from `ekg://guides`.
 
 | Guide | What you can do |
 | --- | --- |

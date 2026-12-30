@@ -60,6 +60,7 @@ BLOOD_WEB_SHA := ee7a888f44edfa51099a4505876afb41029f27dbbcd28f45e6d875e64fe4b39
 site: dev site-assets
 	./ekg site
 	diff -u skills/ekg/SKILL.md dist/SKILL.md
+	diff -ru skills/ekg/references dist/references
 
 site-assets:
 	mkdir -p dist
