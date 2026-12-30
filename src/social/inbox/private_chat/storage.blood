@@ -13,6 +13,17 @@ priv fn bsky_chat_retention_cutoff(t: i64, retention_days: i64) -> i64 {
     t - DAY * retention_days
 }
 
+priv fn private_chat_retention_days(network: str, retention_days: i64) -> i64 {
+    if network == "instagram" {
+        return std.num.min<i64>(retention_days, IG_CHAT_MAX_RETENTION_DAYS)
+    }
+    retention_days
+}
+
+priv fn private_chat_retention_cutoff(network: str, t: i64, retention_days: i64) -> i64 {
+    t - DAY * private_chat_retention_days(network, retention_days)
+}
+
 priv fn bsky_chat_account_binding(project: str, a: Account) -> str {
     let mg = if a.managed { "1" } else { "0" }
     let root = bsky_chat_pds_root_or_raw(a)
@@ -125,6 +136,7 @@ priv fn recover_bsky_chat_syncs() needs { sql.Db } fails { sql.Error } {
 
 priv fn expire_bsky_chat_messages(t: i64, retention_days: i64) needs { sql.Db } fails { sql.Error } {
     let cutoff = bsky_chat_retention_cutoff(t, retention_days)
+    let ig_cutoff = private_chat_retention_cutoff("instagram", t, retention_days)
     sql.tx_write({ mut tx =>
         // Pending and uncertain replies keep their conversation lock until reviewed.
         let _ = tx.exec(sql"""
@@ -142,10 +154,14 @@ priv fn expire_bsky_chat_messages(t: i64, retention_days: i64) needs { sql.Db } 
             )
             """)?
         let _ = tx.exec(sql"""
-            UPDATE bsky_chat_messages SET expired=1, body='', sender_did='', rev=''
+            UPDATE bsky_chat_messages SET expired=1, body='', sender_did='', rev='', unavailable_reason='', from_self=0
             WHERE id IN (
-                SELECT id FROM bsky_chat_messages
-                WHERE expired=0 AND (imported_ms<$cutoff OR (sent_at_ms>0 AND sent_at_ms<$cutoff))
+                SELECT m.id FROM bsky_chat_messages m
+                LEFT JOIN bsky_chat_accounts a ON a.project=m.project AND a.account=m.account
+                WHERE m.expired=0 AND (
+                    (coalesce(a.network,'bluesky')='instagram' AND (m.imported_ms<$ig_cutoff OR (m.sent_at_ms>0 AND m.sent_at_ms<$ig_cutoff)))
+                    OR (coalesce(a.network,'bluesky')<>'instagram' AND (m.imported_ms<$cutoff OR (m.sent_at_ms>0 AND m.sent_at_ms<$cutoff)))
+                )
                 LIMIT 5000
             )
             """)?
@@ -319,13 +335,13 @@ priv fn bsky_chat_access(
     t: i64,
     scope: ToolScope,
 ) -> BskyChatAccessResult needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
-    bsky_chat_require_owner(scope, "Changing private Bluesky conversation opt-in")?
-    if cfg.demo { fail Invalid { reason: "Private Bluesky direct conversations are disabled in the demo." } }
+    bsky_chat_require_owner(scope, "Changing private direct conversation opt-in")?
+    if cfg.demo { fail Invalid { reason: "Private direct conversations are disabled in the demo." } }
     if !(field(v, "confirm").as_bool() is .Some(true)) {
-        fail Invalid { reason: "Explicit owner confirmation (confirm=true) is required to change private Bluesky direct-message access." }
+        fail Invalid { reason: "Explicit owner confirmation (confirm=true) is required to change private direct-message access." }
     }
     let account_id = get(v, "account").trim()
-    if !slug(account_id) { fail Invalid { reason: "Choose a connected Bluesky account slug in this project." } }
+    if !slug(account_id) { fail Invalid { reason: "Choose a connected Bluesky or Instagram account slug in this project." } }
     let action = lower(get(v, "action").trim())
     if action != "enable" && action != "disable" {
         fail Invalid { reason: "Choose action enable or disable." }
@@ -341,8 +357,8 @@ priv fn bsky_chat_access(
         if acct.is_none() && existing.is_none() {
             fail Invalid { reason: "Unknown account '$account_id' in project '$project'." }
         }
-        if acct is .Some(a) && a.network != "bluesky" {
-            fail Invalid { reason: "Private Bluesky direct conversations apply only to bluesky accounts." }
+        if acct is .Some(a) && a.network != "bluesky" && a.network != "instagram" {
+            fail Invalid { reason: "Private direct conversations apply only to bluesky and instagram accounts." }
         }
         let row = sql.tx_write({ mut tx =>
             disable_bsky_chat_for_account(tx, project, account_id, t)?
@@ -350,29 +366,109 @@ priv fn bsky_chat_access(
                 SELECT * FROM bsky_chat_accounts WHERE project=$project AND account=$account_id
                 """)?
         })?
+        let net = if acct is .Some(a) { a.network.clone() }
+            else if row is .Some(r) && !r.network.is_empty() { r.network.clone() }
+            else { "bluesky" }
+        let is_ig = net == "instagram"
         let actor = if acct is .Some(a) { a.actor.clone() } else { "" }
         let pinned = if row is .Some(r) { !r.verified_did.is_empty() } else { false }
         let handle = if row is .Some(r) { r.verified_handle.clone() } else { "" }
         let mismatch = if row is .Some(r) { r.identity_mismatch != 0 } else { false }
+        let login_method = if acct is .Some(a) && is_ig { ig_chat_login_method(a) }
+            else if row is .Some(r) { r.login_method.clone() }
+            else { "" }
+        let label = if is_ig { "Instagram" } else { "Bluesky" }
         return BskyChatAccessResult {
             project: project.clone(),
             account: account_id.clone(),
-            network: "bluesky",
+            network: net.clone(),
+            login_method,
             actor,
+            privacy_scope: if is_ig { IG_CHAT_PRIVACY_SCOPE } else { BSKY_CHAT_PRIVACY_SCOPE },
+            read_only_chat: is_ig,
+            retention_days: private_chat_retention_days(net, cfg.retention),
             opted_in: false,
             opted_in_ms: 0,
             opted_in_at: "",
             verified_did_pinned: pinned,
             verified_handle: handle,
             identity_mismatch: mismatch,
-            note: "Private Bluesky direct-message access is disabled for '$account_id' and active sync cursors were cleared. Local opt-in state and any cached private conversations remain local until erased.",
+            note: "Private $label direct-message access is disabled for '$account_id' and active sync cursors were cleared. Local opt-in state and any cached private conversations remain local until erased.",
             next_step: "Run ekg inbox private-purge-preview --account $account_id (or ekg_inbox_private_purge_preview) to preview and erase local private state.",
         }
     }
 
-    let a = account(ready, project, account_id) ?? fail Invalid { reason: "Connect the Bluesky account first before opting into private conversations." }
+    let a = account(ready, project, account_id) ?? fail Invalid { reason: "Connect the account first before opting into private conversations." }
+    if a.network == "instagram" {
+        let (login_method, _) = ig_chat_require_eligible(a)?
+        let binding = ig_chat_account_binding(project, a)
+        let saved = sql.tx_write({ mut tx =>
+            let cur = tx.query_opt<BskyChatAccountRow>(sql"""
+                SELECT * FROM bsky_chat_accounts WHERE project=$project AND account=$account_id
+                """)?
+            if cur is .Some(prev) {
+                if !prev.claim_token.is_empty() && prev.claim_until_ms > t {
+                    fail Invalid { reason: "A private conversation sync is currently running for '$account_id'. Wait for it to finish." }
+                }
+                if (!prev.network.is_empty() && prev.network != "instagram") || ig_chat_actor_mismatch(a, prev) {
+                    fail Invalid { reason: "This account is pinned to a different verified identity or login method. Erase local private conversations with inbox_private_purge before switching accounts." }
+                }
+                let next_mismatch: i64 = if prev.verified_did.is_empty() { 0 } else { prev.identity_mismatch }
+                let next_opted_in_ms = std.num.max<i64>(t, prev.opted_in_ms + 1)
+                let bind_changed = prev.account_binding.is_empty() || !std.crypto.ct_eq(prev.account_binding, binding)
+                let _ = tx.exec(sql"""
+                    UPDATE bsky_chat_accounts SET
+                        network='instagram', login_method=$login_method,
+                        opted_in=1, opted_in_ms=$next_opted_in_ms, account_binding=$binding,
+                        identity_mismatch=$next_mismatch,
+                        convo_cursor='', convo_seen_cursors='[]', log_cursor='', log_more=0,
+                        last_error='', last_warning='', updated_ms=$t
+                    WHERE project=$project AND account=$account_id
+                    """)?
+                if bind_changed {
+                    let _ = tx.exec(sql"""
+                        UPDATE bsky_chat_convos SET
+                            msg_cursor='', msg_seen_cursors='[]', msg_pending_head_id='', updated_ms=$t
+                        WHERE project=$project AND account=$account_id
+                        """)?
+                }
+            } else {
+                let _ = tx.exec(sql"""
+                    INSERT INTO bsky_chat_accounts(
+                        project, account, network, login_method, opted_in, opted_in_ms, account_binding,
+                        verified_binding, verified_opted_in_ms, cred_digest, updated_ms
+                    ) VALUES($project, $account_id, 'instagram', $login_method, 1, $t, $binding, '', 0, '', $t)
+                    """)?
+            }
+            tx.query_one<BskyChatAccountRow>(sql"""
+                SELECT * FROM bsky_chat_accounts WHERE project=$project AND account=$account_id
+                """)?
+        })?
+
+        let ret_days = private_chat_retention_days("instagram", cfg.retention)
+        let reqs = std.text.join(ig_chat_required_permissions(login_method), ", ")
+        return BskyChatAccessResult {
+            project: project.clone(),
+            account: account_id.clone(),
+            network: "instagram",
+            login_method: login_method.clone(),
+            actor: a.actor.clone(),
+            privacy_scope: IG_CHAT_PRIVACY_SCOPE,
+            read_only_chat: true,
+            retention_days: ret_days,
+            opted_in: true,
+            opted_in_ms: saved.opted_in_ms,
+            opted_in_at: stamp(saved.opted_in_ms),
+            verified_did_pinned: !saved.verified_did.is_empty(),
+            verified_handle: saved.verified_handle.clone(),
+            identity_mismatch: saved.identity_mismatch != 0,
+            note: "Owner-only, read-only private Instagram direct-message access is enabled for '$account_id' ($login_method; requires $reqs; short retention capped at $ret_days days; no sending or reply functionality). Professional identity, host alignment and messaging permissions are rechecked before every sync.",
+            next_step: "Run ekg inbox private-sync --account $account_id (or ekg_inbox_private_sync) to import a bounded batch of one-to-one Instagram conversations.",
+        }
+    }
+
     if a.network != "bluesky" {
-        fail Invalid { reason: "Private Bluesky direct conversations require a bluesky account." }
+        fail Invalid { reason: "Private direct conversations require a bluesky or instagram account." }
     }
     let _ = bsky_chat_pds_root(a)?
     if a.expired {
@@ -390,7 +486,7 @@ priv fn bsky_chat_access(
             if !prev.claim_token.is_empty() && prev.claim_until_ms > t {
                 fail Invalid { reason: "A private conversation sync is currently running for '$account_id'. Wait for it to finish." }
             }
-            if bsky_chat_did_actor_mismatch(a, prev) {
+            if (!prev.network.is_empty() && prev.network != "bluesky") || bsky_chat_did_actor_mismatch(a, prev) {
                 fail Invalid { reason: "This account is pinned to a different verified Bluesky DID. Erase local private conversations with inbox_private_purge before switching accounts." }
             }
             let next_mismatch: i64 = if prev.verified_did.is_empty() { 0 } else { prev.identity_mismatch }
@@ -401,7 +497,7 @@ priv fn bsky_chat_access(
             // DID and direct-message scope for this account and PDS.
             let _ = tx.exec(sql"""
                 UPDATE bsky_chat_accounts SET
-                    opted_in=1, opted_in_ms=$next_opted_in_ms, account_binding=$binding,
+                    network='bluesky', opted_in=1, opted_in_ms=$next_opted_in_ms, account_binding=$binding,
                     identity_mismatch=$next_mismatch,
                     convo_cursor='', convo_seen_cursors='[]', log_cursor='', log_more=0,
                     last_error='', last_warning='', updated_ms=$t
@@ -419,9 +515,9 @@ priv fn bsky_chat_access(
         } else {
             let _ = tx.exec(sql"""
                 INSERT INTO bsky_chat_accounts(
-                    project, account, opted_in, opted_in_ms, account_binding,
+                    project, account, network, opted_in, opted_in_ms, account_binding,
                     verified_binding, verified_opted_in_ms, cred_digest, updated_ms
-                ) VALUES($project, $account_id, 1, $t, $binding, '', 0, '', $t)
+                ) VALUES($project, $account_id, 'bluesky', 1, $t, $binding, '', 0, '', $t)
                 """)?
         }
         tx.query_one<BskyChatAccountRow>(sql"""
@@ -434,6 +530,7 @@ priv fn bsky_chat_access(
         account: account_id.clone(),
         network: "bluesky",
         actor: a.actor.clone(),
+        retention_days: cfg.retention,
         opted_in: true,
         opted_in_ms: saved.opted_in_ms,
         opted_in_at: stamp(saved.opted_in_ms),
@@ -490,6 +587,8 @@ priv fn bsky_chat_upsert_message(
         """)?
     let input_expired = msg.sent_at_ms > 0 && msg.sent_at_ms < cutoff
     let del_flag: i64 = if msg.deleted { 1 } else { 0 }
+    let self_flag: i64 = if msg.from_self && !msg.deleted { 1 } else { 0 }
+    let unavail = if msg.deleted { "" } else { msg.unavailable_reason.clone() }
 
     if existing is .Some(prev) {
         let prev_expired = prev.expired != 0 || prev.imported_ms < cutoff ||
@@ -503,6 +602,7 @@ priv fn bsky_chat_upsert_message(
             let _ = tx.exec(sql"""
                 UPDATE bsky_chat_messages SET
                     deleted=1, expired=$exp_flag, body='', sender_did='',
+                    unavailable_reason='', from_self=0,
                     rev=$next_rev,
                     sent_at_ms=CASE WHEN sent_at_ms=0 THEN ${msg.sent_at_ms} ELSE sent_at_ms END
                 WHERE id=${prev.id}
@@ -511,14 +611,14 @@ priv fn bsky_chat_upsert_message(
         }
         // Never resurrect deleted or retention-expired tombstones.
         if prev.deleted != 0 || prev_expired {
-            if prev_expired && (prev.expired == 0 || !prev.body.is_empty() || !prev.sender_did.is_empty() || !prev.rev.is_empty()) {
+            if prev_expired && (prev.expired == 0 || !prev.body.is_empty() || !prev.sender_did.is_empty() || !prev.rev.is_empty() || !prev.unavailable_reason.is_empty() || prev.from_self != 0) {
                 let _ = tx.exec(sql"""
-                    UPDATE bsky_chat_messages SET expired=1, body='', sender_did='', rev=''
+                    UPDATE bsky_chat_messages SET expired=1, body='', sender_did='', rev='', unavailable_reason='', from_self=0
                     WHERE id=${prev.id}
                     """)?
-            } else if prev.deleted != 0 && (!prev.body.is_empty() || !prev.sender_did.is_empty()) {
+            } else if prev.deleted != 0 && (!prev.body.is_empty() || !prev.sender_did.is_empty() || !prev.unavailable_reason.is_empty() || prev.from_self != 0) {
                 let _ = tx.exec(sql"""
-                    UPDATE bsky_chat_messages SET body='', sender_did=''
+                    UPDATE bsky_chat_messages SET body='', sender_did='', unavailable_reason='', from_self=0
                     WHERE id=${prev.id}
                     """)?
             }
@@ -531,7 +631,9 @@ priv fn bsky_chat_upsert_message(
             UPDATE bsky_chat_messages SET
                 rev=$next_rev,
                 sender_did=CASE WHEN sender_did='' THEN ${msg.sender_did} ELSE sender_did END,
-                sent_at_ms=CASE WHEN sent_at_ms=0 THEN ${msg.sent_at_ms} ELSE sent_at_ms END
+                sent_at_ms=CASE WHEN sent_at_ms=0 THEN ${msg.sent_at_ms} ELSE sent_at_ms END,
+                unavailable_reason=CASE WHEN unavailable_reason='' THEN $unavail ELSE unavailable_reason END,
+                from_self=CASE WHEN $self_flag=1 THEN 1 ELSE from_self END
             WHERE id=${prev.id}
             """)?
         return (0, 0)
@@ -540,8 +642,8 @@ priv fn bsky_chat_upsert_message(
     if input_expired {
         let _ = tx.exec(sql"""
             INSERT INTO bsky_chat_messages(
-                project, account, convo_id, message_id, rev, sender_did, body, deleted, expired, sent_at_ms, imported_ms
-            ) VALUES($project, $account_id, $convo_id, ${msg.message_id}, '', '', '', $del_flag, 1, ${msg.sent_at_ms}, $t)
+                project, account, convo_id, message_id, rev, sender_did, body, deleted, expired, sent_at_ms, imported_ms, unavailable_reason, from_self
+            ) VALUES($project, $account_id, $convo_id, ${msg.message_id}, '', '', '', $del_flag, 1, ${msg.sent_at_ms}, $t, '', 0)
             """)?
         return (0, if msg.deleted { 1 } else { 0 })
     }
@@ -550,8 +652,8 @@ priv fn bsky_chat_upsert_message(
     let sender = if msg.deleted { "" } else { msg.sender_did.clone() }
     let _ = tx.exec(sql"""
         INSERT INTO bsky_chat_messages(
-            project, account, convo_id, message_id, rev, sender_did, body, deleted, expired, sent_at_ms, imported_ms
-        ) VALUES($project, $account_id, $convo_id, ${msg.message_id}, ${msg.rev}, $sender, $body, $del_flag, 0, ${msg.sent_at_ms}, $t)
+            project, account, convo_id, message_id, rev, sender_did, body, deleted, expired, sent_at_ms, imported_ms, unavailable_reason, from_self
+        ) VALUES($project, $account_id, $convo_id, ${msg.message_id}, ${msg.rev}, $sender, $body, $del_flag, 0, ${msg.sent_at_ms}, $t, $unavail, $self_flag)
         """)?
     (1, if msg.deleted { 1 } else { 0 })
 }
