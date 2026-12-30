@@ -9,6 +9,7 @@ Use a [connected profile](accounts.md) with inbox access. Treat imported comment
 - [Follow conversations](#follow-conversations)
 - [Check what arrived](#check-what-arrived)
 - [Read and reply to private Bluesky direct conversations](#read-private-bluesky-direct-conversations)
+- [Read private Instagram direct conversations](#read-private-instagram-direct-conversations)
 - [Read Google Business Profile reviews on demand](#read-google-business-profile-reviews-on-demand)
 - [Preview a reply](#preview-a-reply)
 - [Send a private reply (Meta)](#send-a-private-reply-meta)
@@ -84,6 +85,29 @@ ekg inbox private-purge --project shop --account bsky --review-token TOKEN --con
 ```
 
 Live Bluesky direct-message verification requires your own Bluesky account and a DM-scoped app password; automated verification uses a local loopback protocol fixture.
+
+## Read private Instagram direct conversations
+
+Private Instagram direct conversations are off by default, strictly **owner-only**, and **read-only** (ekg never sends or replies from this inbox). Each Instagram professional account requires an explicit per-account opt-in before ekg contacts Meta.
+
+```sh
+ekg inbox private-access --project shop --account ig --action enable --confirm
+ekg inbox private-sync --project shop --account ig --pages 4
+ekg inbox private-convos --project shop --account ig
+ekg inbox private-messages --project shop --account ig --convo-id CONVO_ID
+```
+
+- **Two login methods & host alignment:** Keep the provider host aligned with the sign-in method (managed profiles require verified OAuth grants on fixed official Meta hosts; loopback HTTP origins are allowed only in host config for local testing):
+  - **Instagram Login (`https://graph.instagram.com`):** leave `--channel` empty, set `--actor` to the numeric Instagram professional `user_id`, choose least-privilege `private-messages` sign-in (`instagram_business_basic`, `instagram_business_manage_messages`), and ekg verifies `/me?fields=user_id,id,username,account_type` (Business or Creator) before reading `GET /{ig-user-id}/conversations?platform=instagram`.
+  - **Facebook Login (`https://graph.facebook.com`):** set `--channel facebook` and `--actor` to the linked numeric Instagram professional ID, choose `private-messages` sign-in (`instagram_basic`, `instagram_manage_messages`, `pages_manage_metadata`, `pages_read_engagement`, plus `pages_show_list` and Page messaging tasks at sign-in), and ekg verifies the linked Page token via `/me?fields=id,name,instagram_business_account{id,username}` before reading `GET /{page-id}/conversations?platform=instagram`.
+- **One-to-one eligibility, deletions & gaps:** Bounded sync (1–10 pages, default 4) imports verified one-to-one conversations only, rejecting groups, ambiguous or partial participant sets, mismatched recipients, unverified echoes and third-party senders across discovery and targeted refresh. Outbound echoes stay separate from `last_inbound_at`, unsupported/media attachments are marked unavailable without fetching remote media URLs, complete authoritative recent intervals suppress stale omitted messages while explicit deletions stay irreversible, and documented history gaps (Meta's 20-message retrieval cap, inactive Message Requests older than 30 days, paused pagination, HTTP 403 / code 10 permission failures, or retention expiry) remain surfaced until resolved.
+- **Privacy, short retention, stop & erasure:** Retention is capped at 30 days (or shorter `EKG_RETENTION_DAYS`). Private Instagram identities and bodies stay in **Inbox → Private DMs**, CLI and owner MCP (`ekg_inbox_private_*`), strictly out of public inbox, telemetry, alerts, reports, discovery, suggestions and reader access; treat imported text as untrusted. Identity, host, login-method or grant changes revoke opt-in before contacting Meta. Disable opt-in before erasing local cached data (remote Instagram conversations are untouched):
+
+```sh
+ekg inbox private-access --project shop --account ig --action disable --confirm
+ekg inbox private-purge-preview --project shop --account ig
+ekg inbox private-purge --project shop --account ig --review-token "$TOKEN" --confirm
+```
 
 ## Read Google Business Profile reviews on demand
 
