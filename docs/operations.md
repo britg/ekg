@@ -38,6 +38,8 @@ Set `EKG_HOME` to choose a private directory, `EKG_PORT` for the listener, `EKG_
 
 If you manage reader keys outside ekg, set `EKG_KEY_PORTAL` to your trusted key manager’s public HTTPS URL, such as `https://portal.example.com/mcp`. Include a path and omit credentials, query strings and fragments. Set `EKG_ORIGIN` to the collector’s public HTTPS origin. After restart, **MCP keys** and **Create a read-only MCP key** link directly to the portal. **Setup & MCP** shows the collector’s `/mcp` endpoint. Leave `EKG_KEY_PORTAL` unset for self-hosted setup.
 
+For a managed collector behind a compatible gateway, `EKG_KEY_PORTAL=embedded` puts provisioning directly in **Setup & MCP**. The gateway must handle same-origin `POST /cloud/keys` with an authenticated dashboard session, verify the project and permissions on each request, and serve the account links under `/cloud/`. The browser sends a key digest and displays the original key once. The standalone collector has no key gateway, so leave this mode off for a normal install.
+
 The collector keeps heavy dashboard and MCP requests in a bounded worker pool. Health and ingestion endpoints remain available while reports run. Multi-query comparisons and AI usage reports use a dedicated read snapshot of the local SQLite WAL. An overloaded request can receive HTTP 503. Retry safe reads with backoff. Check delivery receipts before retrying writes.
 
 For Docker, build the [image](https://github.com/britg/ekg/blob/main/Dockerfile) on a native amd64 or arm64 host. Run `docker run -d --name ekg --restart unless-stopped -p 127.0.0.1:7331:7331 -v ekg-data:/data ekg start`. Read the key in a private terminal with `docker exec ekg ekg key owner`. For a cold backup stop the container and copy the entire data volume.

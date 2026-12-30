@@ -1,0 +1,170 @@
+namespace ekg
+
+priv fn full_container_id(value:str) -> bool {
+    value.len()==64 && std.enc.is_lower_hex(lower(value))
+}
+
+// The sample is a local lookup, not a credential. Bind it to the whole
+// selection so a stale, edited or cross-project URL cannot select a sibling.
+priv fn container_reference(page:str,project:str,id:str,pairs:[(str,str)]) -> str {
+    let fields:Vec<str>=[]
+    for (key,value) in pairs {
+        if key=="container_ref" || key=="project" { continue }
+        if key=="before" && page!="infra" && page!="infra/history" { continue }
+        fields.push("${url(key)}=${url(value)}")
+    }
+    fields.sort()
+    short(content_digest("container-v1/$page/$project/$id?${std.text.join(fields,"&")}"),32)
+}
+
+priv fn resolve_container(page:str,project:str,pairs:[(str,str)]) -> str needs {sql.Db} fails {sql.Error,Invalid} {
+    let required=page=="infra/history" || for (k,_) in pairs {
+        if k=="container_sample" || k=="container_ref" { break true }
+    } else { false }
+    if !required { return "" }
+    let invalid=Invalid {reason:"This container selection is invalid or no longer retained. Choose the resource again in Infrastructure."}
+    let seen=std.Set.new<str>()
+    for (k,_) in pairs {
+        if seen.contains(k) { fail invalid }
+        seen.insert(k.clone())
+    }
+    let raw=param(pairs,"container_sample")
+    let sample=std.num.parse_i64(raw) ?? fail invalid
+    let reference=param(pairs,"container_ref")
+    if sample<=0 || raw!="$sample" || reference.len()!=32 || !std.enc.is_lower_hex(reference) ||
+       param(pairs,"project")!=project || !names("infra infra/history explore logs traces").contains(page) {
+        fail invalid
+    }
+    let id=sql"""
+        SELECT json_extract(attrs,'$$."container.id"') FROM signals
+        WHERE project=$project AND id=$sample AND kind IN ('metric','span')
+          AND json_type(attrs,'$$."container.id"')='text'
+        """.scalar_opt<str>()? ?? fail invalid
+    if !full_container_id(id) || reference!=container_reference(page,project,id,pairs) { fail invalid }
+    id
+}
+
+// Preserve additional conditions (for example a CPU component) alongside
+// the durable identity even when the request only specified a display label.
+priv fn infra_selection(
+    source:str,metric:str,environment:str,filters:std.json.Value,requested:std.json.Value=.Null,container:str="",
+) -> std.json.Value {
+    let out=std.json.object()
+    out.push("source",quoted(source))
+    out.push("metric",quoted(metric))
+    out.push("environment",quoted(environment))
+    let conditions=items(filters)
+    for condition in items(field(requested,"attribute_filters")) {
+        // JSON field order and the optional equals mode do not change a test.
+        if !(field(condition,"negated").as_bool() ?? false) {
+            let key=get(condition,"key")
+            let mode=first(get(condition,"mode"),"equals")
+            if mode=="blank" && conditions.contains(infra_filter_blank(key)) { continue }
+            if mode=="equals" && conditions.contains(infra_filter_eq(key,get(condition,"value"))) { continue }
+        }
+        conditions.push(condition.clone())
+    }
+    if !container.is_empty() {
+        let exact=infra_filter_eq("container.id",container)
+        if !conditions.contains(exact) { conditions.push(exact) }
+    }
+    out.push("attribute_filters",.List(conditions.items))
+    for key in ["attr_key","attr_val","entity","buckets"] {
+        if requested.get_view(key) is .Some(value) { out.push(key,value.to_owned()) }
+    }
+    out.finish()
+}
+
+priv fn infra_link(
+    project:str,args:std.json.Value,w:Option<Window>,range:str,sample:i64=0,page:str="infra",history:bool=false,
+) -> DashboardHandoff {
+    let b=dashboard_link(page,project)
+    apply_timed_args(mut b,args,w,range)
+    link_ident(mut b,"source",get(args,"source"))
+    link_ident(mut b,"environment",get(args,"environment"),128)
+    if page=="infra" {
+        link_text(mut b,"metric",get(args,"metric"))
+        link_int(mut b,"buckets",integer(args,"buckets",0))
+    } else if page=="explore" {
+        link_push(mut b,"kind","metric")
+        link_text(mut b,"name",get(args,"metric"))
+    }
+
+    // Only an exact, positive runtime ID from a retained match can travel
+    // by reference. All other values still pass the usual handoff checks.
+    let container=""
+    let key=get(args,"attr_key")
+    let val=get(args,"attr_val")
+    if sample>0 && key=="container.id" && full_container_id(val) {
+        container=val
+    } else if sensitive(key) || (key.is_empty() && !val.is_empty()) {
+        link_fail(mut b,"Dashboard handoff omitted because the attribute key is missing or sensitive.")
+    } else {
+        link_ident(mut b,"attr_key",key)
+        link_text(mut b,"attr_val",val)
+    }
+
+    if args.get_view("attribute_filters") is .Some(af) {
+        let selectors=parse_selectors(args) ?? return DashboardHandoff {dashboard_note:"Dashboard handoff omitted because attribute_filters could not be validated."}
+        let raw=items(af)
+        let visible:Vec<std.json.Value>=[]
+        let safe=SignalSelectors {}
+        for i in 0..selectors.attributes.len() {
+            let condition=selectors.attributes[i]
+            if sample>0 && condition.key=="container.id" && condition.mode=="equals" && !condition.negated && full_container_id(condition.value) {
+                if !container.is_empty() && container!=condition.value {link_fail(mut b,"Conflicting container identities.")}
+                container=condition.value.clone()
+                continue
+            }
+            safe.attributes.push(condition.clone())
+            visible.push(raw[i].clone())
+        }
+        if !visible.is_empty() {
+            let encoded=std.json.encode(visible)
+            if !link_selectors_safe(safe) || handoff_contains_project_param(lower(encoded)) {
+                link_fail(mut b,"Dashboard handoff omitted because a selector contains sensitive or unrepresentable values.")
+            } else { link_push(mut b,"attribute_filters",encoded) }
+        }
+    }
+
+    let entity=get(args,"entity")
+    if history {
+        let label=if container.is_empty() { entity } else { entity.replace(container,"") }
+        if !handoff_text_safe(label) { link_fail(mut b,"Dashboard handoff omitted because the resource label is sensitive.") }
+    } else { link_text(mut b,"entity",entity) }
+    if !container.is_empty() {
+        if page=="infra" { b.route="infra/history" }
+        link_int(mut b,"container_sample",sample)
+        let reference=container_reference(b.route,project,container,b.params)
+        link_push(mut b,"container_ref",reference)
+    }
+    link_finish(b)
+}
+
+priv fn apply_container(mut f:Filter,c:Panel) {
+    if !c.container_id.is_empty() {
+        f.selectors.attributes.push(AttributeCondition {key:"container.id",mode:"equals",value:c.container_id.clone()})
+    }
+}
+
+priv fn container_summary(c:Panel) -> str {
+    let id=c.container_id
+    let label="${id[0..12]}…${id[56..64]}"
+    """
+        <div class="card filters"><div class="row"><b>Container $label</b>
+        <small>${esc(param(c.pairs,"environment"))}</small>
+        ${anchor(link(c,c.page),"Clear filters")}</div></div>
+        """
+}
+
+priv fn container_zoom(c:Panel,w:Window) -> str {
+    let b=dashboard_link(c.page,c.project)
+    for (key,value) in c.pairs {
+        if !names("project range from to container_ref before").contains(key) { link_push(mut b,key,value) }
+    }
+    link_range(mut b,c.range)
+    link_window(mut b,w)
+    let reference=container_reference(c.page,c.project,c.container_id,b.params)
+    link_push(mut b,"container_ref",reference)
+    link_finish(b).dashboard_path
+}

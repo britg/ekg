@@ -7,13 +7,21 @@ priv struct InfraRawRow {
     session_id:str, campaign:str, attrs:str, series_id:str,
 }
 
+@derive(sql.Row,std.Json,Eq)
+priv struct InfraResourceKey {
+    source:str, environment:str,
+    cluster_key:str, cluster_val:str, r#namespace:str,
+    attr_key:str, attr_val:str,
+    container_key:str, container_val:str,
+}
+
 priv struct InfraIdentity {
-    source:str, environment:str, attr_key:str, attr_val:str, entity:str, component:str,
+    key:InfraResourceKey,
+    cluster:str, entity:str, component:str,
 }
 
 priv struct InfraSample {
-    id:i64, source:str, name:str, environment:str, at_ms:i64,
-    utilization:f64, component:str, attr_key:str, attr_val:str, entity:str,
+    id:i64, name:str, at_ms:i64, utilization:f64, identity:InfraIdentity,
 }
 
 priv fn infra_raw_to_signal(r:InfraRawRow) -> Signal {
@@ -26,45 +34,166 @@ priv fn infra_raw_to_signal(r:InfraRawRow) -> Signal {
     }
 }
 
-priv fn infra_identity_key(ident:InfraIdentity) -> str {
-    std.json.encode(InfraResourceKey {source:ident.source.clone(),environment:ident.environment.clone(),
-        attr_key:ident.attr_key.clone(),attr_val:ident.attr_val.clone(),entity:ident.entity.clone()})
+priv fn infra_attr_scalar(v:std.json.Value,key:str) -> str {
+    let .Some(x)=v.get_view(key) else { return "" }
+    if x.is_null() || x.is_array() || x.is_object() { return "" }
+    let s=string(x)
+    if s.trim().is_empty() { "" } else { s }
+}
+
+priv fn infra_filter_eq(key:str,val:str) -> std.json.Value {
+    let o=std.json.object()
+    o.push("key",quoted(key))
+    o.push("mode",quoted("equals"))
+    o.push("value",quoted(val))
+    o.finish()
+}
+
+priv fn infra_filter_blank(key:str) -> std.json.Value {
+    let o=std.json.object()
+    o.push("key",quoted(key))
+    o.push("mode",quoted("blank"))
+    o.finish()
+}
+
+// Every stronger key skipped by the identity picker must be absent on a
+// matching signal. Weaker display names are free to change under a stable ID.
+priv fn infra_select_first(mut rows:Vec<std.json.Value>,keys:[str],key:str,val:str) -> bool {
+    for candidate in keys {
+        if candidate==key {
+            rows.push(infra_filter_eq(key,val))
+            return true
+        }
+        rows.push(infra_filter_blank(candidate))
+    }
+    false
+}
+
+priv fn infra_resource_filters(k:InfraResourceKey,metric:str) -> std.json.Value {
+    let rows:Vec<std.json.Value> = []
+    let _=infra_select_first(mut rows,["k8s.cluster.uid","k8s.cluster.name"],k.cluster_key,k.cluster_val)
+    rows.push(if k.r#namespace.is_empty() { infra_filter_blank("k8s.namespace.name") }
+              else { infra_filter_eq("k8s.namespace.name",k.r#namespace) })
+
+    let hosts:Vec<str>=["host.id","k8s.node.uid","host.name","k8s.node.name"]
+    let containers:Vec<str>=["container.id","k8s.container.name","container.name"]
+    let system=metric.starts_with("system.")
+    if system && infra_select_first(mut rows,hosts,k.attr_key,k.attr_val) { return .List(rows.items) }
+    if infra_select_first(mut rows,["k8s.pod.uid","k8s.pod.name"],k.attr_key,k.attr_val) {
+        let _=infra_select_first(mut rows,containers,k.container_key,k.container_val)
+        return .List(rows.items)
+    }
+    if infra_select_first(mut rows,containers,k.attr_key,k.attr_val) { return .List(rows.items) }
+    if infra_select_first(mut rows,["service.instance.id"],k.attr_key,k.attr_val) { return .List(rows.items) }
+    if !system { let _=infra_select_first(mut rows,hosts,k.attr_key,k.attr_val) }
+    .List(rows.items)
+}
+
+priv fn infra_identity_summary(k:InfraResourceKey) -> str {
+    let parts:Vec<str> = []
+    if !k.cluster_key.is_empty() { parts.push("${k.cluster_key}=${k.cluster_val}") }
+    if !k.r#namespace.is_empty() { parts.push("k8s.namespace.name=${k.r#namespace}") }
+    if !k.attr_key.is_empty() { parts.push("${k.attr_key}=${k.attr_val}") }
+    if !k.container_key.is_empty() { parts.push("${k.container_key}=${k.container_val}") }
+    if parts.is_empty() { "Service only" } else { std.text.join(parts," · ") }
+}
+
+priv fn infra_span_followup(raw:std.json.Value,attrs:std.json.Value,source:str) -> Option<std.json.Value> {
+    // A span can point at a workload, a machine or a service instance.
+    // Reuse the metric picker so absence and precedence agree in both directions.
+    let hint=if ["k8s.pod.uid","k8s.pod.name","container.id","k8s.container.name","container.name"].any(
+        {key=> !infra_attr_scalar(raw,key).is_empty()}) { "container." } else { "system." }
+    let rk=infra_extract_identity(attrs,source,hint).key
+    // A redacted or truncated identifier must not turn into a blank selector.
+    if rk!=infra_extract_identity(raw,source,hint).key { return .None }
+    if rk.attr_key.is_empty() && rk.cluster_key.is_empty() && rk.r#namespace.is_empty() { return .None }
+    for val in [rk.cluster_val.clone(),rk.r#namespace.clone(),rk.attr_val.clone(),rk.container_val.clone(),rk.environment.clone()] {
+        if val.len()>128 || !no_lines(val) || val.contains("[redacted") { return .None }
+    }
+    let out=std.json.object()
+    if rk.attr_key.is_empty() || rk.attr_key=="service.instance.id" { out.push("source",quoted(source)) }
+    out.push("attribute_filters",infra_resource_filters(rk,hint))
+    out.push("environment",quoted(rk.environment))
+    out.push("range",quoted("24h"))
+    .Some(out.finish())
+}
+
+priv fn infra_filters_label(filters:std.json.Value) -> str {
+    let parts:Vec<str> = []
+    for item in items(filters) {
+        if get(item,"mode")=="equals" && !(field(item,"negated").as_bool() is .Some(true)) {
+            let val=get(item,"value")
+            if !val.is_empty() { parts.push(val) }
+        }
+    }
+    std.text.join(parts," / ")
+}
+
+priv fn infra_environment(v:std.json.Value) -> str {
+    first(infra_attr_scalar(v,"deployment.environment.name"),first(infra_attr_scalar(v,"deployment.environment"),"(unspecified)"))
 }
 
 priv fn infra_extract_identity(v:std.json.Value,source:str,name:str) -> InfraIdentity {
-    let environment=first(get(v,"deployment.environment.name"),first(get(v,"deployment.environment"),"(unspecified)"))
-    let host=get(v,"host.name")
-    let host_id=get(v,"host.id")
-    let node=get(v,"k8s.node.name")
-    let pod=get(v,"k8s.pod.name")
-    let pod_id=get(v,"k8s.pod.uid")
-    let kube=get(v,"k8s.container.name")
-    let container_id=get(v,"container.id")
-    let container=get(v,"container.name")
-    let instance=get(v,"service.instance.id")
+    let environment=infra_environment(v)
+    let host=infra_attr_scalar(v,"host.name")
+    let host_id=infra_attr_scalar(v,"host.id")
+    let cluster_name=infra_attr_scalar(v,"k8s.cluster.name")
+    let cluster_id=infra_attr_scalar(v,"k8s.cluster.uid")
+    let ns=infra_attr_scalar(v,"k8s.namespace.name")
+    let node=infra_attr_scalar(v,"k8s.node.name")
+    let node_id=infra_attr_scalar(v,"k8s.node.uid")
+    let pod=infra_attr_scalar(v,"k8s.pod.name")
+    let pod_id=infra_attr_scalar(v,"k8s.pod.uid")
+    let kube=infra_attr_scalar(v,"k8s.container.name")
+    let container_id=infra_attr_scalar(v,"container.id")
+    let container=infra_attr_scalar(v,"container.name")
+    let instance=infra_attr_scalar(v,"service.instance.id")
+    let (cluster_key,cluster_val,cluster)=if !cluster_id.is_empty() {
+        ("k8s.cluster.uid",cluster_id.clone(),first(cluster_name,cluster_id))
+    } else if !cluster_name.is_empty() {
+        ("k8s.cluster.name",cluster_name.clone(),cluster_name.clone())
+    } else {
+        ("","","")
+    }
     let is_sys=name.starts_with("system.")
-    let attr_key=if is_sys && !host_id.is_empty() { "host.id" }
-        else if is_sys && !host.is_empty() { "host.name" }
-        else if is_sys && !node.is_empty() { "k8s.node.name" }
-        else if !container_id.is_empty() { "container.id" }
-        else if !kube.is_empty() && !pod_id.is_empty() { "k8s.pod.uid" }
-        else if !kube.is_empty() && !pod.is_empty() { "k8s.pod.name" }
-        else if !container.is_empty() { "container.name" }
-        else if !instance.is_empty() { "service.instance.id" }
-        else if !pod_id.is_empty() { "k8s.pod.uid" }
-        else if !pod.is_empty() { "k8s.pod.name" }
-        else if !host_id.is_empty() { "host.id" }
+    let machine=if !host_id.is_empty() { "host.id" }
+        else if !node_id.is_empty() { "k8s.node.uid" }
         else if !host.is_empty() { "host.name" }
         else if !node.is_empty() { "k8s.node.name" }
         else { "" }
-    let attr_val=if attr_key.is_empty() { "" } else { get(v,attr_key) }
-    let entity=if attr_key.starts_with("host.") { first(host,host_id) }
-        else if attr_key=="k8s.node.name" { node }
-        else if attr_key.starts_with("k8s.pod.") && !kube.is_empty() { "${first(pod,pod_id)} / $kube" }
+    let runtime=if !container_id.is_empty() { "container.id" }
+        else if !kube.is_empty() { "k8s.container.name" }
+        else if !container.is_empty() { "container.name" }
+        else { "" }
+    let attr_key=if is_sys && !machine.is_empty() { machine.clone() }
+        else if !pod_id.is_empty() { "k8s.pod.uid" }
+        else if !pod.is_empty() { "k8s.pod.name" }
+        else if !runtime.is_empty() { runtime.clone() }
+        else if !instance.is_empty() { "service.instance.id" }
+        else { machine }
+    let attr_val=if attr_key.is_empty() { "" } else { infra_attr_scalar(v,attr_key) }
+    let container_key=if attr_key.starts_with("k8s.pod.") { runtime } else { "" }
+    let container_val=if container_key.is_empty() { "" } else { infra_attr_scalar(v,container_key) }
+    let base_entity=if attr_key.starts_with("host.") { first(host,host_id) }
+        else if attr_key.starts_with("k8s.node.") { first(node,node_id) }
+        else if attr_key.starts_with("k8s.pod.") && !container_val.is_empty() {
+            "${first(pod,pod_id)} / ${first(kube,first(container,container_id))}"
+        }
+        else if attr_key.starts_with("k8s.pod.") { first(pod,pod_id) }
+        else if attr_key=="k8s.container.name" { kube }
         else if attr_key.starts_with("container.") { first(container,first(kube,container_id)) }
-        else { first(instance,first(pod,first(pod_id,source))) }
+        else { first(instance,source) }
+    let parts:Vec<str> = []
+    if !cluster.is_empty() { parts.push(cluster.clone()) }
+    if !ns.is_empty() { parts.push(ns.clone()) }
+    parts.push(base_entity)
+    let entity=std.text.join(parts," / ")
     let component=if name=="system.cpu.time" { first(get(v,"cpu.logical_number"),get(v,"cpu")) } else { "" }
-    InfraIdentity {source:source.clone(),environment,attr_key,attr_val,entity,component}
+    let key=InfraResourceKey {
+        source:source.clone(), environment, cluster_key, cluster_val, r#namespace:ns,
+        attr_key, attr_val, container_key, container_val,
+    }
+    InfraIdentity { key, cluster, entity, component }
 }
 
 priv fn infra_is_state_attr(key:str,is_cpu:bool) -> bool {
@@ -96,6 +225,17 @@ priv fn infra_base_label_json(v:std.json.Value,is_cpu:bool) -> str {
     for i in 0..keys.len() {
         let k=keys[i]
         if (otel && metric_reserved(k)) || infra_is_state_attr(k,is_cpu) { continue }
+        // Scope is already in the resource key. Keep component labels, but
+        // never start a new counter series just because a UID gained a name.
+        if k=="k8s.cluster.uid" || k=="k8s.cluster.name" || k=="k8s.namespace.name" ||
+           k=="deployment.environment.name" || k=="deployment.environment" { continue }
+        if (k=="k8s.node.uid" || k=="k8s.node.name" || k=="k8s.pod.uid" || k=="k8s.pod.name" ||
+            k=="host.id" || k=="host.name" || k=="container.id" || k=="k8s.container.name" ||
+            k=="container.name" || k=="service.instance.id") && infra_attr_scalar(v,k).is_empty() { continue }
+        if k=="k8s.node.name" && !infra_attr_scalar(v,"k8s.node.uid").is_empty() { continue }
+        if k=="k8s.pod.name" && !infra_attr_scalar(v,"k8s.pod.uid").is_empty() { continue }
+        if k=="host.name" && (!infra_attr_scalar(v,"host.id").is_empty() || !infra_attr_scalar(v,"k8s.node.uid").is_empty()) { continue }
+        if (k=="k8s.container.name" || k=="container.name") && !infra_attr_scalar(v,"container.id").is_empty() { continue }
         fields.push("${std.json.encode(k)}:${metric_label_json(values[i],1)}")
     }
     fields.sort_by {a,b => a.cmp(b)}
@@ -135,9 +275,9 @@ priv fn infra_has_attr_field(v:std.json.Value,key:str) -> bool {
     !node.is_null()
 }
 
-priv fn infra_base_series_key(r:InfraRawRow,v:std.json.Value,is_cpu:bool,schema:str,state_key:str) -> str {
+priv fn infra_base_series_key(r:InfraRawRow,v:std.json.Value,resource_key:str,is_cpu:bool,schema:str,state_key:str) -> str {
     let identity:Vec<str> = [
-        r.project.clone(), r.source.clone(), r.name.clone(), r.unit.trim(),
+        r.project.clone(), resource_key.clone(), r.name.clone(), r.unit.trim(),
         schema.clone(), state_key.clone(), infra_base_label_json(v,is_cpu),
     ]
     content_digest(std.json.encode(identity))
@@ -180,7 +320,7 @@ priv fn infra_gauge_resources(tx:sql.Tx,f:Filter,gauge_name:str) -> Map<str, boo
     let head=infra_samples(gf)
     let rows=tx.query_as<InfraResourceKey>(sql"""
         $head
-        SELECT DISTINCT source,environment,attr_key,attr_val,entity FROM samples
+        SELECT DISTINCT source,environment,cluster_key,cluster_val,namespace,attr_key,attr_val,container_key,container_val FROM samples
         """)?
     let out:Map<str, bool> = Map.new()
     for r in rows {
