@@ -4,7 +4,7 @@ set -eu
 
 install_ekg() (
     umask 077
-    version='0.19.0'
+    version='0.19.1'
     exe_dir=${EKG_INSTALL_DIR:-"$HOME/.local/bin"}
     case "$exe_dir" in
         /*) ;;
