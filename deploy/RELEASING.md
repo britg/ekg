@@ -18,6 +18,10 @@ A normal checkout uses repository documentation and the GitHub release installer
 
 These addresses become public in the artifacts. Keep provider credentials in the service. The build never needs those credentials.
 
+### Optional website login
+
+For a hosted account service, set `EKG_LOGIN_ORIGIN` privately before running `deploy/configure.py` for the website. Use a bare HTTPS DNS origin with no credentials, port, path, query, fragment or trailing slash. The site's **Log in** link opens the root of that origin. Leave the variable unset to omit the link. Changing it requires a new export and build.
+
 ### Optional website analytics
 
 Leave `EKG_BROWSER_ORIGIN` and `EKG_BROWSER_CODE` unset to build the site without analytics. To enable the choice, [register the exact site origin](../docs/web.md#connect-a-website) on your own collector. Use the default memory storage and leave request tracing and replay off. Set both variables for the website export only.
@@ -59,7 +63,7 @@ Build each supported platform with `docker buildx build --platform linux/amd64 -
 
 ## Publish the website
 
-Set both origins plus `VERCEL_SCOPE` and `VERCEL_PROJECT` privately. Publish only the newly generated static directory.
+Set `EKG_SITE_ORIGIN`, `EKG_CONNECT_ORIGIN`, `VERCEL_SCOPE` and `VERCEL_PROJECT` privately. Include [the login origin](#optional-website-login) if the site should link to hosted accounts. Publish only the newly generated static directory.
 
 ```sh
 set -eu
@@ -80,3 +84,4 @@ python3 deploy/configure.py "$build/source"
 ```
 
 Check the homepage, demo, setup prompt and link preview at the configured origin. Preserve existing aliases for older installers and agent instructions.
+If login is enabled, follow **Log in** from the published homepage at desktop and phone widths and verify it reaches the intended sign-in page.
