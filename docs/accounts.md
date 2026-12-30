@@ -35,6 +35,15 @@ ekg oauth --project shop --network youtube
 
 Opening Accounts or generating a handoff makes no request to the connection service. When you continue, the collector sends the network, access choice, pairing challenges and a digest binding the request to your local project and profile. The service handles the provider token exchange. The collector claims the result over HTTPS with its private verifier and checks the identity directly with the network. The verifier and staged credentials use owner-only files. After confirmation, the collector renews YouTube, TikTok and X access by sending the refresh token to the same service that issued the grant. Instagram renews directly with Meta. Manual app connections keep using the provider directly. To withdraw authorization, revoke the app at the provider.
 
+### Google blocks YouTube access during testing
+
+When Google says the app is limited to developer-approved testers, the YouTube sign-in app is still in Testing. Even read-only analytics needs approval. Choose the Google account that manages the channel. For a Brand Account, use a manager’s Google email.
+
+- **Managed sign-in** — Ask the operator of the sign-in service shown on the connection screen to add that email as a test user.
+- **Your own app** — Select the project that owns your YouTube OAuth client in [Google Auth Platform → Audience](https://console.cloud.google.com/auth/audience). Choose **Test users → Add users**, enter the email and save.
+
+Start again from **Social accounts → YouTube Shorts**. If the profile is already saved, choose **Reconnect**. [Google’s testing rules](https://support.google.com/cloud/answer/15549945?hl=en) expire the YouTube authorization after seven days. Adding a tester does not publish the app.
+
 ### Limit managed sign-in on a collector
 
 Set `EKG_CONNECT_MODES` in the collector environment and restart it. Use the same setting for local CLI and MCP handoffs. For example, this offers read-only YouTube and both Instagram choices.
