@@ -13,10 +13,11 @@ less install.sh
 sh install.sh
 ekg version
 ekg skill
+ekg skill --list
 ekg init --project "$EKG_PROJECT" --json
 ```
 
-Check that `ekg skill` matches the `skills/ekg/SKILL.md` in the release archive for the current release. The installed binary describes the tools it actually supports.
+Compare `ekg skill` with `skills/ekg/SKILL.md` in the release archive. For a later task, compare `ekg skill incidents` with `skills/ekg/references/incidents.md`. In MCP, open `ekg://guides` and read a listed topic such as `ekg://guides/incidents` on the `pulse` profile. The available steps depend on the profile and credential.
 
 ## Connect one client
 

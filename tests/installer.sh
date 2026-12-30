@@ -50,6 +50,13 @@ if [ -f .site-origin ]; then origin=$(cat .site-origin); fi
     HOME="$tmp" "$EKG_INSTALL_DIR/ekg" site
     HOME="$tmp" "$EKG_INSTALL_DIR/ekg" skill > installed-skill.md
     cmp installed-skill.md dist/SKILL.md
+    HOME="$tmp" "$EKG_INSTALL_DIR/ekg" skill --list --json > guides-list.json
+    cmp guides-list.json dist/guides.json
+    for topic in $(python3 -c 'import json,sys; [print(t["topic"]) for t in json.load(open(sys.argv[1]))["topics"]]' guides-list.json); do
+        HOME="$tmp" "$EKG_INSTALL_DIR/ekg" skill "$topic" > "installed-$topic.md"
+        grep -qF "](references/$topic.md)" installed-skill.md
+        cmp "installed-$topic.md" "dist/references/$topic.md"
+    done
     first_prompt=$(grep -m 1 'data-bw-copy=' dist/index.html)
     repo=https://github.com/britg/ekg
     if [ -n "$origin" ]; then
@@ -81,6 +88,8 @@ if [ -f .site-origin ]; then origin=$(cat .site-origin); fi
     grep -qF "[OpenAPI 3.1]($origin/openapi.json)" dist/llms.txt
     grep -qF 'mcp --profile setup' dist/mcp.html
     grep -qF 'ekg_setup_status' dist/mcp.html
+    grep -qF 'href="/references/incidents.md"' dist/mcp.html
+    grep -qF 'ekg://guides/incidents' dist/mcp.html
     grep -qF 'href="/install.sh"' dist/docs.html
     grep -qF 'https://github.com/britg/ekg/releases/latest' dist/docs.html
     grep -qF 'href="/demo/trace"' dist/demo.html
@@ -99,4 +108,5 @@ if [ -f .site-origin ]; then origin=$(cat .site-origin); fi
     grep -qF 'items:byId' dist/demo/trace.html
 )
 cmp skills/ekg/SKILL.md "$tmp/dist/SKILL.md"
+diff -ru skills/ekg/references "$tmp/dist/references"
 echo 'Installer and published setup verified'

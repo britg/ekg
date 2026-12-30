@@ -4,7 +4,7 @@
 
 ## Give this to your agent
 
-> Set up ekg for my project using https://raw.githubusercontent.com/britg/ekg/main/skills/ekg/SKILL.md. Inspect the repo, connect OpenTelemetry and verify a real trace. Help me connect social accounts using secure credential input. Keep sample posts as drafts. Show me whether my project has a pulse.
+> Set up ekg for my project using https://raw.githubusercontent.com/britg/ekg/main/skills/ekg/SKILL.md. Inspect the repo, reuse my collector and verify a real OpenTelemetry trace. Connect an audience source only with my consent. Keep sample posts as drafts. Show me whether my project has a pulse.
 
 [Read the skill](skills/ekg/SKILL.md) · [Connect MCP](docs/setup.md#connect-an-agent) · [Verify setup](deploy/agent-setup.md) · [Provider capabilities](docs/accounts.md)
 
@@ -53,6 +53,6 @@ Start with `ekg diagnose --project shop --range 24h` or ask your agent “Does m
 | <a name="read-the-evidence"></a><a name="follow-a-launch-from-your-project-report"></a><a name="read-or-schedule-a-project-digest"></a>[Read the project’s pulse](docs/reports.md) | Separate setup traffic from audience activity, compare launches and schedule a digest. |
 | <a name="check-the-collector"></a><a name="operate-privately"></a>[Run a private collector](docs/operations.md) | Check freshness, plan storage and protect the database, keys and backups. |
 
-The default branch may be ahead of the latest release. Run `ekg tools` or `ekg skill` to see what your installation supports. This is early software. Keep [backups](deploy/README.md), filter sensitive fields before export and review the destination and copy before sending a post.
+The default branch may be ahead of the latest release. Run `ekg tools`, `ekg skill` or `ekg skill --list` to see what your installation supports. This is early software. Keep [backups](deploy/README.md), filter sensitive fields before export and review the destination and copy before sending a post.
 
 [Source guide](https://github.com/britg/ekg/blob/main/src/README.md) · [Contributing](https://github.com/britg/ekg/blob/main/CONTRIBUTING.md) · [Project board](https://github.com/users/britg/projects/1) · [Local builds and releases](deploy/RELEASING.md) · [MIT](LICENSE) · [Third-party notices](licenses/)

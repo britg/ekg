@@ -69,6 +69,7 @@ python3 deploy/configure.py "$build/source"
   make build site-assets
   ./ekg site
   diff -u skills/ekg/SKILL.md dist/SKILL.md
+  diff -ru skills/ekg/references dist/references
   cd dist
   vercel link --yes --scope "$VERCEL_SCOPE" --project "$VERCEL_PROJECT"
   vercel deploy --prod --yes --scope "$VERCEL_SCOPE"
