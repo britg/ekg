@@ -68,18 +68,29 @@ ekg infra history --project shop --source agent --metric system.cpu.utilization 
 
 **Infrastructure** ranks each resource and metric by its observed peak. Open a time interval to see samples or inspect logs and traces within five minutes of the peak. Set matching host, container or pod attributes on those signals.
 
-For Kubernetes workloads, ekg preserves [OpenTelemetry Kubernetes resource attributes](https://opentelemetry.io/docs/specs/semconv/resource/k8s/) so same-named pods, containers or nodes stay separate across clusters and namespaces: `k8s.cluster.uid`, `k8s.cluster.name`, `k8s.namespace.name`, `k8s.node.uid`, `k8s.node.name`, `k8s.pod.uid`, `k8s.pod.name`, `k8s.container.name` and `container.id`. Strong identifiers (`k8s.cluster.uid`, `k8s.node.uid`, `k8s.pod.uid`, `container.id`) take precedence when supplied, missing attributes stay blank, and `infra history` rejects filters that match more than one resource.
+### Follow one Kubernetes workload
+
+ekg uses the [OpenTelemetry Kubernetes attributes](https://opentelemetry.io/docs/specs/semconv/resource/k8s/) supplied with each reading. It keeps `k8s.namespace.name`. For the cluster, node and pod, it prefers `k8s.cluster.uid`, `k8s.node.uid` and `k8s.pod.uid`. When a UID is missing, it uses the corresponding `k8s.cluster.name`, `k8s.node.name` or `k8s.pod.name` if present. Within a pod, `container.id` takes precedence over `k8s.container.name` and `container.name`. A new pod UID starts a separate history even when the name stays the same.
+
+Run `ekg infra --project shop --range 1h` or call `ekg_infra`. Each row includes its cluster, namespace, resource label, source, environment and exact `attribute_filters`. A `blank` condition matches a missing or blank identifier. Keep it when copying the filters so a named resource without a UID stays separate from one with a UID. The environment comes from `deployment.environment.name`, then `deployment.environment`, then `(unspecified)`.
+
+For example, use `jq` to inspect the `checkout-0` pods returned for the `east` and `west` clusters.
 
 ```sh
-ekg infra --project shop --source shop --metric k8s.pod.cpu_limit_utilization --range 1h
-ekg infra history --project shop --source shop --metric k8s.pod.cpu_limit_utilization \
-  --environment production \
-  --attribute-filters '[{"key":"k8s.cluster.name","mode":"equals","value":"east"},{"key":"k8s.namespace.name","mode":"equals","value":"alpha"},{"key":"k8s.pod.name","mode":"equals","value":"checkout-0"}]'
+ekg infra --project shop --source orders --metric k8s.pod.cpu_limit_utilization --range 1h |
+  jq -c '.items[] | select((.cluster == "east" or .cluster == "west") and (.entity | endswith(" / checkout-0")))' |
+  while IFS= read -r row; do
+    ekg infra history --project shop --source orders --metric k8s.pod.cpu_limit_utilization --range 1h \
+      --environment "$(printf '%s' "$row" | jq -r .environment)" \
+      --attribute-filters "$(printf '%s' "$row" | jq -c .attribute_filters)"
+  done
 ```
 
-For resources without a container, pod, host or node, a span can use `service.instance.id` to open metrics from the same service and instance. Blank environment names fall back to `deployment.environment`, then `(unspecified)`.
+For MCP, pass the row’s `source`, `name` as `metric`, `environment` and `attribute_filters` to `ekg_infra_history`. The command rejects ambiguous selections. Use `from_ms` (inclusive) and `to_ms` (exclusive) on both calls to inspect the same fixed interval. For logs or spans, pass the environment and attribute filters to `ekg_search_signals`. Include `source` for service-only and `service.instance.id` selections.
 
-Each row from `ekg infra` or `ekg_infra` returns `cluster`, `namespace`, `entity` and exact `attribute_filters` (including `mode: "blank"` conditions when optional identifiers such as `container.id`, `k8s.pod.uid`, `k8s.cluster.uid`, or `k8s.cluster.name` are absent or blank). Pass the returned `environment` and `attribute_filters` to `ekg infra history` (`ekg_infra_history`) or `ekg search` (`ekg_search_signals`) to inspect one workload’s history, raw samples, logs or traces without mixing another cluster, namespace, pod UID, container or bare/cluster-tagged host.
+Open a row’s `dashboard_path` on the same collector to see the history, raw samples and nearby logs and traces. Full 64-digit hexadecimal container IDs stay out of URLs. The signed-in dashboard resolves a reference against a retained sample. If the selection changes or the sample expires, choose the resource again.
+
+### Utilization and estimates
 
 Supported inputs include [system CPU and memory gauges](https://opentelemetry.io/docs/specs/semconv/system/system-metrics/), filesystem utilization, process CPU, container CPU and memory utilization, and [Kubernetes pod and container limit ratios](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/main/receiver/kubeletstatsreceiver/documentation.md). Use ratios with unit `1` or explicit percentages. For split gauges, ekg inverts CPU idle and selects used memory and filesystem values. The peak spans all reported components, including individual cores and mounts. A missing interval has no value.
 

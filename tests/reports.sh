@@ -72,3 +72,5 @@ grep -q '"name":"exception"' "$tmp/inspection"
 grep -q 'out of stock' "$tmp/inspection"
 if grep -Eq 'other warning|example-sensitive-data' "$tmp/inspection"; then exit 1; fi
 echo 'Cross-signal filters and reader span inspection verified'
+
+python3 tests/infra.py
