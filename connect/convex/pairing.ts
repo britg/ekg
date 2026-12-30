@@ -52,7 +52,7 @@ export const authorize = internalMutation({
       browser: args.browser,
       pin: "",
     });
-    return { provider: row.provider, mode: row.mode, challenge: row.challenge };
+    return { provider: row.provider, mode: row.mode, challenge: row.challenge, installation: row.installation };
   },
 });
 
@@ -85,6 +85,7 @@ export const claim = internalMutation({
   args: {
     flow: v.string(),
     binding: v.string(),
+    installation: v.optional(v.string()),
     challenge: v.string(),
     provider: v.string(),
     mode: v.string(),
@@ -95,6 +96,7 @@ export const claim = internalMutation({
       !row ||
       row.expires <= Date.now() ||
       row.binding !== args.binding ||
+      row.installation !== args.installation ||
       row.challenge !== args.challenge ||
       row.provider !== args.provider ||
       row.mode !== args.mode
