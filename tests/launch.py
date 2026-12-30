@@ -446,6 +446,18 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         assert all(text not in setup for text in ("127.0.0.1", "localhost", "Local setup", "ekg key", "ekg mcp",
                                                   reader_key, run("key", "owner"), run("key", "ingest")))
         run("down", "--json")
+
+        # Public agent references and the signed-in key manager share a host.
+        env["EKG_KEY_PORTAL"] = "embedded"
+        run("up", "--json")
+        status, setup = http_status("/setup?project=shop&live=1", headers=owner_headers)
+        assert status == 200 and f"{origin}/mcp" in setup and 'http-equiv="refresh"' not in setup
+        assert 'src="/setup-keys.js"' in setup and http_status("/setup-keys.js")[0] == 401
+        with opener.open(Request(f"{base}/setup-keys.js", headers=owner_headers), timeout=5) as script:
+            assert script.headers.get_content_type() == "text/javascript" and script.read()
+        status, catalog = http_status("/guides.json")
+        assert status == 200 and json.loads(catalog)["default_guide"] == f"{origin}/SKILL.md"
+        run("down", "--json")
         del env["EKG_ORIGIN"], env["EKG_KEY_PORTAL"]
 
         # Rehearse operator policy with a separate collector and the same rejecting proxy.
