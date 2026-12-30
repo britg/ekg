@@ -74,7 +74,7 @@ ekg trace --project shop --trace-id TRACE_ID --only-errors
 
 - All conditions in `any_span` must match the **same** retained span within the project, trace and time window. The selected row itself may qualify. Set `"negated":true` inside `any_span` to exclude matching traces. Neither form includes records without a trace ID. Sampling or retention can hide a match.
 - `min_level` is inclusive. Use it in place of `level`. `otel_status` follows the SDK status, which can be unset for an HTTP failure. With `kind=log`, `event_name` selects a log event type. Otherwise it selects a span containing the named event. In `any_span` it always refers to a span event. Both matches are exact and case-sensitive.
-- Combine up to six attribute tests per group. `equals` compares a scalar’s text, `contains` ignores ASCII case, `in` accepts up to 16 choices, `exists` requires a non-null value, and `gte` or `lte` compares numbers and numeric JSON strings. Negating a test includes missing values. Keys such as `http.route` refer to literal attribute names.
+- Combine up to 16 attribute tests per group. `equals` compares a scalar’s text, `contains` ignores ASCII case, `in` accepts up to 16 choices, `exists` requires a non-null value, `blank` matches missing, null, non-scalar or whitespace-only values, and `gte` or `lte` compares numbers and numeric JSON strings. Negating a test includes missing values. Keys such as `http.route` refer to literal attribute names.
 - For repeatable paging use inclusive `from_ms` and `to_ms` bounds instead of a moving `range`. Pass `next_before` as `before` with the same filters. Search defaults to all retained signals and facets to 24 hours. Trace `--only-errors` keeps the full timing analysis.
 
 ## Test an alert before it goes live
