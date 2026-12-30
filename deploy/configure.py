@@ -31,6 +31,7 @@ def main():
     args = parser.parse_args()
     site = origin("EKG_SITE_ORIGIN")
     connect = origin("EKG_CONNECT_ORIGIN")
+    login = origin("EKG_LOGIN_ORIGIN") if "EKG_LOGIN_ORIGIN" in os.environ else ""
     modes = os.environ.get("EKG_CONNECT_DEFAULT_MODES")
     if modes is not None and modes != "none":
         choices = modes.split()
@@ -53,8 +54,11 @@ def main():
     dest.mkdir(mode=0o700)
     subprocess.run(["tar", "xf", "-"], cwd=dest, input=archive, check=True)
 
-    replace_once(dest / "src/site/site.blood", "priv const SITE: str = REPO",
-                 f'priv const SITE: str = "{site}"')
+    website = dest / "src/site/site.blood"
+    replace_once(website, "priv const SITE: str = REPO", f'priv const SITE: str = "{site}"')
+    if login:
+        replace_once(website, 'priv const LOGIN_ORIGIN: str = ""',
+                     f'priv const LOGIN_ORIGIN: str = "{login}"')
     if browser:
         replace_once(dest / "src/site/site_analytics.blood", 'priv const BROWSER_SCRIPT: str = ""',
                      f'priv const BROWSER_SCRIPT: str = "{browser}/b/{code}/v1.js"')

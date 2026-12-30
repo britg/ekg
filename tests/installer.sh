@@ -88,6 +88,7 @@ PYTHON
         mcp="$repo/blob/main/docs/setup.md#connect-an-agent"
         test ! -e dist/sitemap.xml
         if grep -qF 'Sitemap:' dist/robots.txt; then exit 1; fi
+        if grep -qiF '>Log in' dist/index.html; then exit 1; fi
     fi
     printf '%s\n' "$first_prompt" | grep -qF "data-bw-copy=\"Set up ekg for my project using $skill"
     grep -qF "use the setup guide at $skill" dist/demo/trace.html
