@@ -111,6 +111,37 @@ priv fn gbp_parse_account_meta(row: std.json.Value) -> Option<GbpAccountMeta> {
     })
 }
 
+priv fn gbp_owner_mismatch_reason(a: Account, actual_personal: str, expected_subject: str) -> str {
+    let action = if a.managed {
+        "Reconnect with the original owner via ekg oauth --account ${a.id} (or replace the grant with ekg secret set ${a.id} --kind oauth --stdin), or add a separate profile for the other owner."
+    } else {
+        "Restore the original owner's host credential for ${a.id}, restart ekg and run ekg secret resume ${a.id}, or configure a separate profile."
+    }
+    "Authenticated Google Business Profile personal account ($actual_personal) does not match this profile's permanently bound owner identity ($expected_subject). $action"
+}
+
+priv fn gbp_sync_persisted_subject(project: str, profile: Account) -> Account
+    needs { sql.Db } fails { Invalid, sql.Error } {
+    let out = profile.clone()
+    let persisted = gbp_persisted_subject(project, out.id)?
+    if !persisted.is_empty() {
+        if !out.subject_id.is_empty() && out.subject_id != persisted {
+            fail Invalid { reason: gbp_owner_mismatch_reason(out, out.subject_id, persisted) }
+        }
+        out.subject_id = persisted
+    }
+    out
+}
+
+priv fn gbp_renewal_temp_error(access: Access, offline_note: str = "") fails { Invalid } {
+    let wait = if access.retry_after > 0 { "; retry after ${access.retry_after}s" } else { "" }
+    let tail = if offline_note.is_empty() { "" } else { " $offline_note" }
+    if access.problem == 429 {
+        fail Invalid { reason: "Google OAuth token renewal was rate limited (HTTP 429$wait). Your credential remains active; wait and try again.$tail" }
+    }
+    fail Invalid { reason: "Google OAuth token renewal is temporarily unavailable (HTTP ${access.problem}$wait). Your credential remains active; try again shortly.$tail" }
+}
+
 priv fn gbp_resolve_caller_personal(a: Account, token: str) -> (Option<GbpAccountMeta>, Vec<GbpAccountMeta>, bool, Reply)
     needs { Transport } fails { Invalid } {
     let (accounts, truncated, res) = gbp_list_accounts_raw(a, token)?
@@ -130,7 +161,7 @@ priv fn gbp_resolve_caller_personal(a: Account, token: str) -> (Option<GbpAccoun
         fail Invalid { reason: "This Google login does not hold valid personal Business Profile owner standing." }
     }
     if !a.subject_id.is_empty() && personal.name != a.subject_id {
-        fail Invalid { reason: "Authenticated Google Business Profile personal account (${personal.name}) does not match this profile's permanently bound owner identity. Reconnect with the original owner account or add a separate profile." }
+        fail Invalid { reason: gbp_owner_mismatch_reason(a, personal.name, a.subject_id) }
     }
     (.Some(personal), accounts, truncated, res)
 }
@@ -652,8 +683,8 @@ priv fn gbp_standard_limitations() -> Vec<str> {
     ]
 }
 
-priv fn gbp_profile(cfg: Settings, project: str, id: str, t: i64) -> Account
-    needs { sql.Db, std.sys.Fs, Transport } fails { Invalid, sql.Error } {
+priv fn gbp_raw_profile(cfg: Settings, project: str, id: str) -> Account
+    needs { sql.Db, std.sys.Fs } fails { Invalid, sql.Error } {
     let a = account(connected(cfg, project)?, project, id) ?? fail Invalid { reason: "Unknown account in this project." }
     if cfg.demo || a.network != "google-business" {
         fail Invalid { reason: "Choose a connected Google Business Profile account outside the demo." }
@@ -664,23 +695,10 @@ priv fn gbp_profile(cfg: Settings, project: str, id: str, t: i64) -> Account
     if a.secret.is_empty() {
         fail Invalid { reason: gbp_publishing_hint(a) }
     }
-    let access = refresh_access(cfg, a, t, false)
-    if access.problem == 401 {
-        deactivate_key(cfg, project, a, t)?
-        fail Invalid { reason: reconnect_hint(a) }
-    }
-    if access.problem != 0 {
-        fail Invalid { reason: "Could not renew Google Business Profile access. Try again later." }
-    }
-    access.profile
+    gbp_sync_persisted_subject(project, a)?
 }
 
-priv fn gbp_list_http_error(cfg: Settings, project: str, a: Account, res: Reply, context: str, t: i64)
-    needs { sql.Db, std.sys.Fs } fails { Invalid, sql.Error } {
-    if res.status == 401 {
-        deactivate_key(cfg, project, a, t)?
-        fail Invalid { reason: "Google Business Profile rejected the access token (HTTP 401). ${reconnect_hint(a)}" }
-    }
+priv fn gbp_list_http_error(res: Reply, context: str) fails { Invalid } {
     if res.status == 403 {
         fail Invalid { reason: "Google denied $context (HTTP 403). Verify approved Basic API access, owner role, and business.manage scope." }
     }
@@ -696,16 +714,20 @@ priv fn gbp_list_http_error(cfg: Settings, project: str, a: Account, res: Reply,
     fail Invalid { reason: "Google Business Profile returned HTTP ${res.status} during $context." }
 }
 
-priv fn gbp_locations(cfg: Settings, project: str, id: str, limit: i64, t: i64) -> GoogleBusinessLocations
-    needs { sql.Db, std.sys.Fs, Transport } fails { Invalid, sql.Error } {
-    let a = gbp_profile(cfg, project, id, t)?
-    let max_items = std.num.clamp<i64>(limit, 1, 100)
+priv enum GbpLocationsAttempt {
+    Ready(GoogleBusinessLocations),
+    Unauthorized(str),
+}
+
+priv fn gbp_locations_attempt(project: str, a: Account, max_items: i64) -> GbpLocationsAttempt
+    needs { Transport } fails { Invalid } {
     let bound = gbp_is_bound(a)
     let locations: Vec<GoogleBusinessLocation> = []
     let truncated = false
 
     let (personal_opt, listed_accounts, listed_trunc, list_res) = gbp_resolve_caller_personal(a, a.secret)?
-    if !accepted(list_res) { gbp_list_http_error(cfg, project, a, list_res, "authorized accounts listing", t)? }
+    if list_res.status == 401 { return .Unauthorized("authorized accounts listing") }
+    if !accepted(list_res) { gbp_list_http_error(list_res, "authorized accounts listing")? }
     let personal = personal_opt ?? fail Invalid { reason: "Google did not return a personal Business Profile account for this login." }
 
     // Strictly scope discovery so a bound profile never enumerates or reveals other
@@ -717,14 +739,16 @@ priv fn gbp_locations(cfg: Settings, project: str, id: str, limit: i64, t: i64) 
         }
         let acct = if acct_opt is .Some(found) { found } else {
             let (fetched, acct_res) = gbp_get_account_raw(a, a.secret, a.actor)?
-            if !accepted(acct_res) { gbp_list_http_error(cfg, project, a, acct_res, "bound account lookup", t)? }
+            if acct_res.status == 401 { return .Unauthorized("bound account lookup") }
+            if !accepted(acct_res) { gbp_list_http_error(acct_res, "bound account lookup")? }
             fetched ?? fail Invalid { reason: "Bound Google Business Profile account ${a.actor} was not returned." }
         }
         let (loc_opt, loc_res) = gbp_find_location_under_account(a, a.secret, acct, a.channel)?
-        if !accepted(loc_res) { gbp_list_http_error(cfg, project, a, loc_res, "bound location lookup", t)? }
+        if loc_res.status == 401 { return .Unauthorized("bound location lookup") }
+        if !accepted(loc_res) { gbp_list_http_error(loc_res, "bound location lookup")? }
         if loc_opt is .Some(loc) {
             let (elig_code, _) = gbp_check_location_eligibility(a, a.secret, personal, acct, mut loc)?
-            if elig_code == 401 { gbp_list_http_error(cfg, project, a, Reply { status: 401 }, "location eligibility check", t)? }
+            if elig_code == 401 { return .Unauthorized("location eligibility check") }
             if elig_code == 429 || elig_code == 503 {
                 fail Invalid { reason: "Temporary error verifying location owner standing or Voice of Merchant status (HTTP $elig_code). Try again shortly." }
             }
@@ -744,18 +768,24 @@ priv fn gbp_locations(cfg: Settings, project: str, id: str, limit: i64, t: i64) 
             }
             locations.push(missing)
         }
-        return GoogleBusinessLocations {
+        let needs_owner_pin = a.managed && !gbp_valid_account_name(a.subject_id)
+        let note = if needs_owner_pin {
+            "Scoped to the preconfigured location (${a.actor} · ${a.channel}), which does not have a verified personal owner binding yet. Run ekg google-business bind --project $project --account ${a.id} --location-account ${a.actor} --location ${a.channel} --confirm (or ekg_google_business_bind with confirm=true, or reconnect via ekg oauth) to permanently pin the individual owner before reading reviews."
+        } else {
+            "Scoped to the bound location (${a.actor} · ${a.channel}) without revealing other profiles or locations. Add a separate ekg profile for another location."
+        }
+        return .Ready(GoogleBusinessLocations {
             account: a.id.clone(),
             bound_account: a.actor.clone(),
             bound_location: a.channel.clone(),
             scoped_to_bound: true,
-            can_bind: false,
+            can_bind: needs_owner_pin,
             policy: GBP_POLICY_NOTE.clone(),
             limitations: gbp_standard_limitations(),
             locations,
             truncated: false,
-            note: "Scoped to the bound location (${a.actor} · ${a.channel}) without revealing other profiles or locations. Add a separate ekg profile for another location.",
-        }
+            note,
+        })
     }
 
     let accounts: Vec<GbpAccountMeta> = []
@@ -768,7 +798,8 @@ priv fn gbp_locations(cfg: Settings, project: str, id: str, limit: i64, t: i64) 
             accounts.push(meta)
         } else {
             let (fetched, acct_res) = gbp_get_account_raw(a, a.secret, a.actor)?
-            if !accepted(acct_res) { gbp_list_http_error(cfg, project, a, acct_res, "account lookup", t)? }
+            if acct_res.status == 401 { return .Unauthorized("account lookup") }
+            if !accepted(acct_res) { gbp_list_http_error(acct_res, "account lookup")? }
             if fetched is .Some(meta) { accounts.push(meta) }
         }
     } else {
@@ -787,12 +818,12 @@ priv fn gbp_locations(cfg: Settings, project: str, id: str, limit: i64, t: i64) 
             let headers = gbp_api_headers(a.secret)?
             let res = Transport.send(Outgoing { address: addr, headers, timeout_ms: 10000 })
             if !accepted(res) {
-                if res.status == 401 { gbp_list_http_error(cfg, project, a, res, "location listing", t)? }
+                if res.status == 401 { return .Unauthorized("location listing") }
                 if res.status == 403 || res.status == 404 {
-                    if !a.actor.is_empty() { gbp_list_http_error(cfg, project, a, res, "location listing", t)? }
+                    if !a.actor.is_empty() { gbp_list_http_error(res, "location listing")? }
                     break
                 }
-                gbp_list_http_error(cfg, project, a, res, "location listing", t)?
+                gbp_list_http_error(res, "location listing")?
             }
             let data = response_data(res)
             if !data.is_object() {
@@ -805,7 +836,7 @@ priv fn gbp_locations(cfg: Settings, project: str, id: str, limit: i64, t: i64) 
                     if seen.contains(key) { continue }
                     seen.push(key)
                     let (elig_code, _) = gbp_check_location_eligibility(a, a.secret, personal, acct, mut loc)?
-                    if elig_code == 401 { gbp_list_http_error(cfg, project, a, Reply { status: 401 }, "location eligibility check", t)? }
+                    if elig_code == 401 { return .Unauthorized("location eligibility check") }
                     if elig_code == 429 || elig_code == 503 {
                         fail Invalid { reason: "Temporary error verifying location owner standing or Voice of Merchant status (HTTP $elig_code). Try again shortly." }
                     }
@@ -827,7 +858,7 @@ priv fn gbp_locations(cfg: Settings, project: str, id: str, limit: i64, t: i64) 
     } else {
         "Host-configured profile: set actor (accounts/ID) and channel (locations/ID) to an eligible location in host configuration."
     }
-    GoogleBusinessLocations {
+    .Ready(GoogleBusinessLocations {
         account: a.id.clone(),
         bound_account: a.actor.clone(),
         bound_location: a.channel.clone(),
@@ -838,7 +869,94 @@ priv fn gbp_locations(cfg: Settings, project: str, id: str, limit: i64, t: i64) 
         locations,
         truncated,
         note,
+    })
+}
+
+priv fn gbp_locations(cfg: Settings, project: str, id: str, limit: i64, t: i64) -> GoogleBusinessLocations
+    needs { sql.Db, std.sys.Fs, Transport } fails { Invalid, sql.Error } {
+    let raw_a = gbp_raw_profile(cfg, project, id)?
+    let max_items = std.num.clamp<i64>(limit, 1, 100)
+    let access = refresh_access(cfg, raw_a, t, false)
+    if access.problem == 401 {
+        deactivate_key(cfg, project, access.profile, t)?
+        fail Invalid { reason: "Google Business Profile rejected credential renewal (HTTP 401). ${reconnect_hint(access.profile)}" }
     }
+    if access.problem != 0 {
+        gbp_renewal_temp_error(access)?
+    }
+    let current = gbp_sync_persisted_subject(project, access.profile)?
+    let first_attempt = gbp_locations_attempt(project, current, max_items)?
+    let context = match first_attempt {
+        .Ready(result) => return result
+        .Unauthorized(ctx) => ctx
+    }
+    if raw_a.renewable && !raw_a.expired && !access.renewed && access.problem == 0 {
+        let forced = refresh_access(cfg, raw_a, t, true)
+        if forced.problem == 401 {
+            deactivate_key(cfg, project, forced.profile, t)?
+            fail Invalid { reason: "Google Business Profile rejected credential renewal (HTTP 401). ${reconnect_hint(forced.profile)}" }
+        }
+        if forced.problem != 0 {
+            gbp_renewal_temp_error(forced)?
+        }
+        let rotated = gbp_sync_persisted_subject(project, forced.profile)?
+        let retry_attempt = gbp_locations_attempt(project, rotated, max_items)?
+        match retry_attempt {
+            .Ready(result) => return result
+            .Unauthorized(retry_ctx) => {
+                deactivate_key(cfg, project, rotated, t)?
+                fail Invalid { reason: "Google Business Profile rejected the renewed access token during $retry_ctx (HTTP 401). ${reconnect_hint(rotated)}" }
+            }
+        }
+    }
+    deactivate_key(cfg, project, current, t)?
+    fail Invalid { reason: "Google Business Profile rejected the access token during $context (HTTP 401). ${reconnect_hint(current)}" }
+}
+
+priv enum GbpBindVerifyAttempt {
+    Verified(GbpAccountMeta),
+    Unauthorized(str),
+}
+
+priv fn gbp_bind_verify_attempt(a: Account, acct_name: str, loc_name: str) -> GbpBindVerifyAttempt
+    needs { Transport } fails { Invalid } {
+    // Verify caller identity, location-level owner standing, and posting eligibility live before binding.
+    let (personal_opt, listed_accounts, _, list_res) = gbp_resolve_caller_personal(a, a.secret)?
+    if list_res.status == 401 { return .Unauthorized("caller account verification") }
+    if !accepted(list_res) { gbp_list_http_error(list_res, "caller account verification")? }
+    let personal = personal_opt ?? fail Invalid { reason: "Google did not return a personal Business Profile account for this login." }
+    let acct_from_list: Option<GbpAccountMeta> = .None
+    for item in listed_accounts {
+        if item.name == acct_name { acct_from_list = .Some(item.clone()); break }
+    }
+    let acct = if acct_from_list is .Some(found) { found } else {
+        let (acct_opt, acct_res) = gbp_get_account_raw(a, a.secret, acct_name)?
+        if acct_res.status == 401 { return .Unauthorized("account verification") }
+        if !accepted(acct_res) { gbp_list_http_error(acct_res, "account verification")? }
+        acct_opt ?? fail Invalid { reason: "Google Business Profile account $acct_name was not found." }
+    }
+    if !gbp_account_owner_ok(acct) {
+        fail Invalid { reason: "Refused to bind: this Google login does not hold direct owner standing on $acct_name." }
+    }
+    if acct.kind == "PERSONAL" && acct.name != personal.name {
+        fail Invalid { reason: "Refused to bind: $acct_name does not match the authenticated personal account (${personal.name})." }
+    }
+    let (loc_opt, loc_res) = gbp_find_location_under_account(a, a.secret, acct, loc_name)?
+    if loc_res.status == 401 { return .Unauthorized("location verification") }
+    if !accepted(loc_res) { gbp_list_http_error(loc_res, "location verification")? }
+    let Some(loc) = loc_opt else {
+        fail Invalid { reason: "Location $loc_name was not found under $acct_name." }
+    }
+    let (elig_code, _) = gbp_check_location_eligibility(a, a.secret, personal, acct, mut loc)?
+    if elig_code == 401 { return .Unauthorized("location eligibility check") }
+    if elig_code == 429 || elig_code == 503 {
+        fail Invalid { reason: "Temporary error verifying location owner standing or Voice of Merchant status (HTTP $elig_code). Try again shortly." }
+    }
+    if !loc.eligible {
+        let reasons = std.text.join(loc.eligibility_reasons, " ")
+        fail Invalid { reason: "Location $loc_name is not eligible for Local Posts: $reasons" }
+    }
+    .Verified(personal)
 }
 
 priv fn gbp_bind(cfg: Settings, project: str, v: std.json.Value, t: i64) -> AccountInfo
@@ -849,64 +967,68 @@ priv fn gbp_bind(cfg: Settings, project: str, v: std.json.Value, t: i64) -> Acco
     if !gbp_valid_account_name(acct_name) || !gbp_valid_location_name(loc_name) || !(field(v, "confirm").as_bool() ?? false) {
         fail Invalid { reason: "Supply location_account (accounts/ID), location (locations/ID) from ekg_google_business_locations, and confirm=true." }
     }
-    let a = gbp_profile(cfg, project, id, t)?
-    if !a.managed {
+    let raw_a = gbp_raw_profile(cfg, project, id)?
+    if !raw_a.managed {
         fail Invalid { reason: "This Google Business Profile destination is managed by the host." }
     }
-    if a.actor == acct_name && a.channel == loc_name { return account_info(a) }
-    if !a.actor.is_empty() && a.actor != acct_name {
-        fail Invalid { reason: "This profile is bound to ${a.actor}. Add another profile for a different Google Business Profile account." }
+    if !raw_a.actor.is_empty() && raw_a.actor != acct_name {
+        fail Invalid { reason: "This profile is bound to ${raw_a.actor}. Add another profile for a different Google Business Profile account." }
     }
-    if !a.channel.is_empty() {
-        fail Invalid { reason: "This profile already has a bound location (${a.channel}). Add another profile for a different location." }
+    if !raw_a.channel.is_empty() && raw_a.channel != loc_name {
+        fail Invalid { reason: "This profile already has a bound location (${raw_a.channel}). Add another profile for a different location." }
     }
 
-    // Verify caller identity, location-level owner standing, and posting eligibility live before binding.
-    let (personal_opt, listed_accounts, _, list_res) = gbp_resolve_caller_personal(a, a.secret)?
-    if !accepted(list_res) { gbp_list_http_error(cfg, project, a, list_res, "caller account verification", t)? }
-    let personal = personal_opt ?? fail Invalid { reason: "Google did not return a personal Business Profile account for this login." }
-    let acct_from_list: Option<GbpAccountMeta> = .None
-    for item in listed_accounts {
-        if item.name == acct_name { acct_from_list = .Some(item.clone()); break }
+    // Always verify live caller identity, location-level owner standing and eligibility—even
+    // when actor and channel already match—so preconfigured unpinned profiles are verified and
+    // pinned, and existing owner subjects can never be reassigned.
+    let access = refresh_access(cfg, raw_a, t, false)
+    if access.problem == 401 {
+        deactivate_key(cfg, project, access.profile, t)?
+        fail Invalid { reason: "Google Business Profile rejected credential renewal (HTTP 401). ${reconnect_hint(access.profile)}" }
     }
-    let acct = if acct_from_list is .Some(found) { found } else {
-        let (acct_opt, acct_res) = gbp_get_account_raw(a, a.secret, acct_name)?
-        if !accepted(acct_res) { gbp_list_http_error(cfg, project, a, acct_res, "account verification", t)? }
-        acct_opt ?? fail Invalid { reason: "Google Business Profile account $acct_name was not found." }
+    if access.problem != 0 {
+        gbp_renewal_temp_error(access)?
     }
-    if !gbp_account_owner_ok(acct) {
-        fail Invalid { reason: "Refused to bind: this Google login does not hold direct owner standing on $acct_name." }
-    }
-    if acct.kind == "PERSONAL" && acct.name != personal.name {
-        fail Invalid { reason: "Refused to bind: $acct_name does not match the authenticated personal account (${personal.name})." }
-    }
-    let (loc_opt, loc_res) = gbp_find_location_under_account(a, a.secret, acct, loc_name)?
-    if !accepted(loc_res) { gbp_list_http_error(cfg, project, a, loc_res, "location verification", t)? }
-    let Some(loc) = loc_opt else {
-        fail Invalid { reason: "Location $loc_name was not found under $acct_name." }
-    }
-    let (elig_code, _) = gbp_check_location_eligibility(a, a.secret, personal, acct, mut loc)?
-    if elig_code == 401 { gbp_list_http_error(cfg, project, a, Reply { status: 401 }, "location eligibility check", t)? }
-    if elig_code == 429 || elig_code == 503 {
-        fail Invalid { reason: "Temporary error verifying location owner standing or Voice of Merchant status (HTTP $elig_code). Try again shortly." }
-    }
-    if !loc.eligible {
-        let reasons = std.text.join(loc.eligibility_reasons, " ")
-        fail Invalid { reason: "Location $loc_name is not eligible for Local Posts: $reasons" }
+    let verified_a = gbp_sync_persisted_subject(project, access.profile)?
+    let personal = match gbp_bind_verify_attempt(verified_a, acct_name, loc_name)? {
+        .Verified(p) => p
+        .Unauthorized(ctx) => {
+            if raw_a.renewable && !raw_a.expired && !access.renewed && access.problem == 0 {
+                let forced = refresh_access(cfg, raw_a, t, true)
+                if forced.problem == 401 {
+                    deactivate_key(cfg, project, forced.profile, t)?
+                    fail Invalid { reason: "Google Business Profile rejected credential renewal (HTTP 401). ${reconnect_hint(forced.profile)}" }
+                }
+                if forced.problem != 0 {
+                    gbp_renewal_temp_error(forced)?
+                }
+                verified_a = gbp_sync_persisted_subject(project, forced.profile)?
+                match gbp_bind_verify_attempt(verified_a, acct_name, loc_name)? {
+                    .Verified(p2) => p2
+                    .Unauthorized(retry_ctx) => {
+                        deactivate_key(cfg, project, verified_a, t)?
+                        fail Invalid { reason: "Google Business Profile rejected the renewed access token during $retry_ctx (HTTP 401). ${reconnect_hint(verified_a)}" }
+                    }
+                }
+            } else {
+                deactivate_key(cfg, project, verified_a, t)?
+                fail Invalid { reason: "Google Business Profile rejected the access token during $ctx (HTTP 401). ${reconnect_hint(verified_a)}" }
+            }
+        }
     }
 
     std.sys.Fs.with_lock(credential_lock(cfg.home, id), .Exclusive) {
         let latest = read_secret(secret_path(cfg.home, id))?
-        let profile = Account { id: id.clone(), network: "google-business", actor: a.actor.clone(), channel: a.channel.clone(), managed: true }
+        let profile = Account { id: id.clone(), network: "google-business", actor: verified_a.actor.clone(), channel: verified_a.channel.clone(), managed: true }
         load_credential(cfg,mut profile, latest)
         let persisted = gbp_persisted_subject(project, id)?
         if !persisted.is_empty() {
             if !profile.subject_id.is_empty() && profile.subject_id != persisted {
-                fail Invalid { reason: "Google Business Profile owner identity changed. Review authorized locations again." }
+                fail Invalid { reason: gbp_owner_mismatch_reason(profile, profile.subject_id, persisted) }
             }
             profile.subject_id = persisted
         }
-        if profile.secret != a.secret || profile.subject_id != a.subject_id {
+        if profile.secret != verified_a.secret || profile.subject_id != verified_a.subject_id {
             fail Invalid { reason: "Google Business Profile access changed. Review authorized locations again." }
         }
         sql.tx_write({ mut tx =>
@@ -914,12 +1036,22 @@ priv fn gbp_bind(cfg: Settings, project: str, v: std.json.Value, t: i64) -> Acco
             let changed = tx.exec(sql"""
                 UPDATE connections SET actor=$acct_name, channel=$loc_name
                 WHERE id=$id AND project=$project AND enabled=1 AND network='google-business'
-                  AND (actor='' OR actor=$acct_name) AND channel=''
+                  AND (actor='' OR actor=$acct_name) AND (channel='' OR channel=$loc_name)
                 """)?
             if changed != 1 {
                 fail Invalid { reason: "The profile changed. Review the destination under Accounts." }
             }
         })?
+        // Backfill verified personal owner metadata into a previously unpinned managed OAuth grant file.
+        if decode_grant(latest, "google-business") is .Some(grant) && grant.subject_id.is_empty() {
+            let updated_grant = GrantData {
+                subject_id: personal.name.clone(),
+                subject_handle: first(personal.title, personal.name),
+                ..grant
+            }
+            let encoded = encode_grant(updated_grant)?
+            replace_credential(secret_path(cfg.home, id), encoded)?
+        }
     } catch {
         std.sys.IoError { .. } => fail Invalid { reason: "Cannot verify Google Business Profile access. Try again." }
         err => fail err
@@ -930,7 +1062,9 @@ priv fn gbp_bind(cfg: Settings, project: str, v: std.json.Value, t: i64) -> Acco
 
 priv fn gbp_locations_panel(c: Panel, data: GoogleBusinessLocations) -> str {
     let body = "<p>${esc(data.policy)}</p>"
-    if data.can_bind {
+    if data.can_bind && !data.bound_location.is_empty() {
+        body.push("<p>Preconfigured destination · <code>${esc(data.bound_account)}</code> · <code>${esc(data.bound_location)}</code>. Confirm below to verify and permanently pin your individual personal owner identity before reading reviews.</p>")
+    } else if data.can_bind {
         body.push("<p>Choose one eligible location for <b>${esc(data.account)}</b>. This choice is permanent for this profile. Add another profile for a different location.</p>")
     } else if !data.bound_location.is_empty() {
         body.push("<p>Bound destination · <code>${esc(data.bound_account)}</code> · <code>${esc(data.bound_location)}</code></p>")
@@ -942,12 +1076,13 @@ priv fn gbp_locations_panel(c: Panel, data: GoogleBusinessLocations) -> str {
         let reasons = ""
         for r in loc.eligibility_reasons { reasons.push("<p class=\"bad\">${esc(r)}</p>") }
         for l in loc.limitations { reasons.push("<p class=\"warn\">${esc(l)}</p>") }
+        let bind_label = if data.bound_location.is_empty() { "Use this location" } else { "Verify and pin owner" }
         let action = if data.can_bind && loc.eligible {
             """
             ${form_open(c, "google_business_bind")}${hidden("account", data.account)}${hidden("location_account", loc.account_name)}${hidden("location", loc.location_name)}${hidden("confirm", "true")}
-            <button>Use this location</button></form>
+            <button>$bind_label</button></form>
             """
-        } else if data.scoped_to_bound && loc.eligible {
+        } else if data.scoped_to_bound && !data.can_bind && loc.eligible {
             """
             ${form_open(c, "google_business_reviews")}${hidden("account", data.account)}
             <button>Read reviews</button></form>
