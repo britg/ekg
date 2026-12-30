@@ -1,0 +1,123 @@
+namespace ekg
+
+priv struct SkillRequest {
+    topic: str = "",
+    list: bool = false,
+    json: bool = false,
+    profile: str = "all",
+    read_only: bool = false,
+    scoped: bool = false,
+}
+
+priv fn valid_guide_slug(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 || s.starts_with("-") || s == "list" { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { return false }
+    }
+    true
+}
+
+priv fn parse_skill_args(parsed: GlobalCli) -> SkillRequest fails { Invalid } {
+    let req = SkillRequest { json: parsed.json, read_only: parsed.read_only, scoped: parsed.read_only }
+    let args = parsed.rest
+    let profile_args: Vec<str> = ["skill"]
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--json" || arg == "--read-only" { continue }
+        if arg == "--profile" || arg.starts_with("--profile=") {
+            req.scoped = true
+            profile_args.push(arg.clone())
+            if arg == "--profile" {
+                profile_args.push(args.get(i) ?? "")
+                i += 1
+            }
+        } else if arg == "--list" || arg == "list" {
+            if req.list { fail Invalid { reason: "Specify --list only once." } }
+            req.list = true
+        } else if arg == "--project" {
+            // A validated global project selector does not change the bundled documentation.
+            i += 1
+        } else {
+            if !valid_guide_slug(arg) {
+                fail Invalid { reason: "Expected a guide topic (lowercase letters, digits and hyphens) or a supported option." }
+            }
+            if !req.topic.is_empty() { fail Invalid { reason: "Specify at most one guide topic." } }
+            req.topic = arg.clone()
+        }
+    }
+    req.profile = cli_profile(profile_args)?
+    req.read_only = req.read_only || req.profile == "pulse"
+    if req.list && !req.topic.is_empty() { fail Invalid { reason: "Choose a topic or --list." } }
+    if req.json && !req.list { fail Invalid { reason: "Use --json only with ekg skill --list." } }
+    req
+}
+
+priv fn print_document(text: str) -> u8 needs { std.sys.Stdio } {
+    if text.contains("\u{1b}") || text.contains("\u{0}") { return bad_remote_document("documentation") }
+    std.sys.Stdio.write_out(text) ?? return 1
+    if !text.ends_with("\n") { std.sys.Stdio.write_out("\n") ?? return 1 }
+    0
+}
+
+priv fn guide_list(catalog: GuideCatalog, as_json: bool, flags: str = "") -> u8 needs { std.sys.Stdio } {
+    if as_json { return print_document(std.json.encode(catalog)) }
+    if !no_lines(catalog.version) { return bad_remote_document("ekg://guides") }
+    let out = "ekg ${catalog.version} workflow guides\n\n  ekg skill$flags    Setup, trace verification and diagnosis (ekg://setup)\n"
+    for item in catalog.topics {
+        if !no_lines(item.title) { return bad_remote_document("ekg://guides") }
+        out.push("  ${item.cli}    ${item.title} (${item.mcp_uri})\n")
+    }
+    print_document(out)
+}
+
+priv fn scoped_guide_list(index: GuideResourceIndex, as_json: bool) -> u8 needs { std.sys.Stdio } {
+    guide_list(guide_catalog(index, "", true), as_json, guide_options(index.profile, index.read_only))
+}
+
+priv fn local_skill(req: SkillRequest) -> u8 needs { std.sys.Stdio } {
+    if req.list {
+        if req.scoped { return scoped_guide_list(guide_resources(req.profile, req.read_only), req.json) }
+        return guide_list(public_guides(), req.json)
+    }
+    if req.topic.is_empty() { return print_document(setup_guide_for(req.profile, req.read_only)) }
+    if !guide_visible(req.profile, req.topic) {
+        let flags = if req.scoped { guide_options(req.profile, req.read_only) } else { "" }
+        return cli_print_code(command_error("unknown_guide", "No such workflow guide in this profile.", "Run ekg skill --list$flags to see available topics."), 2)
+    }
+    print_document(guide_for_scope(req.topic, req.profile, req.read_only))
+}
+
+priv fn remote_skill(origin: str, req: SkillRequest, parsed: GlobalCli)
+    -> u8 needs { std.sys.Env, std.sys.Fs, Transport, std.sys.Stdio } {
+    // Unscoped requests are public documents. Never send credentials to those paths.
+    if !req.scoped {
+        let path = if req.list { "/guides.json" } else if req.topic.is_empty() { "/SKILL.md" } else { "/${guide_reference(req.topic)}" }
+        return remote_public_doc(origin, path, req.json)
+    }
+    let cred = resolve_remote_credential(parsed.token_file, parsed.has_token_file) catch {
+        Invalid { reason } => return cli_print_code(command_error("invalid_credential", reason, "Supply a reader credential for MCP discovery, or omit --profile and --read-only for the public guides."), 2)
+    }
+    let uri = if req.list { "ekg://guides" } else if req.topic.is_empty() { "ekg://setup" } else { "ekg://guides/${req.topic}" }
+    let reader = req.read_only || cred.is_reader
+    let (answer, code) = remote_resource(origin, cred, reader, req.profile, uri)
+    if !answer.ok { return cli_print_code(move answer, code) }
+    if req.list {
+        let index = std.json.decode<GuideResourceIndex>(answer.json) ?? return bad_remote_document(uri)
+        if index.profile != req.profile || (reader && !index.read_only) || index.setup_uri != "ekg://setup" {
+            return bad_remote_document(uri)
+        }
+        for item in index.items {
+            if !valid_guide_slug(item.topic) || item.uri != "ekg://guides/${item.topic}" { return bad_remote_document(uri) }
+        }
+        return scoped_guide_list(index, req.json)
+    }
+    // Earlier collectors returned the public setup skill even for restricted sessions.
+    let full_setup = req.topic.is_empty() && req.profile == "all" && !reader
+    if !answer.json.starts_with("# ") && !(full_setup && answer.json.starts_with("---\n")) {
+        return bad_remote_document(uri)
+    }
+    print_document(answer.json)
+}

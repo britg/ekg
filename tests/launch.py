@@ -129,12 +129,22 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
             {"id": 2, "method": "tools/call", "params": {"name": "ekg_diagnose", "arguments": {"project": "shop"}}},
             {"id": 3, "method": "tools/list"},
             {"id": 4, "method": "tools/call", "params": {"name": "ekg_setup_status", "arguments": {"project": "shop"}}},
+            {"id": 5, "method": "resources/read", "params": {"uri": "ekg://guides"}},
+            {"id": 6, "method": "resources/read", "params": {"uri": "ekg://guides/incidents"}},
+            {"id": 7, "method": "resources/read", "params": {"uri": "ekg://guides/publishing"}},
         ]
         stdin = "".join(json.dumps({"jsonrpc": "2.0", **msg}) + "\n" for msg in messages)
         replies = run("mcp", "--profile", "pulse", "--read-only", stdin=stdin)
-        results = {r["id"]: r["result"] for r in map(json.loads, replies.splitlines()) if "id" in r}
+        responses = {r["id"]: r for r in map(json.loads, replies.splitlines()) if "id" in r}
+        assert responses.pop(7)["error"]["code"] == -32002
+        results = {key: reply["result"] for key, reply in responses.items()}
         assert json.loads(results[2]["content"][0]["text"])["requests"] == 2
         assert "ekg_post_enqueue" not in {tool["name"] for tool in results[3]["tools"]}
+        index = json.loads(results[5]["contents"][0]["text"])
+        topics = {item["topic"] for item in index["items"]}
+        assert index["read_only"] and "incidents" in topics and "publishing" not in topics
+        incident = results[6]["contents"][0]["text"].strip()
+        assert "ekg_incident_report" in incident and incident == run("skill", "incidents", "--profile", "pulse")
         setup = json.loads(results[4]["content"][0]["text"])
         assert setup["steps"]["trace"]["verified"] and setup["steps"]["trace"]["span_count"] == 1
         assert setup["steps"]["trace"]["transport"] == "http/json"
@@ -254,12 +264,24 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
                            {"Authorization": f"Bearer {reader_key}", "Content-Type": "application/json"})[0] == 401
 
         assert {"ekg_inbox", "ekg_inbox_suggestions", "ekg_inbox_suggestion_preview"}.isdisjoint(listed)
-        resources = {r["uri"]: r for r in mcp_call("resources/list")["result"]["resources"]}
-        assert {"ekg://setup", "ekg://guides", "ekg://guides/incidents", "ekg://guides/publishing"} <= set(resources)
+        resources = {r["uri"] for r in mcp_call("resources/list")["result"]["resources"]}
+        assert {"ekg://setup", "ekg://guides", "ekg://guides/incidents", "ekg://guides/publishing"} <= resources
         for uri in ("ekg://setup", "ekg://guides/incidents", "ekg://guides/publishing", "ekg://guides/inbox"):
             doc = mcp_call("resources/read", {"uri": uri})["result"]["contents"][0]["text"]
-            res_tools = set(re.findall(r"\bekg_\w+", doc))
-            assert res_tools and res_tools <= listed
+            mentioned = set(re.findall(r"\bekg_\w+", doc))
+            assert reader_key not in doc and mentioned and mentioned <= listed
+        index = json.loads(run("skill", "--collector", base, "--list", "--json"))
+        publishing = next(item for item in index["topics"] if item["topic"] == "publishing")
+        assert publishing["url"] == base + "/references/publishing.md"
+        assert run("skill", "publishing", "--collector", base) == run("skill", "publishing")
+        for role in ("reader", "owner"):
+            remote = dict(env, EKG_COLLECTOR=base, EKG_TOKEN=run("key", role), EKG_HOME=os.path.join(home, "remote"))
+            guide = subprocess.check_output([binary, "skill", "publishing", "--profile", "drafts"],
+                                            env=remote, text=True, timeout=20)
+            mentioned = set(re.findall(r"\bekg_\w+", guide))
+            assert "ekg_post_preview" in mentioned and "ekg_post_enqueue" not in mentioned
+            assert ("ekg_post_draft" in mentioned) == (role == "owner")
+            assert remote["EKG_TOKEN"] not in guide and not os.path.exists(remote["EKG_HOME"])
         prompts = {p["name"]: p for p in mcp_call("prompts/list")["result"]["prompts"]}
         for name in ("status", "announce", "digest"):
             prompt = mcp_call("prompts/get", {"name": name, "arguments": {"project": "shop"}})["result"]

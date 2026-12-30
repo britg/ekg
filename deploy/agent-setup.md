@@ -13,11 +13,10 @@ less install.sh
 sh install.sh
 ekg version
 ekg skill
-ekg skill --list
 ekg init --project "$EKG_PROJECT" --json
 ```
 
-Compare `ekg skill` with `skills/ekg/SKILL.md` in the release archive. For a later task, compare `ekg skill incidents` with `skills/ekg/references/incidents.md`. In MCP, open `ekg://guides` and read a listed topic such as `ekg://guides/incidents` on the `pulse` profile. The available steps depend on the profile and credential.
+Compare `ekg skill` with `skills/ekg/SKILL.md` in the release archive. No other guide is needed to finish setup.
 
 ## Connect one client
 
@@ -60,4 +59,10 @@ Check `success_ms` and `error`. A single reading establishes a baseline. If the 
 
 ## Check that setup resumes
 
-Repeat `ekg init --project pilot --json` and the start and doctor commands. Verify that the original trace still matches, the same account appears once, and the original reader can still call `ekg_diagnose` on `/mcp/pulse`. Report the verified service and audience coverage separately. Stop the example with Ctrl+C and run `ekg down` in the collector shell when finished.
+Repeat `ekg init --project pilot --json` and the start and doctor commands. Verify that the original trace still matches, the same account appears once, and the original reader can still call `ekg_diagnose` on `/mcp/pulse`. Report the verified service and audience coverage separately.
+
+## Open a guide for a later task
+
+Run `ekg skill --list` and compare `ekg skill incidents` with `skills/ekg/references/incidents.md` in the archive. On the reader’s `pulse` connection, open `ekg://guides` and read `ekg://guides/incidents`. Compare it with `ekg skill incidents --profile pulse --read-only`. The reader can investigate an incident and hand off changes to an owner.
+
+Stop the example with Ctrl+C and run `ekg down` in the collector shell when finished.

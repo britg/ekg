@@ -71,9 +71,27 @@ claude mcp add --transport stdio ekg -- "$(command -v ekg)" mcp --profile setup
 
 For project-specific MCP calls and `/api/tools/*`, pass `project` in the tool arguments, for example `{"project":"shop"}`. These tools use the server’s configured project when the argument is absent. A URL or header does not set the tool’s project.
 
-For Streamable HTTP, connect to your collector’s `/mcp/setup` using a Bearer token from your client’s secret store. The generated HTTP commands expect `EKG_READ_TOKEN`. For explicitly approved changes use the separate `http_owner_cmd` variant and provide `EKG_TOKEN` privately to the MCP client. Neither key belongs in a prompt or a browser snippet. The collector serves [agent instructions](http://127.0.0.1:7331/llms.txt), a concise [skill](http://127.0.0.1:7331/SKILL.md), a [workflow guides index](http://127.0.0.1:7331/guides.json) and an [OpenAPI document](http://127.0.0.1:7331/openapi.json). Try the MCP prompts `setup`, `life`, `organic`, `costs`, `digest`, `compare`, `incident`, `status`, `ai`, `release`, `launch`, `announce`, `thread`, `correct`, `inbox` and `dashboard`; their titles, descriptions, argument hints and suggested next actions match the active profile and reader or owner credential, with explicit owner handoffs when drafting or changes require approval. Read `ekg://setup`, `ekg://guides`, `ekg://guides/{topic}`, `ekg://profiles`, `ekg://integrations` and `ekg://dashboards` for the guides bundled in this version (filtered to match the connected profile and credential).
+For Streamable HTTP, connect to your collector’s `/mcp/setup` using a Bearer token from your client’s secret store. The generated HTTP commands expect `EKG_READ_TOKEN`. For explicitly approved changes use the separate `http_owner_cmd` variant and provide `EKG_TOKEN` privately to the MCP client. Neither key belongs in a prompt or a browser snippet.
+
+The collector serves [agent instructions](http://127.0.0.1:7331/llms.txt), a [setup skill](http://127.0.0.1:7331/SKILL.md), a [workflow index](http://127.0.0.1:7331/guides.json) and an [OpenAPI document](http://127.0.0.1:7331/openapi.json). In MCP, read `ekg://setup` and try the `setup` and `life` prompts. Prompts, guides and suggested actions match the active profile and credential.
 
 For the next step, inspect `steps` (`collector`, `profile`, `trace`, `website`, `social`), `other_projects`, `next_step` and `next` in `ekg_setup_status` (or `next` in `ekg_diagnose`). `ekg_setup_status` reports each setup step separately, distinguishes `absent`, intentionally `skipped` (via optional `skip: ["website"]` or `["social"]` without writing), `waiting` and `failed` states, and returns one least-privileged `next_step` so a fresh client can resume without duplicating projects, browser sites, credentials or accounts. Suggestions in `next` are read-only and available on your current connection. Try `ekg_find_tool` with `{"q":"preview a post"}`, then with `{"q":"ekg_post_preview"}` for the exact schema. Use `ekg tools --profiles` to see the available sets. Choose `ekg mcp --profile setup` or connect to `/mcp/setup` for a first install. Each profile filters both discovery and execution on that connection.
+
+### Load one workflow guide
+
+After setup, choose a resource from `ekg://guides` on your MCP connection. For example, use `ekg://guides/incidents` to investigate a failure or `ekg://guides/publishing` to prepare a private draft. The same guides ship in [the skill’s references](../skills/ekg/references). The CLI can show the steps for one profile.
+
+```sh
+ekg skill --list
+ekg skill incidents --profile observe --read-only
+ekg skill publishing --profile drafts
+```
+
+Add `--json` to `--list` for machine-readable discovery. With `EKG_COLLECTOR` or `--collector`, plain `ekg skill`, `ekg skill --list` and `ekg skill TOPIC` read public documents from that collector without sending a key. Add `--profile NAME` or `--read-only` to use its authenticated MCP resources and apply the connection’s permissions. Neither mode needs local state.
+
+### Choose a profile
+
+Read `ekg://profiles` for connection paths, `ekg://integrations` for provider capabilities and `ekg://dashboards` for templates where available. For later work, try the `organic`, `costs`, `digest`, `compare`, `incident`, `status`, `ai`, `release`, `launch`, `announce`, `thread`, `correct`, `inbox` and `dashboard` prompts in profiles that list them.
 
 | Profile | Intended work |
 | --- | --- |
