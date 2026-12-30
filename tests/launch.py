@@ -334,6 +334,8 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         status, setup = http_status("/setup", client=owner_client)
         assert status == 200 and "Local setup" in setup and "ekg key reader" in setup
         assert "MCP keys" not in setup and reader_key not in setup
+        extra = {"X-Ekg-Project-Page": "support|Help & support"}
+        assert http_status("/cloud/support", headers=extra, client=owner_client)[0] == 404
         # A managed handoff stays local until the owner explicitly starts pairing.
         owner_headers = dict(mcp_headers, Authorization=f"Bearer {run('key', 'owner')}")
         params = {"name": "ekg_oauth_setup", "arguments": {"project": "shop", "network": "youtube"}}
@@ -457,6 +459,16 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
             assert script.headers.get_content_type() == "text/javascript" and script.read()
         status, catalog = http_status("/guides.json")
         assert status == 200 and json.loads(catalog)["default_guide"] == f"{origin}/SKILL.md"
+        assert http_status("/cloud/support", headers=extra)[0] == 401
+        assert http_status("/cloud/support", headers=owner_headers)[0] == 404
+        assert http_status("/cloud/other", headers=extra, client=owner_client)[0] == 404
+        status, hosted = http_status("/cloud/support?project=shop", headers=extra, client=owner_client)
+        assert status == 200 and "<h1>Help &amp; support</h1>" in hosted
+        assert hosted.count("<!--ekg:project-page-->") == 1 and "setup-keys.js" not in hosted
+        status, setup = http_status("/setup", headers=extra, client=owner_client)
+        assert status == 200 and 'href="/cloud/support"' in setup
+        invalid = {"X-Ekg-Project-Page": "../support|<b>unsafe</b>"}
+        assert "unsafe" not in http_status("/setup", headers=invalid, client=owner_client)[1]
         run("down", "--json")
         del env["EKG_ORIGIN"], env["EKG_KEY_PORTAL"]
 
