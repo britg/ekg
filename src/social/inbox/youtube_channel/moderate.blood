@@ -1,0 +1,1294 @@
+namespace ekg
+
+// Owner-only single-comment YouTube moderation via official YouTube Data API v3:
+// - channels.list (part=id,snippet&mine=true&maxResults=2) verifies exact channel ownership
+// - comments.list (part=snippet&id=<one>&textFormat=plainText) refetches current comment,
+//   channel ownership and live moderationStatus. When the comment is unavailable,
+//   check one held page for that exact top-level comment or reply.
+// - POST comments/setModerationStatus?id=<one>&moderationStatus=published|heldForReview
+//   with an empty request body and no banAuthor parameter
+//
+// Invariants:
+// - Strictly owner-only and disabled in demo mode.
+// - Limited to publishing ('published') or holding ('held_for_review' -> heldForReview)
+//   a single comment. Never deletes, rejects, batches multiple IDs, or bans authors.
+// - Binds exact project, account, credential, channel, comment, video/parent,
+//   observed moderation state, requested status and comment digest to a short-lived
+//   (10 min) single-use review_token; invalidates sibling tokens on confirmation.
+// - Refetches live channel and comment prior to calling setModerationStatus.
+// - Handles no-body HTTP 204/200 success cleanly; marks network/5xx/unexpected
+//   non-empty outcomes as 'uncertain' and blocks any retry until reconciled via
+//   youtube_comment_moderate_check.
+// - Stores private body-free audit receipts (never duplicating comment body or author)
+//   and strips derived conversation signals and pending alerts when a comment is held
+//   so held data stays out of all reader activity and statistics.
+
+priv fn yt_mod_push_unique(mut list: Vec<str>, item: str) {
+    if !item.is_empty() && !list.contains(item) { list.push(item.clone()) }
+}
+
+priv fn yt_mod_parse_requested_status(raw: str) -> (str, str) fails { Invalid } {
+    let norm = lower(raw.trim())
+    match norm {
+        "published" => ("published", "published")
+        "held_for_review" => ("held_for_review", "heldForReview")
+        _ => fail Invalid {
+            reason: "Choose status published or held_for_review. Deleting, rejecting comments and banning authors are not supported.",
+        }
+    }
+}
+
+priv fn yt_mod_validate_comment_id(raw: str) -> str fails { Invalid } {
+    let id = raw.trim()
+    if !youtube_valid_output_comment_id(id) {
+        fail Invalid {
+            reason: "Supply one exact YouTube comment_id (batching multiple IDs is not supported).",
+        }
+    }
+    id
+}
+
+priv fn yt_mod_bound_preview_body(raw: str) -> (str, bool, i64) {
+    let clean = raw.replace("\r\n", "\n").replace("\r", "\n").trim()
+    let chars = std.text.grapheme_count(clean)
+    if chars <= YT_MOD_PREVIEW_MAX_CHARS && clean.len() <= 2000 {
+        return (clean, false, chars.to_i64())
+    }
+    let clipped = short(clean, YT_MOD_PREVIEW_MAX_CHARS)
+    (clipped, true, chars.to_i64())
+}
+
+priv fn yt_mod_blocker_label(code: str) -> str {
+    match code {
+        "credential_unauthorized" => "YouTube rejected the OAuth token"
+        "missing_scope_or_forbidden" => "YouTube denied moderation access (requires channel owner OAuth with youtube.force-ssl)"
+        "quota_exceeded" => "YouTube Data API daily quota is exhausted"
+        "rate_limited" => "YouTube Data API rate limited verification"
+        "wrong_channel" => "comment does not belong to this verified YouTube channel"
+        "channel_mismatch" => "authenticated YouTube channel does not match the configured or pinned channel"
+        "comment_unavailable" => "comment was not found or is unavailable on YouTube"
+        "comment_metadata_mismatch" => "live comment video or parent does not match local inbox state"
+        "unrecognized_moderation_status" => "YouTube returned an unrecognized moderationStatus"
+        "comment_rejected" => "comment is already rejected on YouTube and cannot be moderated here"
+        "already_in_requested_status" => "comment is already in the requested moderation status"
+        "uncertain_moderation_exists" => "an earlier moderation attempt for this comment is uncertain and requires reconciliation before retrying"
+        "moderation_in_progress" => "another moderation request for this comment is currently in progress"
+        "provider_unavailable" => "YouTube verification is temporarily unavailable"
+        _ => code.replace("_", " ")
+    }
+}
+
+priv fn yt_mod_blocker_summary(blockers: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for code in blockers { parts.push(yt_mod_blocker_label(code)) }
+    std.text.join(parts, ", ")
+}
+
+priv struct YtModLiveComment {
+    found: bool = false,
+    video_id: str = "",
+    parent_id: str = "",
+    author: str = "",
+    body: str = "",
+    updated_at: str = "",
+    observed_status: str = "",
+    quota_units: i64 = 0,
+    quota_exhausted_until_ms: i64 = 0,
+    rate_limited_until_ms: i64 = 0,
+    unauthorized: bool = false,
+    blocker: str = "",
+    warning: str = "",
+}
+
+priv fn yt_mod_read_error(mut out: YtModLiveComment, res: Reply, t: i64) {
+    let (msg, quota, limited, _, wait) = yt_channel_classify_error(res, false, true)
+    out.warning = msg
+    if res.status == 401 { out.unauthorized = true; out.blocker = "credential_unauthorized" }
+    else if quota { out.quota_exhausted_until_ms = t + wait; out.blocker = "quota_exceeded" }
+    else if limited { out.rate_limited_until_ms = t + wait; out.blocker = "rate_limited" }
+    else if res.status == 403 { out.blocker = "missing_scope_or_forbidden" }
+    else { out.blocker = "provider_unavailable" }
+}
+
+// comments.list does not return other authors' held comments to an owner.
+// Only an explicit hold on the exact nested comment is evidence in that case.
+priv fn yt_mod_find_held(
+    data: std.json.Value, comment_id: str, channel_id: str,
+) -> (std.json.Value, str) {
+    let found = std.json.Value.Null
+    let video = ""
+    for thread in items(field(data, "items")) {
+        let info = field(thread, "snippet")
+        let top = field(info, "topLevelComment")
+        let top_id = get(top, "id")
+        let candidates = items(field(field(thread, "replies"), "comments"))
+        candidates.push(top)
+        for candidate in candidates {
+            if get(candidate, "id") != comment_id { continue }
+            let snippet = field(candidate, "snippet")
+            let parent = get(snippet, "parentId")
+            let thread_video = get(info, "videoId")
+            let owner = get(info, "channelId")
+            if !found.is_null() || youtube_moderation_state(snippet) != "held_for_review" ||
+               (!owner.is_empty() && owner != channel_id) ||
+               (top_id == comment_id && !parent.is_empty()) ||
+               (top_id != comment_id && (parent != top_id || !youtube_valid_top_comment_id(top_id))) ||
+               (!thread_video.is_empty() && first(get(snippet, "videoId"), thread_video) != thread_video) {
+                return (.Null, "")
+            }
+            found = snippet
+            video = thread_video
+        }
+    }
+    (found, video)
+}
+
+priv fn yt_mod_fetch_live_comment(
+    auth_acct: Account,
+    verified_channel_id: str,
+    comment_id: str,
+    local_video_id: str,
+    t: i64,
+) -> YtModLiveComment needs { Transport } {
+    let root = youtube_data_root(auth_acct)
+    let out = YtModLiveComment { quota_units: 1 }
+    let res = Transport.send(Outgoing {
+        address: "$root/comments?part=snippet&id=${url(comment_id)}&textFormat=plainText",
+        headers: bearer(auth_acct.secret),
+        timeout_ms: 12000,
+    })
+    let snip = std.json.Value.Null
+    let thread_video = ""
+    if accepted(res) {
+        let data = response_data(res)
+        let list = items(field(data, "items"))
+        if res.invalid_text || data.get_view("error").is_some() || !field(data, "items").is_array() ||
+           !get(data, "nextPageToken").is_empty() || list.len() > 1 ||
+           (list.len() == 1 && (get(list[0], "id") != comment_id || !field(list[0], "snippet").is_object())) {
+            out.blocker = "provider_unavailable"
+            out.warning = "YouTube did not return a valid response for this exact comment."
+            return out
+        }
+        if list.len() == 1 { snip = field(list[0], "snippet") }
+    } else if res.status != 404 {
+        yt_mod_read_error(mut out, res, t)
+        return out
+    }
+
+    if snip.is_null() {
+        let filter = if youtube_valid_video_id(local_video_id) { "videoId=${url(local_video_id)}" }
+                     else { "allThreadsRelatedToChannelId=${url(verified_channel_id)}" }
+        out.quota_units += 1
+        let page = Transport.send(Outgoing {
+            address: "$root/commentThreads?part=snippet,replies&$filter&moderationStatus=heldForReview&textFormat=plainText&maxResults=100",
+            headers: bearer(auth_acct.secret),
+            timeout_ms: 12000,
+        })
+        if !accepted(page) {
+            yt_mod_read_error(mut out, page, t)
+            return out
+        }
+        let data = response_data(page)
+        if page.invalid_text || data.get_view("error").is_some() || !field(data, "items").is_array() {
+            out.blocker = "provider_unavailable"
+            out.warning = "YouTube returned an invalid held-comment page."
+            return out
+        }
+        let (matched, video) = yt_mod_find_held(data, comment_id, verified_channel_id)
+        if matched.is_null() {
+            out.blocker = "comment_unavailable"
+            out.warning = "The exact comment was absent from comments.list and could not be verified on the first held-comment page."
+            return out
+        }
+        snip = matched
+        thread_video = video
+    }
+
+    let observed = youtube_moderation_state(snip)
+    if observed == "unverified" {
+        out.blocker = "unrecognized_moderation_status"
+        out.warning = "YouTube returned an invalid moderation status for this comment."
+        return out
+    }
+    let channel_id = get(snip, "channelId")
+    let video_id = first(get(snip, "videoId"), thread_video)
+    if channel_id.is_empty() && youtube_valid_video_id(video_id) {
+        // Cached video IDs alone cannot establish ownership of a live comment.
+        out.quota_units += 1
+        let vres = Transport.send(Outgoing {
+            address: "$root/videos?part=snippet&id=${url(video_id)}",
+            headers: bearer(auth_acct.secret),
+            timeout_ms: 12000,
+        })
+        if !accepted(vres) {
+            yt_mod_read_error(mut out, vres, t)
+            return out
+        }
+        let vdata = response_data(vres)
+        let videos = items(field(vdata, "items"))
+        if !vres.invalid_text && vdata.get_view("error").is_none() && videos.len() == 1 && get(videos[0], "id") == video_id {
+            channel_id = get(field(videos[0], "snippet"), "channelId")
+        }
+    }
+    if channel_id != verified_channel_id {
+        out.blocker = "wrong_channel"
+        out.warning = "Could not verify that this comment belongs to channel $verified_channel_id."
+        return out
+    }
+
+    out.found = true
+    out.video_id = first(video_id, local_video_id)
+    out.parent_id = get(snip, "parentId")
+    out.author = get(snip, "authorDisplayName").trim()
+    out.body = first(get(snip, "textDisplay"), get(snip, "textOriginal"))
+    out.updated_at = first(get(snip, "updatedAt"), get(snip, "publishedAt"))
+    out.observed_status = observed
+    out
+}
+
+priv struct YtModBindingInput {
+    project: str,
+    account: Account,
+    verified_channel_id: str,
+    verified_handle: str,
+    comment_id: str,
+    video_id: str,
+    parent_id: str,
+    observed_status: str,
+    requested_status: str,
+    comment_digest: str,
+}
+
+priv struct YtModCommentDigestInput {
+    comment_id: str,
+    video_id: str,
+    parent_id: str,
+    verified_channel_id: str,
+    observed_status: str,
+    author: str,
+    body: str,
+    updated_at: str,
+}
+
+priv fn yt_mod_comment_digest(input: YtModCommentDigestInput) -> str {
+    content_digest(launch_tuple([
+        "yt-comment-mod-snap-v1",
+        input.comment_id.clone(),
+        input.video_id.clone(),
+        input.parent_id.clone(),
+        input.verified_channel_id.clone(),
+        input.observed_status.clone(),
+        input.author.clone(),
+        input.body.clone(),
+        input.updated_at.clone(),
+    ]))
+}
+
+priv fn yt_mod_binding_hash(input: YtModBindingInput) -> str {
+    let a = input.account
+    content_digest(launch_tuple([
+        "yt-comment-mod-bind-v1",
+        input.project.clone(),
+        a.id.clone(),
+        yt_channel_account_binding(input.project, a),
+        yt_channel_cred_digest(a),
+        youtube_data_root(a),
+        input.verified_channel_id.clone(),
+        lower(input.verified_handle),
+        input.comment_id.clone(),
+        input.video_id.clone(),
+        input.parent_id.clone(),
+        input.observed_status.clone(),
+        input.requested_status.clone(),
+        input.comment_digest.clone(),
+    ]))
+}
+
+priv fn yt_mod_blocking_receipt_in_tx(
+    tx: sql.Tx,
+    project: str,
+    account_id: str,
+    comment_id: str,
+) -> Option<YtCommentModerationReceipt> needs { sql.Db } fails { sql.Error } {
+    let row = tx.query_opt<YtModReceiptRow>(sql"""
+        SELECT * FROM youtube_comment_mod_receipts
+        WHERE project=$project AND account=$account_id AND comment_id=$comment_id
+          AND state IN ('sending', 'uncertain') AND erased=0
+        ORDER BY id DESC LIMIT 1
+        """)?
+    if row is .Some(r) { return .Some(yt_mod_to_receipt(r)) }
+    .None
+}
+
+priv fn yt_mod_load_account_and_precheck(
+    cfg: Settings,
+    project: str,
+    account_id: str,
+    t: i64,
+) -> (Account, Option<YtChannelSyncRow>) needs { sql.Db, std.sys.Fs } fails { sql.Error, Invalid } {
+    let ready = connected(cfg, project)?
+    let a = account(ready, project, account_id) ?? fail Invalid {
+        reason: "YouTube account '$account_id' is disconnected. Reconnect it with OAuth 2.0 (youtube.force-ssl) before moderating comments.",
+    }
+    require_connect_access(a)?
+    if a.network != "youtube" {
+        fail Invalid { reason: "YouTube comment moderation applies only to youtube accounts." }
+    }
+    if a.channel == "api-key" {
+        fail Invalid {
+            reason: "YouTube comment moderation requires channel owner OAuth 2.0 with https://www.googleapis.com/auth/youtube.force-ssl. API keys are unsupported.",
+        }
+    }
+    if a.read_only {
+        fail Invalid {
+            reason: "This YouTube OAuth connection is read-only (youtube.readonly). Reconnect with full YouTube OAuth including https://www.googleapis.com/auth/youtube.force-ssl to moderate comments.",
+        }
+    }
+    if a.expired {
+        fail Invalid { reason: reconnect_hint(a) }
+    }
+    if a.secret.is_empty() {
+        fail Invalid {
+            reason: "Authorize this YouTube channel with OAuth 2.0 (https://www.googleapis.com/auth/youtube.force-ssl) before moderating comments.",
+        }
+    }
+
+    let sync_row = sql.tx_with(.ReadOnly, { mut tx =>
+        require_google_connection(tx, project, a, t)?
+        let cooldown = tx.scalar_opt<i64>(sql"SELECT until_ms FROM post_sync_limits WHERE project=$project AND account=$account_id")? ?? 0
+        if cooldown > t {
+            fail Invalid { reason: "This YouTube account is rate- or quota-limited until ${stamp(cooldown)} UTC." }
+        }
+        let row = tx.query_opt<YtChannelSyncRow>(sql"""
+            SELECT * FROM youtube_channel_sync WHERE project=$project AND account=$account_id
+            """)?
+        if row is .Some(r) {
+            if r.identity_mismatch != 0 || yt_channel_pinned_conflict(a, r) {
+                fail Invalid {
+                    reason: "Account identity conflicts with pinned YouTube channel (${r.verified_channel_id}). Erase local channel state with youtube_channel_purge before switching channels.",
+                }
+            }
+            if r.quota_exhausted_until_ms > t {
+                fail Invalid {
+                    reason: "YouTube Data API quota is exhausted until ${stamp(r.quota_exhausted_until_ms)} UTC. Wait for quota reset before moderating.",
+                }
+            }
+        }
+        row
+    })?
+    (a, sync_row)
+}
+
+priv struct YtModEvaluation {
+    account: Account,
+    auth_account: Account,
+    verified_channel_id: str,
+    verified_handle: str,
+    video_id: str,
+    thread_id: str,
+    comment_id: str,
+    parent_id: str,
+    local_inbox_id: i64,
+    author: str,
+    body_preview: str,
+    body_truncated: bool,
+    body_chars: i64,
+    observed_status: str,
+    requested_status: str,
+    api_moderation_status: str,
+    comment_digest: str,
+    binding_hash: str,
+    quota_units_used: i64,
+    blockers: Vec<str>,
+    warnings: Vec<str>,
+    existing_receipt: Option<YtCommentModerationReceipt>,
+}
+
+priv struct YtModEvalRequest {
+    project: str,
+    account_id: str,
+    comment_id: str,
+    requested_status: str,
+    api_moderation_status: str,
+    t: i64,
+}
+
+priv fn yt_mod_evaluate(
+    cfg: Settings,
+    req: YtModEvalRequest,
+) -> YtModEvaluation needs { sql.Db, std.sys.Fs, Transport, std.sys.Clock } fails { sql.Error, Invalid } {
+    let project = req.project.clone()
+    let account_id = req.account_id.clone()
+    let comment_id = req.comment_id.clone()
+    let requested_status = req.requested_status.clone()
+    let api_moderation_status = req.api_moderation_status.clone()
+    let t = req.t
+    let (a, sync_row) = yt_mod_load_account_and_precheck(cfg, project, account_id, t)?
+    let pinned_id = if sync_row is .Some(r) { r.verified_channel_id.clone() } else { "" }
+
+    let (local_item, blocking_receipt) = sql.tx_with(.ReadOnly, { mut tx =>
+        let item = tx.query_opt<InboxItem>(sql"""
+            SELECT * FROM inbox_items
+            WHERE project=$project AND account=$account_id AND network='youtube'
+              AND remote_id=$comment_id AND state<>'expired'
+            ORDER BY id DESC LIMIT 1
+            """)?
+        let rec = yt_mod_blocking_receipt_in_tx(tx, project, account_id, comment_id)?
+        (item, rec)
+    })?
+
+    let blockers: Vec<str> = []
+    let warnings: Vec<str> = []
+    let local_inbox_id: i64 = if local_item is .Some(it) { it.id } else { 0 }
+    let local_video_id = if local_item is .Some(it) { it.root_id.clone() } else { "" }
+    let local_parent_id = if local_item is .Some(it) { it.parent_id.clone() } else { "" }
+
+    // Check unresolved ambiguous/in-flight lock BEFORE spending any YouTube API quota.
+    if blocking_receipt is .Some(rec) {
+        if rec.state == "uncertain" {
+            yt_mod_push_unique(mut blockers, "uncertain_moderation_exists")
+            yt_mod_push_unique(
+                mut warnings,
+                "An earlier moderation attempt for this comment has an uncertain outcome (receipt #${rec.id}). Reconcile with youtube_comment_moderate_check --id ${rec.id} before attempting again.",
+            )
+        } else {
+            yt_mod_push_unique(mut blockers, "moderation_in_progress")
+            yt_mod_push_unique(
+                mut warnings,
+                "Another moderation request for this comment is already in progress (receipt #${rec.id}).",
+            )
+        }
+        return YtModEvaluation {
+            account: a.clone(),
+            auth_account: a,
+            verified_channel_id: rec.verified_channel_id.clone(),
+            verified_handle: if sync_row is .Some(r) { r.verified_handle.clone() } else { "" },
+            video_id: first(rec.video_id, local_video_id),
+            thread_id: first(rec.thread_id, first(local_parent_id, comment_id)),
+            comment_id: comment_id.clone(),
+            parent_id: first(rec.parent_id, local_parent_id),
+            local_inbox_id,
+            author: "",
+            body_preview: "",
+            body_truncated: false,
+            body_chars: 0,
+            observed_status: rec.observed_status.clone(),
+            requested_status: requested_status.clone(),
+            api_moderation_status: api_moderation_status.clone(),
+            comment_digest: "",
+            binding_hash: "",
+            quota_units_used: 0,
+            blockers,
+            warnings,
+            existing_receipt: blocking_receipt,
+        }
+    }
+
+    // Step 1: Verify exact channel ownership live via channels.list?part=id,snippet&mine=true.
+    let root = youtube_data_root(a)
+    let auth_acct = a.clone()
+    let verify_t = std.num.max<i64>(t, now())
+    let verify_res = read_authorized(cfg, project, a, verify_t) { authorized =>
+        auth_acct = authorized.clone()
+        Transport.send(Outgoing {
+            address: "$root/channels?part=id,snippet&mine=true&maxResults=2",
+            headers: bearer(authorized.secret),
+            timeout_ms: 12000,
+        })
+    }?
+    let quota_used: i64 = 1
+    let quota_exhausted_until: i64 = 0
+    let verified_channel_id = ""
+    let verified_handle = ""
+
+    if !accepted(verify_res) {
+        let (msg, q_ex, rate_lim, _, wait_ms) = yt_channel_classify_error(verify_res, false, true)
+        let after_t = std.num.max<i64>(verify_t, now())
+        if verify_res.status == 401 {
+            deactivate_key(cfg, project, auth_acct, after_t)?
+            yt_mod_push_unique(mut blockers, "credential_unauthorized")
+        } else if q_ex {
+            quota_exhausted_until = after_t + wait_ms
+            yt_mod_push_unique(mut blockers, "quota_exceeded")
+        } else if rate_lim {
+            quota_exhausted_until = after_t + wait_ms
+            yt_mod_push_unique(mut blockers, "rate_limited")
+        } else if verify_res.status == 403 {
+            yt_mod_push_unique(mut blockers, "missing_scope_or_forbidden")
+        } else {
+            yt_mod_push_unique(mut blockers, "provider_unavailable")
+        }
+        yt_mod_push_unique(mut warnings, msg)
+        sql.tx_write({ mut tx =>
+            yt_mod_record_quota_in_tx(tx, project, account_id, quota_used, quota_exhausted_until, after_t)?
+        })?
+        return YtModEvaluation {
+            account: auth_acct.clone(),
+            auth_account: auth_acct,
+            verified_channel_id,
+            verified_handle,
+            video_id: local_video_id,
+            thread_id: first(local_parent_id, comment_id),
+            comment_id: comment_id.clone(),
+            parent_id: local_parent_id,
+            local_inbox_id,
+            author: "",
+            body_preview: "",
+            body_truncated: false,
+            body_chars: 0,
+            observed_status: "",
+            requested_status: requested_status.clone(),
+            api_moderation_status: api_moderation_status.clone(),
+            comment_digest: "",
+            binding_hash: "",
+            quota_units_used: quota_used,
+            blockers,
+            warnings,
+            existing_receipt: .None,
+        }
+    }
+
+    let verified = yt_channel_verify_owner_reply(auth_acct, response_data(verify_res), pinned_id) catch {
+        Invalid { reason } => {
+            let err_t = std.num.max<i64>(verify_t, now())
+            sql.tx_write({ mut tx =>
+                yt_mod_record_quota_in_tx(tx, project, account_id, quota_used, 0, err_t)?
+            })?
+            yt_mod_push_unique(mut blockers, "channel_mismatch")
+            yt_mod_push_unique(mut warnings, reason)
+            return YtModEvaluation {
+                account: auth_acct.clone(),
+                auth_account: auth_acct,
+                verified_channel_id: "",
+                verified_handle: "",
+                video_id: local_video_id,
+                thread_id: first(local_parent_id, comment_id),
+                comment_id: comment_id.clone(),
+                parent_id: local_parent_id,
+                local_inbox_id,
+                author: "",
+                body_preview: "",
+                body_truncated: false,
+                body_chars: 0,
+                observed_status: "",
+                requested_status: requested_status.clone(),
+                api_moderation_status: api_moderation_status.clone(),
+                comment_digest: "",
+                binding_hash: "",
+                quota_units_used: quota_used,
+                blockers,
+                warnings,
+                existing_receipt: .None,
+            }
+        }
+    }
+    verified_channel_id = verified.channel_id
+    verified_handle = verified.handle
+
+    // Step 2: Refetch the exact comment live from YouTube and verify ownership & status.
+    let fetch_t = std.num.max<i64>(verify_t, now())
+    let live = yt_mod_fetch_live_comment(
+        auth_acct, verified_channel_id, comment_id, local_video_id, fetch_t,
+    )
+    quota_used += live.quota_units
+    let cooldown_until = std.num.max<i64>(live.quota_exhausted_until_ms, live.rate_limited_until_ms)
+    let after_t = std.num.max<i64>(fetch_t, now())
+    if live.unauthorized {
+        deactivate_key(cfg, project, auth_acct, after_t)?
+    }
+    sql.tx_write({ mut tx =>
+        yt_mod_record_quota_in_tx(tx, project, account_id, quota_used, cooldown_until, after_t)?
+    })?
+
+    if !live.found {
+        yt_mod_push_unique(mut blockers, first(live.blocker, "comment_unavailable"))
+        yt_mod_push_unique(mut warnings, first(live.warning, "Comment could not be verified on YouTube."))
+        return YtModEvaluation {
+            account: auth_acct.clone(),
+            auth_account: auth_acct,
+            verified_channel_id,
+            verified_handle,
+            video_id: local_video_id,
+            thread_id: first(local_parent_id, comment_id),
+            comment_id: comment_id.clone(),
+            parent_id: local_parent_id,
+            local_inbox_id,
+            author: "",
+            body_preview: "",
+            body_truncated: false,
+            body_chars: 0,
+            observed_status: "",
+            requested_status: requested_status.clone(),
+            api_moderation_status: api_moderation_status.clone(),
+            comment_digest: "",
+            binding_hash: "",
+            quota_units_used: quota_used,
+            blockers,
+            warnings,
+            existing_receipt: .None,
+        }
+    }
+
+    if !local_video_id.is_empty() && !live.video_id.is_empty() && local_video_id != live.video_id {
+        yt_mod_push_unique(mut blockers, "comment_metadata_mismatch")
+        yt_mod_push_unique(mut warnings, "Live video ID (${live.video_id}) does not match locally cached video ID ($local_video_id).")
+    }
+    if local_item.is_some() && local_parent_id != live.parent_id {
+        yt_mod_push_unique(mut blockers, "comment_metadata_mismatch")
+        yt_mod_push_unique(mut warnings, "Live parent comment ID (${live.parent_id}) does not match locally cached parent ID ($local_parent_id).")
+    }
+    if live.observed_status == "rejected" {
+        yt_mod_push_unique(mut blockers, "comment_rejected")
+        yt_mod_push_unique(mut warnings, "Comment is currently rejected on YouTube. Rejecting and un-rejecting are not supported here.")
+    } else if live.observed_status == requested_status {
+        yt_mod_push_unique(mut blockers, "already_in_requested_status")
+        yt_mod_push_unique(mut warnings, "Comment is already '$requested_status' on YouTube. No setModerationStatus call is needed (saves $YT_MOD_WRITE_QUOTA_COST quota units).")
+    }
+
+    if local_item is .Some(it) && it.moderation_state != live.observed_status {
+        if !blockers.contains("comment_metadata_mismatch") {
+            sql.tx_write({ mut tx =>
+                // An exact owner lookup can confirm a change made in YouTube Studio.
+                // Never let an overlapping read release a newer or unresolved hold.
+                let writing = tx.scalar<i64>(sql"""
+                    SELECT EXISTS(SELECT 1 FROM youtube_comment_mod_receipts
+                        WHERE project=$project AND account=$account_id AND comment_id=$comment_id AND erased=0
+                          AND (state IN ('sending','uncertain') OR updated_ms>=$fetch_t))
+                    """)?
+                if writing == 0 {
+                    require_google_connection(tx, project, auth_acct, after_t)?
+                    yt_mod_sync_local_item_in_tx(mut tx, YtModLocalSync {
+                        project: project.clone(), account_id: account_id.clone(),
+                        comment_id: comment_id.clone(), new_mod_state: live.observed_status.clone(),
+                    }, after_t, cfg.retention)?
+                }
+            })?
+        }
+        yt_mod_push_unique(
+            mut warnings,
+            "Local cached moderation_state ('${it.moderation_state}') differs from live YouTube status ('${live.observed_status}'). This preview is bound to the live status.",
+        )
+    }
+
+    let (body_preview, body_truncated, body_chars) = yt_mod_bound_preview_body(live.body)
+    let bounded_author = short(live.author, YT_MOD_PREVIEW_MAX_AUTHOR)
+    let thread_id = first(live.parent_id, comment_id)
+    let comment_digest = yt_mod_comment_digest(YtModCommentDigestInput {
+        comment_id: comment_id.clone(),
+        video_id: live.video_id.clone(),
+        parent_id: live.parent_id.clone(),
+        verified_channel_id: verified_channel_id.clone(),
+        observed_status: live.observed_status.clone(),
+        author: live.author.clone(),
+        body: live.body.clone(),
+        updated_at: live.updated_at.clone(),
+    })
+    let binding_hash = if blockers.is_empty() {
+        yt_mod_binding_hash(YtModBindingInput {
+            project: project.clone(),
+            account: auth_acct.clone(),
+            verified_channel_id: verified_channel_id.clone(),
+            verified_handle: verified_handle.clone(),
+            comment_id: comment_id.clone(),
+            video_id: live.video_id.clone(),
+            parent_id: live.parent_id.clone(),
+            observed_status: live.observed_status.clone(),
+            requested_status: requested_status.clone(),
+            comment_digest: comment_digest.clone(),
+        })
+    } else { "" }
+
+    YtModEvaluation {
+        account: auth_acct.clone(),
+        auth_account: auth_acct,
+        verified_channel_id,
+        verified_handle,
+        video_id: live.video_id,
+        thread_id,
+        comment_id: comment_id.clone(),
+        parent_id: live.parent_id,
+        local_inbox_id,
+        author: bounded_author,
+        body_preview,
+        body_truncated,
+        body_chars,
+        observed_status: live.observed_status,
+        requested_status: requested_status.clone(),
+        api_moderation_status: api_moderation_status.clone(),
+        comment_digest,
+        binding_hash,
+        quota_units_used: quota_used,
+        blockers,
+        warnings,
+        existing_receipt: .None,
+    }
+}
+
+priv fn yt_mod_preview(
+    cfg: Settings,
+    project: str,
+    v: std.json.Value,
+    t: i64,
+    scope: ToolScope,
+) -> YtCommentModerationPreview needs { sql.Db, std.sys.Fs, Transport, std.sys.Random, std.sys.Clock } fails { sql.Error, Invalid } {
+    yt_channel_require_owner(scope, "Previewing YouTube comment moderation")?
+    if cfg.demo { fail Invalid { reason: "YouTube comment moderation is disabled in the demo." } }
+    let account_id = get(v, "account").trim()
+    if !slug(account_id) { fail Invalid { reason: "Choose a connected YouTube account slug in this project." } }
+    let comment_id = yt_mod_validate_comment_id(get(v, "comment_id"))?
+    let (requested_status, api_status) = yt_mod_parse_requested_status(get(v, "status"))?
+
+    let eval = yt_mod_evaluate(cfg, YtModEvalRequest {
+        project: project.clone(), account_id, comment_id,
+        requested_status, api_moderation_status: api_status, t,
+    })?
+    let can_apply = eval.blockers.is_empty()
+    let review_token = ""
+    let expires_ms: i64 = 0
+    if can_apply {
+        let raw_token = token() ?? fail Invalid { reason: "Could not issue a YouTube comment moderation review token." }
+        let token_hash = content_digest(raw_token)
+        let now_t = std.num.max<i64>(t, now())
+        let deadline = now_t + YT_MOD_PREVIEW_TTL_MS
+        sql.tx_write({ mut tx =>
+            let _ = tx.exec(sql"DELETE FROM youtube_comment_mod_reviews WHERE expires_ms<=$now_t")?
+            let _ = tx.exec(sql"""
+                INSERT INTO youtube_comment_mod_reviews(
+                    token_hash, project, account, verified_channel_id, video_id, thread_id,
+                    comment_id, parent_id, observed_status, requested_status,
+                    comment_digest, binding_hash, created_ms, expires_ms
+                ) VALUES(
+                    $token_hash, $project, ${eval.account.id}, ${eval.verified_channel_id},
+                    ${eval.video_id}, ${eval.thread_id}, ${eval.comment_id}, ${eval.parent_id},
+                    ${eval.observed_status}, ${eval.requested_status},
+                    ${eval.comment_digest}, ${eval.binding_hash}, $now_t, $deadline
+                )
+                """)?
+        })?
+        review_token = raw_token
+        expires_ms = deadline
+    }
+
+    let note = if can_apply {
+        let effect = if eval.requested_status == "published" {
+            "Approve and publish this single YouTube comment via comments.setModerationStatus (moderationStatus=published, banAuthor unused, $YT_MOD_WRITE_QUOTA_COST write quota units)."
+        } else {
+            "Hold this single YouTube comment for review via comments.setModerationStatus (moderationStatus=heldForReview, banAuthor unused, $YT_MOD_WRITE_QUOTA_COST write quota units) and exclude it from public reader activity."
+        }
+        "$effect Preview only. No moderation request was sent. Pass exact account, comment_id, status, review_token and confirm=true to youtube_comment_moderate within ten minutes. Channel and comment will be refetched before submission."
+    } else {
+        "Preview only — moderation is blocked: ${yt_mod_blocker_summary(eval.blockers)}. No status change was sent."
+    }
+
+    YtCommentModerationPreview {
+        project: project.clone(),
+        account: eval.account.id,
+        verified_channel_id: eval.verified_channel_id,
+        verified_handle: eval.verified_handle,
+        video_id: eval.video_id,
+        thread_id: eval.thread_id,
+        comment_id: eval.comment_id,
+        parent_id: eval.parent_id,
+        is_reply: !eval.parent_id.is_empty(),
+        local_inbox_id: eval.local_inbox_id,
+        author: eval.author,
+        body_preview: eval.body_preview,
+        body_truncated: eval.body_truncated,
+        body_chars: eval.body_chars,
+        observed_status: eval.observed_status,
+        requested_status: eval.requested_status,
+        api_moderation_status: eval.api_moderation_status,
+        quota_units_used: eval.quota_units_used,
+        can_apply,
+        blockers: eval.blockers,
+        warnings: eval.warnings,
+        review_token,
+        expires_ms,
+        expires_at: if expires_ms > 0 { stamp(expires_ms) } else { "" },
+        existing_receipt: eval.existing_receipt,
+        note,
+    }
+}
+
+priv struct YtModWriteOutcome {
+    state: str,
+    http_status: i64,
+    note: str,
+    unauthorized: bool = false,
+    cooldown_until_ms: i64 = 0,
+}
+
+priv fn yt_mod_classify_write_reply(res: Reply, requested_status: str, t: i64) -> YtModWriteOutcome {
+    // Official YouTube Data API v3 comments.setModerationStatus returns an empty
+    // response body (HTTP 204 No Content, or empty 200 OK) on success.
+    if (res.status == 204 || res.status == 200) && res.error == 0 && !res.invalid_text && res.body.trim().is_empty() {
+        let label = if requested_status == "published" { "published" } else { "held for review" }
+        return YtModWriteOutcome {
+            state: "applied",
+            http_status: res.status,
+            note: "YouTube confirmed the comment is now $label (HTTP ${res.status} with empty body).",
+        }
+    }
+    if res.status >= 400 && res.status < 500 && res.status != 408 && res.status != 409 {
+        let reason = youtube_error_reason(res)
+        if res.status == 401 {
+            return YtModWriteOutcome {
+                state: "rejected",
+                http_status: res.status,
+                note: "YouTube rejected the OAuth token (HTTP 401). Reconnect the channel owner with youtube.force-ssl.",
+                unauthorized: true,
+            }
+        }
+        if res.status == 403 && (reason == "quotaExceeded" || reason == "dailyLimitExceeded") {
+            let wait = if res.retry_after > 0 { res.retry_after * 1000 } else { YT_CHANNEL_QUOTA_COOLDOWN_MS }
+            return YtModWriteOutcome {
+                state: "rejected",
+                http_status: res.status,
+                note: "YouTube Data API daily quota exceeded ($reason). Wait for quota reset before a new preview.",
+                cooldown_until_ms: t + wait,
+            }
+        }
+        if res.status == 429 || (res.status == 403 && (reason == "rateLimitExceeded" || reason == "userRateLimitExceeded")) {
+            let wait = if res.retry_after > 0 { res.retry_after * 1000 } else { 5 * MINUTE }
+            return YtModWriteOutcome {
+                state: "rejected",
+                http_status: res.status,
+                note: "YouTube rate limited setModerationStatus (HTTP ${res.status}). Wait for cooldown before a new preview.",
+                cooldown_until_ms: t + wait,
+            }
+        }
+        if res.status == 403 {
+            return YtModWriteOutcome {
+                state: "rejected",
+                http_status: res.status,
+                note: "YouTube denied moderation access (HTTP 403). Verify channel ownership and OAuth scope https://www.googleapis.com/auth/youtube.force-ssl.",
+            }
+        }
+        return YtModWriteOutcome {
+            state: "rejected",
+            http_status: res.status,
+            note: "YouTube rejected setModerationStatus (HTTP ${res.status}). Inspect comment availability and run a fresh preview.",
+        }
+    }
+    let detail = if res.status == 0 {
+        "Network error or timeout while calling comments.setModerationStatus."
+    } else if res.status == 204 || res.status == 200 {
+        "YouTube returned HTTP ${res.status} with an unexpected non-empty or invalid response body."
+    } else {
+        "YouTube returned an ambiguous status (HTTP ${res.status}) for comments.setModerationStatus."
+    }
+    YtModWriteOutcome {
+        state: "uncertain",
+        http_status: res.status,
+        note: "$detail Comment is locked until reconciled with youtube_comment_moderate_check; no automatic retry was sent.",
+    }
+}
+
+priv fn yt_mod_execute(
+    cfg: Settings,
+    project: str,
+    v: std.json.Value,
+    t: i64,
+    scope: ToolScope,
+) -> YtCommentModerationResult needs { sql.Db, std.sys.Fs, Transport, std.sys.Clock } fails { sql.Error, Invalid } {
+    yt_channel_require_owner(scope, "Changing YouTube comment moderation status")?
+    if cfg.demo { fail Invalid { reason: "YouTube comment moderation is disabled in the demo." } }
+    if !(field(v, "confirm").as_bool() is .Some(true)) {
+        fail Invalid { reason: "Preview with youtube_comment_moderate_preview and set confirm=true only after explicit owner approval." }
+    }
+    let account_id = get(v, "account").trim()
+    if !slug(account_id) { fail Invalid { reason: "Choose a connected YouTube account slug in this project." } }
+    let comment_id = yt_mod_validate_comment_id(get(v, "comment_id"))?
+    let (requested_status, api_status) = yt_mod_parse_requested_status(get(v, "status"))?
+    let raw_token = get(v, "review_token").trim()
+    if raw_token.len() != 64 || !slug(raw_token) {
+        fail Invalid { reason: "Invalid or missing review_token. Run youtube_comment_moderate_preview first." }
+    }
+    let token_hash = content_digest(raw_token)
+    let now_t = std.num.max<i64>(t, now())
+
+    // Fast-fail locally before spending any YouTube API quota.
+    let (saved_review, existing_lock) = sql.tx_with(.ReadOnly, { mut tx =>
+        let rev = tx.query_opt<YtModReviewRow>(sql"""
+            SELECT * FROM youtube_comment_mod_reviews
+            WHERE token_hash=$token_hash AND project=$project AND account=$account_id AND comment_id=$comment_id
+            """)?
+        let lock = yt_mod_blocking_receipt_in_tx(tx, project, account_id, comment_id)?
+        (rev, lock)
+    })?
+    if existing_lock is .Some(rec) {
+        if rec.state == "uncertain" {
+            fail Invalid {
+                reason: "An earlier moderation attempt for this comment has an uncertain outcome (receipt #${rec.id}). Reconcile with youtube_comment_moderate_check --id ${rec.id} before attempting again.",
+            }
+        }
+        fail Invalid { reason: "Another moderation request for this comment is already in progress (receipt #${rec.id})." }
+    }
+    let review = saved_review ?? fail Invalid {
+        reason: "Review token is unknown, already used, superseded, or belongs to a different project, account or comment. Run youtube_comment_moderate_preview again.",
+    }
+    if review.expires_ms <= now_t {
+        let _ = sql"DELETE FROM youtube_comment_mod_reviews WHERE token_hash=$token_hash".exec()?
+        fail Invalid { reason: "Moderation review expired after ten minutes. Run youtube_comment_moderate_preview again before confirming." }
+    }
+    if review.requested_status != requested_status {
+        fail Invalid { reason: "Requested moderation status changed after preview. Run youtube_comment_moderate_preview again." }
+    }
+
+    // Refetch channel ownership, comment metadata and current moderationStatus live
+    // from YouTube BEFORE consuming the review token or calling setModerationStatus.
+    let eval = yt_mod_evaluate(cfg, YtModEvalRequest {
+        project: project.clone(), account_id: account_id.clone(), comment_id: comment_id.clone(),
+        requested_status: requested_status.clone(), api_moderation_status: api_status.clone(), t: now_t,
+    })?
+    if !eval.blockers.is_empty() {
+        fail Invalid { reason: "Cannot change YouTube comment moderation status: ${yt_mod_blocker_summary(eval.blockers)}" }
+    }
+    if eval.verified_channel_id != review.verified_channel_id {
+        fail Invalid { reason: "Verified YouTube channel changed after preview (${eval.verified_channel_id} != ${review.verified_channel_id}). Run youtube_comment_moderate_preview again." }
+    }
+    if eval.observed_status != review.observed_status {
+        fail Invalid { reason: "Comment moderation status changed on YouTube since preview (was '${review.observed_status}', now '${eval.observed_status}'). Run youtube_comment_moderate_preview again." }
+    }
+    if !std.crypto.ct_eq(eval.comment_digest, review.comment_digest) ||
+       !std.crypto.ct_eq(eval.binding_hash, review.binding_hash) {
+        fail Invalid { reason: "Comment content, metadata, channel or account binding changed after preview. Run youtube_comment_moderate_preview again." }
+    }
+
+    // Atomically consume the single-use review token, invalidate sibling reviews for
+    // this comment, and reserve the body-free audit receipt BEFORE calling YouTube.
+    let send_t = std.num.max<i64>(now_t, now())
+    let reserved = sql.tx_write({ mut tx =>
+        require_google_connection(tx, project, eval.auth_account, send_t)?
+        let exp_count = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM expired_credentials
+            WHERE project=$project AND account=$account_id
+            """)?
+        if exp_count > 0 {
+            fail Invalid { reason: "Account credential was marked expired before moderation. No status change was sent." }
+        }
+        let consumed = tx.exec(sql"""
+            DELETE FROM youtube_comment_mod_reviews
+            WHERE token_hash=$token_hash AND project=$project AND account=$account_id
+              AND comment_id=$comment_id AND verified_channel_id=${eval.verified_channel_id}
+              AND observed_status=${eval.observed_status} AND requested_status=$requested_status
+              AND binding_hash=${eval.binding_hash} AND expires_ms>$send_t
+            """)?
+        if consumed != 1 {
+            fail Invalid { reason: "Moderation review expired, was already used, or no longer matches. Run youtube_comment_moderate_preview again." }
+        }
+        // Invalidate any other pending reviews for this comment to prevent duplicate approvals.
+        let _ = tx.exec(sql"""
+            DELETE FROM youtube_comment_mod_reviews
+            WHERE project=$project AND account=$account_id AND comment_id=$comment_id
+            """)?
+        let receipt = tx.returning_opt<YtModReceiptRow>(sql"""
+            INSERT OR IGNORE INTO youtube_comment_mod_receipts(
+                project, account, verified_channel_id, video_id, thread_id, comment_id, parent_id,
+                token_hash, observed_status, requested_status, reconciled_status,
+                state, http_status, quota_units_used, note, erased, created_ms, updated_ms, checked_ms
+            ) VALUES(
+                $project, $account_id, ${eval.verified_channel_id}, ${eval.video_id}, ${eval.thread_id},
+                $comment_id, ${eval.parent_id}, $token_hash, ${eval.observed_status}, $requested_status, '',
+                'sending', 0, ${eval.quota_units_used}, 'Sending comments.setModerationStatus request.', 0, $send_t, $send_t, 0
+            )
+            RETURNING *
+            """)? ?? fail Invalid {
+                reason: "Another moderation attempt for this comment is already in progress, already processed for this approval, or has an uncertain outcome. Inspect youtube_comment_moderations.",
+            }
+        // Commit visibility with the receipt, before the network can lose the response.
+        let private_status = if requested_status == "held_for_review" { "hold_pending" } else { eval.observed_status.clone() }
+        yt_mod_sync_local_item_in_tx(mut tx, YtModLocalSync {
+            project: project.clone(), account_id: account_id.clone(),
+            comment_id: comment_id.clone(), new_mod_state: private_status,
+        }, send_t, cfg.retention)?
+        receipt
+    })?
+
+    // Execute the SINGLE official POST /comments/setModerationStatus call:
+    // - exact single comment ID
+    // - moderationStatus strictly 'published' or 'heldForReview'
+    // - NO banAuthor parameter, NO delete/reject
+    // - empty request body
+    // - NEVER automatically retried
+    let root = youtube_data_root(eval.auth_account)
+    let address = "$root/comments/setModerationStatus?id=${url(comment_id)}&moderationStatus=${url(api_status)}"
+    let res = Transport.send(Outgoing {
+        method: "POST",
+        address,
+        headers: bearer(eval.auth_account.secret),
+        payload: [],
+        timeout_ms: 15000,
+    })
+    let done_t = std.num.max<i64>(send_t, now())
+    let outcome = yt_mod_classify_write_reply(res, requested_status, done_t)
+    let total_units = eval.quota_units_used + YT_MOD_WRITE_QUOTA_COST
+
+    if outcome.unauthorized {
+        deactivate_key(cfg, project, eval.auth_account, done_t)?
+    }
+
+    let finalized = sql.tx_write({ mut tx =>
+        yt_mod_record_quota_in_tx(tx, project, account_id, YT_MOD_WRITE_QUOTA_COST, outcome.cooldown_until_ms, done_t)?
+        if outcome.state != "uncertain" {
+            let status = if outcome.state == "applied" { requested_status.clone() } else { eval.observed_status.clone() }
+            yt_mod_sync_local_item_in_tx(mut tx, YtModLocalSync {
+                project: project.clone(), account_id: account_id.clone(),
+                comment_id: comment_id.clone(), new_mod_state: status,
+            }, done_t, cfg.retention)?
+        }
+        tx.returning_one<YtModReceiptRow>(sql"""
+            UPDATE youtube_comment_mod_receipts
+            SET state=${outcome.state}, http_status=${outcome.http_status},
+                quota_units_used=$total_units, note=${outcome.note}, updated_ms=$done_t
+            WHERE id=${reserved.id} AND project=$project AND state='sending'
+            RETURNING *
+            """)?
+    })?
+
+    let receipt = yt_mod_to_receipt(finalized)
+    let next_step = match receipt.state {
+        "applied" => "No further action needed. Inspect body-free audit receipts with youtube_comment_moderations."
+        "uncertain" => "Run ekg youtube comment-moderate-check --id ${receipt.id} (or ekg_youtube_comment_moderate_check) to reconcile live state on YouTube before any retry."
+        _ => "Resolve the reported error and run a fresh youtube_comment_moderate_preview if you still want to change this comment."
+    }
+    YtCommentModerationResult {
+        applied: receipt.state == "applied",
+        uncertain: receipt.state == "uncertain",
+        rejected: receipt.state == "rejected",
+        quota_units_used: total_units,
+        note: receipt.note.clone(),
+        next_step,
+        receipt,
+    }
+}
+
+priv fn yt_mod_reconcile(
+    cfg: Settings,
+    project: str,
+    v: std.json.Value,
+    t: i64,
+    scope: ToolScope,
+) -> YtCommentModerationCheckResult needs { sql.Db, std.sys.Fs, Transport, std.sys.Clock } fails { sql.Error, Invalid } {
+    yt_channel_require_owner(scope, "Reconciling a YouTube comment moderation receipt")?
+    if cfg.demo { fail Invalid { reason: "YouTube comment moderation is disabled in the demo." } }
+    let receipt_id = integer(v, "id", 0)
+    if receipt_id < 1 { fail Invalid { reason: "Supply a positive moderation receipt id from youtube_comment_moderations." } }
+    let req_account = get(v, "account").trim()
+    if !req_account.is_empty() && !slug(req_account) { fail Invalid { reason: "Invalid account slug." } }
+    let now_t = std.num.max<i64>(t, now())
+
+    let row = sql"""
+        SELECT * FROM youtube_comment_mod_receipts
+        WHERE project=$project AND id=$receipt_id
+        """.query_opt<YtModReceiptRow>()? ?? fail Invalid {
+            reason: "YouTube comment moderation receipt #$receipt_id was not found in project '$project'.",
+        }
+    if !req_account.is_empty() && req_account != row.account {
+        fail Invalid { reason: "Receipt #$receipt_id belongs to account '${row.account}', not '$req_account'." }
+    }
+    if row.erased != 0 || row.comment_id.is_empty() {
+        fail Invalid { reason: "Receipt #$receipt_id was minimized during channel erasure and no longer holds a comment lock." }
+    }
+    if row.state == "sending" && now_t < row.created_ms + 5 * MINUTE {
+        fail Invalid { reason: "Moderation receipt #$receipt_id is currently in progress (sending). Wait five minutes before reconciling." }
+    }
+    if row.state != "uncertain" && row.state != "sending" {
+        fail Invalid { reason: "Moderation receipt #$receipt_id is already finalized (${row.state}) and does not need reconciliation." }
+    }
+
+    let (a, sync_row) = yt_mod_load_account_and_precheck(cfg, project, row.account, now_t)?
+    let pinned_id = first(row.verified_channel_id, if sync_row is .Some(r) { r.verified_channel_id.clone() } else { "" })
+
+    // Step 1: Verify exact channel ownership matches receipt.verified_channel_id (1 quota unit).
+    let root = youtube_data_root(a)
+    let auth_acct = a.clone()
+    let verify_res = read_authorized(cfg, project, a, now_t) { authorized =>
+        auth_acct = authorized.clone()
+        Transport.send(Outgoing {
+            address: "$root/channels?part=id,snippet&mine=true&maxResults=2",
+            headers: bearer(authorized.secret),
+            timeout_ms: 12000,
+        })
+    }?
+    let units: i64 = 1
+    if !accepted(verify_res) {
+        let (msg, q_ex, rate_lim, _, wait_ms) = yt_channel_classify_error(verify_res, false, true)
+        let after_t = std.num.max<i64>(now_t, now())
+        let cooldown_until = if q_ex || rate_lim { after_t + wait_ms } else { 0 }
+        if verify_res.status == 401 { deactivate_key(cfg, project, auth_acct, after_t)? }
+        let kept = sql.tx_write({ mut tx =>
+            yt_mod_record_quota_in_tx(tx, project, row.account, units, cooldown_until, after_t)?
+            tx.returning_one<YtModReceiptRow>(sql"""
+                UPDATE youtube_comment_mod_receipts
+                SET state='uncertain', quota_units_used=quota_units_used+$units,
+                    note=${"Reconciliation could not verify channel on YouTube: $msg Lock remains active."},
+                    checked_ms=$after_t, updated_ms=$after_t
+                WHERE id=${row.id} AND project=$project AND state IN ('uncertain','sending')
+                RETURNING *
+                """)?
+        })?
+        let rec = yt_mod_to_receipt(kept)
+        return YtCommentModerationCheckResult {
+            reconciled: false,
+            still_uncertain: true,
+            live_status: "",
+            quota_units_used: units,
+            note: rec.note.clone(),
+            next_step: "Resolve the connection or quota error and run youtube_comment_moderate_check --id ${rec.id} again.",
+            receipt: rec,
+        }
+    }
+
+    let verified = yt_channel_verify_owner_reply(auth_acct, response_data(verify_res), pinned_id) catch {
+        Invalid { reason } => {
+            let err_t = std.num.max<i64>(now_t, now())
+            sql.tx_write({ mut tx =>
+                yt_mod_record_quota_in_tx(tx, project, row.account, units, 0, err_t)?
+            })?
+            fail Invalid { reason: "Cannot reconcile receipt #$receipt_id: $reason" }
+        }
+    }
+    if !row.verified_channel_id.is_empty() && verified.channel_id != row.verified_channel_id {
+        fail Invalid {
+            reason: "Authenticated YouTube channel (${verified.channel_id}) does not match receipt #$receipt_id's verified channel (${row.verified_channel_id}).",
+        }
+    }
+
+    // Step 2: Refetch the exact comment live from YouTube without sending setModerationStatus.
+    let fetch_t = std.num.max<i64>(now_t, now())
+    let live = yt_mod_fetch_live_comment(
+        auth_acct, verified.channel_id, row.comment_id, row.video_id, fetch_t,
+    )
+    units += live.quota_units
+    let done_t = std.num.max<i64>(fetch_t, now())
+    let cooldown_until = std.num.max<i64>(live.quota_exhausted_until_ms, live.rate_limited_until_ms)
+    if live.unauthorized { deactivate_key(cfg, project, auth_acct, done_t)? }
+
+    if live.blocker == "wrong_channel" {
+        sql.tx_write({ mut tx =>
+            yt_mod_record_quota_in_tx(tx, project, row.account, units, 0, done_t)?
+        })?
+        fail Invalid { reason: "Cannot reconcile receipt #$receipt_id: ${live.warning}" }
+    }
+
+    if live.found && (live.parent_id != row.parent_id || (!row.video_id.is_empty() && live.video_id != row.video_id)) {
+        live.found = false
+        live.warning = "The live video or parent differs from the reviewed comment."
+    }
+    if !live.found {
+        let keep_note = "Reconciliation could not confirm live comment state on YouTube: ${first(live.warning, "temporary error")} Lock remains active."
+        let kept = sql.tx_write({ mut tx =>
+            yt_mod_record_quota_in_tx(tx, project, row.account, units, cooldown_until, done_t)?
+            tx.returning_one<YtModReceiptRow>(sql"""
+                UPDATE youtube_comment_mod_receipts
+                SET state='uncertain', quota_units_used=quota_units_used+$units,
+                    note=$keep_note, checked_ms=$done_t, updated_ms=$done_t
+                WHERE id=${row.id} AND project=$project AND state IN ('uncertain','sending')
+                RETURNING *
+                """)?
+        })?
+        let rec = yt_mod_to_receipt(kept)
+        return YtCommentModerationCheckResult {
+            reconciled: false,
+            still_uncertain: true,
+            live_status: "",
+            quota_units_used: units,
+            note: rec.note.clone(),
+            next_step: "Wait and run youtube_comment_moderate_check --id ${rec.id} again before any retry.",
+            receipt: rec,
+        }
+    }
+
+    let live_status = live.observed_status.clone()
+    let (new_state, note, next_step) = if live_status == row.requested_status {
+        (
+            "reconciled_applied",
+            "Verified on YouTube that the comment is now '$live_status' (matching the requested change). Lock cleared without sending a duplicate setModerationStatus request.",
+            "No further action needed; the requested status is already live on YouTube.",
+        )
+    } else if live_status == row.observed_status {
+        (
+            "reconciled_unchanged",
+            "Verified on YouTube that the comment is still '$live_status' (the earlier attempt did not take effect). Lock cleared.",
+            "Run a fresh youtube_comment_moderate_preview if you still want to change this comment.",
+        )
+    } else {
+        (
+            "reconciled_changed",
+            "Verified on YouTube that the comment is now '$live_status' (neither prior '${row.observed_status}' nor requested '${row.requested_status}'). Lock cleared without retrying.",
+            "Inspect the comment state before taking any further action.",
+        )
+    }
+
+    let updated = sql.tx_write({ mut tx =>
+        require_google_connection(tx, project, auth_acct, done_t)?
+        yt_mod_record_quota_in_tx(tx, project, row.account, units, cooldown_until, done_t)?
+        yt_mod_sync_local_item_in_tx(mut tx, YtModLocalSync {
+            project: project.clone(), account_id: row.account.clone(),
+            comment_id: row.comment_id.clone(), new_mod_state: live_status.clone(),
+        }, done_t, cfg.retention)?
+        tx.returning_one<YtModReceiptRow>(sql"""
+            UPDATE youtube_comment_mod_receipts
+            SET state=$new_state, reconciled_status=$live_status,
+                quota_units_used=quota_units_used+$units,
+                note=$note, checked_ms=$done_t, updated_ms=$done_t
+            WHERE id=${row.id} AND project=$project AND erased=0 AND state IN ('uncertain','sending')
+            RETURNING *
+            """)?
+    })?
+
+    let receipt = yt_mod_to_receipt(updated)
+    YtCommentModerationCheckResult {
+        reconciled: true,
+        still_uncertain: false,
+        live_status,
+        quota_units_used: units,
+        note: receipt.note.clone(),
+        next_step,
+        receipt,
+    }
+}
+
+priv fn yt_mod_receipts(
+    cfg: Settings,
+    project: str,
+    v: std.json.Value,
+    limit: i64,
+    scope: ToolScope,
+) -> YtCommentModerationList needs { sql.Db } fails { sql.Error, Invalid } {
+    yt_channel_require_owner(scope, "Inspecting YouTube comment moderation receipts")?
+    if cfg.demo { fail Invalid { reason: "YouTube comment moderation is disabled in the demo." } }
+    let id = integer(v, "id", 0)
+    let account_id = get(v, "account").trim()
+    let comment_id = get(v, "comment_id").trim()
+    let state = first(lower(get(v, "state").trim()), "all")
+    if id < 0 { fail Invalid { reason: "Receipt id must be a non-negative integer." } }
+    if !account_id.is_empty() && !slug(account_id) { fail Invalid { reason: "Invalid account slug." } }
+    if !comment_id.is_empty() && !youtube_valid_output_comment_id(comment_id) {
+        fail Invalid { reason: "Invalid YouTube comment_id filter." }
+    }
+    if !names("all sending applied uncertain rejected reconciled_applied reconciled_unchanged reconciled_changed").contains(state) {
+        fail Invalid {
+            reason: "Choose state all, sending, applied, uncertain, rejected, reconciled_applied, reconciled_unchanged or reconciled_changed.",
+        }
+    }
+    let page_limit = std.num.clamp<i64>(limit, 1, 100)
+    let rows = sql"""
+        SELECT * FROM youtube_comment_mod_receipts
+        WHERE project=$project
+          AND ($id=0 OR id=$id)
+          AND ($account_id='' OR account=$account_id)
+          AND ($comment_id='' OR comment_id=$comment_id)
+          AND ($state='all' OR state=$state)
+        ORDER BY id DESC
+        LIMIT $page_limit
+        """.query_as<YtModReceiptRow>()?
+    let out: Vec<YtCommentModerationReceipt> = []
+    for r in rows { out.push(yt_mod_to_receipt(r)) }
+    YtCommentModerationList {
+        project: project.clone(),
+        count: out.len(),
+        items: out,
+    }
+}

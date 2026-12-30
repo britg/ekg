@@ -217,10 +217,22 @@ Channel owners can explicitly opt an OAuth-connected YouTube channel into bounde
 ekg youtube channel-access --project shop --account studio --action enable --confirm
 ekg youtube channel-sync --project shop --account studio --pages 4 --quota-budget 10
 ekg youtube channel-comments --project shop --account studio --moderation-state held_for_review
+ekg youtube comment-moderate-preview --project shop --account studio --comment-id COMMENT_ID --status published
+ekg youtube comment-moderate --project shop --account studio --comment-id COMMENT_ID --status published --review-token "$MOD_TOKEN" --confirm
+ekg youtube comment-moderations --project shop --account studio
+ekg youtube comment-moderate-check --project shop --id RECEIPT_ID
 ekg youtube channel-access --project shop --account studio --action disable --confirm
 ekg youtube channel-purge-preview --project shop --account studio
 ekg youtube channel-purge --project shop --account studio --review-token "$TOKEN" --confirm
 ```
+
+### Review one comment
+
+With the channel owner's `youtube.force-ssl` grant, preview either `published` or `held_for_review`. Confirm the same account, comment and status with the single-use token within ten minutes. ekg rechecks the channel, comment and observed status before sending [one moderation request](https://developers.google.com/youtube/data/reference/rest/v3/comments/setModerationStatus). Receipts omit comment bodies. Erasing channel data removes comment identifiers from retained receipts.
+
+A [held thread](https://developers.google.com/youtube/data/reference/rest/v3/commentThreads/list) may contain a published parent and a held reply. ekg reads [each comment's own status](https://developers.google.com/youtube/data/reference/rest/v3/comments). YouTube omits the field for published comments. When [the exact lookup](https://developers.google.com/youtube/data/reference/rest/v3/comments/list) omits a held comment, ekg checks one page of up to 100 held threads for an explicit hold on that ID.
+
+As soon as a hold starts, the comment and its reply drafts disappear from the ordinary inbox, reader reports, conversation signals and pending alerts. A stale sync cannot make it public again. If the response is lost, use `ekg youtube comment-moderate-check --id RECEIPT_ID`. An inconclusive check keeps the comment private and blocks retries. A verified unchanged result restores the prior visibility. To refresh a status changed in YouTube Studio, preview the exact comment again.
 
 ## Related guides
 
