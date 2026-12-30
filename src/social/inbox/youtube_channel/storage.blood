@@ -184,24 +184,96 @@ priv fn yt_mod_purge_counts_in_tx(tx: sql.Tx, project: str, account_id: str) -> 
     (reviews, receipts)
 }
 
+// A write may precede the first import. Its newest receipt then supplies the
+// visibility decision until an inbox row exists. A list page can hide an item,
+// but cannot overturn a pending or verified hold with a stale published copy.
+priv fn yt_mod_receipt_status() -> sql.Query {
+    sql"""
+        CASE
+          WHEN state IN ('sending','uncertain') AND requested_status='held_for_review' THEN 'hold_pending'
+          WHEN state='applied' THEN requested_status
+          WHEN state IN ('sending','uncertain','rejected') THEN observed_status
+          ELSE reconciled_status
+        END
+        """
+}
+
+@derive(sql.Row)
+priv struct YtStoredVisibility {
+    id: i64,
+    project: str,
+    account: str,
+    moderation_state: str,
+    imported_ms: i64,
+}
+
+priv fn yt_mod_import_state(tx: sql.Tx, project: str, account_id: str, row: Comment) -> str
+    needs { sql.Db } fails { sql.Error } {
+    let stored = tx.query_opt<YtStoredVisibility>(sql"""
+        SELECT id, project, account, moderation_state, imported_ms FROM inbox_items
+        WHERE project=$project AND account=$account_id AND remote_id=${row.remote_id} AND network='youtube'
+        """)?
+    if stored is .Some(item) {
+        if row.moderation_state == "published" || item.moderation_state == "hold_pending" {
+            return item.moderation_state.clone()
+        }
+        if item.moderation_state == "published" {
+            yt_mod_hide_held_side_effects_in_tx(tx, project, account_id, item.id, item.imported_ms)?
+        }
+        return row.moderation_state.clone()
+    }
+    if row.moderation_state != "published" { return row.moderation_state.clone() }
+    tx.scalar_opt<str>(sql"""
+        SELECT ${yt_mod_receipt_status()} FROM youtube_comment_mod_receipts
+        WHERE project=$project AND account=$account_id AND comment_id=${row.remote_id} AND erased=0
+        ORDER BY id DESC LIMIT 1
+        """)? ?? "published"
+}
+
+@derive(sql.Row)
+priv struct YtPendingNotice { id: i64, total: i64, detail: str }
+
 priv fn yt_mod_hide_held_side_effects_in_tx(
     tx: sql.Tx,
     project: str,
     account_id: str,
     inbox_id: i64,
+    imported_ms: i64,
 ) needs { sql.Db } fails { sql.Error } {
-    if inbox_id <= 0 { return }
     let _ = tx.exec(sql"""
         DELETE FROM signals
         WHERE project=$project AND kind='conversation' AND source=$account_id
           AND json_valid(attrs)
           AND json_extract(attrs,'$$.inbox_id')=$inbox_id
         """)?
-    let _ = tx.exec(sql"""
-        UPDATE social_notices SET state='cancelled'
-        WHERE project=$project AND topic='inbox' AND subject=$account_id
-          AND inbox_id=$inbox_id AND state='pending'
+    // Keep retries safe even if the first alert attempt is in flight. Remove
+    // only this ID and point the alert at the newest remaining public member.
+    let queued = tx.query_as<YtPendingNotice>(sql"""
+        SELECT id, total, detail FROM social_notices
+        WHERE project=$project AND topic='inbox' AND subject=$account_id AND state IN ('pending','sending')
+          AND (inbox_id=$inbox_id OR (total>1 AND created_ms=$imported_ms))
         """)?
+    for notice in queued {
+        let batch = std.json.decode<Vec<i64>>(notice.detail) ?? []
+        if !batch.is_empty() && !batch.contains(inbox_id) { continue }
+        // Older notices stored only the newest ID and the batch import time.
+        let members = if batch.is_empty() {
+            sql"imported_ms=$imported_ms AND (created_ms>=${imported_ms-DAY} OR created_ms=0)"
+        } else { sql"id IN ${sql.list<i64>(batch)}" }
+        let remaining = tx.query_as<Id>(sql"""
+            SELECT id FROM inbox_items WHERE project=$project AND account=$account_id AND network='youtube'
+              AND id<>$inbox_id AND moderation_state='published' AND state<>'expired' AND $members
+            ORDER BY created_ms DESC, id DESC LIMIT ${notice.total-1}
+            """)?
+        let ids: Vec<i64> = []
+        for member in remaining { ids.push(member.id) }
+        let latest = ids.get(0) ?? 0
+        let _ = tx.exec(sql"""
+            UPDATE social_notices SET inbox_id=$latest, total=${ids.len().to_i64()}, detail=${std.json.encode(ids)},
+                state=CASE WHEN $latest=0 AND state='pending' THEN 'cancelled' ELSE state END
+            WHERE id=${notice.id} AND state IN ('pending','sending')
+            """)?
+    }
 }
 
 priv struct YtModLocalSync {
@@ -212,21 +284,38 @@ priv struct YtModLocalSync {
 }
 
 priv fn yt_mod_sync_local_item_in_tx(
-    tx: sql.Tx,
-    sync: YtModLocalSync,
+    mut tx: sql.Tx, sync: YtModLocalSync, t: i64, retention_days: i64,
 ) needs { sql.Db } fails { sql.Error } {
-    if sync.comment_id.is_empty() || sync.new_mod_state.is_empty() { return }
-    let updated = tx.returning_opt<Id>(sql"""
-        UPDATE inbox_items SET
-            moderation_state=${sync.new_mod_state},
-            state=CASE WHEN ${sync.new_mod_state}<>'published' AND state='unread' THEN 'read' ELSE state END
+    let updated = tx.returning_opt<InboxItem>(sql"""
+        UPDATE inbox_items SET moderation_state=${sync.new_mod_state}
         WHERE project=${sync.project} AND account=${sync.account_id} AND network='youtube'
-          AND remote_id=${sync.comment_id} AND state<>'expired'
-        RETURNING id
+          AND remote_id=${sync.comment_id} AND state<>'expired' AND moderation_state<>${sync.new_mod_state}
+        RETURNING *
         """)?
-    if updated is .Some(item) && sync.new_mod_state != "published" {
-        yt_mod_hide_held_side_effects_in_tx(tx, sync.project, sync.account_id, item.id)?
+    let .Some(item) = updated else { return }
+    if sync.new_mod_state != "published" {
+        yt_mod_hide_held_side_effects_in_tx(tx, item.project, item.account, item.id, item.imported_ms)?
+    } else if item.created_ms >= yt_channel_retention_cutoff(t, retention_days) && item.created_ms <= t {
+        // Restore the original event once, without staging new replies or replaying alerts.
+        insert_batch(mut tx, [inbox_conversation_signal(item)])?
     }
+}
+
+// Repair any visible rows left by an earlier collector that lost a response
+// or imported a stale published page after a successful hold.
+priv fn yt_mod_recover_visibility(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let affected = tx.returning_all<YtStoredVisibility>(sql"""
+        UPDATE inbox_items AS i SET moderation_state=(
+            SELECT ${yt_mod_receipt_status()} FROM youtube_comment_mod_receipts
+            WHERE project=i.project AND account=i.account AND comment_id=i.remote_id AND erased=0
+            ORDER BY id DESC LIMIT 1)
+        WHERE i.network='youtube' AND i.state<>'expired' AND i.moderation_state='published'
+          AND (SELECT ${yt_mod_receipt_status()} FROM youtube_comment_mod_receipts
+               WHERE project=i.project AND account=i.account AND comment_id=i.remote_id AND erased=0
+               ORDER BY id DESC LIMIT 1)<>'published'
+        RETURNING id, project, account, moderation_state, imported_ms
+        """)?
+    for item in affected { yt_mod_hide_held_side_effects_in_tx(tx, item.project, item.account, item.id, item.imported_ms)? }
 }
 
 priv fn yt_mod_record_quota_in_tx(

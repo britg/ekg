@@ -13,7 +13,7 @@ check:
 	$(BLOOD) check
 	$(BLOOD) lint
 
-JOURNEYS := launch lifecycle installer reports status heartbeats error_groups accounts connect_modes
+JOURNEYS := launch lifecycle installer reports status heartbeats error_groups accounts connect_modes youtube_moderation
 WORKERS := $(if $(EKG_TEST_PORT),1,3)
 .PHONY: ci release draft quick $(addprefix journey-,$(JOURNEYS))
 
