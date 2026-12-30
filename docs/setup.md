@@ -158,7 +158,18 @@ ekg --collector https://ekg.example.com --token-file "$HOME/.config/ekg/owner.ke
 
 **Account scope and state.** Keys belong to the collector instance; `--project`, `EKG_PROJECT` or the JSON `project` field selects the project on the server (or uses the server’s configured default when omitted). Remote CLI calls never create `~/.ekg`, local keys or a local SQLite database, and never fall back to local state after an error.
 
-**Local-only operations.** Host and storage operations (`init`, `up`, `down`, `start`, `serve`, `demo`, `env`, `key`, `secret`, `backup`, local stdio `mcp`, `sourcemaps add|remove`, `media add`, `site`, `probe` and `keygen`) fail closed with `local_only_command` when `EKG_COLLECTOR` or `--collector` is active. Run those directly on the collector host (or connect an MCP client to `https://ekg.example.com/mcp/<profile>` and upload media to `POST /api/media`).
+**Upload private media from a workstation.** With the owner's approval, select the remote collector and name the project explicitly, even when `EKG_PROJECT` is set.
+
+```sh
+ekg media upload ./clip.mp4 --project shop --collector https://ekg.example.com \
+  --token-file "$HOME/.config/ekg/owner.key"
+```
+
+The CLI checks owner access, then sends the filename and file contents in chunks of up to 4 MiB. Choose a regular file up to 256 MiB. Symlinks are rejected and timed captions must fit in one chunk. The CLI retries short HTTP 429 rate limits up to three times per request. If interrupted, check `ekg media list --project shop` before starting a new upload.
+
+Pass the returned `reference` (`asset:…`) to `ekg_media_info` as `asset` or to `ekg_post_preview` in `media` on `/mcp/social` for the same project. Keep file paths, file contents and credentials out of MCP arguments. Uploading creates no post or public link.
+
+**Local-only operations.** Host and storage operations (`init`, `up`, `down`, `start`, `serve`, `demo`, `env`, `key`, `secret`, `backup`, local stdio `mcp`, `sourcemaps add|remove`, `media add`, `site`, `probe` and `keygen`) fail closed with `local_only_command` when `EKG_COLLECTOR` or `--collector` is active. Run those directly on the collector host.
 
 **Recovery.**
 

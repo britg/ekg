@@ -240,19 +240,22 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         assert http_status("/v1/traces/", gzip.compress(json.dumps(otlp_failures).encode()), ingest_headers)[0] == 200
 
         reader_key = run("key", "reader")
+        owner_key = run("key", "owner")
         mcp_headers = {"Authorization": f"Bearer {reader_key}", "Content-Type": "application/json",
                        "Mcp-Protocol-Version": "2025-06-18"}
+        owner_headers = dict(mcp_headers, Authorization=f"Bearer {owner_key}")
 
-        def mcp_call(method, params=None):
+        def mcp_call(method, params=None, path="/mcp"):
             msg = {"jsonrpc": "2.0", "id": 1, "method": method}
             if params is not None:
                 msg["params"] = params
-            status, body = http_status("/mcp", json.dumps(msg).encode(), mcp_headers)
+            status, body = http_status(path, json.dumps(msg).encode(), mcp_headers)
             assert status == 200
             return json.loads(body)
 
-        def mcp_tool(name, arguments):
-            return json.loads(mcp_call("tools/call", {"name": name, "arguments": arguments})["result"]["content"][0]["text"])
+        def mcp_tool(name, arguments, path="/mcp"):
+            reply = mcp_call("tools/call", {"name": name, "arguments": arguments}, path)
+            return json.loads(reply["result"]["content"][0]["text"])
 
         assert http_status("/mcp", b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
                            {"Content-Type": "application/json"})[0] == 401
@@ -284,6 +287,35 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
             assert "ekg_post_preview" in mentioned and "ekg_post_enqueue" not in mentioned
             assert ("ekg_post_draft" in mentioned) == (role == "owner")
             assert remote["EKG_TOKEN"] not in guide and not os.path.exists(remote["EKG_HOME"])
+
+        # Upload across the 4 MiB boundary to a project other than the collector default.
+        clip = os.path.join(home, "release clip.mp4")
+        video = b"\x00\x00\x00\x10ftypisom\x00\x00\x00\x00" + b"\x00\x00\x00\x00mdat" + bytes(range(256)) * 16384
+        with open(clip, "wb") as handle:
+            handle.write(video)
+        upload = [binary, "media", "upload", clip, "--project", "clips"]
+        remote = dict(env, EKG_COLLECTOR=base, EKG_HOME=os.path.join(home, "workstation"), EKG_READ_TOKEN=reader_key)
+        for access, denial in ((remote, "tool_unavailable"),
+                               (dict(remote, EKG_READ_TOKEN="", EKG_TOKEN=reader_key), "unauthorized")):
+            denied = subprocess.run(upload, env=access, text=True, capture_output=True, timeout=20)
+            assert denied.returncode == 2 and json.loads(denied.stdout)["code"] == denial
+            assert reader_key not in denied.stdout + denied.stderr and home not in denied.stdout + denied.stderr
+        with tempfile.NamedTemporaryFile(mode="w", dir=home) as key:
+            key.write(owner_key)
+            key.flush()
+            output = subprocess.check_output([*upload, "--token-file", key.name], env=remote, text=True, timeout=20)
+        assert home not in output and owner_key not in output and not os.path.exists(remote["EKG_HOME"])
+        ref = json.loads(output)["reference"]
+        assert re.fullmatch(r"asset:[0-9a-f]{64}", ref)
+        media = mcp_tool("ekg_media_info", {"project": "clips", "asset": ref}, "/mcp/social")
+        assert media["reference"] == ref and media["mime"] == "video/mp4" and media["name"] == os.path.basename(clip)
+        assert media["stored_bytes"] == media["total_bytes"] == len(video)
+        download = f"/api/media/{ref[6:]}?project=clips"
+        assert http_status(download, headers=mcp_headers)[0] == 401
+        with opener.open(Request(base + download, headers=owner_headers), timeout=5) as result:
+            assert result.read() == video
+        print("Owner-only remote upload, private byte-for-byte download and social MCP lookup verified")
+
         prompts = {p["name"]: p for p in mcp_call("prompts/list")["result"]["prompts"]}
         for name in ("status", "announce", "digest"):
             prompt = mcp_call("prompts/get", {"name": name, "arguments": {"project": "shop"}})["result"]
@@ -342,7 +374,6 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         extra = {"X-Ekg-Project-Page": "support|Help & support"}
         assert http_status("/cloud/support", headers=extra, client=owner_client)[0] == 404
         # A managed handoff stays local until the owner explicitly starts pairing.
-        owner_headers = dict(mcp_headers, Authorization=f"Bearer {run('key', 'owner')}")
         params = {"name": "ekg_oauth_setup", "arguments": {"project": "shop", "network": "youtube"}}
         request = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": params}
         result = json.loads(http_status("/mcp", json.dumps(request).encode(), owner_headers)[1])
