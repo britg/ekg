@@ -1,4 +1,7 @@
 import { permits } from "./installations";
+import { instagramConfig, unifiedInstagramGrant } from "./instagram";
+import { GrantError, post, validToken } from "./tokens";
+export { GrantError } from "./tokens";
 
 export const providers = {
   youtube: {
@@ -51,6 +54,7 @@ export const enabled = (name: string, mode: string, installation?: string) => {
   if (
     !origin ||
     !Object.hasOwn(providers, name) ||
+    (name === "instagram" && instagramConfig(mode) === null) ||
     !["read", "publish"].includes(mode)
   )
     return false;
@@ -81,18 +85,28 @@ export function authorize(
   state: string,
   challenge: string,
 ) {
-  const url = new URL(providers[name].authorize);
+  const config = name === "instagram" && instagramConfig(mode);
+  const url = new URL(
+    config
+      ? "https://www.facebook.com/dialog/oauth"
+      : providers[name].authorize,
+  );
   const params = url.searchParams;
   params.set(name === "tiktok" ? "client_key" : "client_id", clientId(name));
   params.set("redirect_uri", callback(name));
   params.set("response_type", "code");
+  params.set("state", state);
+  if (config) {
+    params.set("config_id", config);
+    params.set("prompt", "login");
+    return url.href;
+  }
   params.set(
     "scope",
     scopes(name, mode).join(
       name === "instagram" || name === "tiktok" ? "," : " ",
     ),
   );
-  params.set("state", state);
   if (pkce(name)) {
     params.set("code_challenge", challenge);
     params.set("code_challenge_method", "S256");
@@ -105,36 +119,18 @@ export function authorize(
   return url.href;
 }
 
-export class GrantError extends Error {}
-
-async function post(
-  endpoint: string,
-  body: URLSearchParams | FormData,
-  headers: Headers,
-) {
-  const response = await fetch(endpoint, {
-    method: "POST",
-    redirect: "error",
-    body,
-    headers,
-  });
-  if (response.status === 429 || response.status >= 500)
-    throw new Error("Unavailable");
-  if (!response.ok) throw new GrantError();
-  const value = await response.json();
-  if (value.error) throw new GrantError();
-  return value;
-}
-
-const validToken = (value: unknown): value is string =>
-  typeof value === "string" && /^[!-~]{1,16384}$/.test(value);
-
 type Exchange =
   | { code: string; verifier: string; mode: string }
   | { refresh_token: string; client_id: string };
 export async function exchange(name: Network, request: Exchange) {
   const id = clientId(name);
   const secret = process.env[name.toUpperCase() + "_CLIENT_SECRET"]!;
+  if (name === "instagram" && "code" in request) {
+    const config = instagramConfig(request.mode);
+    if (config === null) throw new GrantError();
+    if (config)
+      return unifiedInstagramGrant(id, secret, config, callback(name), request);
+  }
   const headers = new Headers({ Accept: "application/json" });
   // TikTok rejects the charset suffix that fetch adds for URLSearchParams.
   if (name === "tiktok")

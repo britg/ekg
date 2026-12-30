@@ -36,16 +36,23 @@ for (const url of ["https://oauth2.googleapis.com/token", "https://open.tiktokap
   source = source.replace(url, "http://127.0.0.1:18470/token");
 }
 writeFileSync(file, source);
+const instagram = "convex/instagram.ts";
+const graph = "https://graph.facebook.com/v27.0";
+const meta = readFileSync(instagram,"utf8");
+if (!meta.includes(graph)) throw new Error("Missing test Graph route");
+writeFileSync(instagram, meta.replace(graph, "http://127.0.0.1:18470/v27.0"));
 JS
 convex=node_modules/.bin/convex
 "$convex" dev --once --typecheck disable
 test -f .convex/local/default/convex_local_backend.sqlite3
 grep -qx 'CONVEX_SITE_URL=http://127.0.0.1:3211' .env.local
 export FIRST_KEY=$(openssl rand -hex 32) SECOND_KEY=$(openssl rand -hex 32)
+export TEST_APP=$(node -p 'require("node:crypto").randomInt(100000000,1000000000)')
+export TEST_READ=$((TEST_APP+1)) TEST_PUBLISH=$((TEST_APP+2))
 policy=$(node --input-type=module <<'JS'
 import {createHash} from "node:crypto";
 console.log(JSON.stringify(Object.fromEntries([process.env.FIRST_KEY, process.env.SECOND_KEY].map(key =>
-  [createHash("sha256").update(key).digest("hex"), ["x:publish","youtube:read"]]
+  [createHash("sha256").update(key).digest("hex"), ["x:publish","youtube:read","instagram:read","instagram:publish"]]
 ))));
 JS
 )
@@ -60,6 +67,10 @@ TIKTOK_CLIENT_ID=local-tiktok
 TIKTOK_CLIENT_SECRET=local-secret
 X_CLIENT_ID=local-x
 X_CLIENT_SECRET=local-secret
+INSTAGRAM_CLIENT_ID=$TEST_APP
+INSTAGRAM_CLIENT_SECRET=local-secret
+INSTAGRAM_READ_CONFIG_ID=$TEST_READ
+INSTAGRAM_PUBLISH_CONFIG_ID=$TEST_PUBLISH
 CONNECT_INSTALLATIONS='$policy'
 ENV
 "$convex" env set --from-file .env.test >/dev/null
@@ -68,6 +79,7 @@ pid=$!
 for attempt in $(seq 1 60); do
   if curl -fs http://127.0.0.1:3211/v1/status | grep -q '"youtube":{"read":true'; then
     node --test "$root/test/pairing.test.mjs"
+    node --test "$root/test/instagram.test.mjs"
     exit
   fi
   kill -0 "$pid" || break
