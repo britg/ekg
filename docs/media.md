@@ -4,8 +4,9 @@
 
 Check attachments and provider requirements for articles, captions, playlists, Stories, Reels and TikTok.
 
-Run `ekg media add FILE --project shop` for each local file. Assign the returned `asset:` references to the variables used below, such as `$PHOTO` and `$CLIP`. Choose accounts with the required [publishing access](accounts.md#connect-in-the-browser).
+Upload from **Media** in the project dashboard, use [`ekg media upload` from your workstation](setup.md#use-the-cli-with-a-remote-collector) or run `ekg media add FILE --project shop` on the collector. Files stay private until shared. Use `ekg_media_list` on `/mcp/social` to find a completed upload. Assign the returned `asset:` references to the variables below, such as `$PHOTO` and `$CLIP`. Choose accounts with the required [publishing access](accounts.md#connect-in-the-browser).
 
+- [Schedule a clip for YouTube Shorts, Instagram Reels, TikTok and X with MCP](../skills/ekg/references/publishing.md#schedule-one-clip-across-four-networks)
 - [Check an attachment before launch](#check-an-attachment-before-launch)
 - [Publish an article](#publish-an-article)
 - [Add YouTube captions or organize a playlist](#add-youtube-captions-or-organize-a-playlist)
