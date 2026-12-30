@@ -1,0 +1,115 @@
+namespace ekg
+
+priv fn send_media_request(req: Outgoing) -> Reply needs { Transport, std.sys.Clock } {
+    // The gateway rejects rate-limited requests before forwarding them. A timeout
+    // or other failure can leave a write committed, so never replay those requests.
+    let reply = Transport.send(req)
+    for _ in 0..3 {
+        if reply.error != 0 || reply.status != 429 || reply.retry_after > 5 { break }
+        std.sys.Clock.sleep(std.time.millis(1000 * std.num.max<i64>(1, reply.retry_after)))
+        reply = Transport.send(req)
+    }
+    reply
+}
+
+priv fn upload_protocol_error() -> (Answer, u8) {
+    (command_error("remote_protocol_error", "The collector did not confirm the expected media upload.",
+        "Check ekg media list for this project before retrying."), 1)
+}
+
+priv fn upload_failure(origin: str, token: str, reply: Reply, expected: i64) -> Option<(Answer, u8)> {
+    if reply.error == 0 && reply.status == 429 {
+        return .Some((command_error("rate_limited", "The collector rate limited the upload (HTTP 429).",
+            "Wait for the limit to clear and check ekg media list before retrying."), 1))
+    }
+    if reply.error == 0 && reply.status == 507 {
+        return .Some((command_error("storage_full", "The remote media library is full (HTTP 507).",
+            "Check ekg media list and free space before uploading again."), 1))
+    }
+    if reply.error != 0 || reply.status < 200 || reply.status >= 300 {
+        // Do not echo a proxy or collector's error body.
+        return .Some(handle_http_failure(origin, Reply { status: reply.status, error: reply.error }))
+    }
+    if reply.body.contains(token) { return .Some((reflected_credential(), 1)) }
+    if reply.status != expected || reply.invalid_text { return .Some(upload_protocol_error()) }
+    .None
+}
+
+priv fn remote_media_upload(origin: str, cred: RemoteCredential, cli: GlobalCli) -> (Answer, u8)
+    needs { std.sys.Fs, std.sys.Clock, Transport } fails { Invalid } {
+    let path = cli.rest.get(2) ?? ""
+    let usage = "Use ekg media upload FILE --project NAME."
+    if !cli.has_project || cli.project.starts_with("--") || path.is_empty() || path.starts_with("-") {
+        return (command_error("invalid_arguments", "Supply a local file and an explicit project.", usage), 2)
+    }
+    let i: u64 = 3
+    while i < cli.rest.len() {
+        if cli.rest[i] == "--project" { i += 2; continue }
+        if cli.rest[i] == "--json" { i += 1; continue }
+        return (command_error("invalid_arguments", "Unexpected argument to media upload.", usage), 2)
+    }
+
+    let name = std.path.file_name(path) ?? fail Invalid { reason: "Supply a filename." }
+    if name != name.trim() || name.contains("\\") || name.contains(cred.token) {
+        fail Invalid { reason: "Choose a plain filename without credentials or surrounding whitespace." }
+    }
+    for c in name.chars() {
+        if c < 32 || c == 127 { fail Invalid { reason: "Choose a filename without control characters." } }
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail Invalid { reason: "Choose a readable file without a symbolic link." }
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let stat = media_file_stat(fd)?
+    let endpoint = "$origin/api/media"
+    let headers = remote_headers(cred.token, false, false)
+    headers.push("X-Ekg-Project: ${cli.project}")
+    headers.push("Accept: application/json")
+
+    // A reader key can also arrive through --token-file. Check owner access before sending bytes.
+    let library = send_media_request(Outgoing { address: endpoint.clone(), headers: headers.clone() })
+    if upload_failure(origin, cred.token, library, 200) is .Some(err) { return err }
+    let assets = std.json.decode<Vec<Asset>>(library.body) ?? return upload_protocol_error()
+    for asset in assets {
+        if asset.project != cli.project { return upload_protocol_error() }
+    }
+
+    headers.push("Content-Type: application/octet-stream")
+    headers.push("Expect:")
+    let offset: u64 = 0
+    let id = ""
+    let mime = ""
+    loop {
+        let size = std.num.min<u64>(MAX_BODY, stat.len - offset)
+        let chunk = std.sys.Fs.read_exact_at(fd, offset, size) ?? fail Invalid { reason: "Cannot read the complete file." }
+        let current = media_file_stat(fd)?
+        if current.len != stat.len || current.modified != stat.modified || current.changed != stat.changed {
+            fail Invalid { reason: "The file changed during upload." }
+        }
+        let part = headers.clone()
+        let address = if offset == 0 {
+            mime = upload_format(name, chunk.view_of(), stat.len.to_i64())?
+            part.push("X-Ekg-File: $name")
+            part.push("X-Ekg-Size: ${stat.len}")
+            endpoint.clone()
+        } else {
+            part.push("X-Ekg-Offset: $offset")
+            "$endpoint/$id/append"
+        }
+        let reply = send_media_request(Outgoing {
+            method: "POST", address, headers: part, payload: chunk, timeout_ms: 120_000,
+        })
+        let expected: i64 = if offset == 0 { 201 } else { 200 }
+        if upload_failure(origin, cred.token, reply, expected) is .Some(err) { return err }
+        if json_error_body(reply).is_some() { return upload_protocol_error() }
+        let asset = std.json.decode<Asset>(reply.body) ?? return upload_protocol_error()
+        if asset.id.len() != 64 || !std.enc.is_lower_hex(asset.id) || (!id.is_empty() && asset.id != id) ||
+           asset.reference != "asset:${asset.id}" || asset.project != cli.project || asset.name != name ||
+           asset.mime != mime || asset.total_bytes != stat.len.to_i64() || asset.stored_bytes != (offset + size).to_i64() {
+            return upload_protocol_error()
+        }
+        let json = std.json.encode(asset)
+        if json.contains(cred.token) { return (reflected_credential(), 1) }
+        offset += size
+        if offset == stat.len { return (Answer { ok: true, json }, 0) }
+        id = asset.id
+    }
+}
