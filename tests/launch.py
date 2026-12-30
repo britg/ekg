@@ -12,9 +12,10 @@ import sys
 import tempfile
 import threading
 import time
+from html import unescape
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.error import HTTPError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
 
 
@@ -413,6 +414,7 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         assert reading["spans"] == reading["automated_actions"] == 1
         page = http_status("/?project=game", client=owner_client)[1]
         assert "1 automated action" in page and "1 span" in page
+        assert "/dashboards?project=game&range=24h" in unescape(page) and 'name="project" value="game"' in page
         send_game("/api/events", dict(event, attrs={}, session_id="player"))
         reading = mcp_tool("ekg_diagnose", game)
         assert reading["sessions"] == reading["events"] == 1 and reading["activity"] == "observed"
@@ -456,6 +458,12 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         # Public agent references and the signed-in key manager share a host.
         env["EKG_KEY_PORTAL"] = "embedded"
         run("up", "--json")
+        bookmark = urlencode(dict(range="6h", project="shop", q="?project=shop&range=7d"))
+        status, signin = http_status("/explore?" + bookmark)
+        assert status == 401
+        target = unescape(re.search(r'name="next" value="([^"]+)"', signin)[1])
+        assert urlsplit(target).path == "/explore"
+        assert parse_qs(urlsplit(target).query) == {"range": ["6h"], "q": ["?project=shop&range=7d"]}
         status, setup = http_status("/setup?project=shop&live=1", headers=owner_headers)
         assert status == 200 and f"{origin}/v1/traces" in setup and 'http-equiv="refresh"' not in setup
         assert 'id="mcp-server"' not in setup and 'id="create-reader"' not in setup
@@ -481,6 +489,56 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         assert status == 200 and 'href="/cloud/support"' in setup
         invalid = {"X-Ekg-Project-Page": "../support|<b>unsafe</b>"}
         assert "unsafe" not in http_status("/setup", headers=invalid, client=owner_client)[1]
+
+        def hosted_links(page):
+            paths = [unescape(p) for p in re.findall(r'(?:href|action)="(/[^"]*)"', page) if not p.startswith("/api/")]
+            assert all("project" not in parse_qs(urlsplit(p).query, keep_blank_values=True) for p in paths)
+            assert 'name="project"' not in page
+            return paths
+
+        # Follow the actual navigation, save a board and reopen it using its default range.
+        boards = next(p for p in hosted_links(hosted) if p.startswith("/dashboards?"))
+        status, index = http_status(boards, client=owner_client)
+        assert status == 200
+        create = next(p for p in hosted_links(index) if p.startswith("/do?"))
+        assert create == "/do?range=24h"
+        title = "Release ?project=shop&range=7d"
+        board = dict(csrf=re.search(r'name="csrf" value="([^"]+)"', index)[1], op="dashboard_create",
+                     slug="release", title=title, template="blank", default_range="6h")
+        with owner_client.open(base + create, urlencode(board).encode(), timeout=5) as saved:
+            assert saved.url == base + "/dashboards/release?done=saved&edit=1"
+            page = saved.read().decode()
+            assert title in unescape(page) and "/dashboards/release?range=6h" in hosted_links(page)
+        paths = hosted_links(http_status(boards, client=owner_client)[1])
+        assert "/dashboards/release" in paths and "/dashboards/release?edit=1" in paths
+        report = mcp_tool("ekg_dashboard_get", {"project": "shop", "slug": "release"})
+        assert report["dashboard"]["path"] == "/dashboards/release?project=shop"
+
+        # A bookmarked report still opens. Follow its scoped link into the original failing span.
+        status, posts = http_status("/campaigns?project=shop&range=6h&view=posts", client=owner_client)
+        assert status == 200
+        trace = next(p for p in hosted_links(posts) if p.startswith("/trace?") and fail_trace in p)
+        assert backend_span in trace and trace.endswith("#inspect-span")
+        status, detail = http_status(trace, client=owner_client)
+        assert status == 200 and "payment gateway timeout" in detail
+        hosted_links(detail)
+        window = f"range=6h&from={start_ns // 1_000_000}&to={end_ns // 1_000_000}"
+        status, signals = http_status(f"/explore?{window}&source=checkout-api", client=owner_client)
+        assert status == 200 and f"/trace?{window}&trace_id={fail_trace}" in hosted_links(signals)
+        assert 'name="source" value="checkout-api"' in signals and "billing-control" not in signals
+
+        run("record", "--kind", "metric", "--source", "checkout-api", "--name", "k8s.container.cpu_limit_utilization",
+            "--unit", "1", "--value", "0.21", "--attrs", json.dumps({"container.id": "a" * 64, "k8s.pod.name": "web"}))
+        infra = hosted_links(http_status("/infra", client=owner_client)[1])
+        history = next(p for p in infra if p.startswith("/infra/history?"))
+        status, samples = http_status(history, client=owner_client)
+        assert status == 200 and "21.0%" in samples
+        assert http_status(history + "&project=", client=owner_client)[0] == 400
+        assert http_status(history + "&project=game", client=owner_client)[0] == 400
+        assert http_status("/dashboards?project=game", client=owner_client)[0] == 400
+        assert http_status("/api/events", headers={"X-Ekg-Project": "game"}, client=owner_client)[0] == 400
+        assert http_status("/api/events?project=game", headers=owner_headers)[0] == 200
+        print("Embedded dashboard navigation, saved ranges, trace handoff and project selection verified")
         run("down", "--json")
         del env["EKG_ORIGIN"], env["EKG_KEY_PORTAL"]
 
