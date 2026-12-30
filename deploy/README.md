@@ -6,7 +6,7 @@ Before a busy launch, [measure ingestion, report latency and disk usage together
 
 ## Docker from a release
 
-Use this path to run ekg on a small Linux host without compiling Blood. It requires Docker with BuildKit. The [release Dockerfile](release/Dockerfile) downloads the [0.17.0 archive](https://github.com/britg/ekg/releases/tag/v0.17.0) for Linux x86-64 or arm64 and checks its SHA-256 digest against the value pinned in this checkout. The image runs as user 10001. It needs a writable `/data` volume for credentials, SQLite and media.
+Use this path to run ekg on a small Linux host without compiling Blood. It requires Docker with BuildKit. The [release Dockerfile](release/Dockerfile) downloads the [0.18.0 archive](https://github.com/britg/ekg/releases/tag/v0.18.0) for Linux x86-64 or arm64 and checks its SHA-256 digest against the value pinned in this checkout. The image runs as user 10001. It needs a writable `/data` volume for credentials, SQLite and media.
 
 ### Standalone install from any directory
 
