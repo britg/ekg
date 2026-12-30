@@ -1,0 +1,181 @@
+namespace ekg
+
+// Unified Login uses a business integration system user, with one token for
+// the professional accounts the client shared from a single business portfolio.
+@derive(std.Json)
+priv struct InstagramAuthorization {
+    config_id:str,client_business_id:str,scope:str,
+}
+
+@derive(std.Json)
+priv struct InstagramDestination { id:str,username:str }
+
+@derive(std.Json)
+priv struct InstagramSelection { grant:GrantData,accounts:Vec<InstagramDestination> }
+
+priv fn unified_instagram_scopes(read_only:bool) -> str {
+    let scopes="instagram_basic instagram_manage_insights"
+    if !read_only {scopes.push(" instagram_content_publish instagram_manage_comments")}
+    scopes
+}
+
+priv fn valid_instagram_access(g:GrantData) -> bool {
+    let .Some(access)=g.instagram else {return false}
+    let expected=names(unified_instagram_scopes(g.read_only))
+    let granted=names(access.scope)
+    g.network=="instagram" && g.environment=="unified" && g.managed && !g.broker_origin.is_empty() &&
+        facebook_oauth_page_id(g.client_id) && facebook_oauth_page_id(access.config_id) &&
+        facebook_oauth_page_id(access.client_business_id) && g.client_secret.is_empty() &&
+        facebook_oauth_token_value_ok(g.access_token,false) && g.refresh_token.is_empty() && g.refresh_expires_at_ms==0 &&
+        g.issued_ms>0 && (g.expires_at_ms==0 || g.expires_at_ms>g.issued_ms && g.expires_at_ms<=MAX_TIME) &&
+        !g.private_messages && !g.private_replies && g.private_reply_scopes.is_empty() &&
+        expected.len()==granted.len() && expected.all({ scope => granted.contains(scope) })
+}
+
+priv fn valid_instagram_grant(g:GrantData) -> bool {
+    valid_instagram_access(g) && facebook_oauth_page_id(g.subject_id) && instagram_valid_username(g.subject_handle)
+}
+
+priv fn instagram_assignments(a:Connection,g:GrantData,data:std.json.Value) -> Vec<InstagramDestination>
+    needs {Transport} fails {Invalid} {
+    let restricted=data.get_view("instagram_ids").is_some()
+    let allowed=std.Set.new<str>()
+    for entry in items(field(data,"instagram_ids")) {
+        let id=entry.as_str() ?? ""
+        if !facebook_oauth_page_id(id) {fail Invalid {reason:"Meta returned an invalid account permission."}}
+        allowed.insert(id)
+    }
+    // Never follow paging.next: it may contain credentials or name another host.
+    let root=facebook_oauth_graph_root(a.version)?
+    let path="$root/me/assigned_instagram_accounts?fields=id,username&limit=$FACEBOOK_ACCOUNTS_PAGE_LIMIT"
+    let after=""
+    let cursors=std.Set.new<str>()
+    let seen=std.Set.new<str>()
+    let accounts:Vec<InstagramDestination>=[]
+    let invalid=Invalid {reason:"Could not verify the Instagram accounts shared by this business. Reconnect and check the selected accounts and permissions."}
+    for _ in 0..FACEBOOK_ACCOUNTS_MAX_PAGES {
+        let address=if after.is_empty() {path.clone()} else {"$path&after=${url(after)}"}
+        let res=Transport.send(Outgoing {address,headers:bearer(g.access_token)})
+        let page=response_data(res)
+        if !accepted(res) || page.get_view("error").is_some() || !field(page,"data").is_array() {fail invalid}
+        let rows=items(field(page,"data"))
+        if rows.len().to_i64()>FACEBOOK_ACCOUNTS_PAGE_LIMIT {fail invalid}
+        for row in rows {
+            let id=field(row,"id").as_str() ?? ""
+            let username=field(row,"username").as_str() ?? ""
+            if !facebook_oauth_page_id(id) || !instagram_valid_username(username) || !seen.insert(id.clone()) {fail invalid}
+            if !a.actor.is_empty() && id!=a.actor || restricted && !allowed.contains(id) {continue}
+            accounts.push(InstagramDestination {id,username})
+        }
+        let paging=field(page,"paging")
+        if paging.get_view("next").is_none() {
+            if accounts.is_empty() {fail Invalid {reason:"The selected business did not share a matching Instagram professional account with all requested permissions. Choose the original account or add a separate profile."}}
+            return accounts
+        }
+        after=field(field(paging,"cursors"),"after").as_str() ?? ""
+        if !opaque_cursor_ok(after) || !cursors.insert(after.clone()) {fail invalid}
+    }
+    fail Invalid {reason:"Too many assigned Instagram accounts. Reconnect and share fewer accounts."}
+}
+
+priv fn review_instagram(cfg:Settings,flow:LoginFlow,a:Connection,g:GrantData,destination:InstagramDestination,t:i64) -> http.Response
+    needs {sql.Db,std.sys.Fs,Transport} fails {sql.Error,Invalid} {
+    if !can_pair(a) || a.network!="instagram" || !a.actor.is_empty() && a.actor!=destination.id ||
+        !current_issuer(g.broker_origin) || g.read_only!=(flow.read_only==1) || managed_grant_paused(cfg,g) ||
+        !valid_instagram_access(g) || g.expires_at_ms>0 && g.expires_at_ms<=t || !facebook_oauth_page_id(destination.id) {
+        fail Invalid {reason:"The Instagram authorization changed or expired. Start again from Accounts."}
+    }
+    let root=facebook_oauth_graph_root(a.version)?
+    let res=Transport.send(Outgoing {address:"$root/${destination.id}?fields=id,username",headers:bearer(g.access_token)})
+    let profile=response_data(res)
+    if !accepted(res) || profile.get_view("error").is_some() || get(profile,"id")!=destination.id ||
+        get(profile,"username")!=destination.username {
+        fail Invalid {reason:"Could not confirm the selected Instagram professional account. Reconnect from Accounts."}
+    }
+    let grant=GrantData {subject_id:destination.id.clone(),subject_handle:destination.username.clone(),..g.clone()}
+    login_review(cfg,stage_login(cfg,flow,grant,t)?,a)
+}
+
+priv fn pair_instagram(cfg:Settings,flow:LoginFlow,a:Connection,data:std.json.Value,t:i64) -> http.Response
+    needs {sql.Db,std.sys.Fs,std.sys.Random,Transport} fails {sql.Error,Invalid} {
+    let read=flow.read_only==1
+    let access=InstagramAuthorization {config_id:get(data,"config_id"),client_business_id:get(data,"client_business_id"),scope:get(data,"scope")}
+    let g=GrantData {network:"instagram",environment:"unified",instagram:.Some(access),managed:true,
+        broker_origin:CONNECT_ORIGIN.clone(),read_only:read,client_id:get(data,"client_id"),client_secret:"",
+        access_token:field(data,"access_token").as_str() ?? "",refresh_token:"",issued_ms:t,
+        expires_at_ms:field(data,"expires_at_ms").as_i64() ?? -1,refresh_expires_at_ms:0,grant_id:new_grant_id()?}
+    let mode=if read {"read"} else {"publish"}
+    if get(data,"login")!="unified" || get(data,"provider")!=a.network || get(data,"mode")!=mode ||
+        data.get_view("refresh_token").is_some() || !valid_instagram_access(g) {
+        fail Invalid {reason:"Meta did not confirm the requested Instagram access. Start again from Accounts."}
+    }
+    let accounts=instagram_assignments(a,g,data)?
+    if accounts.len()==1 {return review_instagram(cfg,flow,a,g,accounts[0],t)?}
+    let csrf=authenticated_session(flow.sid,t)?
+    let pending=std.json.encode(InstagramSelection {grant:g,accounts:accounts.clone()})
+    if pending.len()>65536 {fail Invalid {reason:"Reconnect and share fewer Instagram accounts."}}
+    std.sys.Fs.with_lock(credential_lock(cfg.home,flow.account),.Exclusive) {
+        let n=sql"""
+            UPDATE login_flows SET phase='instagram' WHERE id=${flow.id} AND phase='exchange' AND expires_ms>$t
+            """.exec()?
+        if n!=1 {fail Invalid {reason:"Sign-in expired. Start again from Accounts."}}
+        replace_credential(stage_path(cfg,flow.id),pending)?
+    } catch {
+        std.sys.IoError {..}=>fail Invalid {reason:"Cannot save the private Instagram selection."}
+        e=>fail e
+    }
+    let selector=project_selector(a.project,cfg.key_portal)
+    let options=""
+    for account in accounts {
+        options.push("""
+            <label class="target"><input type="radio" name="destination" required value="${attr(account.id)}">
+            <span>@${esc(account.username)} · ${esc(account.id)}</span></label>
+            """)
+    }
+    login_layout("Choose an Instagram account","""
+        <p>Choose one professional account for ${esc(a.project)}. You’ll review its permissions before saving.</p>
+        <form class="stack" method="post" action="${attr(project_path("/oauth/begin",selector))}">
+        ${hidden("csrf",csrf)}${hidden("flow",flow.id)}$options
+        <div class="row"><button class="primary" name="pair" value="instagram">Review account</button>
+        <button name="pair" value="discard-instagram" formnovalidate>Discard</button></div></form>
+        """,200,selector)
+}
+
+priv fn select_instagram(cfg:Settings,project:str,sid:str,t:i64,input:[(str,str)],discard:bool) -> http.Response
+    needs {sql.Db,std.sys.Fs,Transport} fails {sql.Error,Invalid} {
+    let _=authenticated_session(sid,t)?
+    let id=param(input,"flow")
+    let row=sql.tx_write({mut tx =>
+        tx.returning_opt<LoginFlow>(sql"""
+            UPDATE login_flows SET phase='exchange'
+            WHERE id=$id AND project=$project AND sid=$sid AND phase='instagram' AND expires_ms>$t RETURNING *
+            """)?
+    })?
+    let flow=row ?? fail Invalid {reason:"The Instagram selection expired or was already used. Start again."}
+    if discard {
+        discard_login(cfg,flow)?
+        return redirect(project_path("/accounts",project_selector(project,cfg.key_portal),"done=discarded"))
+    }
+    selected_instagram(cfg,flow,t,input) catch {
+        e=>{discard_login(cfg,flow)?;fail e}
+    }
+}
+
+priv fn selected_instagram(cfg:Settings,flow:LoginFlow,t:i64,input:[(str,str)]) -> http.Response
+    needs {sql.Db,std.sys.Fs,Transport} fails {sql.Error,Invalid} {
+    let invalid=Invalid {reason:"Select one Instagram account shared by this business. Start again from Accounts."}
+    let destination=""
+    for (key,value) in input {
+        if key!="destination" {continue}
+        if !destination.is_empty() || !facebook_oauth_page_id(value) {fail invalid}
+        destination=value.clone()
+    }
+    let pending=read_secret(stage_path(cfg,flow.id))?
+    let selection=std.json.decode<InstagramSelection>(pending) ?? fail invalid
+    for account in selection.accounts {
+        if account.id==destination {
+            return review_instagram(cfg,flow,flow_profile(cfg,flow)?,selection.grant,account,t)?
+        }
+    }
+    fail invalid
+}
