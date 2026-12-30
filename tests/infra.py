@@ -145,12 +145,18 @@ dashboard("/explore?kind=metric&facets=1")
 paths = {}
 for peak, row in rows.items():
     args = {k: row[k] for k in ("source", "entity", "environment", "attribute_filters")}
+    # Readers can serialize the same selector with a different field order.
+    args["attribute_filters"] = [dict(reversed(list(c.items()))) for c in row["attribute_filters"]]
     history = mcp("infra_history", metric=row["name"], **args, **window)
     assert sum(p["samples"] for p in history["points"]) == row["samples"]
     assert round(max(p["peak_pct"] for p in history["points"])) == peak
     paths[peak] = history["dashboard_path"]
     page, links = dashboard(paths[peak])
     assert f"Peak utilization {peak}.0%" in page
+    if peak in (21, 46):
+        previous = {**args, "entity": "p1" if peak == 21 else "node1"}
+        saved = mcp("infra_history", metric=row["name"], **previous, **window)
+        assert saved["points"] == history["points"] and saved["entity"] == row["entity"]
     if peak == 31:
         http = fetch("/api/tools/ekg_infra_history", {"project": project, "metric": container, **args, **window}, reader)
         local = json.loads(cli("infra", "history", "--source", "orders", "--metric", container,

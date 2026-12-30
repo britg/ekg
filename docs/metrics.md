@@ -72,7 +72,9 @@ ekg infra history --project shop --source agent --metric system.cpu.utilization 
 
 ekg uses the [OpenTelemetry Kubernetes attributes](https://opentelemetry.io/docs/specs/semconv/resource/k8s/) supplied with each reading. It keeps `k8s.namespace.name`. For the cluster, node and pod, it prefers `k8s.cluster.uid`, `k8s.node.uid` and `k8s.pod.uid`. When a UID is missing, it uses the corresponding `k8s.cluster.name`, `k8s.node.name` or `k8s.pod.name` if present. Within a pod, `container.id` takes precedence over `k8s.container.name` and `container.name`. A new pod UID starts a separate history even when the name stays the same.
 
-Run `ekg infra --project shop --range 1h` or call `ekg_infra`. Each row includes its cluster, namespace, resource label, source, environment and exact `attribute_filters`. A `blank` condition matches a missing or blank identifier. Keep it when copying the filters so a named resource without a UID stays separate from one with a UID. The environment comes from `deployment.environment.name`, then `deployment.environment`, then `(unspecified)`.
+Run `ekg infra --project shop --range 1h` or call `ekg_infra`. Each row includes its cluster, namespace, latest resource label, source, environment and exact `attribute_filters`. A `blank` condition matches a missing or blank identifier. Keep it when copying the filters so a named resource without a UID stays separate from one with a UID. The environment comes from `deployment.environment.name`, then `deployment.environment`, then `(unspecified)`.
+
+History accepts a label seen during the selected interval. If a UID gains a name, both labels lead to the same samples. Supply the full filters to distinguish resources that shared a label.
 
 For example, use `jq` to inspect the `checkout-0` pods returned for the `east` and `west` clusters.
 
