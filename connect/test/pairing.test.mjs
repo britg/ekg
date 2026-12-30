@@ -8,16 +8,19 @@ const base = "http://127.0.0.1:3211";
 const digest = (s, encoding = "hex") =>
   createHash("sha256").update(s).digest(encoding);
 const random = () => randomBytes(32).toString("hex");
-function post(path, data) {
+function send(path, data, key) {
   return fetch(base + "/v1/" + path, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      ...(key && { Authorization: "Bearer " + key }),
+    },
     body: JSON.stringify(data),
     redirect: "manual",
   });
 }
 
-for (const provider of ["youtube", "tiktok"]) {
+for (const provider of ["youtube", "tiktok", "x"]) {
   test(
     provider +
       " pair once, verify the collector, renew or deny without leaking tokens",
@@ -27,7 +30,10 @@ for (const provider of ["youtube", "tiktok"]) {
 
 async function pair(t, provider) {
   const tiktok = provider === "tiktok";
-  const mode = "read",
+  const x = provider === "x";
+  const key = x ? process.env.FIRST_KEY : undefined;
+  const post = (path, body) => send(path, body, key);
+  const mode = x ? "publish" : "read",
     verifier = random(),
     binding = random();
   const challenge = digest(verifier, "base64url"),
@@ -47,7 +53,11 @@ async function pair(t, provider) {
       (!tiktok ||
         (req.headers["content-type"] === "application/x-www-form-urlencoded" &&
           form.get("client_key") === "local-tiktok")) &&
-      form.get("client_secret") === "local-secret" &&
+      (x
+        ? req.headers.authorization ===
+            "Basic " + btoa("local-x:local-secret") &&
+          !form.has("client_secret")
+        : form.get("client_secret") === "local-secret") &&
       ((form.get("code") === "authorization" &&
         form.get("code_verifier") === (tiktok ? null : verifier)) ||
         form.get("refresh_token") === "renew");
@@ -57,9 +67,11 @@ async function pair(t, provider) {
         access_token: "access",
         refresh_token: "renew",
         expires_in: 3600,
-        scope: tiktok
-          ? "user.info.basic,user.info.stats,video.list"
-          : "https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/yt-analytics.readonly",
+        scope: x
+          ? "users.read tweet.read offline.access tweet.write media.write"
+          : tiktok
+            ? "user.info.basic,user.info.stats,video.list"
+            : "https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/yt-analytics.readonly",
       }),
     );
   });
@@ -67,9 +79,30 @@ async function pair(t, provider) {
   await once(mock, "listening");
   t.after(() => mock.close());
   assert.equal(
-    (await post("start", { ...start, mode: "publish" })).status,
+    (await send("start", { ...start, mode: "publish" })).status,
     503,
   );
+  if (x) {
+    assert.equal(
+      (
+        await send(
+          "start",
+          { ...start, provider: "youtube", mode: "read" },
+          random(),
+        )
+      ).status,
+      403,
+    );
+    assert.equal((await post("start", { ...start, mode: "read" })).status, 503);
+    const status = await fetch(base + "/v1/status", {
+      headers: { Authorization: "Bearer " + key },
+    });
+    assert.deepEqual((await status.json()).x, { read: false, publish: true });
+    assert.deepEqual((await (await fetch(base + "/v1/status")).json()).x, {
+      read: false,
+      publish: false,
+    });
+  }
   for (const denied of [true, false]) {
     const init = await post("start", start);
     assert.equal(init.status, 200);
@@ -89,12 +122,17 @@ async function pair(t, provider) {
     const target = new URL(response.headers.get("location"));
     assert.equal(
       target.hostname,
-      tiktok ? "www.tiktok.com" : "accounts.google.com",
+      x ? "x.com" : tiktok ? "www.tiktok.com" : "accounts.google.com",
     );
     assert.equal(
       target.searchParams.get("code_challenge"),
       tiktok ? null : challenge,
     );
+    if (x)
+      assert.equal(
+        target.searchParams.get("scope"),
+        "users.read tweet.read offline.access tweet.write media.write",
+      );
     const cookie = response.headers.get("set-cookie").split(";")[0];
     const query = new URLSearchParams({
       state: target.searchParams.get("state"),
@@ -108,7 +146,7 @@ async function pair(t, provider) {
         })
       ).headers.get("location");
     assert.equal(await callback(""), base + "/failed");
-    assert.equal(await callback(cookie, "x"), base + "/failed");
+    assert.equal(await callback(cookie, x ? "tiktok" : "x"), base + "/failed");
     assert.equal(
       await callback(cookie),
       base + (denied ? "/failed" : "/complete"),
@@ -117,6 +155,11 @@ async function pair(t, provider) {
     for (const other of [{ verifier: random() }, { binding: random() }]) {
       assert.equal((await post("claim", { ...claim, ...other })).status, 410);
     }
+    if (x)
+      assert.equal(
+        (await send("claim", claim, process.env.SECOND_KEY)).status,
+        410,
+      );
     const results = await Promise.all([
       post("claim", claim),
       post("claim", claim),
@@ -129,12 +172,42 @@ async function pair(t, provider) {
       const grant = await results.find((r) => r.ok).json();
       assert.equal(grant.access_token, "access");
       assert.ok(!JSON.stringify(grant).includes("local-secret"));
-      const renewed = await post("refresh", {
+      const refresh = {
         provider,
         client_id: grant.client_id,
         refresh_token: grant.refresh_token,
-      });
-      assert.equal((await renewed.json()).access_token, "access");
+      };
+      if (x) {
+        assert.notEqual(grant.refresh_token, "renew");
+        assert.equal((await send("refresh", refresh)).status, 400);
+        assert.equal(
+          (await send("refresh", refresh, process.env.SECOND_KEY)).status,
+          400,
+        );
+        assert.equal(
+          (await post("refresh", { ...refresh, provider: "youtube" })).status,
+          400,
+        );
+        assert.equal(
+          (await post("refresh", { ...refresh, refresh_token: "renew" }))
+            .status,
+          503,
+        );
+      }
+      const renewed = await (await post("refresh", refresh)).json();
+      assert.equal(renewed.access_token, "access");
+      if (x) {
+        assert.notEqual(renewed.refresh_token, "renew");
+        assert.equal(
+          (
+            await post("refresh", {
+              ...refresh,
+              refresh_token: renewed.refresh_token,
+            })
+          ).status,
+          200,
+        );
+      }
     }
   }
 }
