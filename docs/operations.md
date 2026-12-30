@@ -40,6 +40,8 @@ If you manage reader keys outside ekg, set `EKG_KEY_PORTAL` to your trusted key 
 
 For a managed collector behind a compatible gateway, `EKG_KEY_PORTAL=embedded` separates **Setup** (`/setup`, telemetry and ingest keys) from **MCP** (`/agent-access`, agent connections, reader and full-access keys). The gateway must handle same-origin `POST /cloud/keys` with an authenticated dashboard session, verify the project and permissions on each request, and serve the account links under `/cloud/`. The browser sends a key digest and displays the original key once. The standalone collector has no key gateway, so leave this mode off for a normal install.
 
+Set `EKG_PROJECT` to the project served by that gateway. Embedded dashboard links and forms omit the project selector. Bookmarks that specify the same project still work. A different project in the query or `X-Ekg-Project` header returns HTTP 400 on dashboard and session-authenticated requests. The gateway must enforce project access separately for machine clients. Self-hosted collectors, including those with an external key manager URL, retain their project picker.
+
 For optional dashboard extensions, strip incoming `X-Ekg-Project-Page` and `X-Ekg-Viewer` headers at the gateway. Set them only after authenticating the browser session. Enforce authorization independently on every request.
 
 - `X-Ekg-Project-Page` lists comma-separated local pages as `slug|Title|icon`, for example `support|Help & support,people|Directory|people`. The optional icon can be `people`, `card`, `tag`, `grid` or `box`. The dashboard adds these links in the settings section of the sidebar.
