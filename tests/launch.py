@@ -52,7 +52,8 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
     destination = {"id": "news", "network": "webhook", "base": f"http://127.0.0.1:{site.server_port}"}
     env = dict(PATH=os.environ["PATH"], HOME=home, EKG_HOME=os.path.join(home, "source"), EKG_PROJECT="shop",
                EKG_LISTEN="127.0.0.1", EKG_PORT=os.getenv("EKG_TEST_PORT") or free_port(),
-               EKG_ACCOUNTS=json.dumps([destination]), https_proxy=destination["base"])
+               EKG_ACCOUNTS=json.dumps([destination]), https_proxy=destination["base"],
+               EKG_CONNECT_MODES="youtube:read youtube:publish x:read")
     base = f"http://127.0.0.1:{env['EKG_PORT']}"
     opener = build_opener(ProxyHandler({}))
 

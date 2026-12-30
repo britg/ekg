@@ -14,7 +14,7 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 src="$tmp/source"
 export PATH="$HOME/.blood/bin:$PATH"
-if [ "$1" = release ] && [ -n "${EKG_SITE_ORIGIN:-}${EKG_CONNECT_ORIGIN:-}" ]; then
+if [ "$1" = release ] && [ -n "${EKG_SITE_ORIGIN:-}${EKG_CONNECT_ORIGIN:-}${EKG_CONNECT_DEFAULT_MODES+x}" ]; then
     python3 deploy/configure.py --revision "$sha" "$src"
 else
     mkdir "$src"
