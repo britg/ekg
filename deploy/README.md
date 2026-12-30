@@ -19,18 +19,18 @@ For a **new** install, replace `orbit` and choose an unused local port. This exa
   set -eu
   recipe=$(mktemp)
   trap 'rm -f "$recipe"' EXIT
-  curl -fsSL https://raw.githubusercontent.com/britg/ekg/cab5d8c0aeeafeea242df53d20ceacb8d4515641/deploy/release/Dockerfile -o "$recipe"
-  digest=7c48c51cee9838f0808aeaf79af24d5b9f7d9c3404a3b7274e4a85e311045654
+  curl -fsSL https://raw.githubusercontent.com/britg/ekg/9b708c9f56f337dd445bc09821beaa1ad47a182f/deploy/release/Dockerfile -o "$recipe"
+  digest=ac3bfb8f4b5fa5a31a4fa66a8e1192fc8a7bca23b853db620466c9be01fa47db
   if command -v sha256sum >/dev/null; then
     echo "$digest  $recipe" | sha256sum -c -
   else
     echo "$digest  $recipe" | shasum -a 256 -c -
   fi
-  docker build -t ekg:0.17.0 - < "$recipe"
+  docker build -t ekg:0.18.0 - < "$recipe"
   docker volume create ekg-data
   docker run -d --name ekg --restart unless-stopped --read-only --cap-drop ALL \
     --security-opt no-new-privileges --tmpfs /tmp:mode=1777,noexec,nosuid,size=64m \
-    -e EKG_PROJECT=orbit -p 127.0.0.1:7331:7331 -v ekg-data:/data ekg:0.17.0
+    -e EKG_PROJECT=orbit -p 127.0.0.1:7331:7331 -v ekg-data:/data ekg:0.18.0
 )
 ```
 
@@ -79,7 +79,7 @@ Before replacing a standalone container, stop it and keep a private copy of its 
   mkdir -p "$HOME/ekg-backups"
   backup=$(mktemp "$HOME/ekg-backups/ekg-XXXXXXXX")
   docker stop ekg
-  docker run --rm --network none -v ekg-data:/data:ro --entrypoint tar ekg:0.17.0 -C /data -czf - . > "$backup"
+  docker run --rm --network none -v ekg-data:/data:ro --entrypoint tar ekg:0.18.0 -C /data -czf - . > "$backup"
   tar -tzf "$backup" >/dev/null
   printf 'Backed up to %s\n' "$backup"
 )
