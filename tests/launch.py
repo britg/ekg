@@ -333,7 +333,10 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         login = urlencode({"token": run("key", "owner")}).encode()
         assert http_status("/login", login, {"Content-Type": "application/x-www-form-urlencoded"}, owner_client)[0] == 200
         status, setup = http_status("/setup", client=owner_client)
+        assert status == 200 and "OTEL_EXPORTER_OTLP_ENDPOINT" in setup and "ekg key reader" not in setup
+        status, setup = http_status("/agent-access", client=owner_client)
         assert status == 200 and "Local setup" in setup and "ekg key reader" in setup
+        assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in setup and "/cloud/account" not in setup
         assert "MCP keys" not in setup and reader_key not in setup
         extra = {"X-Ekg-Project-Page": "support|Help & support"}
         assert http_status("/cloud/support", headers=extra, client=owner_client)[0] == 404
@@ -439,8 +442,8 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         status, public = http_status("/setup")
         assert status == 401 and portal not in public
         status, overview = http_status("/", headers=owner_headers)
-        assert status == 200 and f'href="{portal}"' in overview and "MCP keys" in overview
-        status, setup = http_status("/setup?project=shop", headers=owner_headers)
+        assert status == 200 and '/agent-access?project=' in overview
+        status, setup = http_status("/agent-access?project=shop", headers=owner_headers)
         assert status == 200
         main = setup.split("<main", 1)[1]
         assert f'href="{portal}"' in main and "Create a read-only MCP key" in main
@@ -454,7 +457,11 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         env["EKG_KEY_PORTAL"] = "embedded"
         run("up", "--json")
         status, setup = http_status("/setup?project=shop&live=1", headers=owner_headers)
+        assert status == 200 and f"{origin}/v1/traces" in setup and 'http-equiv="refresh"' not in setup
+        assert 'id="mcp-server"' not in setup and 'id="create-reader"' not in setup
+        status, setup = http_status("/agent-access?project=shop&live=1", headers=owner_headers)
         assert status == 200 and f"{origin}/mcp" in setup and 'http-equiv="refresh"' not in setup
+        assert f"{origin}/v1/traces" not in setup and 'id="create-reader"' in setup
         assert 'src="/setup-keys.js"' in setup and http_status("/setup-keys.js")[0] == 401
         with opener.open(Request(f"{base}/setup-keys.js", headers=owner_headers), timeout=5) as script:
             assert script.headers.get_content_type() == "text/javascript" and script.read()
@@ -463,7 +470,11 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         assert http_status("/cloud/support", headers=extra)[0] == 401
         assert http_status("/cloud/support", headers=owner_headers)[0] == 404
         assert http_status("/cloud/other", headers=extra, client=owner_client)[0] == 404
+        extra = {"X-Ekg-Project-Page": "people|People|people,support|Help & support",
+                 "X-Ekg-Viewer": urlencode(dict(name="Rémy <Guest>", initials="RG", role="Editor"))}
         status, hosted = http_status("/cloud/support?project=shop", headers=extra, client=owner_client)
+        assert "Rémy &lt;Guest&gt;" in hosted and 'href="/cloud/people"' in hosted
+        assert 'href="/cloud/support" aria-current="page"' in hosted
         assert status == 200 and "<h1>Help &amp; support</h1>" in hosted
         assert hosted.count("<!--ekg:project-page-->") == 1 and "setup-keys.js" not in hosted
         status, setup = http_status("/setup", headers=extra, client=owner_client)
