@@ -6,6 +6,8 @@
 
 Check the exact lowercase origin in `ekg_browser_list`. Reuse a matching site or register the approved origin with `ekg_browser_add`. Get `ekg_browser_snippet`, open `check_url` within 30 minutes and verify this installation’s `check_id` in `ekg_browser_list`. Only a public site code belongs in browser code. Require consent before loading the script and respect Global Privacy Control and Do Not Track.
 
+A matching `check_id` proves installation. Expect `steps.website` in `ekg_setup_status` to stay `waiting` until a consented page view arrives. Exclude test visits from audience counts.
+
 The default `memory` mode rotates sessions on full page loads. In `tab` mode only the random session ID, timestamps and first-touch attribution persist in `sessionStorage`. User and group IDs stay in memory.
 
 ## Identity on an approved site

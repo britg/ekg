@@ -30,7 +30,7 @@ Call `ekg_projects` and `ekg_setup_status` with the explicit `project`. Inspect 
 
 Reuse one approved source or skip this step. Pass `skip` (e.g. `["website","social"]`) to `ekg_setup_status` for declined steps without writes. Distinguish skipped, absent, waiting and failed checks.
 
-- **Website** — Confirm consent and the exact origin. Reuse a site from `ekg_browser_list` or register the approved origin with `ekg_browser_add`. Load `ekg_browser_snippet` only after consent, respecting GPC and Do Not Track. Use only public codes. Open `check_url` within 30 minutes and match `check_id` in the list.
+- **Website** — Confirm consent and the exact origin. Reuse a site from `ekg_browser_list` or register the approved origin with `ekg_browser_add`. Load the script from `ekg_browser_snippet` only with consent. Respect Global Privacy Control and Do Not Track. Use only public site codes. Open `check_url` within 30 minutes and match `check_id` in the list. This proves installation only. Check `ekg_browser_report` for visits.
 - **Account** — Check `ekg_accounts_list` first. Start with read-only analytics. Check `ekg_integration_guide` and respect the permitted modes and profile limit. For managed sign-in use `ekg_oauth_setup` with `network` for a new profile or `account` for an existing one. The owner opens the local `connect_url`, reviews `/privacy` and confirms identity and access in Accounts. With approval, run `ekg_account_sync` and check `success_ms` and `error`. See [provider details](https://github.com/britg/ekg/blob/main/docs/accounts.md).
 
 ## 4. Answer with evidence
