@@ -17,8 +17,22 @@ Use Node 22 or newer, npm, OpenSSL and curl. Run `npm ci` here, then `npm test`.
 ### Private Convex settings
 
 - `CONNECT_ORIGIN` is the public HTTPS sign-in origin.
-- `PAIRING_KEY` is a fresh base64-encoded 32-byte key. Generate with `openssl rand -base64 32` and store privately. Rotating it invalidates pending codes.
-- Each of `YOUTUBE`, `INSTAGRAM`, `TIKTOK` and `X` takes the suffixes `_CLIENT_ID`, `_CLIENT_SECRET`, `_ENABLED` and `_PUBLISH`. Use TikTok's client key for its ID. Set flags to `true` only for approved access. Publishing requires both flags. Keep client secrets out of collector builds and static assets.
+- `PAIRING_KEY` is a fresh base64-encoded 32-byte key. Generate with `openssl rand -base64 32` and store privately. Rotating it invalidates pending codes and requires reconnecting grants with protected refresh tokens.
+- Each of `YOUTUBE`, `INSTAGRAM`, `TIKTOK` and `X` takes the suffixes `_CLIENT_ID`, `_CLIENT_SECRET`, `_ENABLED` and `_PUBLISH`. Use TikTok's client key for its ID. Set flags to `true` only for approved access. Public publishing requires both flags. Keep client secrets out of collector builds and static assets.
+
+### Restrict managed access to individual installations
+
+Leave the public flags off to keep a provider private. Generate a different key for each trusted collector using `openssl rand -hex 32`. Store it as the collector runtime secret `EKG_CONNECT_KEY`. Compute the SHA-256 fingerprint over the 64 ASCII characters, with no newline, using `printf %s "$EKG_CONNECT_KEY" | openssl dgst -sha256`. Never ship the raw key in the binary, web app or MCP client.
+
+Set the optional Convex variable `CONNECT_INSTALLATIONS` to a JSON object mapping those lowercase fingerprints to the exact modes for each installation. For example, substitute a real fingerprint here.
+
+```json
+{"<fingerprint>":["youtube:read","youtube:publish","instagram:read","instagram:publish","tiktok:read","tiktok:publish","x:read","x:publish"]}
+```
+
+Match the enabled modes in the collector's [runtime configuration](../docs/accounts.md). Each entry replaces the public mode list for that key. Check `GET /v1/status` with the installation bearer header in a trusted process and again anonymously. Never put a key in a URL. Unknown or malformed credentials fail closed. Existing public grants still renew under the public policy.
+
+The service seals private refresh tokens to the originating installation, provider, client and mode before returning them to the collector. Removing a mode blocks new pairings and protected renewals, but active tokens may still work at the provider. To suspend an account immediately, pause the mode in the collector, review scheduled posts and revoke the provider grant. Reconnect after replacing the installation key.
 
 ### Trust boundary
 

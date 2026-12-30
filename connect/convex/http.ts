@@ -12,6 +12,8 @@ import {
 } from "./providers";
 import { challenge, hex, randomId, seal, sha256, unseal } from "./protection";
 
+import { identify, protect, renewal } from "./installations";
+
 const router = httpRouter();
 const noStore = {
   "Cache-Control": "private, no-store",
@@ -50,19 +52,21 @@ const api = internal.pairing;
 router.route({
   path: "/v1/status",
   method: "GET",
-  handler: httpAction(async () =>
-    json(
+  handler: httpAction(async (_, req) => {
+    const installation = await identify(req);
+    if (installation === null) return failure("invalid_installation", 403);
+    return json(
       Object.fromEntries(
         Object.keys(providers).map((p) => [
           p,
           {
-            read: enabled(p, "read"),
-            publish: enabled(p, "publish"),
+            read: enabled(p, "read", installation),
+            publish: enabled(p, "publish", installation),
           },
         ]),
       ),
-    ),
-  ),
+    );
+  }),
 });
 
 for (const action of ["start", "claim", "refresh"]) {
@@ -76,6 +80,8 @@ for (const action of ["start", "claim", "refresh"]) {
         Number(req.headers.get("content-length")) > 20000
       )
         return failure("invalid_request");
+      const installation = await identify(req);
+      if (installation === null) return failure("invalid_installation", 403);
       const raw = await req.text();
       if (raw.length > 20000) return failure("invalid_request");
       let body;
@@ -89,17 +95,23 @@ for (const action of ["start", "claim", "refresh"]) {
         return failure("invalid_provider");
       try {
         if (action === "refresh") {
-          if (!enabled(provider, "read")) return unavailable();
-          return json(
-            await exchange(provider as Network, {
-              client_id: body.client_id,
-              refresh_token: body.refresh_token,
-            }),
+          const grant = await renewal(
+            installation,
+            provider,
+            body.client_id,
+            body.refresh_token,
           );
+          if (!grant) throw new GrantError();
+          if (!enabled(provider, grant.mode, grant.id)) return unavailable();
+          const next = await exchange(provider as Network, {
+            client_id: body.client_id,
+            refresh_token: grant.token,
+          });
+          return json(await protect(next, grant.id, grant.mode));
         }
         if (!validId(binding) || (mode !== "read" && mode !== "publish"))
           return failure("invalid_request");
-        if (!enabled(provider, mode)) return unavailable();
+        if (!enabled(provider, mode, installation)) return unavailable();
         if (action === "start") {
           if (
             typeof body.challenge !== "string" ||
@@ -115,6 +127,7 @@ for (const action of ["start", "claim", "refresh"]) {
             binding,
             challenge: body.challenge,
             pin: body.code_challenge,
+            installation,
           });
           return ok ? json({ flow, expires_in: 600 }) : failure("busy", 429);
         }
@@ -126,14 +139,18 @@ for (const action of ["start", "claim", "refresh"]) {
           provider,
           mode,
           challenge: await challenge(verifier),
+          installation,
         });
         if (!result) return failure("invalid_or_expired", 410);
         if (!result.outcome) return json({ status: "pending" }, 202);
         if (result.outcome === "denied") return failure("access_denied", 403);
         const code = await unseal(result.outcome, result.state);
-        return json(
-          await exchange(provider as Network, { code, verifier, mode }),
-        );
+        const grant = await exchange(provider as Network, {
+          code,
+          verifier,
+          mode,
+        });
+        return json(await protect(grant, installation, mode));
       } catch (e) {
         return e instanceof GrantError
           ? failure("invalid_grant")
@@ -167,7 +184,8 @@ router.route({
       browser: hex(await sha256(nonce)),
       state: hex(await sha256(state)),
     });
-    if (!row || !enabled(row.provider, row.mode)) return denied();
+    if (!row || !enabled(row.provider, row.mode, row.installation))
+      return denied();
     return redirect(
       authorize(row.provider as Network, row.mode, state, row.challenge),
       cookie(nonce),

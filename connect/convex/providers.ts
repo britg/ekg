@@ -1,3 +1,5 @@
+import { permits } from "./installations";
+
 export const providers = {
   youtube: {
     authorize: "https://accounts.google.com/o/oauth2/v2/auth",
@@ -45,7 +47,7 @@ function configuredOrigin() {
   return "";
 }
 export const origin = configuredOrigin();
-export const enabled = (name: string, mode: string) => {
+export const enabled = (name: string, mode: string, installation?: string) => {
   if (
     !origin ||
     !Object.hasOwn(providers, name) ||
@@ -57,8 +59,10 @@ export const enabled = (name: string, mode: string) => {
     process.env.PAIRING_KEY &&
     process.env[prefix + "_CLIENT_ID"] &&
     process.env[prefix + "_CLIENT_SECRET"] &&
-    process.env[prefix + "_ENABLED"] === "true" &&
-    (mode === "read" || process.env[prefix + "_PUBLISH"] === "true")
+    (installation !== undefined
+      ? permits(installation, name, mode)
+      : process.env[prefix + "_ENABLED"] === "true" &&
+        (mode === "read" || process.env[prefix + "_PUBLISH"] === "true"))
   );
 };
 

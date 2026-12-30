@@ -31,7 +31,7 @@ for (const port of [3210,3211,18470]) {
 }
 const file = "convex/providers.ts";
 let source = readFileSync(file,"utf8");
-for (const url of ["https://oauth2.googleapis.com/token", "https://open.tiktokapis.com/v2/oauth/token/"]) {
+for (const url of ["https://oauth2.googleapis.com/token", "https://open.tiktokapis.com/v2/oauth/token/", "https://api.x.com/2/oauth2/token"]) {
   if (!source.includes(url)) throw new Error("Missing test provider route");
   source = source.replace(url, "http://127.0.0.1:18470/token");
 }
@@ -41,6 +41,14 @@ convex=node_modules/.bin/convex
 "$convex" dev --once --typecheck disable
 test -f .convex/local/default/convex_local_backend.sqlite3
 grep -qx 'CONVEX_SITE_URL=http://127.0.0.1:3211' .env.local
+export FIRST_KEY=$(openssl rand -hex 32) SECOND_KEY=$(openssl rand -hex 32)
+policy=$(node --input-type=module <<'JS'
+import {createHash} from "node:crypto";
+console.log(JSON.stringify(Object.fromEntries([process.env.FIRST_KEY, process.env.SECOND_KEY].map(key =>
+  [createHash("sha256").update(key).digest("hex"), ["x:publish","youtube:read"]]
+))));
+JS
+)
 cat > .env.test <<ENV
 CONNECT_ORIGIN=http://127.0.0.1:3211
 PAIRING_KEY=$(openssl rand -base64 32)
@@ -50,6 +58,9 @@ YOUTUBE_CLIENT_SECRET=local-secret
 TIKTOK_ENABLED=true
 TIKTOK_CLIENT_ID=local-tiktok
 TIKTOK_CLIENT_SECRET=local-secret
+X_CLIENT_ID=local-x
+X_CLIENT_SECRET=local-secret
+CONNECT_INSTALLATIONS='$policy'
 ENV
 "$convex" env set --from-file .env.test >/dev/null
 "$convex" dev --typecheck disable >dev.log 2>&1 &

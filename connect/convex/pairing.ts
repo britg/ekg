@@ -52,7 +52,12 @@ export const authorize = internalMutation({
       browser: args.browser,
       pin: "",
     });
-    return { provider: row.provider, mode: row.mode, challenge: row.challenge, installation: row.installation };
+    return {
+      provider: row.provider,
+      mode: row.mode,
+      challenge: row.challenge,
+      installation: row.installation,
+    };
   },
 });
 

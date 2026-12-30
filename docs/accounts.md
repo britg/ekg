@@ -46,6 +46,8 @@ Start again from **Social accounts → YouTube Shorts**. If the profile is alrea
 
 ### Limit managed sign-in on a collector
 
+Operators can [restrict managed sign-in to specific installations](../connect/README.md#restrict-managed-access-to-individual-installations). Keep the optional `EKG_CONNECT_KEY` in the collector's private runtime environment. It is separate from MCP and telemetry keys. The sign-in service enforces its own permissions independently of the options shown here.
+
 Set `EKG_CONNECT_MODES` in the collector environment and restart it. Use the same setting for local CLI and MCP handoffs. For example, this offers read-only YouTube and both Instagram choices.
 
 ```sh
