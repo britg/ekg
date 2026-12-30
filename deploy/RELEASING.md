@@ -14,6 +14,7 @@ A normal checkout uses repository documentation and the GitHub release installer
 
 - `EKG_SITE_ORIGIN` supplies the documentation, setup and installer links.
 - `EKG_CONNECT_ORIGIN` supplies the optional account pairing service.
+- `EKG_CONNECT_DEFAULT_MODES` optionally sets the sign-in choices offered by a fresh installation. Match the service’s `/v1/status`, for example `youtube:read` for a read-only YouTube beta. Use `none` to disable managed sign-in. Omitting it offers all supported modes. The service must still authorize every grant.
 
 These addresses become public in the artifacts. Keep provider credentials in the service. The build never needs those credentials.
 

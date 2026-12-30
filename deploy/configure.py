@@ -31,6 +31,13 @@ def main():
     args = parser.parse_args()
     site = origin("EKG_SITE_ORIGIN")
     connect = origin("EKG_CONNECT_ORIGIN")
+    modes = os.environ.get("EKG_CONNECT_DEFAULT_MODES")
+    if modes is not None and modes != "none":
+        choices = modes.split()
+        if not choices or not all(re.fullmatch(r"(youtube|instagram|tiktok|x):(read|publish)", m)
+                                  for m in choices):
+            raise SystemExit("EKG_CONNECT_DEFAULT_MODES must be none or a list of network:mode pairs")
+        modes = " ".join(dict.fromkeys(choices))
     code = os.environ.get("EKG_BROWSER_CODE")
     browser = ""
     if code is not None or "EKG_BROWSER_ORIGIN" in os.environ:
@@ -57,6 +64,9 @@ def main():
     if pairing.exists():
         replace_once(pairing, 'priv const CONNECT_ORIGIN:str=""',
                      f'priv const CONNECT_ORIGIN:str="{connect}"')
+        if modes is not None:
+            replace_once(pairing, 'priv const CONNECT_DEFAULT_MODES:str=""',
+                         f'priv const CONNECT_DEFAULT_MODES:str="{modes}"')
 
     repo = "https://github.com/britg/ekg"
     skill = dest / "skills/ekg/SKILL.md"

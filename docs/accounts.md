@@ -43,7 +43,7 @@ Set `EKG_CONNECT_MODES` in the collector environment and restart it. Use the sam
 export EKG_CONNECT_MODES='youtube:read instagram:read instagram:publish'
 ```
 
-- Leave it unset to keep the build defaults. A build without a sign-in service always uses Advanced.
+- Leave it unset to keep the distributor’s choices. Distributors can [set defaults at build time](../deploy/RELEASING.md#configure-release-builds). A build without a sign-in service always uses Advanced. An override cannot grant permissions that the service has disabled.
 - Use space-separated, lowercase `network:mode` pairs. Networks are `youtube`, `instagram`, `tiktok` and `x`. Each `read` or `publish` choice needs its own entry. A lone `publish` entry offers **Read and publish** only.
 - Set `none` to turn off new managed sign-ins. An empty value or any invalid entry, including `none` mixed with other entries, disables the entire list.
 
