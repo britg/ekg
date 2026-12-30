@@ -27,7 +27,7 @@ Accounts shows the managed access offered for each network. You can start withou
 
 Use **Reconnect** on an existing profile to add publishing access or renew consent. Choose the original identity. Review any queued posts before confirming. New YouTube profiles include YouTube Analytics. TikTok publishing uses Direct Post with creator review. Connecting alone sends no posts.
 
-For a local handoff, run the following command or call `ekg_oauth_setup` with `project` and `network` (`youtube`, `instagram`, `tiktok` or `x`). For an existing profile, use `account` instead of `network`. Give the owner the returned local `connect_url`. The owner completes the remaining steps in the browser.
+For a local handoff, run the following command or call `ekg_oauth_setup` with `project` and `network` (`youtube`, `instagram`, `tiktok` or `x`). To reconnect, pass the existing `account` from `ekg_accounts_list` in place of `network`. Give the owner the returned `connect_url`. The managed guide lists the access this collector offers. Developer settings remain in **Advanced**. Profiles with a saved developer client keep their own setup instructions.
 
 ```sh
 ekg oauth --project shop --network youtube

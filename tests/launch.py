@@ -489,6 +489,8 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
         # Public agent references and the signed-in key manager share a host.
         env["EKG_KEY_PORTAL"] = "embedded"
         run("up", "--json")
+        connect = mcp_tool("ekg_oauth_setup", {"project": "shop", "network": "youtube"}, "/mcp/social")
+        assert connect["connect_url"] == origin + ("/accounts?pair=youtube" if managed else "/accounts?network=youtube")
         bookmark = urlencode(dict(range="6h", project="shop", q="?project=shop&range=7d"))
         status, signin = http_status("/explore?" + bookmark)
         assert status == 401
@@ -592,10 +594,15 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
             assert http_status("/login", login, client=owner_client)[0] == 200
 
             page = dashboard("/accounts?project=shop&pair=youtube")
-            reconnect = dashboard("/connect?project=shop&account=studio")
+            mcp_headers["Authorization"] = "Bearer " + run("key", "reader")
+            guide = mcp_tool("ekg_oauth_setup", {"project": "shop", "account": "studio"}, "/mcp/social")
+            assert guide["connect_url"] == base + "/connect?project=shop&account=studio"
+            reconnect = dashboard(guide["connect_url"][len(base):])
             csrf = re.search(r'name="csrf" value="([^"]+)"', page)[1]
             enabled = managed and modes == restricted
             if enabled:
+                assert guide["can_open"] and guide["read_scopes"] and not guide["scopes"]
+                assert not (guide["local_command"] or guide["client_schema"] or guide["redirect_uri"])
                 for screen in (page, reconnect):
                     assert 'name="mode" value="read" checked' in screen and 'name="mode" value="publish"' not in screen
                     assert "app approval or tester access" in screen
@@ -605,6 +612,7 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Destina
                 both = dashboard("/accounts?project=shop&pair=instagram")
                 assert 'name="mode" value="read" checked' in both and 'name="mode" value="publish"' in both
             else:
+                assert not guide["can_open"] and guide["local_command"] and guide["redirect_uri"]
                 assert 'name="pair" value="start"' not in page + reconnect
                 assert "pair=youtube" not in page
             assert "Use your own app" in page and "Store app settings first" in reconnect
